@@ -3616,6 +3616,19 @@ class AppStore extends ChangeNotifier {
         );
       }
       refreshNotifs();
+      // v3.4（issue #96 第 3 条）：完成/失败与审批走同一条判据链路（decideAttention）。
+      // 只认插件「真结束」判定产出的通知，不在这里按 turn/end 自己弹。
+      if (n is Map) {
+        final event = completionAttentionFromNotify(
+          n,
+          source: api.notificationScope,
+          // #152（R4）：终态事件与审批/问询一样携带连接身份，旧连接迟到帧会被丢弃。
+          profileId: api.profileId,
+          hostId: api.hostIdentity,
+          epoch: api.connectionEpoch,
+        );
+        if (event != null) onAttentionEvent?.call(event);
+      }
       return;
     }
     if (type == 'attention/snapshot') {
