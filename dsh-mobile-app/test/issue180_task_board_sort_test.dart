@@ -50,7 +50,7 @@ const Map<String, dynamic> _unconfirmed = {
 };
 
 class _Backend {
-  _Backend({required this.tasks, this.order = _unconfirmed, this.failure});
+  _Backend({required this.tasks, this.order = _unconfirmed});
 
   /// 可在测试中途替换：模拟“刷新时宿主数据/声明变了”。
   List<Map<String, dynamic>> tasks;
