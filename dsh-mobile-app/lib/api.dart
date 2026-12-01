@@ -24,6 +24,7 @@ import 'turn_outline.dart';
 import 'plugin_update_status.dart';
 import 'update_core.dart';
 import 'version_alignment.dart';
+import 'voice_input.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -368,6 +369,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// App 长按插话直接失败保留草稿，绝不走会入队的旧 steer 通路。
   bool strictSteerSupported = false;
 
+  /// GitLab #181：宿主语音能力只读投影（fail-closed）。
+  /// 旧插件不下发/字段缺失 → supported=false，系统方式由手机侧独立判定。
+  VoiceCapabilities voiceCapabilities = const VoiceCapabilities();
+
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -657,6 +662,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     strictSteerSupported =
         c['strictSteer'] is Map &&
         (c['strictSteer'] as Map)['supported'] == true;
+    // GitLab #181：语音能力（fail-closed）；旧插件缺失 / 字段异常 → supported=false。
+    voiceCapabilities = VoiceCapabilities.fromJson(
+      c['speech'] is Map ? Map<String, dynamic>.from(c['speech'] as Map) : null,
+    );
   }
 
   /// 连接切换/销毁时清空能力位，避免上一个宿主的 `true` 跨连接残留。

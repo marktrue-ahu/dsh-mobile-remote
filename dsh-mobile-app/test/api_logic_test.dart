@@ -84,6 +84,28 @@ void main() {
       expect(legacy.sessionRelativeFilesSupported, isFalse);
     });
 
+    test('GitLab #181：语音能力 fail-closed，连接切换不残留宿主 true', () async {
+      final a = newApi('http://192.168.1.100:3080');
+      a.absorbBootstrap({
+        'ok': true,
+        'capabilities': {
+          'speech': {
+            'supported': true,
+            'reason': 'ok',
+            'providers': [
+              {'id': 'sensevoice-local', 'name': 'SenseVoice', 'location': 'host-local'}
+            ],
+          },
+        },
+      });
+      expect(a.voiceCapabilities.supported, isTrue);
+      expect(a.voiceCapabilities.providers.length, 1);
+      // 旧插件缺 speech → fail-closed，不残留上一个宿主的 true。
+      a.resetCapabilities();
+      expect(a.voiceCapabilities.supported, isFalse);
+      expect(a.voiceCapabilities.providers, isEmpty);
+    });
+
     test('切换地址/保存连接时清空能力位（不跨连接残留 true）', () async {
       SharedPreferences.setMockInitialValues({});
       final a = newApi('http://192.168.1.100:3080');
