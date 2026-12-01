@@ -363,6 +363,11 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// `tools` 是电脑端实际投影的工具名集合，App 逐工具判定是否启用专用卡。
   ToolCardsCapabilities toolCardsCapabilities = const ToolCardsCapabilities();
 
+  /// issue #187：服务端是否支持 `mode=strictSteer` 协议（副作用前原子判定，
+  /// 能力不可用/agent 空闲一律 4xx 且不入队、不降级）。旧插件不下发 → false，
+  /// App 长按插话直接失败保留草稿，绝不走会入队的旧 steer 通路。
+  bool strictSteerSupported = false;
+
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -649,6 +654,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
           ? Map<String, dynamic>.from(c['toolCards'] as Map)
           : null,
     );
+    strictSteerSupported =
+        c['strictSteer'] is Map &&
+        (c['strictSteer'] as Map)['supported'] == true;
   }
 
   /// 连接切换/销毁时清空能力位，避免上一个宿主的 `true` 跨连接残留。
@@ -2204,7 +2212,30 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     final r = await postJson('/api/send', {
       'sessionId': sessionId,
       'text': text,
+      // issue #187：精确插话协议——strictSteer 只在 App 确认宿主声明能力后发送，
+      // 旧宿主绝不收到该 mode，避免旧实现入队后客户端误判「未发送」造成重复。
       if (mode == 'steer') 'mode': 'steer',
+      'requestId': ?requestId,
+    });
+    return (
+      r['messageId'] as String? ?? '',
+      r['note'] as String?,
+      r['configDegraded'] == true,
+    );
+  }
+
+  /// issue #187：严格插话（mode=strictSteer）——服务端在副作用前原子判定能力/运行态，
+  /// 不可用直接 4xx，绝不入队或降级 followup。仅当宿主声明 strictSteer 能力时调用。
+  /// 返回 (messageId, note, configDegraded)，与 [send] 同形便于复用错误处理。
+  Future<(String, String?, bool)> strictSteer(
+    String sessionId,
+    String text, {
+    String? requestId,
+  }) async {
+    final r = await postJson('/api/send', {
+      'sessionId': sessionId,
+      'text': text,
+      'mode': 'strictSteer',
       'requestId': ?requestId,
     });
     return (
@@ -2223,11 +2254,17 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     String mode = 'followup',
     String? requestId,
   }) async {
+    // issue #187：长按插话（严格协议）使用独立 wire mode，旧宿主不会收到。
+    final wireMode = mode == 'strictSteer'
+        ? 'strictSteer'
+        : mode == 'steer'
+        ? 'steer'
+        : null;
     final r = await postJson('/api/send', {
       'sessionId': sessionId,
       'text': text,
       'images': images,
-      if (mode == 'steer') 'mode': 'steer',
+      if (wireMode != null) 'mode': wireMode,
       'requestId': ?requestId,
     }, timeout: const Duration(seconds: 90));
     return (
