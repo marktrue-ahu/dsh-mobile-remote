@@ -50,12 +50,16 @@ const Map<String, dynamic> _unconfirmed = {
 };
 
 class _Backend {
-  _Backend({required this.tasks, this.order = _unconfirmed});
+  _Backend({required this.tasks, this.order = _unconfirmed, this.failure});
 
-  final List<Map<String, dynamic>> tasks;
+  /// 可在测试中途替换：模拟“刷新时宿主数据/声明变了”。
+  List<Map<String, dynamic>> tasks;
 
   /// `null` 模拟旧宿主：响应里完全没有 `order` 字段。
-  final Map<String, dynamic>? order;
+  Map<String, dynamic>? order;
+
+  /// 非空模拟本端点返回 failure（此时 tasks 为空，UI 保留旧列表）。
+  String? failure;
 
   late final Api api = Api(client: MockClient(_handle))
     ..baseUrl = 'http://task-board.test'
@@ -76,8 +80,10 @@ class _Backend {
         'ok': true,
         'supported': true,
         'enabled': true,
-        'tasks': tasks,
+        // 失败响应与真实端点一致：failure + tasks 为空（UI 据此保留旧列表）。
+        'tasks': failure == null ? tasks : <Object>[],
         if (order != null) 'order': order,
+        if (failure != null) 'failure': failure,
       });
     }
     if (path == '/m/api/history') {
@@ -566,6 +572,108 @@ void main() {
       await _settle(tester);
       expect(_sortChipSelected(tester, 'agent-tasks-sort-oldest'), isTrue);
       expect(_visibleTaskIds(tester), ['task-1', 'task-2', 'task-10']);
+    });
+
+    testWidgets('P2：刷新失败保留旧列表时不得替换旧顺序证据', (tester) async {
+      final backend = _Backend(
+        order: _selfChecked(),
+        tasks: [
+          _task('task-1', subject: '一', status: 'pending'),
+          _task('task-2', subject: '二', status: 'pending'),
+          _task('task-3', subject: '三', status: 'pending'),
+        ],
+      );
+      await _mount(tester, backend);
+      expect(_visibleTaskIds(tester), ['task-3', 'task-2', 'task-1']);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsOneWidget,
+      );
+
+      // 刷新时宿主改成 declared descending，但 listTasks 抛错 → 旧列表被保留。
+      backend
+        ..order = _confirmed('descending')
+        ..failure = '任务记录无效（缺少 id/subject 或未知状态）';
+      await tester.tap(find.byTooltip('刷新'));
+      await _settle(tester);
+
+      // 旧列表必须仍按它自己的证据（ascending self-check）渲染：最新仍在最上。
+      expect(_visibleTaskIds(tester), ['task-3', 'task-2', 'task-1']);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsOneWidget,
+        reason: '来源必须还是旧列表的自核验，不能变成新响应的声明',
+      );
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-unconfirmed')),
+        findsNothing,
+      );
+      expect(_sortChipSelected(tester, 'agent-tasks-sort-newest'), isTrue);
+      // 降级提示仍在，但顺序证据没被替换。
+      expect(find.byKey(const ValueKey('agent-tasks-degraded')), findsOneWidget);
+    });
+
+    testWidgets('P2：旧列表未确认 + 新声明 + 刷新失败 → 不得变成可排序', (tester) async {
+      final backend = _Backend(
+        order: null,
+        tasks: [
+          _task('task-1', subject: '一', status: 'pending'),
+          _task('task-2', subject: '二', status: 'pending'),
+        ],
+      );
+      await _mount(tester, backend);
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isFalse);
+
+      backend
+        ..order = _confirmed('descending')
+        ..failure = '任务记录无效（缺少 id/subject 或未知状态）';
+      await tester.tap(find.byTooltip('刷新'));
+      await _settle(tester);
+
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isFalse);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-unconfirmed')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsNothing,
+      );
+      expect(_visibleTaskIds(tester), ['task-1', 'task-2']);
+    });
+
+    testWidgets('成功刷新：按新响应的顺序证据更新（对照）', (tester) async {
+      final backend = _Backend(
+        order: null,
+        tasks: [
+          _task('task-1', subject: '一', status: 'pending'),
+          _task('task-2', subject: '二', status: 'pending'),
+        ],
+      );
+      await _mount(tester, backend);
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isFalse);
+
+      backend
+        ..order = _confirmed('descending')
+        ..tasks = [
+          _task('task-3', subject: '三', status: 'pending'),
+          _task('task-2', subject: '二', status: 'pending'),
+          _task('task-1', subject: '一', status: 'pending'),
+        ];
+      await tester.tap(find.byTooltip('刷新'));
+      await _settle(tester);
+
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isTrue);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsNothing,
+        reason: 'declared 来源不显示自核验说明',
+      );
+      // 宿主最新在前（descending），默认“最新在前”即宿主顺序。
+      expect(_visibleTaskIds(tester), ['task-3', 'task-2', 'task-1']);
+      await tester.tap(find.byKey(const ValueKey('agent-tasks-sort-oldest')));
+      await _settle(tester);
+      expect(_visibleTaskIds(tester), ['task-1', 'task-2', 'task-3']);
     });
 
     testWidgets('响应自核验来源：可排序并明示依据不是宿主显式能力', (tester) async {

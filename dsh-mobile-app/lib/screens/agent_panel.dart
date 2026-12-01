@@ -167,8 +167,11 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
               supported: board.supported,
               enabled: board.enabled,
               tasks: previous!.tasks,
-              creationOrderDirection: board.creationOrderDirection,
-              creationOrderSource: board.creationOrderSource,
+              // #180 复审 P2：顺序证据属于它描述的那份列表——保留旧任务时必须同时保留
+              // 旧的 direction/source，绝不把失败响应里的新声明贴到旧列表上（否则旧列表会
+              // 被按新方向渲染，甚至把未确认的旧列表误升级成“可排序”）。
+              creationOrderDirection: previous.creationOrderDirection,
+              creationOrderSource: previous.creationOrderSource,
               failure: board.failure,
               unavailable: board.unavailable,
             )
