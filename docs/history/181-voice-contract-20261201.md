@@ -663,3 +663,14 @@ S1 与 S2 都写 `lib/index.js` → 必须串行或事先约定插入点（建�
 - `docs/03-api.md`、`docs/09-compatibility.md`、`docs/04-security.md` 的对应条目更新（执行者，随实现提交）。
 - 若需固化为 ADR（「语音输入三方式的边界与凭据/隐私契约」），合入 develop 后由集成执行者写 `docs/adr/`；本文件 §11 即素材。
 - 真机验收清单（§10.3）在拿到设备后另立任务，**不得**在未验收前关闭 #181。
+
+---
+
+## 14. 实施修订（2026-12-01，经实测）
+
+> 本节只记录 S1/S2 实施中与上文契约不一致、经 lead 裁定的偏离与实测事实；契约正文（§0–§13）保持不变。
+
+1. **transcribe 的 abort 监听点（修正 §4.3）**：原文写监听 `req.on('close')`；实测 Node 在请求体读完后立即触发 `req 'close'`（此时 `res.writableEnded === false`），照原文实现会在转写开始前 abort 每一次正常请求。实施改为监听 `res.on('close')`，且仅当 `!res.writableEnded` 时 abort；语义（客户端断开即释放宿主资源，手机侧取消不依赖它）不变。
+2. **language 不被 provider 接受时的错误码（补充 §4.3/§4.4）**：契约表未给该场景的码。经裁定维持 **400 `unknown-provider`**（provider + language 选型整体不可用），在调用 provider 前拒绝；本轮 App 一律不传 language，无用户影响，契约表不改。
+3. **catalog 云端 `preparation` 的实际值（修正 §4.2 示例）**：DSH 的 `snapshot()` 会为无 preparation 的 provider 填 `{phase:'ready'}`，因此投影为真实的 `"ready"` 而非示例中的 `""`；App 对云端按 `configured` 判定，不做空串特判。
+4. **错误响应省略 `detail`（细化 §4.4 detail 纪律）**：语音端点错误体只回 `{error:<稳定码>}`，不带 `detail`。契约只允许 `detail` 为固定短常量，省略是安全子集；App 按 `error` 码映射 `VoiceReason`。
