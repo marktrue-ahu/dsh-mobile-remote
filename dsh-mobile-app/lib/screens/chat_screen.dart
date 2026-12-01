@@ -6027,6 +6027,24 @@ class _ChatScreenState extends State<ChatScreen> {
         preset != null && _pendingImages.isNotEmpty) {
       return;
     }
+    // issue #187 review P1：严格插话（长按 steer）绝不能执行斜杠命令。
+    // 命令解析在下面早于 strictSteer wire/运行态判定；若把 /compact 这类已注册命令
+    // 交给它，长按会真的执行命令（可能不可逆），而不是插话。必须在命令解析之前分流：
+    // 不执行命令、不误发 strictSteer、保留草稿并明确提示。
+    if (mode == 'steer' &&
+        _strictSteerInFlight &&
+        preset == null &&
+        _pendingImages.isEmpty &&
+        isCommandLine(text)) {
+      showToast(
+        context,
+        L10n.t(
+          '插话不会执行命令，请先清空或改用发送',
+          'Steer does not run commands — clear the draft or use Send',
+        ),
+      );
+      return;
+    }
     // ── issue #25：斜杠命令必须在**提交时**判定，绝不能当普通消息喂给模型 ──
     // 门控 preset == null（初始自动发送 initialSend 语义不变）且无待发图片（图片只能走 /send）。
     // 位置必须早于 steer 降级提示、_sendImages、requestId 签名与乐观气泡：命令不产生用户气泡、

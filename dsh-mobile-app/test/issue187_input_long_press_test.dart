@@ -47,11 +47,33 @@ class _Backend {
 
   final List<Map<String, dynamic>> sends = [];
   final List<String> stops = [];
+  final List<Map<String, dynamic>> commandCalls = [];
+  final List<String> commandCatalogGets = [];
 
   Future<http.Response> _handle(http.Request request) async {
     final path = request.url.path;
     if (path == '/m/api/history') {
       return _json({'ok': true, 'events': <Object>[], 'hasMore': false});
+    }
+    if (path == '/m/api/commands') {
+      if (request.method == 'GET') {
+        commandCatalogGets.add(request.url.query);
+        return _json({
+          'ok': true,
+          'commands': [
+            {'name': 'compact', 'description': '压缩会话'},
+          ],
+        });
+      }
+      final body = jsonDecode(request.body) as Map<String, dynamic>;
+      commandCalls.add(body);
+      return _json({
+        'ok': true,
+        'result': {
+          'commandId': 'cmd-1',
+          'result': {'kind': 'text', 'text': '命令已执行'},
+        },
+      });
     }
     if (path == '/m/api/send') {
       final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -253,6 +275,63 @@ void main() {
       reason: '明确提示未发送，不能谎称已排队/已发送',
     );
     expect(find.textContaining('草稿已保留'), findsWidgets, reason: '必须告知草稿保留');
+  });
+
+  testWidgets('P1：长按已注册斜杠命令不得执行命令，保留草稿并明确提示', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+    await tester.enterText(_composer(), '/compact');
+    await tester.pump();
+
+    await _hold(
+      tester,
+      _mainButton(),
+      ComposerPressController.kLongPressDuration +
+          const Duration(milliseconds: 50),
+    );
+
+    expect(backend.commandCalls, isEmpty, reason: '长按插话绝不能执行斜杠命令（可能不可逆副作用）');
+    expect(backend.sends, isEmpty, reason: '命令文本不得误发 strictSteer');
+    expect(_draft(tester), '/compact', reason: '拒绝执行命令时必须保留草稿');
+    expect(
+      find.textContaining('插话不会执行命令'),
+      findsWidgets,
+      reason: '必须明确提示命令未执行、可用清空或发送',
+    );
+  });
+
+  testWidgets('短按同一条已注册斜杠命令仍按原语义执行（不得被 P1 修复改坏）', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+    await tester.enterText(_composer(), '/compact');
+    await tester.pump();
+
+    await tester.tap(_mainButton());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+
+    expect(backend.commandCalls, hasLength(1), reason: '短按/普通发送仍必须执行已注册命令');
+    expect(backend.commandCalls.single['line'], '/compact');
+    expect(backend.sends, isEmpty, reason: '命令不得再走普通消息/排队发送');
+    expect(_draft(tester), isEmpty, reason: '命令受理成功后按原语义清空草稿');
+  });
+
+  testWidgets('对照：非命令文本长按仍走 strictSteer', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+    await tester.enterText(_composer(), '普通补充消息');
+    await tester.pump();
+
+    await _hold(
+      tester,
+      _mainButton(),
+      ComposerPressController.kLongPressDuration +
+          const Duration(milliseconds: 50),
+    );
+
+    expect(backend.sends, hasLength(1));
+    expect(backend.sends.single['mode'], 'strictSteer');
+    expect(backend.commandCalls, isEmpty);
   });
 
   testWidgets('插话能力降级为排队（note）：提示未发送并保留草稿，不自动排队', (tester) async {
