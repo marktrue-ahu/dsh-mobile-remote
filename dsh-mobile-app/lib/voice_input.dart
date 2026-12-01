@@ -33,7 +33,8 @@ enum VoiceMethod {
   String? get hostProviderId => switch (this) {
         VoiceMethod.system => null,
         VoiceMethod.hostLocal => 'sensevoice-local',
-        VoiceMethod.deepSeekCloud => 'deepseek',
+        // 契约 §5.1/§8.4：云端 provider id 固定 `deepseek-cloud`（不是 `deepseek`）。
+        VoiceMethod.deepSeekCloud => 'deepseek-cloud',
       };
 
   static VoiceMethod? fromStorageKey(String? key) {
@@ -54,9 +55,60 @@ enum VoiceAvailability {
 
   /// 依赖真实设备/宿主验证，当前未验证；允许尝试但必须如实提示用户。
   unverified,
+
+  /// 宿主 provider 存在但模型未准备好（含状态未知）：可先准备再用。
+  ///
+  /// 这是独立三态（契约 §8.2）：既不能报 [available]（先录必失败），也不能报
+  /// [unavailable]（用户点「准备」后就能用）。
+  needsPreparation,
   ;
 
   bool get isUsable => this != VoiceAvailability.unavailable;
+
+  String get wireName => switch (this) {
+        VoiceAvailability.available => 'available',
+        VoiceAvailability.unavailable => 'unavailable',
+        VoiceAvailability.unverified => 'unverified',
+        VoiceAvailability.needsPreparation => 'needsPreparation',
+      };
+}
+
+/// 宿主给出的模型准备资源估算（只含数字；缺失即整块缺省，UI 用兜底文案）。
+class VoiceSetupEstimate {
+  final int diskBytes;
+  final int memoryBytes;
+  final int minutesMin;
+  final int minutesMax;
+
+  const VoiceSetupEstimate({
+    required this.diskBytes,
+    required this.memoryBytes,
+    required this.minutesMin,
+    required this.minutesMax,
+  });
+
+  /// 四项数字齐备才认；任何一项非法/缺失返回 null（不猜、不放大）。
+  static VoiceSetupEstimate? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    int? positive(Object? v) {
+      if (v is! num || !v.isFinite || v <= 0) return null;
+      return v.toInt();
+    }
+
+    final disk = positive(raw['diskBytes']);
+    final mem = positive(raw['memoryBytes']);
+    final minMin = positive(raw['minutesMin']);
+    final minMax = positive(raw['minutesMax']);
+    if (disk == null || mem == null || minMin == null || minMax == null) {
+      return null;
+    }
+    return VoiceSetupEstimate(
+      diskBytes: disk,
+      memoryBytes: mem,
+      minutesMin: minMin,
+      minutesMax: minMax,
+    );
+  }
 }
 
 /// 服务端/宿主投影过来的一个识别 provider（不含凭据、路径、密钥）。
@@ -68,8 +120,21 @@ class VoiceProviderInfo {
   final String location;
   final List<String> languages;
 
-  /// 资源准备状态：unprepared/ready/...；空字符串表示未知。
+  /// 资源准备状态：扁平字符串 `phase[:step]`；空字符串表示未知。
   final String preparation;
+
+  /// 云端 provider 的凭据配置状态（契约 §4.2/§8.2）。
+  ///
+  /// - `true`：电脑端已配置 Key；
+  /// - `false`：未配置（UI 提示去电脑端配置，且不发起请求）；
+  /// - `null`：旧宿主没有该字段 → 允许尝试但标未验证。
+  final bool? configured;
+
+  /// 宿主给出的准备资源估算；缺失为 null（UI 用兜底文案，不硬编码体积）。
+  final VoiceSetupEstimate? setupEstimate;
+
+  /// 下载进度（0..1），仅 `downloading` 阶段由宿主给出。
+  final double? preparationProgress;
 
   const VoiceProviderInfo({
     required this.id,
@@ -77,9 +142,26 @@ class VoiceProviderInfo {
     required this.location,
     this.languages = const [],
     this.preparation = '',
+    this.configured,
+    this.setupEstimate,
+    this.preparationProgress,
   });
 
   factory VoiceProviderInfo.fromJson(Map<String, dynamic> json) {
+    final rawPrep = json['preparation'];
+    final prep = rawPrep is Map
+        ? (rawPrep['phase']?.toString() ?? '')
+        : rawPrep?.toString() ?? '';
+    final progress = json['preparationProgress'];
+    double? progressFraction;
+    if (progress is Map) {
+      final done = progress['completedBytes'];
+      final total = progress['totalBytes'];
+      if (done is num && total is num && total > 0) {
+        final f = done / total;
+        progressFraction = f.isFinite ? f.clamp(0.0, 1.0).toDouble() : null;
+      }
+    }
     return VoiceProviderInfo(
       id: json['id']?.toString() ?? '',
       name: json['name']?.toString() ?? '',
@@ -87,11 +169,28 @@ class VoiceProviderInfo {
       languages: (json['languages'] is List)
           ? (json['languages'] as List).map((e) => e.toString()).toList()
           : const [],
-      preparation: json['preparation'] is Map
-          ? (json['preparation']!['phase']?.toString() ?? '')
-          : json['preparation']?.toString() ?? '',
+      preparation: prep,
+      configured: json['configured'] is bool ? json['configured'] as bool : null,
+      setupEstimate: VoiceSetupEstimate.fromJson(json['setupEstimate']),
+      preparationProgress: progressFraction,
     );
   }
+
+  /// 准备阶段：只取 `:` 之前的 phase（`ready:load` 仍是 ready）。
+  ///
+  /// 契约 §4.2：判可用性**不得**整串比较；白名单外/缺失归为 `unknown`。
+  String get preparationPhase {
+    final phase = preparation.split(':').first.trim();
+    return phase.isEmpty ? 'unknown' : phase;
+  }
+
+  /// 是否已可转写（ready / standby）；其余（含 `unknown`）都视为需准备。
+  bool get isPrepared {
+    final phase = preparationPhase;
+    return phase == 'ready' || phase == 'standby';
+  }
+
+  bool get isCloud => location == 'cloud';
 }
 
 /// 手机侧系统识别能力（与 DSH 宿主无关；由平台通道/权限实测填写）。
@@ -174,7 +273,7 @@ class VoiceCapabilities {
     );
   }
 
-  /// 某方式在当前投影下的可用性。
+  /// 某方式在当前投影下的可用性（契约 §8.2）。
   ///
   /// [system] 是手机侧能力，必须单独传入；宿主投影不支持时 host/cloud 不可用，
   /// 但**不影响**系统方式。缺 [system] 时系统方式 fail-closed 为 unavailable。
@@ -184,17 +283,65 @@ class VoiceCapabilities {
   }) {
     switch (method) {
       case VoiceMethod.system:
-        // 系统识别不依赖宿主 speech 能力；只看手机侧实测能力。
+        // 系统识别不依赖宿主 speech 能力；只看手机侧实测能力，且永远是 unverified。
         return (system ?? const VoiceSystemCapability()).availability;
       case VoiceMethod.hostLocal:
+        if (!supported) return VoiceAvailability.unavailable;
+        final local = providerOf(method);
+        if (local == null) return VoiceAvailability.unavailable;
+        // provider 存在但未 ready/standby（含 unknown）→ 需准备，不是「可用」。
+        return local.isPrepared
+            ? VoiceAvailability.available
+            : VoiceAvailability.needsPreparation;
       case VoiceMethod.deepSeekCloud:
         if (!supported) return VoiceAvailability.unavailable;
-        final id = method.hostProviderId;
-        if (id == null || !providers.any((p) => p.id == id)) {
-          return VoiceAvailability.unavailable;
+        final cloud = providerOf(method);
+        if (cloud == null) return VoiceAvailability.unavailable;
+        // 云端只看凭据配置三态：true 可用 / false 明确不可用 / 缺失（旧宿主）未验证。
+        switch (cloud.configured) {
+          case true:
+            return VoiceAvailability.available;
+          case false:
+            return VoiceAvailability.unavailable;
+          case null:
+            return VoiceAvailability.unverified;
         }
-        return VoiceAvailability.available;
     }
+  }
+
+  /// 按方式取宿主 provider 投影（不存在为 null；不按名称/位置猜）。
+  VoiceProviderInfo? providerOf(VoiceMethod method) {
+    final id = method.hostProviderId;
+    if (id == null) return null;
+    for (final p in providers) {
+      if (p.id == id) return p;
+    }
+    return null;
+  }
+
+  /// 录音上限（字节）：宿主投影缺失时回退保守默认，绝不放大。
+  int get effectiveMaxAudioBytes =>
+      maxAudioBytes > CanonicalWav.headerBytes + 2
+          ? maxAudioBytes
+          : 4 * 1024 * 1024;
+
+  /// 录音上限（秒）：宿主投影缺失时回退 120 秒。
+  int get effectiveMaxDurationSeconds =>
+      maxDurationSeconds > 0 ? maxDurationSeconds : 120;
+
+  /// 云端方式还要叠加 DeepSeek 官方上限（120 秒）——两种方式取更严者。
+  int maxDurationFor(VoiceMethod method) {
+    final host = effectiveMaxDurationSeconds;
+    return method == VoiceMethod.deepSeekCloud && host > 120 ? 120 : host;
+  }
+
+  /// 云端方式还要叠加 DeepSeek 官方上限（8 MiB）——两种方式取更严者。
+  int maxAudioBytesFor(VoiceMethod method) {
+    final host = effectiveMaxAudioBytes;
+    const cloudMax = 8 * 1024 * 1024;
+    return method == VoiceMethod.deepSeekCloud && host > cloudMax
+        ? cloudMax
+        : host;
   }
 }
 
@@ -241,6 +388,15 @@ enum VoiceReason {
   backgrounded,
   serviceInterrupted,
   notVerified,
+
+  /// 云端无凭据 / 凭据无效（宿主的 `credentials-missing`/`credentials-invalid`）。
+  credentialsMissing,
+
+  /// 宿主 provider 未准备好（`provider-unprepared`）：先准备再录。
+  providerUnprepared,
+
+  /// 宿主并发或识别服务忙（`busy` / ERROR_RECOGNIZER_BUSY）。
+  busy,
   ;
 
   String get wireName => switch (this) {
@@ -254,7 +410,55 @@ enum VoiceReason {
         VoiceReason.backgrounded => 'backgrounded',
         VoiceReason.serviceInterrupted => 'serviceInterrupted',
         VoiceReason.notVerified => 'notVerified',
+        VoiceReason.credentialsMissing => 'credentialsMissing',
+        VoiceReason.providerUnprepared => 'providerUnprepared',
+        VoiceReason.busy => 'busy',
       };
+
+  /// 宿主语音端点错误码 → 稳定的 App 原因码（契约 §4.4）。
+  ///
+  /// 只认稳定码；未知/缺失一律 [recognitionFailed]（不解析自由文本，不切换方式）。
+  static VoiceReason fromHostError(String? code) => switch (code) {
+        'speech-service-missing' ||
+        'snapshot-unavailable' ||
+        'projection-failed' ||
+        'unknown-provider' ||
+        'provider-not-preparable' =>
+          VoiceReason.methodUnavailable,
+        'invalid-audio' => VoiceReason.audioInvalid,
+        'audio-too-long' || 'audio-too-large' => VoiceReason.audioTooLong,
+        'provider-unprepared' => VoiceReason.providerUnprepared,
+        'busy' => VoiceReason.busy,
+        'credentials-missing' || 'credentials-invalid' =>
+          VoiceReason.credentialsMissing,
+        'upstream-busy' ||
+        'upstream-timeout' ||
+        'transcription-failed' =>
+          VoiceReason.recognitionFailed,
+        // cancel-timeout 只提示，不改状态（契约 §4.4）。
+        'cancel-timeout' => VoiceReason.none,
+        _ => VoiceReason.recognitionFailed,
+      };
+
+  /// 原生系统识别事件码 → 原因码（契约 §3.5；绝不透传系统原文）。
+  static VoiceReason fromSystemErrorCode(String? code) => switch (code) {
+        'permission' => VoiceReason.permissionDenied,
+        'audio' => VoiceReason.audioInvalid,
+        'busy' => VoiceReason.busy,
+        'no-match' || 'timeout' || 'network' || 'system' || null =>
+          VoiceReason.recognitionFailed,
+        _ => VoiceReason.recognitionFailed,
+      };
+}
+
+/// 识别器抛出的稳定失败（传输层只给原因码；绝不携带音频/凭据/上游原文）。
+class VoiceRecognizerFailure implements Exception {
+  final VoiceReason reason;
+
+  const VoiceRecognizerFailure(this.reason);
+
+  @override
+  String toString() => 'VoiceRecognizerFailure(${reason.wireName})';
 }
 
 /// 语音会话状态机（同步、无 I/O；I/O 由调用方注入）。
@@ -385,6 +589,18 @@ DraftEdit applyTranscriptToDraft({
     insertedLength: transcript.length,
   );
 }
+
+/// 跨会话/跨连接代守卫（契约 §6.3）：识别结果只有「录音开始时捕获的会话 + 连接代」
+/// 与当前完全一致时才允许插入草稿；否则丢弃，不写回旧会话。
+bool voiceTranscriptStillValid({
+  required String? capturedSessionId,
+  required String? currentSessionId,
+  required int capturedConnectionEpoch,
+  required int currentConnectionEpoch,
+}) =>
+    capturedSessionId != null &&
+    capturedSessionId == currentSessionId &&
+    capturedConnectionEpoch == currentConnectionEpoch;
 
 /// 构造规范 16kHz 单声道 PCM16 WAV（录音结束后才调用）。
 ///
@@ -518,6 +734,13 @@ class VoiceController {
   List<int>? _retainedWav;
   String? _retainedLanguage;
 
+  /// 识别代（契约 §8.1）：任何使当前识别失效的动作都递增；迟到的成功结果
+  /// 只有 generation 未变时才允许写入状态/返回成功。
+  int _generation = 0;
+
+  /// 最近一次失败的原因（供 UI 显示状态；成功/重试时清 none）。
+  VoiceReason _lastFailure = VoiceReason.none;
+
   VoiceController({
     required this.recognizer,
     required this.capabilities,
@@ -532,9 +755,25 @@ class VoiceController {
   /// 当前是否仍保留一段音频（供 UI 显示「重试/丢弃」）。
   bool get hasRetainedClip => _retainedWav != null;
 
+  /// 最近一次失败原因（成功后回 [VoiceReason.none]）。
+  VoiceReason get lastFailure => _lastFailure;
+
   /// 当前方式是否可用（fail-closed）。
   VoiceAvailability get availability =>
       capabilities.availabilityFor(session.method, system: system);
+
+  /// 本次录音的硬上限（秒）：系统方式与宿主方式都按 catalog 收敛。
+  int get maxDurationSeconds => capabilities.maxDurationFor(session.method);
+
+  /// 本次录音的硬上限（字节）：云端叠加 DeepSeek 8 MiB。
+  int get maxAudioBytes => capabilities.maxAudioBytesFor(session.method);
+
+  /// 开始录音：使上一次识别失效并回到 recording。
+  bool start() {
+    _generation++;
+    _lastFailure = VoiceReason.none;
+    return session.start();
+  }
 
   /// 录音结束：缓存规范 WAV 并进入识别。
   ///
@@ -544,23 +783,66 @@ class VoiceController {
     List<int> wav, {
     String? language,
   }) async {
+    _generation++;
     if (!session.stop()) {
       return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
     }
+    double seconds;
     try {
-      CanonicalWav.validate(
-        wav,
-        maxDurationSeconds: capabilities.maxDurationSeconds > 0
-            ? capabilities.maxDurationSeconds
-            : 120,
-      );
+      // 先按 WAV 形状校验（不含时长），再按 catalog 上限判「超长」与「格式非法」。
+      seconds = CanonicalWav.validate(wav, maxDurationSeconds: 24 * 3600);
     } on ArgumentError {
       session.fail(VoiceReason.audioInvalid);
+      _lastFailure = VoiceReason.audioInvalid;
       return VoiceAttemptResult.failure(VoiceReason.audioInvalid);
+    }
+    if (seconds > maxDurationSeconds) {
+      session.fail(VoiceReason.audioTooLong);
+      _lastFailure = VoiceReason.audioTooLong;
+      return VoiceAttemptResult.failure(VoiceReason.audioTooLong);
     }
     _retainedWav = wav;
     _retainedLanguage = language;
     return _recognizeRetained();
+  }
+
+  /// 系统识别：音频由系统识别服务采集，本层**不持有段落**（契约 §3.9）。
+  ///
+  /// [listen] 由调用方发起 `SpeechRecognizer` 并返回最终文字；失败抛
+  /// [VoiceRecognizerFailure]（或任意异常 → recognitionFailed）。
+  Future<VoiceAttemptResult> recognizeSystem(
+    Future<VoiceTranscript> Function() listen,
+  ) async {
+    _generation++;
+    final generation = _generation;
+    _lastFailure = VoiceReason.none;
+    if (!session.stop()) {
+      return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
+    }
+    if (availability == VoiceAvailability.unavailable) {
+      session.fail(VoiceReason.methodUnavailable);
+      _lastFailure = VoiceReason.methodUnavailable;
+      return VoiceAttemptResult.failure(VoiceReason.methodUnavailable);
+    }
+    try {
+      final t = await listen();
+      if (generation != _generation) {
+        // 已取消/已换段：丢弃迟到结果，不改状态、不动别人的段。
+        return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
+      }
+      session.succeed();
+      _clearClip();
+      return VoiceAttemptResult.success(t);
+    } catch (e) {
+      final reason = e is VoiceRecognizerFailure
+          ? e.reason
+          : VoiceReason.recognitionFailed;
+      if (generation == _generation) {
+        session.fail(reason);
+        _lastFailure = reason;
+      }
+      return VoiceAttemptResult.failure(reason);
+    }
   }
 
   /// 识别当前保留段（仅用户显式触发；失败/中断后使用）。
@@ -568,6 +850,8 @@ class VoiceController {
     if (_retainedWav == null || !session.retry()) {
       return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
     }
+    _generation++;
+    _lastFailure = VoiceReason.none;
     return _recognizeRetained();
   }
 
@@ -578,43 +862,83 @@ class VoiceController {
     }
     if (availability == VoiceAvailability.unavailable) {
       session.fail(VoiceReason.methodUnavailable);
+      _lastFailure = VoiceReason.methodUnavailable;
       return VoiceAttemptResult.failure(VoiceReason.methodUnavailable);
     }
     // 捕获选中方式；重试不会换成其他服务（即使当前方式失败）。
     final pinned = session.method;
+    final generation = _generation;
     try {
       final t = await recognizer.recognize(
         pinned,
         wav,
         language: _retainedLanguage,
       );
+      if (generation != _generation) {
+        // 迟到成功：cancel/discard/interrupt/新录音已经让这次识别失效。
+        return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
+      }
       session.succeed();
       _clearClip();
       return VoiceAttemptResult.success(t);
-    } catch (_) {
+    } catch (e) {
       // 不记录异常详情（可能含凭据/音频）；只给稳定原因码。
-      session.fail(VoiceReason.recognitionFailed);
-      return VoiceAttemptResult.failure(VoiceReason.recognitionFailed);
+      final reason = e is VoiceRecognizerFailure
+          ? e.reason
+          : VoiceReason.recognitionFailed;
+      if (generation != _generation) {
+        return VoiceAttemptResult.failure(VoiceReason.recordingCancelled);
+      }
+      session.fail(reason);
+      _lastFailure = reason;
+      return VoiceAttemptResult.failure(reason);
     }
   }
 
   /// 后台/来电中断：停录进入等待决定；绝不自动上传/识别。
   void interruptForBackground() {
+    _generation++;
     if (session.interrupt()) {
       // 保留录音中的段（若已缓存），等待用户回前台选择识别或丢弃。
     }
   }
 
+  /// 中断时保留**已录段落但不识别**：进入等待决定，供用户回前台选择
+  /// 「识别已录内容」（[retryRetained]）或丢弃（[discard]）。
+  ///
+  /// 与 [interruptForBackground] 的区别：这里拿到的是采集停止前的完整字节，
+  /// 所以可以在用户确认后按同一方式送识别（仍不自动上传）。
+  void retainInterruptedClip(List<int> wav, {String? language}) {
+    _generation++;
+    _retainedWav = wav;
+    _retainedLanguage = language;
+    _lastFailure = VoiceReason.backgrounded;
+    session.interrupt();
+  }
+
   /// 用户取消：清空保留段，回 idle。
   void cancel() {
+    _generation++;
+    _lastFailure = VoiceReason.none;
     session.cancel();
     _clearClip();
   }
 
   /// 用户丢弃保留段：清空，回 idle。
   void discard() {
+    _generation++;
+    _lastFailure = VoiceReason.none;
     session.discard();
     _clearClip();
+  }
+
+  /// 切换识别方式（只在 idle 允许）；换方式后旧段落一律丢弃，避免送错服务。
+  bool selectMethod(VoiceMethod method) {
+    if (!session.selectMethod(method)) return false;
+    _generation++;
+    _lastFailure = VoiceReason.none;
+    _clearClip();
+    return true;
   }
 
   void _clearClip() {

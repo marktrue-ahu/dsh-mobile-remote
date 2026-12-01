@@ -1,0 +1,502 @@
+// GitLab #181：语音输入 UI 接线测试（假原生通道 + 假宿主 HTTP；无真机）。
+//
+// 覆盖：composer 麦克风入口、识别文字插入当前光标且不发送、系统失败「只能重新录音」口径、
+// 方式面板诚实状态、云端首次告知必须先同意、后台中断回前台卡片、跨会话守卫。
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dsh_mobile_app/api.dart';
+import 'package:dsh_mobile_app/models.dart';
+import 'package:dsh_mobile_app/screens/chat_screen.dart';
+import 'package:dsh_mobile_app/store.dart';
+import 'package:dsh_mobile_app/voice_input.dart';
+import 'package:dsh_mobile_app/voice_native.dart';
+import 'package:dsh_mobile_app/voice_prefs.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+class FakeVoicePlatform implements VoicePlatform {
+  final StreamController<VoiceNativeEvent> controller =
+      StreamController<VoiceNativeEvent>.broadcast();
+  final List<String> calls = [];
+  VoicePermission permission = VoicePermission.granted;
+  List<int> pcm = List<int>.filled(3200, 1);
+
+  @override
+  Stream<VoiceNativeEvent> get events => controller.stream;
+
+  void emit(VoiceNativeEvent event) => controller.add(event);
+
+  @override
+  Future<VoiceNativeCapability> capability() async {
+    calls.add('capability');
+    return const VoiceNativeCapability(
+      platformAvailable: true,
+      recognizerServiceAvailable: true,
+      microphoneGranted: true,
+      sdkInt: 34,
+    );
+  }
+
+  @override
+  Future<VoicePermission> requestPermission() async {
+    calls.add('requestPermission');
+    return permission;
+  }
+
+  @override
+  Future<bool> openAppSettings() async {
+    calls.add('openAppSettings');
+    return true;
+  }
+
+  @override
+  Future<void> startRecording({int maxSeconds = 120}) async {
+    calls.add('startRecording:$maxSeconds');
+  }
+
+  @override
+  Future<VoicePcmClip> stopRecording() async {
+    calls.add('stopRecording');
+    return VoicePcmClip(pcm16le: pcm);
+  }
+
+  @override
+  Future<void> abortRecording() async => calls.add('abortRecording');
+
+  @override
+  Future<void> startSystemRecognition({
+    String? languageTag,
+    int maxSeconds = 120,
+  }) async {
+    calls.add('startSystemRecognition:$maxSeconds');
+  }
+
+  @override
+  Future<void> stopSystemRecognition() async => calls.add('stopSystemRecognition');
+
+  @override
+  Future<void> cancelSystemRecognition() async =>
+      calls.add('cancelSystemRecognition');
+}
+
+class FakeBackend {
+  final List<String> paths = [];
+  final List<Map<String, dynamic>> bodies = [];
+  Map<String, dynamic> catalog = {
+    'ok': true,
+    'supported': true,
+    'maxAudioBytes': 4 * 1024 * 1024,
+    'maxDurationSeconds': 120,
+    'providers': [
+      {
+        'id': 'sensevoice-local',
+        'name': 'SenseVoice',
+        'location': 'host-local',
+        'preparation': 'ready',
+      },
+      {
+        'id': 'deepseek-cloud',
+        'name': 'DeepSeek ASR',
+        'location': 'cloud',
+        'preparation': 'ready',
+        'configured': true,
+      },
+    ],
+  };
+
+  Api api() {
+    final client = MockClient((request) async {
+      paths.add(request.url.path);
+      if (request.body.isNotEmpty) {
+        bodies.add(jsonDecode(request.body) as Map<String, dynamic>);
+      }
+      Map<String, dynamic> body;
+      if (request.url.path == '/m/api/history') {
+        body = {'ok': true, 'events': <Object>[], 'hasMore': false};
+      } else if (request.url.path == '/m/api/queue') {
+        body = {'ok': true, 'rows': <Object>[]};
+      } else if (request.url.path == '/m/api/todos') {
+        body = {'ok': true, 'todos': <Object>[]};
+      } else if (request.url.path == '/m/api/session-config') {
+        body = {
+          'ok': true,
+          'config': <String, dynamic>{},
+        };
+      } else if (request.url.path == '/m/api/usage') {
+        body = {'ok': true};
+      } else if (request.url.path == '/m/api/voice/catalog') {
+        body = catalog;
+      } else if (request.url.path == '/m/api/voice/transcribe') {
+        body = {
+          'ok': true,
+          'text': '宿主识别文字',
+          'audioSeconds': 0.2,
+          'inferenceSeconds': 0.05,
+        };
+      } else {
+        body = {'ok': true};
+      }
+      return http.Response(
+        jsonEncode(body),
+        200,
+        headers: {'content-type': 'application/json; charset=utf-8'},
+      );
+    });
+    return Api(client: client)
+      ..baseUrl = 'http://voice.test'
+      ..path = '/m'
+      ..token = '';
+  }
+}
+
+Future<void> pumpChat(
+  WidgetTester tester, {
+  required AppStore store,
+  required FakeBackend backend,
+  required FakeVoicePlatform platform,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: ChatScreen(
+        key: const ValueKey('voice-chat'),
+        store: store,
+        apiClient: backend.api(),
+        voicePlatform: platform,
+        onTitleChanged: () {},
+      ),
+    ),
+  );
+  // 语音能力/历史首屏都是异步的。
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pump();
+}
+
+Finder micButton() => find.byIcon(Icons.mic_none_rounded).first;
+
+Future<void> tapMic(WidgetTester tester) async {
+  await tester.tap(micButton());
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+  await tester.pump();
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  AppStore storeWithSession() {
+    final store = AppStore()
+      ..sessionId = 'session-voice'
+      ..sessions = [
+        Session(id: 'session-voice', title: 'V', cwd: null, createdAt: 1),
+      ];
+    return store;
+  }
+
+  group('输入框语音入口（默认系统方式）', () {
+    testWidgets('识别文字插入当前光标，保留其余草稿，不自动发送', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      final store = storeWithSession();
+      addTearDown(platform.controller.close);
+
+      await pumpChat(tester, store: store, backend: backend, platform: platform);
+      expect(find.byIcon(Icons.mic_none_rounded), findsWidgets);
+
+      final field = find.byType(TextField);
+      await tester.enterText(field, '你好世界');
+      await tester.pump();
+      // 光标放到「你好」之后（中间插入）。
+      final controller = tester.widget<TextField>(field).controller!;
+      controller.selection = const TextSelection.collapsed(offset: 2);
+      await tester.pump();
+
+      await tapMic(tester);
+      expect(platform.calls, contains('startSystemRecognition:120'));
+      // 录音中按钮变「停止」。
+      expect(find.byIcon(Icons.stop_rounded), findsWidgets);
+
+      final stop = tester.state<State>(find.byType(ChatScreen));
+      expect(stop.mounted, true);
+      // 点「结束」（同位置按钮）→ 等系统最终结果。
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump();
+      platform.emit(const VoiceNativeEvent('final', text: '插入的文字'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump();
+
+      expect(controller.text, '你好插入的文字世界');
+      // 不自动发送：没有任何发送请求。
+      expect(backend.paths.any((p) => p.contains('/api/send')), false);
+      // 系统方式不上送音频。
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+    });
+
+    testWidgets('系统失败：明说无法保留这段音频，只给重新录音/改用电脑端', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump();
+      platform.emit(const VoiceNativeEvent('error', code: 'no-match'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump();
+
+      expect(find.textContaining('系统识别失败'), findsWidgets);
+      expect(find.textContaining('无法保留这段音频'), findsWidgets);
+      expect(find.text('重新录音'), findsWidgets);
+      expect(find.text('改用电脑端'), findsWidgets);
+      // 不得提供「重试这一段」。
+      expect(find.textContaining('重试这一段'), findsNothing);
+    });
+
+    testWidgets('录音中取消：真正停掉原生采集（abort/cancel），不发请求', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      expect(platform.calls, contains('startSystemRecognition:120'));
+      expect(find.text('录音中'), findsWidgets);
+      await tester.tap(find.text('取消'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      // 必须让原生真正停止（不是只清 Dart 状态）。
+      expect(platform.calls, contains('cancelSystemRecognition'));
+      expect(platform.calls, contains('abortRecording'));
+      expect(find.text('录音中'), findsNothing);
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+    });
+
+    testWidgets('权限被拒：提示需授权麦克风，但文字输入仍可用', (tester) async {
+      final platform = FakeVoicePlatform()
+        ..permission = VoicePermission.denied;
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      expect(platform.calls.contains('startSystemRecognition:120'), false);
+      expect(find.textContaining('需要麦克风权限'), findsWidgets);
+      // 文字输入不受影响。
+      await tester.enterText(find.byType(TextField), '照常输入');
+      await tester.pump();
+      expect(find.text('照常输入'), findsOneWidget);
+    });
+  });
+
+  group('方式面板（诚实状态 + 准备入口）', () {
+    testWidgets('三种方式 + 未验证/需准备标注，准备要先由用户点', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      (backend.catalog['providers'] as List)[0] = {
+        'id': 'sensevoice-local',
+        'name': 'SenseVoice',
+        'location': 'host-local',
+        'preparation': 'unprepared',
+        'setupEstimate': {
+          'diskBytes': 250000000,
+          'memoryBytes': 400000000,
+          'minutesMin': 1,
+          'minutesMax': 10,
+        },
+      };
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tester.longPress(micButton());
+      await tester.pumpAndSettle();
+
+      expect(find.text('语音输入方式'), findsWidgets);
+      expect(find.text('手机系统识别'), findsOneWidget);
+      expect(find.textContaining('电脑端本地识别'), findsOneWidget);
+      expect(find.textContaining('DeepSeek 云端 ASR'), findsOneWidget);
+      // 诚实口径：系统方式可能联网 + 未验证。
+      expect(find.textContaining('可能联网'), findsWidgets);
+      expect(find.textContaining('未验证'), findsWidgets);
+      // 未准备：显示准备按钮与资源估算（来自宿主数字），不静默下载。
+      expect(find.text('准备模型'), findsOneWidget);
+      // 估算来自宿主数字（250_000_000 B → ceil 到 239 MB），不是硬编码文案。
+      expect(find.textContaining('239 MB'), findsWidgets);
+      expect(
+        backend.paths.contains('/m/api/voice/prepare'),
+        false,
+        reason: '没有用户点「准备模型」就绝不能 prepare',
+      );
+
+      await tester.tap(find.text('准备模型'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(backend.paths, contains('/m/api/voice/prepare'));
+      // 页面销毁即停止轮询（不留下悬挂定时器）。
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+    });
+
+    testWidgets('云端未同意时先弹告知；同意后才开始录音并记住', (tester) async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'deepseek-cloud'});
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      expect(find.textContaining('DeepSeek'), findsWidgets);
+      expect(find.textContaining('按音频时长计费'), findsWidgets);
+      // 未同意前不录音。
+      expect(platform.calls.contains('startRecording:120'), false);
+
+      await tester.tap(find.text('同意并继续'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(platform.calls, contains('startRecording:120'));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(VoicePrefs.cloudConsentKey), true);
+      // 录音界面持续标识云端。
+      expect(find.textContaining('云端 · DeepSeek'), findsWidgets);
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump(const Duration(milliseconds: 200));
+    });
+  });
+
+  group('后台中断与跨会话守卫', () {
+    testWidgets('切后台 → 停录并给「识别已录内容 / 丢弃」卡片，不自动上传', (tester) async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      expect(platform.calls, contains('startRecording:120'));
+      // 模拟切后台（resumed → inactive 是合法迁移；inactive 已触发停录）。
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      expect(platform.calls, contains('stopRecording'));
+      // 中断不是「识别失败」：文案必须说清是被打断，并给出识别/丢弃两个选择。
+      expect(find.textContaining('切后台或被来电中断'), findsWidgets);
+      expect(find.textContaining('识别刚才已录的内容'), findsWidgets);
+      expect(find.text('丢弃'), findsWidgets);
+      // 中断绝不上送。
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+    });
+
+    testWidgets('识别结果不跨连接代插入（连接代变化即丢弃）', (tester) async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      final api = backend.api();
+      final store = storeWithSession();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatScreen(
+            key: const ValueKey('voice-chat-epoch'),
+            store: store,
+            apiClient: api,
+            voicePlatform: platform,
+            onTitleChanged: () {},
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 400));
+
+      await tester.enterText(find.byType(TextField), '固定草稿');
+      await tester.pump();
+      await tapMic(tester);
+      // 录音中连接失效（等价于切换宿主）：结果必须丢弃。
+      api.invalidateConnection();
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump(const Duration(milliseconds: 200));
+      await tester.pump();
+
+      expect(find.text('固定草稿'), findsOneWidget);
+      expect(find.textContaining('会话已切换'), findsWidgets);
+    });
+  });
+
+  group('纯函数守卫（领域层）', () {
+    test('会话/连接代一致才允许插入', () {
+      expect(
+        voiceTranscriptStillValid(
+          capturedSessionId: 'a',
+          currentSessionId: 'a',
+          capturedConnectionEpoch: 1,
+          currentConnectionEpoch: 1,
+        ),
+        true,
+      );
+      expect(
+        voiceTranscriptStillValid(
+          capturedSessionId: 'a',
+          currentSessionId: 'b',
+          capturedConnectionEpoch: 1,
+          currentConnectionEpoch: 1,
+        ),
+        false,
+      );
+      expect(
+        voiceTranscriptStillValid(
+          capturedSessionId: 'a',
+          currentSessionId: 'a',
+          capturedConnectionEpoch: 1,
+          currentConnectionEpoch: 2,
+        ),
+        false,
+      );
+      expect(
+        voiceTranscriptStillValid(
+          capturedSessionId: null,
+          currentSessionId: null,
+          capturedConnectionEpoch: 0,
+          currentConnectionEpoch: 0,
+        ),
+        false,
+      );
+    });
+  });
+}

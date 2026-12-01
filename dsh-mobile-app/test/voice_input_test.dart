@@ -1,4 +1,6 @@
 // GitLab #181：语音输入领域层单测——草稿插入、状态机、WAV 契约、能力 fail-closed、凭据隔离。
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:dsh_mobile_app/voice_input.dart';
 
@@ -24,6 +26,41 @@ class FakeRecognizer implements VoiceRecognizer {
       throw StateError('simulated failure');
     }
     return VoiceTranscript(text: '识别文字', audioSeconds: 0.2);
+  }
+}
+
+/// 可控识别器：返回一个由测试决定何时完成的 Future（验证迟到成功被丢弃）。
+class ControlledRecognizer implements VoiceRecognizer {
+  final List<VoiceMethod> calls = [];
+  Completer<VoiceTranscript>? pending;
+
+  @override
+  Future<VoiceTranscript> recognize(
+    VoiceMethod method,
+    List<int> wav, {
+    String? language,
+  }) {
+    calls.add(method);
+    pending = Completer<VoiceTranscript>();
+    return pending!.future;
+  }
+
+  void complete(VoiceTranscript transcript) => pending!.complete(transcript);
+}
+
+/// 抛稳定 reason 的识别器（验证宿主错误码 → VoiceReason 透传）。
+class ReasonRecognizer implements VoiceRecognizer {
+  final VoiceReason reason;
+
+  const ReasonRecognizer(this.reason);
+
+  @override
+  Future<VoiceTranscript> recognize(
+    VoiceMethod method,
+    List<int> wav, {
+    String? language,
+  }) async {
+    throw VoiceRecognizerFailure(reason);
   }
 }
 
@@ -344,11 +381,14 @@ void main() {
               'id': 'sensevoice-local',
               'name': 'SenseVoice',
               'location': 'host-local',
+              'preparation': 'ready',
             },
             {
-              'id': 'deepseek',
+              'id': 'deepseek-cloud',
               'name': 'DeepSeek',
               'location': 'cloud',
+              'preparation': 'ready',
+              'configured': true,
             },
           ],
         });
@@ -444,6 +484,476 @@ void main() {
       final result = await c.finishRecording(List<int>.filled(10, 0));
       expect(result.reason, VoiceReason.audioInvalid);
       expect(r.calls, isEmpty);
+    });
+
+    test('宿主稳定码透传：provider-unprepared / busy / credentials-missing', () async {
+      for (final pair in {
+        VoiceReason.providerUnprepared: VoiceReason.providerUnprepared,
+        VoiceReason.busy: VoiceReason.busy,
+        VoiceReason.credentialsMissing: VoiceReason.credentialsMissing,
+      }.entries) {
+        final c = VoiceController(
+          recognizer: ReasonRecognizer(pair.key),
+          capabilities: hostCaps(),
+          system: phoneReady,
+          method: VoiceMethod.hostLocal,
+        );
+        c.start();
+        final result = await c.finishRecording(goodWav());
+        expect(result.ok, false);
+        expect(result.reason, pair.value);
+        expect(c.lastFailure, pair.value);
+      }
+    });
+  });
+
+  group('§8.1 generation 守卫（迟到结果不得插入/改状态）', () {
+    VoiceCapabilities hostCaps() => VoiceCapabilities.fromJson({
+          'supported': true,
+          'providers': [
+            {
+              'id': 'sensevoice-local',
+              'name': 'SenseVoice',
+              'location': 'host-local',
+              'preparation': 'ready',
+            },
+          ],
+        });
+    const phone = VoiceSystemCapability(
+      platformAvailable: true,
+      microphoneGranted: true,
+      recognizerServiceAvailable: true,
+    );
+    List<int> wav() => CanonicalWav.build(List<int>.filled(3200, 0));
+
+    test('recognizing 中 cancel：迟到成功被丢弃，不插入、不清理别人已清的段', () async {
+      final rec = ControlledRecognizer();
+      final c = VoiceController(
+        recognizer: rec,
+        capabilities: hostCaps(),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c.start();
+      final pending = c.finishRecording(wav());
+      await Future<void>.delayed(Duration.zero);
+      expect(c.session.phase, VoiceSessionPhase.recognizing);
+
+      c.cancel();
+      expect(c.session.phase, VoiceSessionPhase.idle);
+      expect(c.hasRetainedClip, false);
+
+      rec.complete(const VoiceTranscript(text: '迟到的识别文字'));
+      final result = await pending;
+      expect(result.ok, false);
+      expect(result.transcript, isNull);
+      expect(result.reason, VoiceReason.recordingCancelled);
+      // 状态没有被迟到的成功改成 idle/succeed 语义之外的任何东西。
+      expect(c.session.phase, VoiceSessionPhase.idle);
+      expect(c.hasRetainedClip, false);
+    });
+
+    test('recognizing 中 interruptForBackground：迟到成功不插入，停在等待决定', () async {
+      final rec = ControlledRecognizer();
+      final c = VoiceController(
+        recognizer: rec,
+        capabilities: hostCaps(),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c.start();
+      final pending = c.finishRecording(wav());
+      await Future<void>.delayed(Duration.zero);
+      c.interruptForBackground();
+      expect(c.session.phase, VoiceSessionPhase.awaitingDecision);
+
+      rec.complete(const VoiceTranscript(text: '迟到的识别文字'));
+      final result = await pending;
+      expect(result.ok, false);
+      expect(result.reason, VoiceReason.recordingCancelled);
+      expect(c.session.phase, VoiceSessionPhase.awaitingDecision);
+    });
+
+    test('discard 后迟到成功不写回；新一段录音开始后旧结果作废', () async {
+      final rec = ControlledRecognizer();
+      final c = VoiceController(
+        recognizer: rec,
+        capabilities: hostCaps(),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c.start();
+      final pending = c.finishRecording(wav());
+      await Future<void>.delayed(Duration.zero);
+      c.discard();
+      rec.complete(const VoiceTranscript(text: '迟到'));
+      expect((await pending).ok, false);
+
+      // 新录音开始后，上一段的迟到成功同样作废。
+      final rec2 = ControlledRecognizer();
+      final c2 = VoiceController(
+        recognizer: rec2,
+        capabilities: hostCaps(),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c2.start();
+      final p2 = c2.finishRecording(wav());
+      await Future<void>.delayed(Duration.zero);
+      c2.cancel();
+      c2.start(); // 重新开始录音
+      rec2.complete(const VoiceTranscript(text: '上一段的结果'));
+      final r2 = await p2;
+      expect(r2.ok, false);
+      expect(c2.session.phase, VoiceSessionPhase.recording);
+    });
+  });
+
+  group('§8.2 可用性三态（needsPreparation / configured）', () {
+    test('host-local：preparation phase 决定 available / needsPreparation', () {
+      VoiceCapabilities caps(String preparation) =>
+          VoiceCapabilities.fromJson({
+            'supported': true,
+            'providers': [
+              {
+                'id': 'sensevoice-local',
+                'name': 'SenseVoice',
+                'location': 'host-local',
+                'preparation': preparation,
+              },
+            ],
+          });
+
+      expect(caps('ready').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.available);
+      // `ready:load` 仍是 ready（只取 `:` 之前的 phase）。
+      expect(caps('ready:load').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.available);
+      expect(caps('standby').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.available);
+      expect(caps('unprepared').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.needsPreparation);
+      expect(caps('downloading').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.needsPreparation);
+      expect(caps('failed').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.needsPreparation);
+      // 白名单外/缺失 → unknown → 保守按需准备。
+      expect(caps('unknown').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.needsPreparation);
+      expect(caps('').availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.needsPreparation);
+      // 需准备仍是「可操作」（用户可先去准备），但不等于可用。
+      expect(VoiceAvailability.needsPreparation.isUsable, true);
+      expect(VoiceAvailability.needsPreparation,
+          isNot(VoiceAvailability.available));
+    });
+
+    test('host-local：provider 缺失或宿主不支持 → unavailable', () {
+      final missing = VoiceCapabilities.fromJson({
+        'supported': true,
+        'providers': [
+          {'id': 'other', 'name': 'x', 'location': 'host-local'},
+        ],
+      });
+      expect(missing.availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.unavailable);
+      expect(VoiceCapabilities.fromJson(null)
+          .availabilityFor(VoiceMethod.hostLocal), VoiceAvailability.unavailable);
+    });
+
+    test('云端：configured true/false/缺失 三态', () {
+      VoiceCapabilities cloud(Object? configured) =>
+          VoiceCapabilities.fromJson({
+            'supported': true,
+            'providers': [
+              {
+                'id': 'deepseek-cloud',
+                'name': 'DeepSeek ASR',
+                'location': 'cloud',
+                'preparation': 'ready',
+                'configured': ?configured,
+              },
+            ],
+          });
+      expect(cloud(true).availabilityFor(VoiceMethod.deepSeekCloud),
+          VoiceAvailability.available);
+      expect(cloud(false).availabilityFor(VoiceMethod.deepSeekCloud),
+          VoiceAvailability.unavailable);
+      // 旧宿主没有 configured 字段 → 未验证（允许尝试，失败给稳定码）。
+      expect(cloud(null).availabilityFor(VoiceMethod.deepSeekCloud),
+          VoiceAvailability.unverified);
+      // 云端不因 preparation 未 ready 而需准备（不下载、不占磁盘）。
+      final cloudPrepared = cloud(true);
+      expect(cloudPrepared.providerOf(VoiceMethod.deepSeekCloud)!.isCloud, true);
+      expect(cloudPrepared.availabilityFor(VoiceMethod.hostLocal),
+          VoiceAvailability.unavailable);
+    });
+
+    test('系统方式恒 unverified（真机未验证，不冒充可用）', () {
+      final caps = VoiceCapabilities.fromJson({
+        'supported': true,
+        'providers': [
+          {'id': 'sensevoice-local', 'name': 'x', 'location': 'host-local'},
+        ],
+      });
+      const phone = VoiceSystemCapability(
+        platformAvailable: true,
+        microphoneGranted: true,
+        recognizerServiceAvailable: true,
+      );
+      expect(caps.availabilityFor(VoiceMethod.system, system: phone),
+          VoiceAvailability.unverified);
+    });
+
+    test('setupEstimate 只认四项正数，缺失整块省略', () {
+      final full = VoiceProviderInfo.fromJson({
+        'id': 'sensevoice-local',
+        'name': 'SenseVoice',
+        'location': 'host-local',
+        'preparation': 'unprepared',
+        'setupEstimate': {
+          'diskBytes': 250000000,
+          'memoryBytes': 400000000,
+          'minutesMin': 1,
+          'minutesMax': 10,
+        },
+      });
+      expect(full.setupEstimate!.diskBytes, 250000000);
+      expect(full.setupEstimate!.minutesMax, 10);
+      final partial = VoiceProviderInfo.fromJson({
+        'id': 'sensevoice-local',
+        'name': 'SenseVoice',
+        'location': 'host-local',
+        'setupEstimate': {'diskBytes': 250000000},
+      });
+      expect(partial.setupEstimate, isNull);
+    });
+  });
+
+  group('§8.3/§8.4 错误码与 provider id 映射', () {
+    test('providerId 映射：云端固定 deepseek-cloud', () {
+      expect(VoiceMethod.deepSeekCloud.hostProviderId, 'deepseek-cloud');
+      expect(VoiceMethod.hostLocal.hostProviderId, 'sensevoice-local');
+      expect(VoiceMethod.system.hostProviderId, isNull);
+    });
+
+    test('宿主错误码 → 稳定 VoiceReason（§4.4 一一映射）', () {
+      expect(VoiceReason.fromHostError('speech-service-missing'),
+          VoiceReason.methodUnavailable);
+      expect(VoiceReason.fromHostError('snapshot-unavailable'),
+          VoiceReason.methodUnavailable);
+      expect(VoiceReason.fromHostError('unknown-provider'),
+          VoiceReason.methodUnavailable);
+      expect(VoiceReason.fromHostError('provider-not-preparable'),
+          VoiceReason.methodUnavailable);
+      expect(VoiceReason.fromHostError('invalid-audio'),
+          VoiceReason.audioInvalid);
+      expect(VoiceReason.fromHostError('audio-too-long'),
+          VoiceReason.audioTooLong);
+      expect(VoiceReason.fromHostError('audio-too-large'),
+          VoiceReason.audioTooLong);
+      expect(VoiceReason.fromHostError('provider-unprepared'),
+          VoiceReason.providerUnprepared);
+      expect(VoiceReason.fromHostError('busy'), VoiceReason.busy);
+      expect(VoiceReason.fromHostError('credentials-missing'),
+          VoiceReason.credentialsMissing);
+      expect(VoiceReason.fromHostError('credentials-invalid'),
+          VoiceReason.credentialsMissing);
+      expect(VoiceReason.fromHostError('upstream-busy'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromHostError('upstream-timeout'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromHostError('transcription-failed'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromHostError('cancel-timeout'), VoiceReason.none);
+      expect(VoiceReason.fromHostError(null), VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromHostError('something-new'),
+          VoiceReason.recognitionFailed);
+      // 新增码的 wireName 与契约一致。
+      expect(VoiceReason.credentialsMissing.wireName, 'credentialsMissing');
+      expect(VoiceReason.providerUnprepared.wireName, 'providerUnprepared');
+      expect(VoiceReason.busy.wireName, 'busy');
+    });
+
+    test('系统识别事件码 → VoiceReason', () {
+      expect(VoiceReason.fromSystemErrorCode('permission'),
+          VoiceReason.permissionDenied);
+      expect(VoiceReason.fromSystemErrorCode('audio'),
+          VoiceReason.audioInvalid);
+      expect(VoiceReason.fromSystemErrorCode('busy'), VoiceReason.busy);
+      expect(VoiceReason.fromSystemErrorCode('no-match'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromSystemErrorCode('timeout'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromSystemErrorCode('network'),
+          VoiceReason.recognitionFailed);
+      expect(VoiceReason.fromSystemErrorCode(null),
+          VoiceReason.recognitionFailed);
+    });
+  });
+
+  group('§8.5 上限驱动 audioTooLong（catalog 为准）', () {
+    VoiceCapabilities caps({int seconds = 120, int bytes = 4 * 1024 * 1024}) =>
+        VoiceCapabilities.fromJson({
+          'supported': true,
+          'maxAudioBytes': bytes,
+          'maxDurationSeconds': seconds,
+          'providers': [
+            {
+              'id': 'sensevoice-local',
+              'name': 'SenseVoice',
+              'location': 'host-local',
+              'preparation': 'ready',
+            },
+          ],
+        });
+    const phone = VoiceSystemCapability(
+      platformAvailable: true,
+      microphoneGranted: true,
+      recognizerServiceAvailable: true,
+    );
+
+    test('超过 catalog 时长上限 → audioTooLong（不是 audioInvalid）', () async {
+      final r = FakeRecognizer();
+      final c = VoiceController(
+        recognizer: r,
+        capabilities: caps(seconds: 1),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c.start();
+      // 2 秒音频 vs 宿主 1 秒上限。
+      final tooLong = CanonicalWav.build(List<int>.filled(32000 * 2, 0));
+      final result = await c.finishRecording(tooLong);
+      expect(result.reason, VoiceReason.audioTooLong);
+      expect(r.calls, isEmpty);
+    });
+
+    test('未超上限则正常识别（上限来自 catalog，不是硬编码 120）', () async {
+      final r = FakeRecognizer();
+      final c = VoiceController(
+        recognizer: r,
+        capabilities: caps(seconds: 3),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      c.start();
+      final wav = CanonicalWav.build(List<int>.filled(32000 * 2, 0));
+      final result = await c.finishRecording(wav);
+      expect(result.ok, true);
+      expect(c.maxDurationSeconds, 3);
+      expect(c.maxAudioBytes, 4 * 1024 * 1024);
+    });
+
+    test('catalog 缺上限时回退保守默认（120 s / 4 MiB）', () {
+      final c = VoiceController(
+        recognizer: FakeRecognizer(),
+        capabilities: VoiceCapabilities.fromJson({
+          'supported': true,
+          'providers': [
+            {
+              'id': 'sensevoice-local',
+              'name': 'SenseVoice',
+              'location': 'host-local',
+              'preparation': 'ready',
+            },
+          ],
+        }),
+        system: phone,
+        method: VoiceMethod.hostLocal,
+      );
+      expect(c.maxDurationSeconds, 120);
+      expect(c.maxAudioBytes, 4 * 1024 * 1024);
+    });
+
+    test('云端叠加 DeepSeek 官方上限（120 s / 8 MiB）', () {
+      final c = VoiceController(
+        recognizer: FakeRecognizer(),
+        capabilities: VoiceCapabilities.fromJson({
+          'supported': true,
+          'maxAudioBytes': 64 * 1024 * 1024,
+          'maxDurationSeconds': 600,
+          'providers': [
+            {
+              'id': 'deepseek-cloud',
+              'name': 'DeepSeek',
+              'location': 'cloud',
+              'configured': true,
+            },
+          ],
+        }),
+        system: phone,
+        method: VoiceMethod.deepSeekCloud,
+      );
+      expect(c.maxDurationSeconds, 120);
+      expect(c.maxAudioBytes, 8 * 1024 * 1024);
+    });
+  });
+
+  group('系统识别路径（不保留段落；失败只能重新录音）', () {
+    const phone = VoiceSystemCapability(
+      platformAvailable: true,
+      microphoneGranted: true,
+      recognizerServiceAvailable: true,
+    );
+
+    test('成功：listen 返回文字即成功；不保留任何音频段', () async {
+      final c = VoiceController(
+        recognizer: FakeRecognizer(),
+        capabilities: VoiceCapabilities.fromJson(null),
+        system: phone,
+        method: VoiceMethod.system,
+        retainFailedClip: false,
+      );
+      c.start();
+      final result = await c.recognizeSystem(
+        () async => const VoiceTranscript(text: '系统识别文字'),
+      );
+      expect(result.ok, true);
+      expect(result.transcript!.text, '系统识别文字');
+      expect(c.hasRetainedClip, false);
+      expect(c.session.phase, VoiceSessionPhase.idle);
+    });
+
+    test('失败：retainFailedClip=false → 回 idle，且没有可重试的段', () async {
+      final c = VoiceController(
+        recognizer: FakeRecognizer(),
+        capabilities: VoiceCapabilities.fromJson(null),
+        system: phone,
+        method: VoiceMethod.system,
+        retainFailedClip: false,
+      );
+      c.start();
+      final result = await c.recognizeSystem(
+        () async => throw const VoiceRecognizerFailure(VoiceReason.busy),
+      );
+      expect(result.ok, false);
+      expect(result.reason, VoiceReason.busy);
+      expect(c.hasRetainedClip, false);
+      expect(c.session.phase, VoiceSessionPhase.idle);
+      // 没有段落 → 无法「重试同一段」。
+      expect(await c.retryRetained(), isA<VoiceAttemptResult>());
+      expect((await c.retryRetained()).ok, false);
+    });
+
+    test('系统方式迟到结果在 cancel 后不写回', () async {
+      final c = VoiceController(
+        recognizer: FakeRecognizer(),
+        capabilities: VoiceCapabilities.fromJson(null),
+        system: phone,
+        method: VoiceMethod.system,
+        retainFailedClip: false,
+      );
+      c.start();
+      final completer = Completer<VoiceTranscript>();
+      final pending = c.recognizeSystem(() => completer.future);
+      await Future<void>.delayed(Duration.zero);
+      c.cancel();
+      completer.complete(const VoiceTranscript(text: '迟到'));
+      final result = await pending;
+      expect(result.ok, false);
+      expect(result.reason, VoiceReason.recordingCancelled);
+      expect(c.session.phase, VoiceSessionPhase.idle);
     });
   });
 }
