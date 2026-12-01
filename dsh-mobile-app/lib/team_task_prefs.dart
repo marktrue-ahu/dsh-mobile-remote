@@ -84,18 +84,23 @@ List<TeamTask> filterTeamTasks(List<TeamTask> all, TeamTaskFilter filter) =>
       ),
     };
 
-/// #180：只在真实创建顺序被确认时改变展示顺序；否则保持宿主顺序。
+/// #180：只在宿主**明确声明了创建顺序方向**时改变展示顺序；否则保持宿主顺序。
 ///
-/// 不从 ID 格式或旧宿主数组推断先后。`newestFirst` 对已确认顺序做反转，
-/// `oldestFirst` 保持宿主升序（DSH 已确认时 listTasks 为创建升序）。
+/// 不从 ID 格式、旧宿主数组或“假定升序”推断先后：方向由服务端 `order.direction`
+/// 给出（ascending/descending），没有方向就等于无法证明，保持原顺序。
+/// 返回新列表，绝不改写传入的任务记录或宿主数组。
 List<TeamTask> applyTeamTaskSort(
   List<TeamTask> tasks, {
-  required bool creationOrderConfirmed,
+  required TeamTaskOrderDirection? direction,
   required TeamTaskSort sort,
 }) {
-  if (!creationOrderConfirmed) return List.unmodifiable(tasks);
+  if (direction == null) return List.unmodifiable(tasks);
+  // 先规整成“最新在前”，再按选择决定是否反转。
+  final newestFirst = direction == TeamTaskOrderDirection.descending
+      ? List<TeamTask>.of(tasks)
+      : tasks.reversed.toList(growable: false);
   if (sort == TeamTaskSort.newestFirst) {
-    return List.unmodifiable(tasks.reversed);
+    return List.unmodifiable(newestFirst);
   }
-  return List.unmodifiable(tasks);
+  return List.unmodifiable(newestFirst.reversed.toList(growable: false));
 }

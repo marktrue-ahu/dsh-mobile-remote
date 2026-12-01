@@ -4,6 +4,8 @@
  * 数据来自宿主 `agentTeams` 服务（TeamTaskView）；移动端只暴露
  * id/subject/status/ownerId/ownerName/blockedBy/ready，过滤 deleted，不返回
  * description/writeScopes/revision，且不提供任何写操作。
+ *
+ * #180：同一端点额外声明创建顺序能力 `order`，见文件末尾的能力契约测试。
  */
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -50,6 +52,7 @@ class FakeRequest extends EventEmitter {
 	}
 }
 
+/** `capabilities` 只在模拟“宿主将来声明”时注入；真实宿主没有这个服务（见 #180 能力测试）。 */
 function createHarness({ session = null, team = null, capabilities = null } = {}) {
 	const routes = [];
 	const provided = new Map();
@@ -109,36 +112,60 @@ test("team/tasks：旧宿主没有 agentTeams → supported=false，不伪造空
 	} finally { h.clean(); }
 });
 
-test("#180 创建顺序能力：不按 ID/数组推断，只认显式提供者声明", () => {
-	const ctx = { get: () => undefined };
-	assert.deepEqual(teamTasksOrderCapabilityOf(ctx), { version: 1, creationOrder: "unconfirmed" });
-	// 即使 task id 形如 task-1/task-2，也不能据格式声明创建顺序。
-	const idOnly = {
-		get: (name) => name === "capabilities"
-			? { agentTeams: { taskBoardId: "task-N", version: "0.2.2-rc.5" } }
-			: undefined,
+test("#180 创建顺序能力：真实宿主形状（只有 agentTeams 服务，无能力声明）→ unconfirmed", () => {
+	// 已核验：安装版 DSH 0.2.2-rc.5 不提供 `capabilities`/`hostCapabilities` 服务，
+	// 也不存在 creationOrder 字样；宿主只注册 `agentTeams` 服务
+	// （@deepseek-ai/dsh-agent-team/lib/index.js:752 `super(ctx, "agentTeams")`）。
+	const realHostCtx = {
+		get(name) {
+			if (name === "agentTeams") return { isEnabled: () => true, listTasks: () => [] };
+			return undefined; // 没有 capabilities / hostCapabilities 服务
+		},
 	};
-	assert.deepEqual(teamTasksOrderCapabilityOf(idOnly), { version: 1, creationOrder: "unconfirmed" });
-	const declared = {
-		get: (name) => name === "capabilities"
-			? { agentTeams: { taskBoard: { creationOrder: true } } }
-			: undefined,
-	};
-	assert.deepEqual(teamTasksOrderCapabilityOf(declared), { version: 1, creationOrder: "confirmed" });
-	const nested = {
-		get: (name) => name === "hostCapabilities"
-			? { agentTeams: { taskBoard: { creationOrder: { confirmed: true } } } }
-			: undefined,
-	};
-	assert.deepEqual(teamTasksOrderCapabilityOf(nested), { version: 1, creationOrder: "confirmed" });
+	assert.deepEqual(teamTasksOrderCapabilityOf(realHostCtx), {
+		version: 1,
+		creationOrder: "unconfirmed",
+	});
 });
 
-test("#180 team/tasks：响应透出创建顺序能力，且不会重排宿主数组", async () => {
+test("#180 创建顺序能力：只认已知版本 + 明确方向，其余一律 fail-closed", () => {
+	const ctxWith = (creationOrder) => ({
+		get: (name) => name === "capabilities" ? { agentTeams: { taskBoard: { creationOrder } } } : undefined,
+	});
+	const unconfirmed = { version: 1, creationOrder: "unconfirmed" };
+	assert.deepEqual(teamTasksOrderCapabilityOf(ctxWith({ version: 1, direction: "ascending" })), {
+		version: 1, creationOrder: "confirmed", direction: "ascending",
+	});
+	assert.deepEqual(teamTasksOrderCapabilityOf(ctxWith({ version: 1, direction: "descending" })), {
+		version: 1, creationOrder: "confirmed", direction: "descending",
+	});
+	// 未知版本（未来不兼容）、缺版本、缺方向、未知方向、旧的布尔形状都不能确认。
+	for (const creationOrder of [
+		{ version: 999, direction: "ascending" },
+		{ direction: "ascending" },
+		{ version: 1 },
+		{ version: 1, direction: "sideways" },
+		true,
+		{ confirmed: true },
+	]) {
+		assert.deepEqual(
+			teamTasksOrderCapabilityOf(ctxWith(creationOrder)),
+			unconfirmed,
+			JSON.stringify(creationOrder),
+		);
+	}
+	// 读取能力对象抛错也不得让端点 500。
+	const throwing = { get() { throw new Error("boom"); } };
+	assert.deepEqual(teamTasksOrderCapabilityOf(throwing), unconfirmed);
+});
+
+test("#180 team/tasks：宿主未声明能力 → order=unconfirmed，且不重排宿主数组", async () => {
 	const unordered = [
 		{ id: "task-10", subject: "十", status: "pending", blockedBy: [] },
 		{ id: "task-2", subject: "二", status: "pending", blockedBy: [] },
 		{ id: "task-1", subject: "一", status: "pending", blockedBy: [] },
 	];
+	const snapshot = JSON.parse(JSON.stringify(unordered));
 	const h = createHarness({
 		session: liveSession,
 		team: { isEnabled: () => true, listTasks: () => unordered },
@@ -151,6 +178,28 @@ test("#180 team/tasks：响应透出创建顺序能力，且不会重排宿主�
 			["task-10", "task-2", "task-1"],
 			"服务端不得按 ID 把宿主顺序改成表面上像创建顺序的次序",
 		);
+		assert.deepEqual(unordered, snapshot, "端点不得改写宿主数组或其元素");
+	} finally { h.clean(); }
+});
+
+test("#180 team/tasks：宿主声明契约时透出方向，但服务端仍不重排", async () => {
+	const ordered = [
+		{ id: "task-1", subject: "一", status: "pending", blockedBy: [] },
+		{ id: "task-2", subject: "二", status: "pending", blockedBy: [] },
+	];
+	const h = createHarness({
+		session: liveSession,
+		team: { isEnabled: () => true, listTasks: () => ordered },
+		capabilities: { agentTeams: { taskBoard: { creationOrder: { version: 1, direction: "ascending" } } } },
+	});
+	try {
+		const res = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		assert.deepEqual(res.body.order, {
+			version: 1,
+			creationOrder: "confirmed",
+			direction: "ascending",
+		});
+		assert.deepEqual(res.body.tasks.map((task) => task.id), ["task-1", "task-2"]);
 	} finally { h.clean(); }
 });
 
@@ -207,10 +256,11 @@ test("team/tasks：投影失败 → 200 + failure，保留 supported/enabled 事
 		assert.equal(res.body.enabled, true);
 		assert.match(res.body.failure, /投影损坏/);
 		assert.deepEqual(res.body.tasks, []);
+		assert.deepEqual(res.body.order, { version: 1, creationOrder: "unconfirmed" });
 	} finally { h.clean(); }
 });
 
-test("#180 team/tasks：任务更新后仍按宿主顺序返回，能力标志不因任务变化而升级", async () => {
+test("#180 team/tasks：任务更新后仍按宿主顺序返回，顺序声明不因任务变化而升级", async () => {
 	let tasks = [
 		{ id: "task-1", subject: "一", status: "pending", blockedBy: [], ready: true },
 		{ id: "task-2", subject: "二", status: "pending", blockedBy: [], ready: true },
@@ -236,6 +286,50 @@ test("#180 team/tasks：任务更新后仍按宿主顺序返回，能力标志�
 			["in_progress", "completed", "pending"],
 		);
 		assert.equal(after.body.order.creationOrder, "unconfirmed");
+	} finally { h.clean(); }
+});
+
+test("#180 team/tasks：删除任务后仍保持宿主顺序，deleted 不下发", async () => {
+	let tasks = [
+		{ id: "task-1", subject: "一", status: "completed", blockedBy: [] },
+		{ id: "task-2", subject: "二", status: "completed", blockedBy: [] },
+		{ id: "task-3", subject: "三", status: "pending", blockedBy: [] },
+	];
+	const h = createHarness({
+		session: liveSession,
+		team: { isEnabled: () => true, listTasks: () => tasks },
+	});
+	try {
+		await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		// 中间任务被删除：宿主仍按创建升序返回剩余项，服务端不得重排或补位。
+		tasks = [
+			{ id: "task-1", subject: "一", status: "completed", blockedBy: [] },
+			{ id: "task-3", subject: "三", status: "pending", blockedBy: [] },
+		];
+		const res = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		assert.deepEqual(res.body.tasks.map((task) => task.id), ["task-1", "task-3"]);
+		assert.equal(res.body.tasks.length, 2);
+	} finally { h.clean(); }
+});
+
+test("team/tasks：旧客户端兼容——原有字段与形状保持不变", async () => {
+	const h = createHarness({
+		session: liveSession,
+		team: { isEnabled: () => true, listTasks: () => TASKS },
+	});
+	try {
+		const res = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		// 旧 App（#143）只读 ok/supported/enabled/tasks/failure/unavailable，忽略未知的 order。
+		for (const key of ["ok", "supported", "enabled", "tasks"]) {
+			assert.equal(key in res.body, true, `缺少旧字段 ${key}`);
+		}
+		assert.equal(res.body.ok, true);
+		assert.equal(res.body.supported, true);
+		assert.equal(res.body.enabled, true);
+		assert.equal(Array.isArray(res.body.tasks), true);
+		assert.equal(res.body.tasks.length, 3);
+		// 新增的 order 是附加字段，不改变任务记录本身。
+		assert.deepEqual(Object.keys(res.body.order).sort(), ["creationOrder", "version"]);
 	} finally { h.clean(); }
 });
 

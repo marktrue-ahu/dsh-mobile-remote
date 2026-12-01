@@ -73,14 +73,28 @@ class TeamTask {
   }
 }
 
-/// #180：宿主创建顺序契约。`confirmed` 才能按真实创建先后排序；
-/// `unconfirmed`（含旧宿主缺省）必须保持宿主顺序并禁用创建顺序排序。
-enum TeamTaskCreationOrder { confirmed, unconfirmed }
+/// #180：宿主创建顺序契约的**方向**。只有拿到了方向，才能把“最新在上/最早在上”
+/// 映射成真实的创建先后；缺方向时不能假定宿主是升序。
+enum TeamTaskOrderDirection { ascending, descending }
 
-TeamTaskCreationOrder teamTaskCreationOrderOf(Object? value) =>
-    value is String && value == 'confirmed'
-    ? TeamTaskCreationOrder.confirmed
-    : TeamTaskCreationOrder.unconfirmed;
+/// 本 App 能理解的顺序契约版本；未来版本一律当作未确认（fail-closed）。
+const teamTaskOrderContractVersion = 1;
+
+/// #180：解析服务端的 `order` 契约。
+///
+/// 只接受「已知版本 + creationOrder=confirmed + 明确方向」三者齐备的声明；
+/// 缺版本、未知版本、未知方向、旧宿主无 `order` 字段一律返回 null（未确认），
+/// 由界面保持宿主顺序并禁用排序控件——不把无法证明的顺序冒充创建先后。
+TeamTaskOrderDirection? teamTaskOrderDirectionOf(Object? raw) {
+  if (raw is! Map) return null;
+  if (raw['version'] != teamTaskOrderContractVersion) return null;
+  if (raw['creationOrder'] != 'confirmed') return null;
+  return switch (raw['direction']) {
+    'ascending' => TeamTaskOrderDirection.ascending,
+    'descending' => TeamTaskOrderDirection.descending,
+    _ => null,
+  };
+}
 
 /// 服务端只读任务板响应：
 /// `{ok, supported, enabled, tasks, order?, failure?, unavailable?}`。
@@ -89,7 +103,7 @@ class TeamTaskBoard {
     required this.supported,
     required this.enabled,
     required this.tasks,
-    this.creationOrder = TeamTaskCreationOrder.unconfirmed,
+    this.creationOrderDirection,
     this.failure,
     this.unavailable = false,
   });
@@ -98,10 +112,9 @@ class TeamTaskBoard {
   final bool enabled;
   final List<TeamTask> tasks;
 
-  /// #180：只有显式 confirmed 时可宣称“最新/最早”；否则宿主顺序不可确认。
-  final TeamTaskCreationOrder creationOrder;
-  bool get creationOrderConfirmed =>
-      creationOrder == TeamTaskCreationOrder.confirmed;
+  /// #180：宿主数组的创建顺序方向；null = 未确认，保持宿主顺序、禁用排序。
+  final TeamTaskOrderDirection? creationOrderDirection;
+  bool get creationOrderConfirmed => creationOrderDirection != null;
 
   final String? failure;
 
@@ -132,9 +145,7 @@ class TeamTaskBoard {
       supported: true,
       enabled: json['enabled'] == true,
       tasks: tasks,
-      creationOrder: teamTaskCreationOrderOf(
-        rawOrder is Map ? rawOrder['creationOrder'] : null,
-      ),
+      creationOrderDirection: teamTaskOrderDirectionOf(rawOrder),
       failure: failure is String && failure.isNotEmpty ? failure : null,
       unavailable: json['unavailable'] == true,
     );

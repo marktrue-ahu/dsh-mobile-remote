@@ -167,7 +167,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
               supported: board.supported,
               enabled: board.enabled,
               tasks: previous!.tasks,
-              creationOrder: board.creationOrder,
+              creationOrderDirection: board.creationOrderDirection,
               failure: board.failure,
               unavailable: board.unavailable,
             )
@@ -725,7 +725,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
         if (allTasks.isNotEmpty) summary,
         _TaskBoardControls(
           prefs: _taskPrefs,
-          creationOrderConfirmed: board.creationOrderConfirmed,
+          creationOrderDirection: board.creationOrderDirection,
           onFilter: (filter) => _setTaskPrefs(filter: filter),
           onSort: (sort) => _setTaskPrefs(sort: sort),
         ),
@@ -733,7 +733,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
           child: _FilteredTaskList(
             allTasks: allTasks,
             prefs: _taskPrefs,
-            creationOrderConfirmed: board.creationOrderConfirmed,
+            creationOrderDirection: board.creationOrderDirection,
             expandedTaskId: _expandedTaskId,
             onExpand: (id) => setState(
               () => _expandedTaskId = _expandedTaskId == id ? null : id,
@@ -750,7 +750,7 @@ class _FilteredTaskList extends StatelessWidget {
   const _FilteredTaskList({
     required this.allTasks,
     required this.prefs,
-    required this.creationOrderConfirmed,
+    required this.creationOrderDirection,
     required this.expandedTaskId,
     required this.onExpand,
     required this.onResetFilter,
@@ -758,7 +758,7 @@ class _FilteredTaskList extends StatelessWidget {
 
   final List<TeamTask> allTasks;
   final TeamTaskPrefs prefs;
-  final bool creationOrderConfirmed;
+  final TeamTaskOrderDirection? creationOrderDirection;
   final String? expandedTaskId;
   final void Function(String id) onExpand;
   final VoidCallback onResetFilter;
@@ -768,7 +768,7 @@ class _FilteredTaskList extends StatelessWidget {
     final filtered = filterTeamTasks(allTasks, prefs.filter);
     final tasks = applyTeamTaskSort(
       filtered,
-      creationOrderConfirmed: creationOrderConfirmed,
+      direction: creationOrderDirection,
       sort: prefs.sort,
     );
     if (tasks.isEmpty) {
@@ -811,18 +811,20 @@ class _FilteredTaskList extends StatelessWidget {
 class _TaskBoardControls extends StatelessWidget {
   const _TaskBoardControls({
     required this.prefs,
-    required this.creationOrderConfirmed,
+    required this.creationOrderDirection,
     required this.onFilter,
     required this.onSort,
   });
 
   final TeamTaskPrefs prefs;
-  final bool creationOrderConfirmed;
+  final TeamTaskOrderDirection? creationOrderDirection;
   final void Function(TeamTaskFilter filter) onFilter;
   final void Function(TeamTaskSort sort) onSort;
 
   @override
   Widget build(BuildContext context) {
+    // #180：没有方向就没有创建先后——禁用排序并说明原因，不假装“最新在上”。
+    final confirmed = creationOrderDirection != null;
     return Padding(
       key: const ValueKey('agent-tasks-controls'),
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -845,45 +847,40 @@ class _TaskBoardControls extends StatelessWidget {
             ],
           ),
           const SizedBox(height: 6),
-          Row(
+          // 大字号下两个排序chip与提示各自换行，不用 Row+Expanded 硬挤。
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               _TaskChoiceChip(
                 key: const ValueKey('agent-tasks-sort-newest'),
-                label: const Text('最新在前'),
+                label: Text(L10n.t('最新在前', 'Newest first')),
                 selected:
-                    creationOrderConfirmed &&
-                    prefs.sort == TeamTaskSort.newestFirst,
-                enabled: creationOrderConfirmed,
+                    confirmed && prefs.sort == TeamTaskSort.newestFirst,
+                enabled: confirmed,
                 onTap: () => onSort(TeamTaskSort.newestFirst),
               ),
-              const SizedBox(width: 6),
               _TaskChoiceChip(
                 key: const ValueKey('agent-tasks-sort-oldest'),
-                label: const Text('最早在前'),
-                selected:
-                    creationOrderConfirmed &&
-                    prefs.sort == TeamTaskSort.oldestFirst,
-                enabled: creationOrderConfirmed,
+                label: Text(L10n.t('最早在前', 'Oldest first')),
+                selected: confirmed && prefs.sort == TeamTaskSort.oldestFirst,
+                enabled: confirmed,
                 onTap: () => onSort(TeamTaskSort.oldestFirst),
               ),
-              if (!creationOrderConfirmed) ...[
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Text(
-                    L10n.t(
-                      '宿主未声明创建顺序，暂按原顺序显示',
-                      'Creation order unconfirmed; keeping host order',
-                    ),
-                    maxLines: 2,
-                    style: TextStyle(
-                      fontSize: 10.5,
-                      color: DshColors.ink3(context),
-                    ),
-                  ),
-                ),
-              ],
             ],
           ),
+          if (!confirmed) ...[
+            const SizedBox(height: 2),
+            Text(
+              L10n.t(
+                '宿主未提供可核验的创建顺序，暂按原顺序显示',
+                'Creation order unconfirmed; keeping host order',
+              ),
+              key: const ValueKey('agent-tasks-order-unconfirmed'),
+              style: TextStyle(fontSize: 10.5, color: DshColors.ink3(context)),
+            ),
+          ],
         ],
       ),
     );
@@ -891,10 +888,10 @@ class _TaskBoardControls extends StatelessWidget {
 }
 
 Widget _filterLabel(TeamTaskFilter filter) => switch (filter) {
-  TeamTaskFilter.all => const Text('全部'),
-  TeamTaskFilter.pending => const Text('待处理'),
-  TeamTaskFilter.inProgress => const Text('进行中'),
-  TeamTaskFilter.completed => const Text('已完成'),
+  TeamTaskFilter.all => Text(L10n.t('全部', 'All')),
+  TeamTaskFilter.pending => Text(L10n.t('待处理', 'Pending')),
+  TeamTaskFilter.inProgress => Text(L10n.t('进行中', 'In progress')),
+  TeamTaskFilter.completed => Text(L10n.t('已完成', 'Completed')),
 };
 
 class _TaskChoiceChip extends StatelessWidget {

@@ -769,6 +769,19 @@
 - 团队未启用 → `enabled:false, tasks:[]`；启用但无任务 → `enabled:true, tasks:[]`。
 - 投影读取失败 → 200 + `failure`（保留 `supported/enabled` 事实，`tasks` 为空）；会话存在但无 live agent → `unavailable:true` 降级，不冒充“无任务”。
 - 该端点是 #143 UI 的唯一数据源；不提供创建/编辑/分配/改状态/删除。
+- **#180 创建顺序能力 `order`（附加字段，旧客户端忽略）**：
+  ```json
+  "order": { "version": 1, "creationOrder": "unconfirmed" }
+  ```
+  只有宿主**显式声明**已知契约版本 + 明确方向时才下发
+  `"order": { "version": 1, "creationOrder": "confirmed", "direction": "ascending" | "descending" }`；
+  缺版本、未知版本、未知方向一律 `unconfirmed`（fail-closed）。App 在 `unconfirmed` 时保留宿主顺序、
+  禁用「最新在前/最早在前」并提示原因，不把不可靠的 `task-N` 字符串比较或数组顺序冒充创建先后。
+- **当前真实宿主没有该声明的来源**（2026-12-01 核验安装版 DSH 0.2.2-rc.5：无 `creationOrder` 字样，
+  无 `capabilities`/`hostCapabilities` 服务；`agentTeams` 只注册服务名），因此 `order` 恒为 `unconfirmed`，
+  排序控件在真实宿主上不可用——这不是端到端验证过的排序能力。
+- 端点只声明契约，**不重排** `tasks`：顺序始终是宿主 `listTasks` 返回的顺序；筛选/排序全在 App 侧对副本进行，
+  统计仍按全量任务计算。
 
 ### 6.15 斜杠命令（v2.8.0 引入 / v2.8.2 适配内核 0.1.1-rc.2）
 
