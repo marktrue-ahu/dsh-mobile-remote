@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
-  readMutationLock, releaseMutationLock, transferMutationLock,
+  mutationHostIdentity, pluginMutationLockPath, readMutationLock, reconcileMutationLock,
+  releaseFinishedMutationLock, releaseMutationLock, transferMutationLock,
 } from '../lib/plugin-mutation-lock.js';
 
 let testHome;
@@ -244,19 +245,79 @@ test('手机自身升级与管理操作共用同一把锁：管理进行中时 s
 test('跨进程遗留锁必须报 result-unknown 且不能盲解', async () => {
   const dir = await profile('cross-process');
   const grant = acquireMutationLock({ profileDir: dir, action: 'update', name: 'self', opId: 'old-host' });
-  // 模拟不同宿主进程：改写 hostPid/startedAt，语义必须 fail-closed。
+  // 模拟不同宿主进程：改写 pid/starttime，语义必须 fail-closed。
   const path = join(dir, 'package.json.mobile-mutation.lock');
   const raw = JSON.parse(readFileSync(path, 'utf8'));
-  raw.hostPid = 99999999; raw.hostStartedAt = 1;
+  raw.hostPid = 99999999; raw.hostStart = '1';
   const { writeFileSync } = await import('node:fs');
   writeFileSync(path, JSON.stringify(raw));
   const view = inspectMutationLock({ profileDir: dir });
   assert.equal(view.lock.error, MUTATION_LOCK_UNKNOWN);
   assert.equal(view.lock.lock.sameHost, false);
   assert.equal(view.recovery.state, 'manual-verification-required');
+  assert.equal(view.recovery.automaticRecovery, false);
   assert.match(view.recovery.steps.join(' '), /在电脑端核对/);
+  assert.match(view.recovery.steps.join(' '), new RegExp(`rm -f ${pluginMutationLockPath(dir).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`));
+  assert.match(view.recovery.steps.join(' '), /不会被判定为成功/);
   assert.equal(releaseMutationLock(grant).error, MUTATION_LOCK_UNKNOWN, '不能释放不属于当前进程的锁');
   // 人工流程确认后由管理员显式移除（测试直接清理，仅验证不自动解锁）。
   const { rmSync } = await import('node:fs');
   rmSync(path, { force: true });
+});
+
+test('宿主身份用 pid+/proc starttime：同进程内模块热重载仍认作 running', async () => {
+  const dir = await profile('reload');
+  const first = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'reload-op' });
+  assert.equal(first.ok, true);
+  const identity = mutationHostIdentity();
+  assert.equal(identity.pid, process.pid);
+  assert.equal(identity.start, first.record.hostStart, '进程身份的 starttime 必须与记录一致');
+  // 同一进程里重新求值模块（插件热重载）不得把在跑的锁误判成重启遗留。
+  const reloaded = await import(`../lib/plugin-mutation-lock.js?reload=${Date.now()}`);
+  const view = reloaded.readMutationLock({ profileDir: dir });
+  assert.equal(view.error, MUTATION_LOCK_BUSY);
+  assert.equal(view.lock.sameHost, true);
+  assert.equal(view.recovery, undefined, '进行中的锁不提供人工恢复步骤');
+  assert.equal(releaseMutationLock(first).ok, true);
+});
+
+test('事务终态结算：只有同一 opId 且事务已终态才移除遗留锁，其它情况保持 fail-closed', async () => {
+  const dir = await profile('reconcile');
+  const otherHost = { pid: 999001, start: '7' };
+  const leftover = acquireMutationLock({ profileDir: dir, action: 'update', name: 'self', opId: 'tx-op', scope: 'self-update-supervisor', identity: otherHost });
+  assert.equal(leftover.ok, true);
+  // 不同 opId / 未终态 → 不动
+  assert.deepEqual(reconcileMutationLock({ profileDir: dir, isSettled: () => false }), { ok: true, released: false, reason: 'not-settled' });
+  assert.ok(readMutationLock({ profileDir: dir }));
+  // isSettled 抛错 → 当成未终态（fail-closed）
+  assert.equal(reconcileMutationLock({ profileDir: dir, isSettled: () => { throw new Error('boom'); } }).released, false);
+  assert.ok(readMutationLock({ profileDir: dir }));
+  // 同一 opId 且已终态 → 移除，并返回被移除记录用于审计
+  const settled = reconcileMutationLock({ profileDir: dir, isSettled: (record) => record.opId === 'tx-op' });
+  assert.equal(settled.released, true);
+  assert.equal(settled.record.opId, 'tx-op');
+  assert.equal(readMutationLock({ profileDir: dir }), null);
+});
+
+test('本进程已结束操作的遗留锁：仅本进程记录可回收，跨进程记录永不回收', async () => {
+  const dir = await profile('finished-op');
+  const finished = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'finished-op' });
+  assert.equal(finished.ok, true);
+  // opId 不符 / 仍在跑 → 不动
+  assert.equal(releaseFinishedMutationLock({ profileDir: dir, opId: 'other-op', isFinished: () => true }).released, false);
+  assert.equal(releaseFinishedMutationLock({ profileDir: dir, opId: 'finished-op', isFinished: () => false }).released, false);
+  assert.ok(readMutationLock({ profileDir: dir }));
+  const reclaimed = releaseFinishedMutationLock({ profileDir: dir, opId: 'finished-op', isFinished: (id) => id === 'finished-op' });
+  assert.equal(reclaimed.released, true);
+  assert.equal(readMutationLock({ profileDir: dir }), null);
+  // 跨进程记录（另一宿主进程）即使 opId 相同也不走进程内回收。
+  const foreignDir = await profile('finished-op-foreign');
+  const foreign = acquireMutationLock({ profileDir: foreignDir, action: 'install', name: 'plugin-a', opId: 'finished-op', identity: { pid: 999002, start: '8' } });
+  assert.equal(foreign.ok, true);
+  const denied = releaseFinishedMutationLock({ profileDir: foreignDir, opId: 'finished-op', isFinished: () => true });
+  assert.equal(denied.released, false);
+  assert.equal(denied.reason, 'foreign-host');
+  assert.ok(readMutationLock({ profileDir: foreignDir }));
+  const { rmSync } = await import('node:fs');
+  rmSync(pluginMutationLockPath(foreignDir), { force: true });
 });
