@@ -204,9 +204,10 @@ String timelineTitleFor(String type) {
       return L10n.t('轮次开始', 'Turn started');
     case 'turn/end':
       return L10n.t('轮次结束', 'Turn ended');
-    case 'developer/message':
-      // issue #184：只作为"工具变更"折叠行的标题；实际信息来自受限 toolChanges 投影。
-      return L10n.t('工具变更', 'Tool changes');
+    // issue #184：developer/message **不给通用标题**。它可能承载系统提示、上下文快照、
+    // request/header 等其它开发者消息；只有服务端严格投影出的 toolChanges 才是"工具变更"，
+    // 标题由 `_ToolRegistryChangeCard` 自带。opaque 开发者消息沿用原有降级表现（裸类型名），
+    // 不能在这里被谎称成工具注入（review P2）。
     default:
       return type;
   }
@@ -232,6 +233,13 @@ class ToolRegistryChange {
   bool get isEmpty => added.isEmpty && removed.isEmpty;
 }
 
+/// 与服务端同口径的硬上限：单条事件最多 64 个块、单个工具名最多 300 字符、禁止控制字符。
+/// 服务端已按此投影；客户端再验一次是**纵深防御**——旧宿主/异常服务端塞超长内容时整条降级
+/// 为 opaque 事件，绝不把它 join 进折叠行（长内容不卡 UI，也不伪造摘要）。
+const timelineToolRegistryMaxBlocks = 64;
+const timelineToolRegistryNameMax = 300;
+final RegExp _toolRegistryControlChars = RegExp(r'[\u0000-\u001f\u007f]');
+
 /// 只接受服务端受限字段；任何形状异常一律返回 null（旧宿主降级为原来的 opaque 事件）。
 ToolRegistryChange? timelineToolRegistryChangeOf(Map<String, dynamic>? data) {
   final changes = data?['toolChanges'];
@@ -239,16 +247,31 @@ ToolRegistryChange? timelineToolRegistryChangeOf(Map<String, dynamic>? data) {
   final rawAdded = changes['added'];
   final rawRemoved = changes['removed'];
   if (rawAdded is! List || rawRemoved is! List) return null;
-  final added = <String>[];
-  final removed = <String>[];
-  for (final value in rawAdded) {
-    if (value is String && value.isNotEmpty) added.add(value);
+  if (rawAdded.length + rawRemoved.length > timelineToolRegistryMaxBlocks) {
+    return null;
   }
-  for (final value in rawRemoved) {
-    if (value is String && value.isNotEmpty) removed.add(value);
+  List<String>? namesOf(List<dynamic> raw) {
+    final names = <String>[];
+    for (final value in raw) {
+      if (value is! String ||
+          value.isEmpty ||
+          value.length > timelineToolRegistryNameMax ||
+          _toolRegistryControlChars.hasMatch(value)) {
+        return null;
+      }
+      names.add(value);
+    }
+    return names;
   }
+
+  final added = namesOf(rawAdded);
+  final removed = namesOf(rawRemoved);
+  if (added == null || removed == null) return null;
   if (added.isEmpty && removed.isEmpty) return null;
-  return ToolRegistryChange(added: List.unmodifiable(added), removed: List.unmodifiable(removed));
+  return ToolRegistryChange(
+    added: List.unmodifiable(added),
+    removed: List.unmodifiable(removed),
+  );
 }
 
 /// 详情正文：**只认服务端给出的规范化 `text`**（与事件摘要同一个 `blocksToText` 口径，

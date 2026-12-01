@@ -5065,12 +5065,15 @@ class _ChatScreenState extends State<ChatScreen> {
         // 因此不并入任何工具过程区域，也不产生重复卡片。
         final changes = timelineToolRegistryChangeOf(d);
         if (changes == null) {
+          // 非 tool-registry / 旧宿主无投影：维持原来的 opaque 可见事件（标题为裸类型名），
+          // 绝不被通用标题映射谎称成"工具变更"（review P2）。
           _appendVisibleEvent(out, ev, history: history);
           break;
         }
         final item = _MsgItem.event(
           eventType: ev.type,
-          text: timelineTitleFor(ev.type),
+          // 标题只属于受限投影卡片；opaque developer/message 不走这里。
+          text: L10n.t('工具变更', 'Tool changes'),
           seq: ev.seq,
           toolChanges: changes,
         );
@@ -10363,6 +10366,18 @@ class _ChatScreenState extends State<ChatScreen> {
           child: _buildToolCard(item),
         );
       case _MsgKind.event:
+        // 协议/运行时元数据在普通模式不渲染（模型里仍保留 seq 与详情指针）；
+        // 调试模式完整呈现。可见性判据与模型侧共用同一实现。
+        // issue #184：工具变更折叠行同样必须先过这道门——样式调整不得扩大普通模式可见面
+        //（即使将来 developer/message 被归入调试专属，折叠行也不会漏出来）。
+        if (!timelineTypeVisibleIn(
+          widget.store.timelineDebug
+              ? TimelineMode.debug
+              : TimelineMode.ordinary,
+          item.eventType ?? '',
+        )) {
+          return const SizedBox.shrink();
+        }
         // issue #184：工具注入的受限变更投影独立折叠展示（默认收起）。
         // 它不进入工具过程块（headerSeq 不是 callId，无法可靠关联），
         // 只在原 developer/message 位置出现一次；展开态按 seq 持久化。
@@ -10389,16 +10404,6 @@ class _ChatScreenState extends State<ChatScreen> {
               },
             ),
           );
-        }
-        // 协议/运行时元数据在普通模式不渲染（模型里仍保留 seq 与详情指针）；
-        // 调试模式完整呈现。可见性判据与模型侧共用同一实现。
-        if (!timelineTypeVisibleIn(
-          widget.store.timelineDebug
-              ? TimelineMode.debug
-              : TimelineMode.ordinary,
-          item.eventType ?? '',
-        )) {
-          return const SizedBox.shrink();
         }
         return Padding(
           padding: const EdgeInsets.only(bottom: 10),
