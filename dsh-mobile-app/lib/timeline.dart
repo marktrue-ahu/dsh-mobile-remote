@@ -204,6 +204,9 @@ String timelineTitleFor(String type) {
       return L10n.t('轮次开始', 'Turn started');
     case 'turn/end':
       return L10n.t('轮次结束', 'Turn ended');
+    case 'developer/message':
+      // issue #184：只作为"工具变更"折叠行的标题；实际信息来自受限 toolChanges 投影。
+      return L10n.t('工具变更', 'Tool changes');
     default:
       return type;
   }
@@ -215,6 +218,38 @@ bool timelineIsInjectedNoise(String text) =>
     text.contains('Current runtime context') ||
     text.contains('This snapshot supersedes') ||
     text.startsWith('background job ');
+
+/// issue #184：developer/message 的受限工具变更投影（服务端 `summarizeEvent` 只发
+/// `data.toolChanges.{added,removed}` 两个工具名数组）。这是**字段级受限增删投影**，不是原始
+/// developer 消息：客户端只认这两个字段，绝不从 `rawData` / 详情拼接 `message.content`、
+/// `source`、`headerSeq` 或 request/header。用于把"工具注入"按 DSH 本体的工具变更语义折叠展示。
+class ToolRegistryChange {
+  final List<String> added;
+  final List<String> removed;
+
+  const ToolRegistryChange({required this.added, required this.removed});
+
+  bool get isEmpty => added.isEmpty && removed.isEmpty;
+}
+
+/// 只接受服务端受限字段；任何形状异常一律返回 null（旧宿主降级为原来的 opaque 事件）。
+ToolRegistryChange? timelineToolRegistryChangeOf(Map<String, dynamic>? data) {
+  final changes = data?['toolChanges'];
+  if (changes is! Map) return null;
+  final rawAdded = changes['added'];
+  final rawRemoved = changes['removed'];
+  if (rawAdded is! List || rawRemoved is! List) return null;
+  final added = <String>[];
+  final removed = <String>[];
+  for (final value in rawAdded) {
+    if (value is String && value.isNotEmpty) added.add(value);
+  }
+  for (final value in rawRemoved) {
+    if (value is String && value.isNotEmpty) removed.add(value);
+  }
+  if (added.isEmpty && removed.isEmpty) return null;
+  return ToolRegistryChange(added: List.unmodifiable(added), removed: List.unmodifiable(removed));
+}
 
 /// 详情正文：**只认服务端给出的规范化 `text`**（与事件摘要同一个 `blocksToText` 口径，
 /// 已跳过 `reasoning` 与内部块）；字段缺失时返回 null。
