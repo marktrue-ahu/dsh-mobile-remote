@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -48,10 +48,16 @@ class FakeRequest extends EventEmitter {
 	pause() {}
 }
 
-function createHarness({ pluginManager, pluginInventory, runtime } = {}) {
+async function createHarness({ pluginManager, pluginInventory, runtime } = {}) {
 	const routes = [];
 	const handlers = [];
-	const provided = new Map([["sessions", { get: () => undefined, list: () => [] }]]);
+	// #183：每个用例独立 profile，避免共享同一宿主 lease（真实环境中这正是期望的全局互斥）。
+	const profileDir = await mkdtemp(join(testHome, "profile-"));
+	await writeFile(join(profileDir, "package.json"), "{}");
+	const provided = new Map([
+		["sessions", { get: () => undefined, list: () => [] }],
+		["profileContext", { dir: profileDir, name: "fixture" }],
+	]);
 	if (pluginManager !== undefined) provided.set("pluginManager", pluginManager);
 	if (pluginInventory !== undefined) provided.set("pluginInventory", pluginInventory);
 	const ctx = {
@@ -67,6 +73,7 @@ function createHarness({ pluginManager, pluginInventory, runtime } = {}) {
 	return {
 		route: routes.find((r) => r.path === "/m/api").handler,
 		handlers,
+		profileDir,
 		clean() { dispose?.(); },
 	};
 }
@@ -108,7 +115,7 @@ async function waitOp(route, opId) {
 const installable = async (route) => (await call(route, "/m/api/plugin-inventory")).body.installable;
 
 test("清单扩展：安装候选来自宿主 installTarget；已安装 bundle 标记 canUpdate", async () => {
-	const h = inventory({ async listBundles() { return [bundle("dsh-installed", { update: "registry" }), catalog("dsh-new", "2.0.0")]; } });
+	const h = await inventory({ async listBundles() { return [bundle("dsh-installed", { update: "registry" }), catalog("dsh-new", "2.0.0")]; } });
 	try {
 		const { body } = await call(h.route, "/m/api/plugin-inventory");
 		assert.equal(body.installable.length, 1);
@@ -138,7 +145,7 @@ test("安装成功：只用宿主 spec，进度事件可见，成功后版本刷
 			return { application: "applied", changed: true, version: "2.0.0", stage: "install", target: spec };
 		},
 	};
-	const h = inventory(manager);
+	const h = await inventory(manager);
 	try {
 		// #175 P2：name 与 spec 互斥；本用例验证 name 路径只用宿主 installTarget 的 spec。
 		// （原测试刻意传入 spec: "evil-package" 验证被忽略；P2 后该组合改为 400，故此处只传 name。）
@@ -158,7 +165,7 @@ test("安装成功：只用宿主 spec，进度事件可见，成功后版本刷
 });
 
 test("安装失败：宿主自动回滚在结果中可见；异常逃逸标记结果未知", async () => {
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [catalog("dsh-bad")]; },
 		async installBundle() {
 			return { application: "failed", changed: false, error: { code: "incompatible-version" }, stage: "install", target: "dsh-bad@1.0.0" };
@@ -173,7 +180,7 @@ test("安装失败：宿主自动回滚在结果中可见；异常逃逸标记�
 		assert.equal(done.outcomeUnknown, false);
 	} finally { h.clean(); }
 
-	const h2 = inventory({
+	const h2 = await inventory({
 		async listBundles() { return [catalog("dsh-boom")]; },
 		async installBundle() { throw new Error("/home/secret stack"); },
 	});
@@ -188,7 +195,7 @@ test("安装失败：宿主自动回滚在结果中可见；异常逃逸标记�
 
 test("升级成功/需重启：宿主事务结果透传，不需手工 npm", async () => {
 	let received;
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 		async updateBundle(name, version, options) {
 			received = { name, version, options };
@@ -210,7 +217,7 @@ test("升级成功/需重启：宿主事务结果透传，不需手工 npm", asy
 
 test("升级失败：已恢复到旧版本 / 恢复失败分别可见；不伪造成功", async () => {
 	let restoreMode = "ok";
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 		async updateBundle() {
 			return {
@@ -237,7 +244,7 @@ test("升级失败：已恢复到旧版本 / 恢复失败分别可见；不伪�
 });
 
 test("版本检查：只对 registry 可升级 bundle；返回 newer 列表/拒绝原因", async () => {
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [bundle("dsh-up", { update: "registry" }), bundle("dsh-git", { update: "git" }), bundle("dsh-fixed")]; },
 		async listVersions(name) {
 			assert.equal(name, "dsh-up");
@@ -256,7 +263,7 @@ test("版本检查：只对 registry 可升级 bundle；返回 newer 列表/拒�
 		assert.equal((await call(h.route, "/m/api/plugin-inventory/versions?name=nope")).status, 404);
 	} finally { h.clean(); }
 
-	const refused = inventory({
+	const refused = await inventory({
 		async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 		async listVersions() { return { status: "refused", problem: "network", reason: "offline", attempts: [] }; },
 	});
@@ -272,7 +279,7 @@ test("安装/升级约束与取消：不可安装、非 registry、重复操作�
 	let releaseInstall;
 	const installGate = new Promise((resolve) => { releaseInstall = resolve; });
 	let cancelled = 0;
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [catalog("dsh-new"), bundle("dsh-git", { update: "git" })]; },
 		async installBundle() { await installGate; return { application: "cancelled", changed: false, stage: "install", target: "dsh-new@1.0.0" }; },
 		async cancelInstall(requestId) { cancelled += 1; assert.equal(typeof requestId, "string"); return { status: "cancelled" }; },
@@ -284,6 +291,8 @@ test("安装/升级约束与取消：不可安装、非 registry、重复操作�
 		assert.equal(started.status, 200);
 		const duplicate = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { name: "dsh-new" } });
 		assert.equal(duplicate.status, 409);
+		assert.equal(duplicate.body.error, "plugin-mutation-busy");
+		assert.equal(duplicate.body.operation.action, "install");
 		const cancel = await call(h.route, "/m/api/plugin-inventory/op/cancel", { method: "POST", body: { opId: started.body.operation.opId } });
 		assert.equal(cancel.status, 200);
 		assert.equal(cancel.body.cancel, "cancelled");
@@ -299,7 +308,7 @@ test("安装/升级约束与取消：不可安装、非 registry、重复操作�
 
 test("卸载：宿主 removeBundle 结果透传；失败标记结果未知；取消不适用", async () => {
 	let removed = 0;
-	const h = inventory({
+	const h = await inventory({
 		async listBundles() { return [bundle("dsh-remove", { removable: true })]; },
 		async removeBundle(name) { removed += 1; assert.equal(name, "dsh-remove"); return { application: "applied", changed: true, stage: "remove", target: name }; },
 	});
@@ -319,7 +328,7 @@ test("卸载：宿主 removeBundle 结果透传；失败标记结果未知；取
 
 	let release;
 	const gate = new Promise((resolve) => { release = resolve; });
-	const h2 = inventory({
+	const h2 = await inventory({
 		async listBundles() { return [bundle("dsh-remove", { removable: true })]; },
 		async removeBundle() { await gate; return { application: "failed", changed: false, error: { code: "operation-error" }, stage: "remove", target: "dsh-remove" }; },
 	});
@@ -340,7 +349,7 @@ test("启停：宿主 setBundleEnabled；重启需求透传；readOnly/未安装
 		async listBundles() { return [bundle("dsh-toggle", { update: "registry" }), bundle("dsh-locked", { readOnlyReason: "management-required" })]; },
 		async setBundleEnabled(name, enabled) { calls.push({ name, enabled }); return { application: "restart-required", changed: true, stage: "enable", target: name, enabled }; },
 	};
-	const h = inventory(manager);
+	const h = await inventory(manager);
 	try {
 		const disable = await call(h.route, "/m/api/plugin-inventory/toggle", { method: "POST", body: { name: "dsh-toggle", enabled: false } });
 		assert.equal(disable.status, 200);
@@ -359,7 +368,7 @@ test("启停：宿主 setBundleEnabled；重启需求透传；readOnly/未安装
 
 test("重启：必须显式 confirm，调用宿主重启执行器，绝不自动重启", async () => {
 	const restarts = [];
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: { async listBundles() { return []; } },
 		pluginInventory: { async list() { return { entries: [] }; } },
 		runtime: {
@@ -383,7 +392,7 @@ test("重启：必须显式 confirm，调用宿主重启执行器，绝不自动
 });
 
 test("卸载/启停的客户端权限原因与半卸载：清单 management 字段来自宿主事实", async () => {
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() {
 				return [

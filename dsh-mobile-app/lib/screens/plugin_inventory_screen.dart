@@ -172,6 +172,14 @@ String pluginOperationErrorText(String code) {
       '该插件已有操作进行中，请等待完成',
       'An operation is already running for this plugin',
     ),
+    'plugin-mutation-busy' => L10n.t(
+      '已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试',
+      'Another plugin install, update, or uninstall is running; check its progress and retry when it finishes',
+    ),
+    'plugin-mutation-result-unknown' => L10n.t(
+      '电脑端曾重启，上次插件操作结果未知；请在电脑端确认后再重试，不能视为成功',
+      'The desktop restarted during a plugin operation; verify its result on the desktop before retrying',
+    ),
     'plugin-operation-not-found' => L10n.t(
       '操作记录不存在或已过期，请刷新清单',
       'The operation is gone or expired; refresh the list',

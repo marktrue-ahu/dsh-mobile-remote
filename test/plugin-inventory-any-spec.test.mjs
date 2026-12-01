@@ -88,9 +88,11 @@ class FakeRequest extends EventEmitter {
   pause() {}
 }
 
-function createHarness({ pluginManager, pluginInventory } = {}) {
+async function createHarness({ pluginManager, pluginInventory } = {}) {
   const routes = [];
-  const provided = new Map([["sessions", { get: () => undefined, list: () => [] }]]);
+  const profileDir = await mkdtemp(join(testHome, "profile-"));
+  await writeFile(join(profileDir, "package.json"), "{}");
+  const provided = new Map([["sessions", { get: () => undefined, list: () => [] }], ["profileContext", { dir: profileDir, name: "fixture" }]]);
   if (pluginManager !== undefined) provided.set("pluginManager", pluginManager);
   if (pluginInventory !== undefined) provided.set("pluginInventory", pluginInventory);
   const ctx = {
@@ -148,7 +150,7 @@ function realInspect(spec) {
   }
 }
 
-const inspectingHarness = (opts = {}) => {
+const inspectingHarness = async (opts = {}) => {
   const seen = { specs: [], registries: [], installs: [] };
   const pluginManager = {
     async listBundles() { return []; },
@@ -167,7 +169,7 @@ const inspectingHarness = (opts = {}) => {
       return { changed: true, application: "applied", stage: "enable", target: "dsh-x", bundle: "dsh-x", version: "1.0.0", registries: [] };
     },
   };
-  const harness = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const harness = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   return { ...harness, seen, pluginManager };
 };
 
@@ -181,7 +183,7 @@ test("inspect：四类 spec 都能被真实 parseInstallSpec 判定并原样转�
     ["/home/mark/plugins/dsh-local", "path"],
     ["https://example.test/dsh-plugin-1.0.0.tgz", "tarball"],
   ];
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     for (const [spec, expectedKind] of specs) {
       const { status, body } = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec } });
@@ -202,7 +204,7 @@ test("inspect：四类 spec 都能被真实 parseInstallSpec 判定并原样转�
 
 test("inspect：git / tarball 的 host、registry 只回显可安全出网的形态", async (t) => {
   if (parseInstallSpec === undefined) { t.skip("宿主 plugin-manager 不可用"); return; }
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const git = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: "git+https://github.com/u/r.git" } });
     assert.equal(git.body.status, "accepted");
@@ -226,7 +228,7 @@ test("inspect：git / tarball 的 host、registry 只回显可安全出网的形
 
 test("inspect：path 相对路径被真实宿主拒绝（插件侧不自己判断）", async (t) => {
   if (parseInstallSpec === undefined) { t.skip("宿主 plugin-manager 不可用"); return; }
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: "./rel/plugin" } });
     assert.equal(status, 200);
@@ -237,7 +239,7 @@ test("inspect：path 相对路径被真实宿主拒绝（插件侧不自己判�
 });
 
 test("inspect：拒绝原因的人话短句可透出，但带路径的 reason 必须被吞掉", async () => {
-  const h = inspectingHarness({
+  const h = await inspectingHarness({
     inspect: () => ({
       status: "refused",
       problem: "not-a-package",
@@ -263,7 +265,7 @@ test("inspect：四种拒绝原因都有稳定 problem（App 据此出文案）"
     ["not-a-bundle", "dsh-x declares no dsh.bundle"],
   ];
   for (const [problem, reason] of cases) {
-    const h = inspectingHarness({ inspect: () => ({ status: "refused", problem, reason }) });
+    const h = await inspectingHarness({ inspect: () => ({ status: "refused", problem, reason }) });
     try {
       const { status, body } = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: "@scope/dsh-x" } });
       assert.equal(status, 200, problem);
@@ -276,7 +278,7 @@ test("inspect：四种拒绝原因都有稳定 problem（App 据此出文案）"
 });
 
 test("inspect：旧宿主无 inspect() → 200 + supported:false（不是 404/500）", async () => {
-  const legacy = createHarness({
+  const legacy = await createHarness({
     pluginManager: { async listBundles() { return []; } },
     pluginInventory: { async list() { return { entries: [] }; } },
   });
@@ -289,7 +291,7 @@ test("inspect：旧宿主无 inspect() → 200 + supported:false（不是 404/50
 });
 
 test("inspect：宿主 inspect 抛错 → 不泄露内部错误原文", async () => {
-  const h = inspectingHarness({ inspectThrows: true });
+  const h = await inspectingHarness({ inspectThrows: true });
   try {
     const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: "/home/mark/secret" } });
     assert.equal(status, 200);
@@ -303,7 +305,7 @@ test("inspect：宿主 inspect 抛错 → 不泄露内部错误原文", async ()
 // ── 2. 输入边界（长度 / 控制字符 / 方法） ────────────────────────
 
 test("inspect：超长 spec / 控制字符 → 400 invalid-spec，且不回显", async () => {
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const tooLong = "a".repeat(2049);
     const long = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: tooLong } });
@@ -329,7 +331,7 @@ test("inspect：超长 spec / 控制字符 → 400 invalid-spec，且不回显",
 });
 
 test("inspect：GET 一律 405（只接受 POST）", async () => {
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const { status, body } = await call(h.route, "/m/api/plugin-inventory/inspect");
     assert.equal(status, 405);
@@ -338,7 +340,7 @@ test("inspect：GET 一律 405（只接受 POST）", async () => {
 });
 
 test("inspect：registry 参数走既有校验，非法 → 400 registry-invalid", async () => {
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const bad = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: "left-pad", registry: "http://user:pw@x.test/" } });
     assert.equal(bad.status, 400);
@@ -364,7 +366,7 @@ test("install{spec}：走 installBundle，且不再查 installable 清单", asyn
       return { changed: true, application: "applied", stage: "enable", target: "dsh-any", bundle: "dsh-any", version: "2.0.0", registries: ["https://registry.npmjs.org/"] };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-any@2.0.0" } });
     assert.equal(status, 200);
@@ -395,7 +397,7 @@ test("install{name}：既有路径完全不变（仍查 installable 清单，sou
       return { changed: true, application: "applied", stage: "enable", target: "dsh-cfg", bundle: "dsh-cfg", version: "1.5.0", registries: [] };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { name: "dsh-cfg" } });
     assert.equal(status, 200);
@@ -407,7 +409,7 @@ test("install{name}：既有路径完全不变（仍查 installable 清单，sou
 });
 
 test("install：name 与 spec 同传 → 400 bad-request（不替用户二选一）", async () => {
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", {
       method: "POST", body: { name: "dsh-a", spec: "dsh-b" },
@@ -419,7 +421,7 @@ test("install：name 与 spec 同传 → 400 bad-request（不替用户二选一
 });
 
 test("install{spec}：预校验拒绝时在开装前拒掉，且不回显 spec", async () => {
-  const h = inspectingHarness({
+  const h = await inspectingHarness({
     inspect: () => ({ status: "refused", problem: "not-a-bundle", reason: "dsh-plain declares no dsh.bundle" }),
   });
   try {
@@ -443,7 +445,7 @@ test("install{spec}：旧宿主无 inspect() 不阻断安装（installBundle 自
       return { changed: true, application: "applied", stage: "enable", target: "dsh-legacy", bundle: "dsh-legacy", version: "1.0.0", registries: [] };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-legacy" } });
     assert.equal(status, 200);
@@ -454,7 +456,7 @@ test("install{spec}：旧宿主无 inspect() 不阻断安装（installBundle 自
 });
 
 test("install{spec}：超长 / 控制字符 → 400 invalid-spec", async () => {
-  const h = inspectingHarness();
+  const h = await inspectingHarness();
   try {
     const long = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "a".repeat(3000) } });
     assert.equal(long.status, 400);
@@ -477,13 +479,13 @@ test("install{spec}：同一时刻只允许一个 spec 安装（不排队）", a
       return { changed: true, application: "applied", stage: "enable", target: "dsh-slow", bundle: "dsh-slow", version: "1.0.0", registries: [] };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const first = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-slow" } });
     assert.equal(first.status, 200);
     const second = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-other" } });
     assert.equal(second.status, 409);
-    assert.equal(second.body.error, "plugin-install-in-progress");
+    assert.equal(second.body.error, "plugin-mutation-busy");
     release();
     await waitOp(h.route, first.body.operation.opId);
   } finally { h.clean(); }
@@ -509,7 +511,7 @@ test("build-blocked：宿主 operation-error + packageResult.kind → op.errorCo
       };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-scripts" } });
     const op = await waitOp(h.route, body.operation.opId);
@@ -534,7 +536,7 @@ test("build-blocked：pendingBuilds 里的危险条目（含路径/空白）被�
       };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "dsh-scripts" } });
     const op = await waitOp(h.route, body.operation.opId);
@@ -556,7 +558,7 @@ test("非 build-blocked 的 pnpm 失败：不误报 build-blocked", async () => 
       };
     },
   };
-  const h = createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
+  const h = await createHarness({ pluginManager, pluginInventory: { async list() { return { entries: [] }; } } });
   try {
     const { body } = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: "nope" } });
     const op = await waitOp(h.route, body.operation.opId);
@@ -585,7 +587,7 @@ test("inspect{path}：真实存在的 bundle 目录被接受；不存在的路�
     await writeFile(join(bundleDir, "package.json"), JSON.stringify({
       name: "dsh-my-bundle", version: "0.3.0", description: "local bundle", dsh: { bundle: {} },
     }));
-    const h = inspectingHarness({
+    const h = await inspectingHarness({
       inspect: async (spec) => {
         const parsed = parseInstallSpec(spec);
         // 模拟宿主 path 分支：读 package.json 判 name/bundle。
