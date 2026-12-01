@@ -191,10 +191,13 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
     }
   }
 
+  /// 额度 Tab 固定为第 4 个（index 3）；刷新路由与加载态都以它为准。
+  static const int _allowanceTabIndex = 3;
+
   /// issue #182：顶部刷新按当前 Tab 路由——额度 Tab 走 accountUsage 独立刷新，
   /// 其余三个上下文 Tab 仍走 context-stats /usage；两边状态互不覆盖。
   void _refreshCurrentTab() {
-    if (_tabs.index == 3) {
+    if (_tabs.index == _allowanceTabIndex) {
       unawaited(_allowanceKey.currentState?.refresh() ?? Future.value());
       return;
     }
@@ -311,19 +314,12 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
           const SizedBox(height: 8),
           _handle(context),
           _header(context),
-          // issue #182：上下文统计与额度是两个独立端点。上下文加载失败时不能再
-          // 用整页 error view 盖住 TabBar，否则新增的额度入口不可达；改为内嵌
-          // 提示并保留全部四个 Tab，各 Tab 自行降级。
+          // issue #182 review：上下文统计与额度是两个独立端点。任何时刻都必须保留
+          // TabBar：首载在途/失败重试都只把加载态放进上下文三个页，不能用整页
+          // spinner 或错误视图替换整个 body（那会让额度 Tab 不可达，并在重试时
+          // 销毁额度视图与它的已有结果）。
           Expanded(
-            child: _loading && snapshot == null && _error == null
-                ? const Center(
-                    child: SizedBox(
-                      width: 22,
-                      height: 22,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                  )
-                : _body(context, snapshot ?? const ContextStatsSnapshot()),
+            child: _body(context, snapshot ?? const ContextStatsSnapshot()),
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
@@ -406,6 +402,9 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
     // 提前切换到可滚动 TabBar，由 TabBarView 自身处理横向滑动。
     final scrollableTabs = scale >= 1.3;
     final ink3 = DshColors.ink3(context);
+    // 首个请求在途（或失败后重试在途）且没有任何快照：只在上下文三个页显示加载态，
+    // 额度页与 TabBar 保持可用。已有快照的刷新不进入此态，旧结果继续显示。
+    final initialLoading = _loading && _snapshot == null;
     return Column(
       children: [
         if (_error != null)
@@ -484,19 +483,29 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
           child: TabBarView(
             controller: _tabs,
             children: [
-              _CompositionTab(
-                snapshot: snapshot,
-                stale: _staleBlocks.contains('breakdown'),
+              _contextTab(
+                initialLoading,
+                _CompositionTab(
+                  snapshot: snapshot,
+                  stale: _staleBlocks.contains('breakdown'),
+                ),
               ),
-              _TokenUsageTab(
-                snapshot: snapshot,
-                stale: _staleBlocks.contains('tokenUsage'),
+              _contextTab(
+                initialLoading,
+                _TokenUsageTab(
+                  snapshot: snapshot,
+                  stale: _staleBlocks.contains('tokenUsage'),
+                ),
               ),
-              _SessionStatsTab(
-                snapshot: snapshot,
-                stale: _staleBlocks.contains('timing'),
+              _contextTab(
+                initialLoading,
+                _SessionStatsTab(
+                  snapshot: snapshot,
+                  stale: _staleBlocks.contains('timing'),
+                ),
               ),
               // issue #182：与设置页同一份数据来源/状态/隐私语义，独立来源不相加。
+              // 该页不属于上下文加载态：重试上下文时它继续显示自己的状态与结果。
               UsageDetailView(
                 key: _allowanceKey,
                 api: widget.api,
@@ -509,6 +518,38 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
     );
   }
 
+  /// 上下文三个页各自承载加载态；额度页（index 3）不受影响。
+  Widget _contextTab(bool loading, Widget child) =>
+      loading ? const _ContextTabLoading() : child;
+}
+
+/// 上下文三个页的首载/重试加载态：整页 TabBar 与额度页保持可见。
+class _ContextTabLoading extends StatelessWidget {
+  const _ContextTabLoading();
+
+  @override
+  Widget build(BuildContext context) {
+    final ink3 = DshColors.ink3(context);
+    return ListView(
+      key: const ValueKey<String>('context-stats-loading'),
+      padding: const EdgeInsets.fromLTRB(16, 40, 16, 24),
+      children: [
+        const Center(
+          child: SizedBox(
+            width: 22,
+            height: 22,
+            child: CircularProgressIndicator(strokeWidth: 2),
+          ),
+        ),
+        const SizedBox(height: 12),
+        Text(
+          L10n.t('正在加载上下文统计…', 'Loading context stats…'),
+          textAlign: TextAlign.center,
+          style: TextStyle(fontSize: 12, color: ink3),
+        ),
+      ],
+    );
+  }
 }
 
 class _SummaryCard extends StatelessWidget {

@@ -112,13 +112,23 @@ class _Backend {
   int statsStatus;
   Map<String, dynamic> usageBody;
   Completer<void>? usageGate;
+  Completer<void>? statsGate;
   final List<String> usagePaths = [];
+  int statsRequests = 0;
 
   late final Api api = Api(
     client: MockClient((request) async {
       final path = request.url.path;
       if (path == '/m/api/context-stats') {
-        if (statsStatus != 200) return _json({'error': 'boom'}, statsStatus);
+        statsRequests++;
+        final gate = statsGate;
+        if (gate != null) {
+          statsGate = null;
+          await gate.future;
+        }
+        if (statsStatus != 200) {
+          return _json({'error': 'boom'}, statsStatus);
+        }
         return _json(_stats());
       }
       if (path == '/m/api/usage') {
@@ -193,6 +203,18 @@ Future<void> _openAllowance(WidgetTester tester) async {
   await tester.pumpAndSettle();
   await tester.tap(finder);
   await tester.pumpAndSettle();
+}
+
+/// 切换 Tab，但不调用 pumpAndSettle：请求在途时加载态 spinner 会持续调度帧，
+/// pumpAndSettle 会等不到静止。
+Future<void> _tapTabWithoutSettle(WidgetTester tester, String key) async {
+  final finder = find.byKey(ValueKey<String>(key));
+  await tester.ensureVisible(finder);
+  await tester.pump();
+  await tester.tap(finder);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 400));
+  await tester.pump(const Duration(milliseconds: 400));
 }
 
 void main() {
@@ -327,18 +349,33 @@ void main() {
     );
     // 顶部刷新按当前 Tab 路由：额度 Tab 激活时应刷新 accountUsage。
     final before = backend.usagePaths.length;
+    final statsBeforeAllowanceRefresh = backend.statsRequests;
     await tester.tap(find.byKey(const ValueKey<String>('context-stats-refresh')));
     await tester.pumpAndSettle();
     expect(backend.usagePaths.length, before + 1);
+    // 两套状态独立：额度刷新不触发上下文请求，也不清空上下文快照。
+    expect(
+      backend.statsRequests,
+      statsBeforeAllowanceRefresh,
+      reason: '额度刷新不应触发上下文请求',
+    );
+    expect(find.text('30%'), findsOneWidget);
     // 切回上下文 Tab 后，顶部刷新只刷 context-stats，不再叠加额度请求。
     await tester.tap(
       find.byKey(const ValueKey<String>('context-stats-tab-composition')),
     );
     await tester.pumpAndSettle();
     final beforeContext = backend.usagePaths.length;
+    final statsBeforeContextRefresh = backend.statsRequests;
     await tester.tap(find.byKey(const ValueKey<String>('context-stats-refresh')));
     await tester.pumpAndSettle();
     expect(backend.usagePaths.length, beforeContext);
+    expect(
+      backend.statsRequests,
+      statsBeforeContextRefresh + 1,
+      reason: '上下文 Tab 的刷新应走 context-stats',
+    );
+    expect(find.text('系统提示'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
@@ -357,6 +394,122 @@ void main() {
     await _openAllowance(tester);
     expect(find.text('DeepSeek'), findsOneWidget);
     expect(find.text('--'), findsWidgets); // 上下文百分比保持占位，不伪造 0
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('首载在途：TabBar 始终可见、额度页可达，加载态只限上下文三页', (tester) async {
+    // 首个 context-stats 请求悬挂：不能再用整页 spinner 替换整个 body。
+    final gate = Completer<void>();
+    final backend = _Backend()..statsGate = gate;
+    await _pumpSheet(tester, backend);
+    await tester.pump();
+
+    for (final key in const [
+      'context-stats-tab-composition',
+      'context-stats-tab-tokens',
+      'context-stats-tab-stats',
+      'context-stats-tab-allowance',
+    ]) {
+      expect(
+        find.byKey(ValueKey<String>(key)),
+        findsOneWidget,
+        reason: '$key 在首载在途时也必须可见',
+      );
+    }
+    // 加载态只出现在上下文页；摘要不伪造百分比。
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-loading')),
+      findsWidgets,
+    );
+    expect(find.text('30%'), findsNothing);
+    expect(find.text('系统提示'), findsNothing);
+
+    // 首载在途时额度 Tab 仍可进入并使用自己的数据源。
+    await _tapTabWithoutSettle(tester, 'context-stats-tab-allowance');
+    expect(find.text('DeepSeek'), findsOneWidget);
+    expect(
+      backend.statsRequests,
+      1,
+      reason: '额度页不应等待上下文请求完成',
+    );
+
+    // 上下文请求结束后，加载态让位给真实数据。
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('30%'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey<String>('context-stats-tab-composition')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('系统提示'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-loading')),
+      findsNothing,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('失败后重试在途：额度仍可访问、已有结果不消失、不重复拉额度', (tester) async {
+    final backend = _Backend(statsStatus: 500);
+    await _pumpSheet(tester, backend);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-initial-error')),
+      findsOneWidget,
+    );
+
+    // 先拿到额度结果，作为“已有结果”。
+    await _openAllowance(tester);
+    expect(find.text('DeepSeek'), findsOneWidget);
+
+    final usageBefore = backend.usagePaths.length;
+    final statsBefore = backend.statsRequests;
+    backend.statsStatus = 200;
+    final gate = Completer<void>();
+    backend.statsGate = gate;
+
+    await tester.tap(find.byKey(const ValueKey<String>('context-stats-retry')));
+    await tester.pump();
+
+    // 重试在途：额度视图不能被销毁，已有结果仍在，也不额外拉额度。
+    expect(
+      find.text('DeepSeek'),
+      findsOneWidget,
+      reason: '上下文重试不能销毁额度视图',
+    );
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-tab-allowance')),
+      findsOneWidget,
+    );
+    expect(
+      backend.usagePaths.length,
+      usageBefore,
+      reason: '上下文重试不应触发额度刷新',
+    );
+    expect(backend.statsRequests, statsBefore + 1);
+
+    // 上下文页此时是加载态，仍不伪造数值。
+    await _tapTabWithoutSettle(tester, 'context-stats-tab-composition');
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-loading')),
+      findsWidgets,
+    );
+    expect(find.text('系统提示'), findsNothing);
+
+    gate.complete();
+    await tester.pumpAndSettle();
+    expect(find.text('系统提示'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey<String>('context-stats-loading')),
+      findsNothing,
+    );
+
+    // 额度页仍可回到，结果不丢。
+    await tester.tap(
+      find.byKey(const ValueKey<String>('context-stats-tab-allowance')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('DeepSeek'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 
