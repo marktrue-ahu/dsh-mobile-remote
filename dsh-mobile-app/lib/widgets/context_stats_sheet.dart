@@ -12,6 +12,7 @@ import '../context_stats.dart';
 import '../fmt.dart';
 import '../l10n.dart';
 import '../models.dart';
+import '../screens/usage_screen.dart';
 import '../store.dart';
 import '../theme.dart';
 
@@ -90,7 +91,10 @@ class ContextStatsSheet extends StatefulWidget {
 
 class _ContextStatsSheetState extends State<ContextStatsSheet>
     with SingleTickerProviderStateMixin {
-  late final TabController _tabs = TabController(length: 3, vsync: this);
+  late final TabController _tabs = TabController(length: 4, vsync: this);
+  // issue #182：额度 Tab 与上下文统计是两个独立端点，各自维护状态与刷新。
+  final GlobalKey<UsageDetailViewState> _allowanceKey =
+      GlobalKey<UsageDetailViewState>();
   ContextStatsSnapshot? _snapshot;
   DateTime? _updatedAt;
   bool _loading = false;
@@ -185,6 +189,16 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
         }
       }
     }
+  }
+
+  /// issue #182：顶部刷新按当前 Tab 路由——额度 Tab 走 accountUsage 独立刷新，
+  /// 其余三个上下文 Tab 仍走 context-stats /usage；两边状态互不覆盖。
+  void _refreshCurrentTab() {
+    if (_tabs.index == 3) {
+      unawaited(_allowanceKey.currentState?.refresh() ?? Future.value());
+      return;
+    }
+    unawaited(_load());
   }
 
   bool _isUnsupported(Object error) =>
@@ -297,22 +311,20 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
           const SizedBox(height: 8),
           _handle(context),
           _header(context),
-          if (_loading && snapshot == null)
-            const Expanded(
-              child: Center(
-                child: SizedBox(
-                  width: 22,
-                  height: 22,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
-            )
-          else if (_error != null && snapshot == null)
-            Expanded(child: _errorView(context))
-          else
-            Expanded(
-              child: _body(context, snapshot ?? const ContextStatsSnapshot()),
-            ),
+          // issue #182：上下文统计与额度是两个独立端点。上下文加载失败时不能再
+          // 用整页 error view 盖住 TabBar，否则新增的额度入口不可达；改为内嵌
+          // 提示并保留全部四个 Tab，各 Tab 自行降级。
+          Expanded(
+            child: _loading && snapshot == null && _error == null
+                ? const Center(
+                    child: SizedBox(
+                      width: 22,
+                      height: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  )
+                : _body(context, snapshot ?? const ContextStatsSnapshot()),
+          ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
             child: Text(
@@ -370,7 +382,7 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
           IconButton(
             key: const ValueKey<String>('context-stats-refresh'),
             tooltip: L10n.t('刷新', 'Refresh'),
-            onPressed: _loading ? null : _load,
+            onPressed: _refreshCurrentTab,
             icon: Icon(Icons.refresh, size: 20, color: ink2),
             constraints: const BoxConstraints(minWidth: 44, minHeight: 44),
             padding: EdgeInsets.zero,
@@ -390,18 +402,28 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
 
   Widget _body(BuildContext context, ContextStatsSnapshot snapshot) {
     final scale = MediaQuery.textScalerOf(context).scale(1.0);
-    final scrollableTabs = scale >= 2.0;
+    // issue #182：新增第 4 个 Tab 后，窄屏 + 大字号（如 320dp/1.5×）也会溢出，
+    // 提前切换到可滚动 TabBar，由 TabBarView 自身处理横向滑动。
+    final scrollableTabs = scale >= 1.3;
     final ink3 = DshColors.ink3(context);
     return Column(
       children: [
         if (_error != null)
           _NoticeBar(
-            key: const ValueKey<String>('context-stats-stale-notice'),
-            text: L10n.t(
-              '刷新失败，数据可能已过期${_staleTimeLabel()}',
-              'Refresh failed; data may be stale${_staleTimeLabelEn()}',
-            ),
-            actionKey: const ValueKey<String>('context-stats-stale-retry'),
+            // issue #182：首载失败保留旧用例约定的文案/键，但不再用整页错误视图
+            // 盖住 TabBar；额度 Tab 仍可进入。
+            key: _snapshot == null
+                ? const ValueKey<String>('context-stats-initial-error')
+                : const ValueKey<String>('context-stats-stale-notice'),
+            text: _snapshot == null
+                ? L10n.t('上下文统计加载失败', 'Could not load context stats')
+                : L10n.t(
+                    '刷新失败，数据可能已过期${_staleTimeLabel()}',
+                    'Refresh failed; data may be stale${_staleTimeLabelEn()}',
+                  ),
+            actionKey: _snapshot == null
+                ? const ValueKey<String>('context-stats-retry')
+                : const ValueKey<String>('context-stats-stale-retry'),
             actionLabel: L10n.t('重试', 'Retry'),
             onAction: _loading ? null : _load,
           )
@@ -452,6 +474,10 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
               text: L10n.t('会话统计', 'Session'),
               key: const ValueKey<String>('context-stats-tab-stats'),
             ),
+            Tab(
+              text: L10n.t('用量与额度', 'Usage & Allowance'),
+              key: const ValueKey<String>('context-stats-tab-allowance'),
+            ),
           ],
         ),
         Expanded(
@@ -470,6 +496,12 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
                 snapshot: snapshot,
                 stale: _staleBlocks.contains('timing'),
               ),
+              // issue #182：与设置页同一份数据来源/状态/隐私语义，独立来源不相加。
+              UsageDetailView(
+                key: _allowanceKey,
+                api: widget.api,
+                embedded: true,
+              ),
             ],
           ),
         ),
@@ -477,38 +509,6 @@ class _ContextStatsSheetState extends State<ContextStatsSheet>
     );
   }
 
-  Widget _errorView(BuildContext context) {
-    final ink2 = DshColors.ink2(context);
-    final ink3 = DshColors.ink3(context);
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(24, 40, 24, 24),
-      children: [
-        Icon(Icons.error_outline, size: 28, color: ink2),
-        const SizedBox(height: 8),
-        Text(
-          L10n.t('上下文统计加载失败', 'Could not load context stats'),
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 14, color: ink2),
-        ),
-        const SizedBox(height: 4),
-        Text(
-          _error ?? '',
-          maxLines: 2,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.center,
-          style: TextStyle(fontSize: 12, color: ink3),
-        ),
-        const SizedBox(height: 8),
-        Center(
-          child: TextButton(
-            key: const ValueKey<String>('context-stats-retry'),
-            onPressed: _load,
-            child: Text(L10n.t('重试', 'Retry')),
-          ),
-        ),
-      ],
-    );
-  }
 }
 
 class _SummaryCard extends StatelessWidget {
