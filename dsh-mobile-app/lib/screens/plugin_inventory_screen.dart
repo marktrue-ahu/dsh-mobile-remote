@@ -176,6 +176,10 @@ String pluginOperationErrorText(String code) {
       '已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试',
       'Another plugin install, update, or uninstall is running; check its progress and retry when it finishes',
     ),
+    'plugin-mutation-lock-unavailable' => L10n.t(
+      '电脑端插件锁暂时不可用，本次没有开始任何操作，请稍后重试；仍失败请检查电脑端插件目录权限',
+      'The desktop plugin lock is temporarily unavailable; nothing was started. Retry shortly, or check the plugin directory permission on the desktop',
+    ),
     'plugin-mutation-result-unknown' => L10n.t(
       '电脑端曾重启，上次插件操作结果未知：手机端不会判定为成功或已回滚，也无法自动恢复。'
           '请在电脑端核对插件状态与事务记录后移除遗留锁，再回到手机重试',

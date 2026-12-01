@@ -379,6 +379,31 @@ test('成功/失败/取消/异常四种收尾都释放锁，随后可立即开�
   }
 });
 
+// ── 5.5 锁不可读/不可发布：不得冒充「已有操作在进行」 ─────────────────────
+test('锁不可读/不可发布（管理入口）：503 lock-unavailable，不声称有操作、不调用宿主、不登记操作', async () => {
+  const homeDir = tempHome('lock-unreadable');
+  const profileDir = tempProfile('lock-unreadable', homeDir);
+  const { manager, calls } = fakeManager({ bundles: () => [catalog('dsh-a')] });
+  const h = harness({ homeDir, profileDir, manager });
+  try {
+    // 锁文件存在但记录不可解析（半写窗口 / 写入故障 / 损坏）：既不能判定 busy，也不能判定 unknown。
+    writeFileSync(pluginMutationLockPath(profileDir), 'not-json');
+    const rejected = await request(h.route, '/m/api/plugin-inventory/install', { method: 'POST', body: { name: 'dsh-a' } });
+    assert.equal(rejected.status, 503, JSON.stringify(rejected.body));
+    assert.equal(rejected.body.error, 'plugin-mutation-lock-unavailable');
+    assert.equal(rejected.body.operation ?? null, null, '不得透出持有操作（根本没有可证明的持有者）');
+    assert.equal(rejected.body.lock ?? null, null);
+    assert.doesNotMatch(rejected.body.message ?? '', /已有插件/, '不得编造「已有插件操作正在进行」');
+    assert.equal(calls.install.length, 0, '锁不可读时不得调用宿主');
+    // 清理损坏的锁记录后立即可正常开始，说明被拒请求没有登记任何操作。
+    rmSync(pluginMutationLockPath(profileDir), { force: true });
+    const accepted = await request(h.route, '/m/api/plugin-inventory/install', { method: 'POST', body: { name: 'dsh-a' } });
+    assert.equal(accepted.status, 200);
+    await waitFor(() => readMutationLock({ profileDir }) === null, '安装结束释放锁');
+    assert.equal(calls.install.length, 1);
+  } finally { h.dispose(); rmSync(pluginMutationLockPath(profileDir), { force: true }); }
+});
+
 // ── 6. 重启遗留锁（无事务证据）：fail-closed + 可走通的人工恢复 ──────────
 test('重启遗留锁（无事务证据）：409 result-unknown、不表述成功/回滚、不自动解锁，人工删除锁文件后可重试', async () => {
   const homeDir = tempHome('restart-unknown');
@@ -697,6 +722,64 @@ test('控制器提前返回不泄漏锁：持久化失败/更新锁被占/交接
     assert.ok(!['settled', 'rolled-back'].includes(tx.phase), '交接失败不得被表述为成功或已回滚');
     const holder = readLock(updateLockPath(homeDir));
     if (holder) releaseLock(updateLockPath(homeDir), holder, { stateFile: transactionFile(homeDir) });
+  }
+});
+
+test('自更新 admission 三类错误语义不混：busy 409 / unknown 409+recovery / 锁不可读 503 且不排 worker', async () => {
+  // 1) busy：锁属于当前宿主进程，确有操作在进行
+  {
+    const homeDir = tempHome('self-busy');
+    const profileDir = tempProfile('self-busy', homeDir);
+    const scheduled = [];
+    const held = acquireMutationLock({ profileDir, action: 'install', name: 'plugin-a', opId: 'mgmt-busy' });
+    assert.equal(held.ok, true);
+    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
+    const result = await stable(() => controller.submit({ opId: 'self-busy' }));
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.error, MUTATION_LOCK_BUSY);
+    assert.equal(result.body.operation.opId, 'mgmt-busy');
+    assert.equal(result.body.operation.action, 'install');
+    assert.equal(result.body.recovery, null);
+    assert.equal(scheduled.length, 0, 'busy 时不得排 worker');
+    assert.equal(releaseMutationLock(held).ok, true);
+  }
+  // 2) unknown：另一宿主进程遗留的记录，结果未知 + 人工恢复步骤
+  {
+    const homeDir = tempHome('self-unknown');
+    const profileDir = tempProfile('self-unknown', homeDir);
+    const scheduled = [];
+    const foreign = acquireMutationLock({
+      profileDir, action: 'update', name: 'self', opId: 'old-host',
+      identity: { pid: 991_001, start: '3' },
+    });
+    assert.equal(foreign.ok, true);
+    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
+    const result = await stable(() => controller.submit({ opId: 'self-unknown' }));
+    assert.equal(result.status, 409, JSON.stringify(result.body));
+    assert.equal(result.body.error, MUTATION_LOCK_UNKNOWN);
+    assert.equal(result.body.operation.state, 'unknown-after-restart');
+    assert.equal(result.body.operation.sameHost, false);
+    assert.equal(result.body.recovery.state, 'manual-verification-required');
+    assert.equal(result.body.recovery.automaticRecovery, false);
+    assert.equal(scheduled.length, 0, 'unknown 时不得排 worker');
+    rmSync(pluginMutationLockPath(profileDir), { force: true });
+  }
+  // 3) 不可读/不可发布：503，不声称有操作、不排 worker
+  {
+    const homeDir = tempHome('self-unreadable');
+    const profileDir = tempProfile('self-unreadable', homeDir);
+    const scheduled = [];
+    writeFileSync(pluginMutationLockPath(profileDir), '');
+    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
+    const result = await stable(() => controller.submit({ opId: 'self-unreadable' }));
+    assert.equal(result.status, 503, JSON.stringify(result.body));
+    assert.equal(result.body.error, 'plugin-mutation-lock-unavailable');
+    assert.equal(result.body.operation ?? null, null);
+    assert.equal(result.body.lock ?? null, null);
+    assert.equal(result.body.recovery ?? null, null);
+    assert.doesNotMatch(result.body.message ?? '', /已有插件/);
+    assert.equal(scheduled.length, 0, '锁不可读不得排 worker');
+    rmSync(pluginMutationLockPath(profileDir), { force: true });
   }
 });
 

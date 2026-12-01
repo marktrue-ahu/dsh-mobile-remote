@@ -1702,6 +1702,15 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   ```
 
   `operation.opId` 可直接用于 `GET /plugin-inventory/op?opId=` 查询进度；冲突响应是终态事实，**不会**被后台异步 catch 改写成 `host-exception`/`outcomeUnknown`。
+- **admission 错误分类（管理入口与手机自更新入口共用同一判断，禁止各写一套）**：
+  | 情况 | HTTP | `error` | 响应要点 |
+  |---|---|---|---|
+  | 锁记录属于**当前宿主进程**（确有操作进行中） | 409 | `plugin-mutation-busy` | `operation`/`lock` 透出持有操作，`recovery:null` |
+  | 锁记录属于**其它进程**（宿主重启遗留，结果未知） | 409 | `plugin-mutation-result-unknown` | `operation.state:"unknown-after-restart"`、`lock.sameHost:false`、`recovery` 人工核查步骤 |
+  | 锁文件/记录**不可读或不可发布**（权限、写入故障、`open(wx)` 与写入之间的半写窗口） | 503 | `plugin-mutation-lock-unavailable` | `operation:null`、`lock:null`、`recovery:null`，**不声称已有操作**；不登记操作、不调用宿主 |
+  | profile 目录不可定位 | 409 | `profile-not-found` | 既有语义，未开始任何操作 |
+
+  这条分类同时约束 `POST /plugin-inventory/install|update|uninstall` 与 `POST /plugin-update`（手机自更新）：自更新遇到 503 时不写事务、不排 worker；遇到 409 时同样不写事务。锁不可读**不得**被表述为「已有插件操作正在进行」——那会编造一个不存在的冲突。
 - **HTTP 断线不释放**：锁的生命周期只随宿主写事务 settle 结束，不绑手机连接；重连后仍是 409。
 - **结果未知（`plugin-mutation-result-unknown`）**：宿主进程已重启而遗留锁记录不属于当前进程（pid + `/proc/<pid>/stat` starttime 都不同）时，写入一律 fail-closed。响应仍为 409，`operation.state:"unknown-after-restart"`、`lock.sameHost:false`，`recovery` 给出人工核查步骤。**不得**把这种状态表述为成功或已回滚。
 - **唯一自动结算**：手机自更新把 lease 交给外部监督器后，若事务文件里**同一 opId 已写入终态**（`settled`/`rolled-back`/`failed`，ADR 0019），插件在启动、admission 与查询时按该终态移除遗留锁；事务非终态（`staging`/`installing`/`restart-pending`/`rolling-back`）或记录对不上事务时**绝不移除**。管理类操作进程内崩溃没有事务可依据 → 保持 fail-closed，交电脑端人工核对。
@@ -1709,5 +1718,5 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   - `lock`：当前冲突视图（无锁 → `null`；进行中 → `error:"plugin-mutation-busy"`；未知 → `error:"plugin-mutation-result-unknown"`）。
   - `recovery`：仅未知态非空，`{state:"manual-verification-required", automaticRecovery:false, steps:[…], lockPath}`；步骤包含核对 profile/事务、确认无在跑的安装/监督器、以及删除遗留锁文件的**确切命令**（`rm -f <lockPath>`）。删除只是放弃该锁，不会被判定为成功或已回滚。
   - `transaction`：`{opId, phase, rolledBack, terminal, result:{ok,reason}}` 的窄投影（自更新事务的权威事实，供人工核对；不含 release/路径原文）。
-- 手机端提示：`plugin-mutation-busy` →「已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试」；`plugin-mutation-result-unknown` → 明确写出「结果未知，手机端不能自动恢复，也不会判定为成功或已回滚，请在电脑端核对并移除遗留锁后重试」。
+- 手机端提示：`plugin-mutation-busy` →「已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试」；`plugin-mutation-result-unknown` → 明确写出「结果未知，手机端不能自动恢复，也不会判定为成功或已回滚，请在电脑端核对并移除遗留锁后重试」；`plugin-mutation-lock-unavailable` →「电脑端插件锁暂时不可用，本次没有开始任何操作，请稍后重试」（不暗示有操作在跑）。
 - 未验证（真机/多实例边界）：跨手机真机并发验收；同一 profile 的不同路径别名（符号链接已由 realpath 归并，仅单测覆盖）；同一 profile 多宿主实例同时运行。
