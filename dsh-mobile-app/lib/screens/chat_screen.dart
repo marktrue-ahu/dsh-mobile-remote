@@ -7761,10 +7761,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.hidden) {
       final flow = _voiceFlow;
-      if (flow != null &&
-          (flow.isRecording || flow.phase == VoiceUiPhase.recognizing)) {
-        unawaited(flow.interrupt());
-      }
+      // starting（catalog/权限/原生启动 await 中）也要立即失效，否则 await 返回后
+      // 仍会开麦并在后台自动识别（复审 P1）。
+      if (flow != null) unawaited(flow.handleAppLifecycle(false));
+    } else if (state == AppLifecycleState.resumed) {
+      final flow = _voiceFlow;
+      if (flow != null) unawaited(flow.handleAppLifecycle(true));
     }
   }
 
@@ -7860,6 +7862,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         break;
       case VoiceStartOutcome.unavailable:
         showToast(context, voiceReasonText(VoiceReason.methodUnavailable));
+        break;
+      case VoiceStartOutcome.abortedByBackground:
+        // 启动途中被切后台/取消：什么都不启动，也不提示（避免打扰）。
         break;
       case VoiceStartOutcome.busy:
       case VoiceStartOutcome.failed:

@@ -25,6 +25,9 @@ class FakeVoicePlatform implements VoicePlatform {
   VoicePermission permission = VoicePermission.granted;
   List<int> pcm = List<int>.filled(3200, 1);
 
+  /// 可控阻塞点（复审 P1：原生启动尚未返回时切后台）。
+  Completer<void>? systemStartGate;
+
   @override
   Stream<VoiceNativeEvent> get events => controller.stream;
 
@@ -73,6 +76,8 @@ class FakeVoicePlatform implements VoicePlatform {
     int maxSeconds = 120,
   }) async {
     calls.add('startSystemRecognition:$maxSeconds');
+    final gate = systemStartGate;
+    if (gate != null) await gate.future;
   }
 
   @override
@@ -308,6 +313,47 @@ void main() {
       expect(find.text('照常输入'), findsOneWidget);
     });
   });
+
+
+    testWidgets('启动途中切后台：不开麦、不改草稿、不上传（复审 P1）', (tester) async {
+      final platform = FakeVoicePlatform()
+        ..systemStartGate = Completer<void>();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tester.enterText(find.byType(TextField), '原有草稿');
+      await tester.pump();
+      await tester.tap(micButton());
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      // 原生启动尚未返回（starting 阶段）。
+      expect(platform.calls, contains('startSystemRecognition:120'));
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 20));
+      platform.systemStartGate!.complete();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      // 不得进入录音态、不得有「录音中」卡片、草稿逐字不变、没有任何上送。
+      expect(find.text('录音中'), findsNothing);
+      expect(find.byIcon(Icons.stop_rounded), findsNothing);
+      expect(find.text('原有草稿'), findsOneWidget);
+      expect(platform.calls, contains('cancelSystemRecognition'));
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+      expect(backend.paths.any((p) => p.contains('/api/send')), false);
+
+      tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await tester.pump();
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
 
   group('方式面板（诚实状态 + 准备入口）', () {
     testWidgets('三种方式 + 未验证/需准备标注，准备要先由用户点', (tester) async {

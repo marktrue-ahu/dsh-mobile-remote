@@ -192,6 +192,27 @@ class VoiceStatusCard extends StatelessWidget {
     if (!_visible) return const SizedBox.shrink();
     final cloud = flow.method == VoiceMethod.deepSeekCloud;
     switch (flow.phase) {
+      case VoiceUiPhase.starting:
+        return _shell(
+          context,
+          icon: Icons.mic_none_rounded,
+          title: L10n.t('正在启动麦克风…', 'Starting microphone…'),
+          body: [
+            Text(
+              L10n.t(
+                '切到后台会立即中止，不会在后台录音或上传。',
+                'Going to background aborts immediately; nothing records or uploads in background.',
+              ),
+              style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+            ),
+          ],
+          actions: [
+            TextButton(
+              onPressed: onCancelRecording,
+              child: Text(L10n.t('取消', 'Cancel')),
+            ),
+          ],
+        );
       case VoiceUiPhase.preparing:
         final provider = flow.capabilities.providerOf(VoiceMethod.hostLocal);
         return _shell(

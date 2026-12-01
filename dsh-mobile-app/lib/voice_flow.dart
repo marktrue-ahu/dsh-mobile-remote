@@ -20,6 +20,9 @@ import 'voice_prefs.dart';
 /// UI 可见阶段（契约 §7.2 的用户可见状态机；系统权限弹窗由平台承担）。
 enum VoiceUiPhase {
   idle,
+
+  /// 已点麦克风、正在做 catalog/权限/原生启动等异步准备；此阶段也可能被后台打断。
+  starting,
   preparing,
   recording,
   recognizing,
@@ -39,6 +42,9 @@ enum VoiceStartOutcome {
   unavailable,
   busy,
   failed,
+
+  /// 启动途中被切后台/取消：什么都没启动（或已立即取消），UI 不需要再提示。
+  abortedByBackground,
 }
 
 class VoiceFlow extends ChangeNotifier {
@@ -76,6 +82,9 @@ class VoiceFlow extends ChangeNotifier {
   double _level = 0;
   bool _stopping = false;
   bool _disposed = false;
+
+  /// 是否在前台（由 UI 生命周期驱动；start 的每个 await 之后都要复核）。
+  bool _foreground = true;
   int _prepareToken = 0;
   int _flowGeneration = 0;
   Timer? _autoStop;
@@ -100,7 +109,9 @@ class VoiceFlow extends ChangeNotifier {
   double get level => _level;
   bool get isRecording => _phase == VoiceUiPhase.recording;
   bool get isBusy =>
-      _phase == VoiceUiPhase.recognizing || _phase == VoiceUiPhase.preparing;
+      _phase == VoiceUiPhase.starting ||
+      _phase == VoiceUiPhase.recognizing ||
+      _phase == VoiceUiPhase.preparing;
 
   /// 当前方式的可用性（catalog + 系统能力，fail-closed）。
   VoiceAvailability get availability => capsFor(_method);
@@ -171,34 +182,65 @@ class VoiceFlow extends ChangeNotifier {
     _notify();
   }
 
+  /// 由 UI 生命周期驱动（inactive/paused/hidden → false，resumed → true）。
+  ///
+  /// `starting` 阶段同样立即失效：catalog/权限/原生启动的 await 返回后不得再开麦。
+  Future<void> handleAppLifecycle(bool foreground) async {
+    if (_disposed) return;
+    _foreground = foreground;
+    if (!foreground &&
+        (_phase == VoiceUiPhase.starting ||
+            _phase == VoiceUiPhase.recording ||
+            _phase == VoiceUiPhase.recognizing)) {
+      await interrupt();
+    }
+  }
+
   /// 点麦克风。返回 UI 需要处理的结果；音频/网络都在内部完成前置校验。
+  ///
+  /// **第一行就标记 starting 并捕获代次**：catalog、权限、原生启动任一 await 期间
+  /// 切后台/取消都会让本次启动作废，绝不在 await 返回后偷偷开麦（契约 §3.6）。
   Future<VoiceStartOutcome> start({String? languageTag}) async {
     if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
+    final generation = ++_flowGeneration;
+    _phase = VoiceUiPhase.starting;
+    _reason = VoiceReason.none;
+    _notify();
+    bool stale() => _disposed || generation != _flowGeneration || !_foreground;
+
     await refreshCatalog();
+    if (stale()) return _abortStart();
+
     final availability = this.availability;
     switch (availability) {
       case VoiceAvailability.unavailable:
         if (_method == VoiceMethod.deepSeekCloud &&
             provider?.configured == false) {
-          _reason = VoiceReason.credentialsMissing;
-          _notify();
-          return VoiceStartOutcome.cloudNotConfigured;
+          return _failStart(
+            VoiceReason.credentialsMissing,
+            VoiceStartOutcome.cloudNotConfigured,
+          );
         }
-        _reason = VoiceReason.methodUnavailable;
-        _notify();
-        return VoiceStartOutcome.unavailable;
+        return _failStart(
+          VoiceReason.methodUnavailable,
+          VoiceStartOutcome.unavailable,
+        );
       case VoiceAvailability.needsPreparation:
-        _reason = VoiceReason.providerUnprepared;
-        _notify();
-        return VoiceStartOutcome.needsPreparation;
+        return _failStart(
+          VoiceReason.providerUnprepared,
+          VoiceStartOutcome.needsPreparation,
+        );
       case VoiceAvailability.available:
       case VoiceAvailability.unverified:
         break;
     }
     if (_method == VoiceMethod.deepSeekCloud && !await cloudConsentGiven()) {
-      return VoiceStartOutcome.needsCloudConsent;
+      return _failStart(VoiceReason.none, VoiceStartOutcome.needsCloudConsent);
     }
+    if (stale()) return _abortStart();
+
     final permission = await platform.requestPermission();
+    if (stale()) return _abortStart();
     _system = VoiceSystemCapability(
       platformAvailable: _system.platformAvailable,
       microphoneGranted: permission.isGranted,
@@ -206,14 +248,14 @@ class VoiceFlow extends ChangeNotifier {
     );
     _notify();
     if (!permission.isGranted) {
-      _reason = VoiceReason.permissionDenied;
-      _notify();
-      return permission == VoicePermission.permanentlyDenied
-          ? VoiceStartOutcome.permissionPermanentlyDenied
-          : VoiceStartOutcome.permissionDenied;
+      return _failStart(
+        VoiceReason.permissionDenied,
+        permission == VoicePermission.permanentlyDenied
+            ? VoiceStartOutcome.permissionPermanentlyDenied
+            : VoiceStartOutcome.permissionDenied,
+      );
     }
-    _flowGeneration++;
-    final generation = _flowGeneration;
+
     final controller = VoiceController(
       recognizer: _recognizer,
       capabilities: _caps,
@@ -223,14 +265,14 @@ class VoiceFlow extends ChangeNotifier {
       retainFailedClip: _method != VoiceMethod.system,
     );
     _controller = controller;
-    if (!controller.start()) return VoiceStartOutcome.busy;
-    _reason = VoiceReason.none;
+    if (!controller.start()) {
+      return _failStart(VoiceReason.none, VoiceStartOutcome.busy);
+    }
     final limit = controller.maxDurationSeconds;
     try {
       if (_method == VoiceMethod.system) {
         _systemResult = Completer<VoiceTranscript>();
-        // 中断/取消路径可能先完成这个 Future：先挂一个空监听，避免 unhandled error
-        // （真正的错误仍会在 stop() 里被 await 到）。
+        // 中断/取消路径可能先完成这个 Future：先挂一个空监听，避免 unhandled error。
         _systemResult!.future.ignore();
         await platform.startSystemRecognition(
           languageTag: languageTag,
@@ -241,18 +283,19 @@ class VoiceFlow extends ChangeNotifier {
       }
     } on VoicePlatformException catch (e) {
       controller.cancel();
-      _reason = switch (e.code) {
-        'voice-permission' => VoiceReason.permissionDenied,
-        _ => VoiceReason.methodUnavailable,
-      };
-      _phase = VoiceUiPhase.idle;
-      _notify();
-      return VoiceStartOutcome.failed;
+      return _failStart(
+        e.code == 'voice-permission'
+            ? VoiceReason.permissionDenied
+            : VoiceReason.methodUnavailable,
+        VoiceStartOutcome.failed,
+      );
     }
-    if (generation != _flowGeneration || _disposed) {
-      // 启动过程中被取消/销毁：停掉原生，别留一路采集。
-      unawaited(_cancelNative());
-      return VoiceStartOutcome.busy;
+    // 原生启动回调返回后必须再复核：await 期间可能已切后台/被取消。
+    if (stale()) {
+      // 原生可能真的开了麦：立刻停掉（无采集时调用是幂等空操作）。
+      await _cancelNative();
+      controller.cancel();
+      return _abortStart();
     }
     _phase = VoiceUiPhase.recording;
     _level = 0;
@@ -262,6 +305,30 @@ class VoiceFlow extends ChangeNotifier {
     });
     _notify();
     return VoiceStartOutcome.started;
+  }
+
+  /// 启动前置检查失败：回到 idle 并给出稳定原因。
+  VoiceStartOutcome _failStart(VoiceReason reason, VoiceStartOutcome outcome) {
+    if (_phase == VoiceUiPhase.starting) {
+      _phase = VoiceUiPhase.idle;
+      _reason = reason;
+      _notify();
+    }
+    return outcome;
+  }
+
+  /// 启动途中被后台/取消：丢弃本次启动（若原生已启动，调用方先 cancel 原生）。
+  VoiceStartOutcome _abortStart() {
+    _controller?.cancel();
+    _controller = null;
+    _completeSystem(
+      const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
+    );
+    _phase = VoiceUiPhase.idle;
+    _level = 0;
+    _reason = VoiceReason.backgrounded;
+    _notify();
+    return VoiceStartOutcome.abortedByBackground;
   }
 
   /// 结束录音并识别（自动触顶/用户再点一次都走这里）。
@@ -377,6 +444,21 @@ class VoiceFlow extends ChangeNotifier {
   /// 后台/来电中断：停录并进入等待决定，绝不自动上传。
   Future<void> interrupt() async {
     _autoStop?.cancel();
+    if (_phase == VoiceUiPhase.starting) {
+      // 启动途中（catalog/权限/原生启动 await）：作废代次并尽力停掉可能已启动的原生。
+      _flowGeneration++;
+      await _cancelNative();
+      _controller?.cancel();
+      _controller = null;
+      _completeSystem(
+        const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
+      );
+      _phase = VoiceUiPhase.idle;
+      _level = 0;
+      _reason = VoiceReason.backgrounded;
+      _notify();
+      return;
+    }
     if (_phase == VoiceUiPhase.recognizing) {
       // 识别中离开：迟到结果由 generation 守卫丢弃。
       _flowGeneration++;
