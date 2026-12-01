@@ -80,6 +80,9 @@ enum TeamTaskOrderDirection { ascending, descending }
 /// 本 App 能理解的顺序契约版本；未来版本一律当作未确认（fail-closed）。
 const teamTaskOrderContractVersion = 1;
 
+/// #180：顺序依据来源——宿主显式能力声明 vs 服务端响应自核验（task-N 编号单调）。
+enum TeamTaskOrderSource { declared, responseSelfCheck, unknown }
+
 /// #180：解析服务端的 `order` 契约。
 ///
 /// 只接受「已知版本 + creationOrder=confirmed + 明确方向」三者齐备的声明；
@@ -96,6 +99,23 @@ TeamTaskOrderDirection? teamTaskOrderDirectionOf(Object? raw) {
   };
 }
 
+/// #180：解析顺序依据来源；未确认的契约一律 unknown（不谎称是宿主能力声明）。
+///
+/// 只在「已知版本 + confirmed」成立时读 source：未确认时来源没有意义，
+/// 也不允许出现“未确认却标自核验”的不一致组合。
+TeamTaskOrderSource teamTaskOrderSourceOf(Object? raw) {
+  if (raw is! Map) return TeamTaskOrderSource.unknown;
+  if (raw['version'] != teamTaskOrderContractVersion) {
+    return TeamTaskOrderSource.unknown;
+  }
+  if (raw['creationOrder'] != 'confirmed') return TeamTaskOrderSource.unknown;
+  return switch (raw['source']) {
+    'declared' => TeamTaskOrderSource.declared,
+    'response-self-check' => TeamTaskOrderSource.responseSelfCheck,
+    _ => TeamTaskOrderSource.unknown,
+  };
+}
+
 /// 服务端只读任务板响应：
 /// `{ok, supported, enabled, tasks, order?, failure?, unavailable?}`。
 class TeamTaskBoard {
@@ -104,6 +124,7 @@ class TeamTaskBoard {
     required this.enabled,
     required this.tasks,
     this.creationOrderDirection,
+    this.creationOrderSource = TeamTaskOrderSource.unknown,
     this.failure,
     this.unavailable = false,
   });
@@ -114,6 +135,9 @@ class TeamTaskBoard {
 
   /// #180：宿主数组的创建顺序方向；null = 未确认，保持宿主顺序、禁用排序。
   final TeamTaskOrderDirection? creationOrderDirection;
+
+  /// #180：顺序依据来源；自核验时界面须注明“非宿主显式能力”。
+  final TeamTaskOrderSource creationOrderSource;
   bool get creationOrderConfirmed => creationOrderDirection != null;
 
   final String? failure;
@@ -146,6 +170,7 @@ class TeamTaskBoard {
       enabled: json['enabled'] == true,
       tasks: tasks,
       creationOrderDirection: teamTaskOrderDirectionOf(rawOrder),
+      creationOrderSource: teamTaskOrderSourceOf(rawOrder),
       failure: failure is String && failure.isNotEmpty ? failure : null,
       unavailable: json['unavailable'] == true,
     );

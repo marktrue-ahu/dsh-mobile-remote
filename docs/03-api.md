@@ -769,17 +769,31 @@
 - 团队未启用 → `enabled:false, tasks:[]`；启用但无任务 → `enabled:true, tasks:[]`。
 - 投影读取失败 → 200 + `failure`（保留 `supported/enabled` 事实，`tasks` 为空）；会话存在但无 live agent → `unavailable:true` 降级，不冒充“无任务”。
 - 该端点是 #143 UI 的唯一数据源；不提供创建/编辑/分配/改状态/删除。
-- **#180 创建顺序能力 `order`（附加字段，旧客户端忽略）**：
+- **#180 创建顺序能力 `order`（附加字段，旧客户端忽略）**：两条来源，优先级从高到低。
   ```json
   "order": { "version": 1, "creationOrder": "unconfirmed" }
+  "order": { "version": 1, "creationOrder": "confirmed", "direction": "ascending", "source": "declared" }
+  "order": { "version": 1, "creationOrder": "confirmed", "direction": "ascending", "source": "response-self-check" }
   ```
-  只有宿主**显式声明**已知契约版本 + 明确方向时才下发
-  `"order": { "version": 1, "creationOrder": "confirmed", "direction": "ascending" | "descending" }`；
-  缺版本、未知版本、未知方向一律 `unconfirmed`（fail-closed）。App 在 `unconfirmed` 时保留宿主顺序、
-  禁用「最新在前/最早在前」并提示原因，不把不可靠的 `task-N` 字符串比较或数组顺序冒充创建先后。
-- **当前真实宿主没有该声明的来源**（2026-12-01 核验安装版 DSH 0.2.2-rc.5：无 `creationOrder` 字样，
-  无 `capabilities`/`hostCapabilities` 服务；`agentTeams` 只注册服务名），因此 `order` 恒为 `unconfirmed`，
-  排序控件在真实宿主上不可用——这不是端到端验证过的排序能力。
+  1. **宿主显式声明（最高优先）**：宿主若提供
+     `capabilities.agentTeams.taskBoard.creationOrder = { version: 1, direction: "ascending"|"descending" }`，
+     只认**已知契约版本 + 明确方向**；缺版本、未知版本、未知方向一律不采信（不当作任何顺序证据），
+     继续尝试第 2 条。
+  2. **响应自核验（无有效声明时的降级证据）**：本端点用**自己实际下发的任务列表**核验顺序——
+     全部 ID 匹配 `^task-(\d+)$`、编号严格递增、无重复、非空 → 下发
+     `{creationOrder:"confirmed", direction:"ascending", source:"response-self-check"}`。
+     非标准 ID、乱序（含按字符串看起来有序但数字乱序）、重复编号、空列表 → 不确认。
+     依据是宿主文档语义（`listTasks` 返回 “numeric creation order”，`dsh-agent-team/lib/types/index.d.ts:63`）
+     与 ID 发放方式（`lib/index.js:452` 的 `task-${nextTaskNumber}` 单调递增、删除留墓碑不回收编号），
+     **不是宿主显式能力声明**；它只证明“本响应的 ID 单调递增”，不保证宿主未来版本仍保持该语义。
+  3. 两条都不成立 → `unconfirmed`（fail-closed）：App 保留宿主顺序、禁用「最新在前/最早在前」并提示原因，
+     不把不可靠的 `task-N` 字符串比较或数组顺序冒充创建先后。
+  App 用 `source` 区分依据：`response-self-check` 时在控件下方明示「顺序依据宿主任务 ID 单调性核验，
+  非宿主显式能力声明」；`unconfirmed` 时禁用排序。已知契约版本外的 `order` 一律按未确认处理。
+- **真实宿主现状**（2026-12-01 核验安装版 DSH 0.2.2-rc.5）：不存在任何可机器读取的 `creationOrder`
+  声明来源（全库无 `creationOrder` 字样、无 `capabilities`/`hostCapabilities` 服务，`agentTeams` 只注册服务名），
+  因此真实宿主默认走**响应自核验**分支；该结论来自宿主文档语义 + 响应形状，不是宿主显式声明，
+  也未在真机/真实宿主上端到端验证。
 - 端点只声明契约，**不重排** `tasks`：顺序始终是宿主 `listTasks` 返回的顺序；筛选/排序全在 App 侧对副本进行，
   统计仍按全量任务计算。
 

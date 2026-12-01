@@ -168,6 +168,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
               enabled: board.enabled,
               tasks: previous!.tasks,
               creationOrderDirection: board.creationOrderDirection,
+              creationOrderSource: board.creationOrderSource,
               failure: board.failure,
               unavailable: board.unavailable,
             )
@@ -726,6 +727,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
         _TaskBoardControls(
           prefs: _taskPrefs,
           creationOrderDirection: board.creationOrderDirection,
+          creationOrderSource: board.creationOrderSource,
           onFilter: (filter) => _setTaskPrefs(filter: filter),
           onSort: (sort) => _setTaskPrefs(sort: sort),
         ),
@@ -812,12 +814,14 @@ class _TaskBoardControls extends StatelessWidget {
   const _TaskBoardControls({
     required this.prefs,
     required this.creationOrderDirection,
+    required this.creationOrderSource,
     required this.onFilter,
     required this.onSort,
   });
 
   final TeamTaskPrefs prefs;
   final TeamTaskOrderDirection? creationOrderDirection;
+  final TeamTaskOrderSource creationOrderSource;
   final void Function(TeamTaskFilter filter) onFilter;
   final void Function(TeamTaskSort sort) onSort;
 
@@ -825,6 +829,9 @@ class _TaskBoardControls extends StatelessWidget {
   Widget build(BuildContext context) {
     // #180：没有方向就没有创建先后——禁用排序并说明原因，不假装“最新在上”。
     final confirmed = creationOrderDirection != null;
+    // 自核验排序必须明示依据，避免被误读成“宿主声明了创建顺序”。
+    final selfChecked =
+        confirmed && creationOrderSource == TeamTaskOrderSource.responseSelfCheck;
     return Padding(
       key: const ValueKey('agent-tasks-controls'),
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
@@ -870,6 +877,17 @@ class _TaskBoardControls extends StatelessWidget {
               ),
             ],
           ),
+          if (selfChecked) ...[
+            const SizedBox(height: 2),
+            Text(
+              L10n.t(
+                '顺序依据宿主任务 ID 单调性核验，非宿主显式能力声明',
+                'Order verified by host task-ID monotonicity, not a host capability declaration',
+              ),
+              key: const ValueKey('agent-tasks-order-self-check'),
+              style: TextStyle(fontSize: 10.5, color: DshColors.ink3(context)),
+            ),
+          ],
           if (!confirmed) ...[
             const SizedBox(height: 2),
             Text(

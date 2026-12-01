@@ -4,9 +4,10 @@
 // 同一手机跨主会话记住偏好、统计永远按全量、旧宿主/未知契约版本/缺方向一律禁用排序
 // （fail-closed，保持宿主顺序）、筛选空态与恢复、排序只改展示不改任务。
 //
-// 说明：服务端**当前**没有任何真实宿主能力声明来源（见 lib/index.js 注释证据），
-// 因此“已确认”分支用宿主将来应声明的形状（version + creationOrder + direction）驱动；
-// 这只能验证 App 侧契约处理，真机 / 真实宿主的顺序声明未验证。
+// 说明：服务端**当前**没有任何真实宿主能力声明来源（见 lib/index.js 注释证据）；
+// “已确认”有两条来源：宿主显式声明（version + creationOrder + direction + source=declared），
+// 或服务端响应自核验（source=response-self-check，依据宿主 task-<n> 编号单调性）。
+// 这里只能验证 App 侧契约处理，真机 / 真实宿主未验证。
 import 'dart:convert';
 
 import 'package:dsh_mobile_app/api.dart';
@@ -31,12 +32,17 @@ http.Response _json(Map<String, dynamic> body, [int status = 200]) =>
       headers: {'content-type': 'application/json; charset=utf-8'},
     );
 
-/// 宿主将来应声明的顺序契约（当前真实宿主不会返回，见文件头说明）。
-Map<String, dynamic> _confirmed(String direction) => {
+/// 宿主显式声明形状（第一优先来源）。
+Map<String, dynamic> _confirmed(String direction, {String source = 'declared'}) => {
   'version': 1,
   'creationOrder': 'confirmed',
   'direction': direction,
+  'source': source,
 };
+
+/// 服务端响应自核验形状（无宿主声明时的降级证据：`task-<n>` 严格递增）。
+Map<String, dynamic> _selfChecked() =>
+    _confirmed('ascending', source: 'response-self-check');
 
 const Map<String, dynamic> _unconfirmed = {
   'version': 1,
@@ -384,6 +390,32 @@ void main() {
       );
     });
 
+    test('order 来源解析：可区分宿主声明 / 响应自核验 / 未知', () {
+      expect(
+        teamTaskOrderSourceOf(_confirmed('ascending')),
+        TeamTaskOrderSource.declared,
+      );
+      expect(
+        teamTaskOrderSourceOf(_selfChecked()),
+        TeamTaskOrderSource.responseSelfCheck,
+      );
+      expect(teamTaskOrderSourceOf(null), TeamTaskOrderSource.unknown);
+      expect(
+        teamTaskOrderSourceOf({'source': 'made-up'}),
+        TeamTaskOrderSource.unknown,
+      );
+      expect(
+        teamTaskOrderSourceOf({
+          'version': 999,
+          'creationOrder': 'confirmed',
+          'direction': 'ascending',
+          'source': 'response-self-check',
+        }),
+        TeamTaskOrderSource.unknown,
+        reason: '未知版本整体不接受',
+      );
+    });
+
     test('TeamTaskBoard.fromJson：旧宿主无 order 仍可解析任务，顺序未确认', () {
       final board = TeamTaskBoard.fromJson({
         'ok': true,
@@ -427,6 +459,18 @@ void main() {
         'order': _confirmed('ascending'),
       });
       expect(ascending.creationOrderDirection, TeamTaskOrderDirection.ascending);
+      expect(ascending.creationOrderSource, TeamTaskOrderSource.declared);
+      final selfChecked = TeamTaskBoard.fromJson({
+        'ok': true,
+        'supported': true,
+        'enabled': true,
+        'tasks': [_task('task-1', subject: '一', status: 'pending')],
+        'order': _selfChecked(),
+      });
+      expect(
+        selfChecked.creationOrderSource,
+        TeamTaskOrderSource.responseSelfCheck,
+      );
     });
   });
 
@@ -522,6 +566,77 @@ void main() {
       await _settle(tester);
       expect(_sortChipSelected(tester, 'agent-tasks-sort-oldest'), isTrue);
       expect(_visibleTaskIds(tester), ['task-1', 'task-2', 'task-10']);
+    });
+
+    testWidgets('响应自核验来源：可排序并明示依据不是宿主显式能力', (tester) async {
+      await _mount(
+        tester,
+        _Backend(
+          order: _selfChecked(),
+          tasks: [
+            _task('task-1', subject: '一', status: 'pending'),
+            _task('task-2', subject: '二', status: 'pending'),
+            _task('task-10', subject: '十', status: 'pending'),
+          ],
+        ),
+      );
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isTrue);
+      expect(_sortChipSelected(tester, 'agent-tasks-sort-newest'), isTrue);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsOneWidget,
+      );
+      expect(find.text('顺序依据宿主任务 ID 单调性核验，非宿主显式能力声明'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-unconfirmed')),
+        findsNothing,
+      );
+      expect(_visibleTaskIds(tester), ['task-10', 'task-2', 'task-1']);
+      await tester.tap(find.byKey(const ValueKey('agent-tasks-sort-oldest')));
+      await _settle(tester);
+      expect(_visibleTaskIds(tester), ['task-1', 'task-2', 'task-10']);
+    });
+
+    testWidgets('宿主显式声明来源：可排序且不显示自核验说明', (tester) async {
+      await _mount(
+        tester,
+        _Backend(
+          order: _confirmed('ascending'),
+          tasks: [
+            _task('task-1', subject: '一', status: 'pending'),
+            _task('task-2', subject: '二', status: 'pending'),
+          ],
+        ),
+      );
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isTrue);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsNothing,
+      );
+      expect(_visibleTaskIds(tester), ['task-2', 'task-1']);
+    });
+
+    testWidgets('来源未知但契约完整：可排序，且不谎称自核验', (tester) async {
+      await _mount(
+        tester,
+        _Backend(
+          order: {
+            'version': 1,
+            'creationOrder': 'confirmed',
+            'direction': 'ascending',
+          },
+          tasks: [
+            _task('task-1', subject: '一', status: 'pending'),
+            _task('task-2', subject: '二', status: 'pending'),
+          ],
+        ),
+      );
+      expect(_sortChipEnabled(tester, 'agent-tasks-sort-newest'), isTrue);
+      expect(
+        find.byKey(const ValueKey('agent-tasks-order-self-check')),
+        findsNothing,
+      );
+      expect(_visibleTaskIds(tester), ['task-2', 'task-1']);
     });
 
     testWidgets('已确认降序（宿主最新在前）：默认最新在上即宿主顺序', (tester) async {
