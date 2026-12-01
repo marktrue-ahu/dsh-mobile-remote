@@ -2232,6 +2232,15 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     String text, {
     String? requestId,
   }) async {
+    // issue #187 review：旧宿主未声明 strictSteer 能力时 fail-closed——绝不把该 mode
+    // 发给旧宿主（旧实现会忽略未知 mode 并按 followup 入队，而客户端已提示「未发送」）。
+    if (!strictSteerSupported) {
+      throw ApiException(
+        'current host does not support strict steer',
+        code: 'steer-unavailable',
+        status: 409,
+      );
+    }
     final r = await postJson('/api/send', {
       'sessionId': sessionId,
       'text': text,

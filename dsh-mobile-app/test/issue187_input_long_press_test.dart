@@ -87,8 +87,9 @@ class _Backend {
 Future<void> _pumpChat(
   WidgetTester tester,
   AppStore store,
-  _Backend backend,
-) async {
+  _Backend backend, {
+  DateTime Function()? now,
+}) async {
   await tester.pumpWidget(
     MaterialApp(
       home: ChatScreen(
@@ -96,10 +97,18 @@ Future<void> _pumpChat(
         store: store,
         apiClient: backend.api,
         onTitleChanged: () {},
+        now: now,
       ),
     ),
   );
   await tester.pump(const Duration(milliseconds: 350));
+}
+
+/// issue #187：长按进度断言需要可控时钟（真实时间不会随 tester.pump 前进）。
+class _FakeClock {
+  DateTime value = DateTime(2026, 1, 1);
+  DateTime now() => value;
+  void advance(Duration d) => value = value.add(d);
 }
 
 AppStore _store({String status = 'running'}) => AppStore()
@@ -122,7 +131,7 @@ Future<void> _hold(
 ) async {
   final semantics = tester.ensureSemantics();
   final node = tester.getSemantics(finder);
-  tester.binding.pipelineOwner!.semanticsOwner!.performAction(
+  tester.binding.pipelineOwner.semanticsOwner!.performAction(
     node.id,
     SemanticsAction.longPress,
   );
@@ -168,7 +177,7 @@ void main() {
 
     final semantics = tester.ensureSemantics();
     final node = tester.getSemantics(_mainButton());
-    tester.binding.pipelineOwner!.semanticsOwner!.performAction(
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
       node.id,
       SemanticsAction.tap,
     );
@@ -215,11 +224,13 @@ void main() {
     expect(_draft(tester), isEmpty, reason: '成功后清空草稿');
   });
 
-  testWidgets('插话被明确拒绝：提示未发送并保留草稿，不降级排队、不停止', (tester) async {
+  testWidgets('插话被服务端原子拒绝（steer-unavailable）：提示未发送并保留草稿，不降级排队、不停止', (
+    tester,
+  ) async {
     final backend = _Backend(
-      sendStatus: 400,
-      sendError: 'no-live-agent',
-      sendDetail: 'agent unavailable',
+      sendStatus: 409,
+      sendError: 'steer-unavailable',
+      sendDetail: '插话能力不可用或会话未在运行，未发送',
     );
     await _pumpChat(tester, _store(), backend);
     await tester.enterText(_composer(), '草稿要保留');
@@ -237,10 +248,11 @@ void main() {
     expect(backend.stops, isEmpty);
     expect(_draft(tester), '草稿要保留', reason: '能力不可用/失败必须原样保留草稿');
     expect(
-      find.textContaining('未发送'),
+      find.textContaining('插话未发送'),
       findsWidgets,
       reason: '明确提示未发送，不能谎称已排队/已发送',
     );
+    expect(find.textContaining('草稿已保留'), findsWidgets, reason: '必须告知草稿保留');
   });
 
   testWidgets('插话能力降级为排队（note）：提示未发送并保留草稿，不自动排队', (tester) async {
@@ -298,7 +310,7 @@ void main() {
       isTrue,
       reason: '主按钮必须有 tap action',
     );
-    tester.binding.pipelineOwner!.semanticsOwner!.performAction(
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
       node.id,
       SemanticsAction.tap,
     );
@@ -314,7 +326,7 @@ void main() {
       isTrue,
       reason: '主按钮必须有 longPress action',
     );
-    tester.binding.pipelineOwner!.semanticsOwner!.performAction(
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
       node2.id,
       SemanticsAction.longPress,
     );
@@ -343,5 +355,221 @@ void main() {
     await tester.pump(const Duration(milliseconds: 400));
     expect(backend.sends, hasLength(1));
     expect(backend.sends.first['mode'], isNull, reason: '空闲态沿用普通发送');
+  });
+
+  testWidgets('运行态主按钮图标：空草稿停止方块、有内容排队图标（不得恒显示停止）', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    expect(
+      find.byKey(const ValueKey('composer-main-icon-stop')),
+      findsOneWidget,
+      reason: '运行中空草稿才是停止入口',
+    );
+    expect(
+      find.byKey(const ValueKey('composer-main-icon-queue')),
+      findsNothing,
+    );
+
+    await tester.enterText(_composer(), '排队内容');
+    await tester.pump();
+    expect(
+      find.byKey(const ValueKey('composer-main-icon-queue')),
+      findsOneWidget,
+      reason: '运行中有内容主按钮显示排队语义',
+    );
+    expect(
+      find.byKey(const ValueKey('composer-main-icon-stop')),
+      findsNothing,
+      reason: '有内容时不得继续显示停止方块',
+    );
+
+    await tester.tap(_mainButton());
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(backend.sends, hasLength(1));
+    expect(backend.sends.first['mode'], isNull);
+  });
+
+  testWidgets('长按进度连续可见：半程进度环 value≈0.5，松手取消不停止', (tester) async {
+    final backend = _Backend();
+    final clock = _FakeClock();
+    await _pumpChat(tester, _store(), backend, now: clock.now);
+
+    final gesture = await tester.startGesture(tester.getCenter(_mainButton()));
+    await tester.pump(const Duration(milliseconds: 40));
+    clock.advance(const Duration(milliseconds: 460));
+    await tester.pump(const Duration(milliseconds: 40));
+
+    final ringFinder = find.descendant(
+      of: _mainButton(),
+      matching: find.byType(CircularProgressIndicator),
+    );
+    expect(ringFinder, findsOneWidget, reason: '按住时必须有连续进度指示');
+    final ring = tester.widget<CircularProgressIndicator>(ringFinder);
+    expect(ring.value, closeTo(0.5, 0.08), reason: '半程进度必须可断言，不能只在满 1 秒时跳变');
+
+    await gesture.up();
+    await tester.pump();
+    expect(backend.stops, isEmpty, reason: '半程松手取消，不停止');
+  });
+
+  testWidgets('真实指针按住 1 秒：停止一次；松手不重复', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    final gesture = await tester.startGesture(tester.getCenter(_mainButton()));
+    // 让 TapGestureRecognizer 进入 down 态（onTapDown）后再推进 1 秒门限。
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump(const Duration(milliseconds: 1050));
+    expect(backend.stops, hasLength(1), reason: '真实指针按住约 1 秒后停止');
+    expect(backend.sends, isEmpty);
+
+    await gesture.up();
+    await tester.pump();
+    expect(backend.stops, hasLength(1), reason: '长按已激活，松手不得二次停止');
+  });
+
+  testWidgets('onTapCancel / 移出边界：中途取消不得停止或发送', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    // 1) 指针移出命中区 → onTapCancel。
+    final moved = await tester.startGesture(tester.getCenter(_mainButton()));
+    await tester.pump(const Duration(milliseconds: 150));
+    await moved.moveBy(const Offset(0, -120));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(backend.stops, isEmpty, reason: '移出边界后计时器必须取消');
+    expect(backend.sends, isEmpty);
+    await moved.up();
+
+    // 2) 系统手势取消（PointerCancel）→ onTapCancel。
+    final cancelled = await tester.startGesture(
+      tester.getCenter(_mainButton()),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    await cancelled.cancel();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(backend.stops, isEmpty, reason: '系统取消后不得再停止');
+    expect(backend.sends, isEmpty);
+  });
+
+  testWidgets('漂移复核：按下时空草稿、1 秒内输入文字 → 不停止，草稿保留', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    final gesture = await tester.startGesture(tester.getCenter(_mainButton()));
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.enterText(_composer(), '按住期间输入');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1100));
+
+    expect(backend.stops, isEmpty, reason: '要停止须先清空；按住期间变非空必须取消停止');
+    expect(backend.sends, isEmpty, reason: '不得把漂移后的点击误当排队发送');
+    expect(_draft(tester), '按住期间输入', reason: '用户输入不得被手势清掉');
+    await gesture.up();
+  });
+
+  testWidgets('多指按住：只停止一次，双指抬起不重复', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    final first = await tester.startGesture(tester.getCenter(_mainButton()));
+    final second = await tester.startGesture(
+      tester.getCenter(_mainButton()) + const Offset(6, 0),
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+    await tester.pump(const Duration(milliseconds: 1050));
+    expect(backend.stops, hasLength(1), reason: '多指不得重复停止');
+    expect(backend.sends, isEmpty);
+
+    await first.up();
+    await second.up();
+    await tester.pump();
+    expect(backend.stops, hasLength(1), reason: '双指抬起不得二次停止');
+  });
+
+  testWidgets('无障碍：空草稿 longPress 真实停止一次，tap 不停止', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+
+    final semantics = tester.ensureSemantics();
+    final node = tester.getSemantics(_mainButton());
+    expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    expect(
+      node.getSemanticsData().hasAction(SemanticsAction.longPress),
+      isTrue,
+    );
+
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
+      node.id,
+      SemanticsAction.tap,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(backend.stops, isEmpty, reason: '屏幕阅读器 tap 不得停止');
+
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
+      node.id,
+      SemanticsAction.longPress,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(backend.stops, hasLength(1), reason: '屏幕阅读器 longPress 必须能停止');
+    semantics.dispose();
+  });
+
+  testWidgets('无障碍：排队胶囊 tap 排队、longPress 插话', (tester) async {
+    final backend = _Backend();
+    await _pumpChat(tester, _store(), backend);
+    await tester.enterText(_composer(), '胶囊无障碍');
+    await tester.pump();
+
+    final semantics = tester.ensureSemantics();
+    final node = tester.getSemantics(_queuePill());
+    expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
+    expect(
+      node.getSemanticsData().hasAction(SemanticsAction.longPress),
+      isTrue,
+    );
+
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
+      node.id,
+      SemanticsAction.tap,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(backend.sends, hasLength(1), reason: '胶囊 tap 必须排队发送');
+    expect(backend.sends.first['mode'], isNull);
+
+    await tester.enterText(_composer(), '胶囊插话');
+    await tester.pump();
+    final node2 = tester.getSemantics(_queuePill());
+    tester.binding.pipelineOwner.semanticsOwner!.performAction(
+      node2.id,
+      SemanticsAction.longPress,
+    );
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 400));
+    expect(backend.sends, hasLength(2));
+    expect(
+      backend.sends[1]['mode'],
+      'strictSteer',
+      reason: '胶囊 longPress 必须走严格插话',
+    );
+    semantics.dispose();
+  });
+
+  test('API 层 fail-closed：旧宿主未声明 strictSteer 时抛错且不发起 HTTP', () async {
+    final backend = _Backend(strictSteerCapability: false);
+    await expectLater(
+      backend.api.strictSteer('session-187', '不能发'),
+      throwsA(
+        isA<ApiException>().having((e) => e.code, 'code', 'steer-unavailable'),
+      ),
+    );
+    expect(backend.sends, isEmpty, reason: '旧宿主绝不能收到会造成入队的 strictSteer 请求');
   });
 }

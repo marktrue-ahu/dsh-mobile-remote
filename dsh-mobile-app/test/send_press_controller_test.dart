@@ -54,6 +54,13 @@ class _Scheduled {
   final void Function() callback;
 }
 
+/// 可控时钟：进度计算与真实时间解耦，才能断言「半程」和大跨度推进。
+class _FakeClock {
+  DateTime value = DateTime(2026, 1, 1);
+  DateTime now() => value;
+  void advance(Duration d) => value = value.add(d);
+}
+
 class _Recorder {
   _Recorder({required this.action}) {
     delegate = ComposerPressDelegate(
@@ -192,27 +199,58 @@ void main() {
     ctrl.dispose();
   });
 
-  test('旧计时器迟到：cancel/up 后新手势开始，旧回调不得误激活新动作', () async {
-    final oldTicker = _FakeTicker();
-    final ctrl = ComposerPressController(ticker: oldTicker);
+  test('旧计时器迟到：取消后新手势开始，旧回调不得误激活新手势', () async {
+    final ticker = _FakeTicker();
+    final ctrl = ComposerPressController(ticker: ticker);
     final oldRec = _Recorder(action: ComposerPressAction.stopOnLongPress);
+    final newRec = _Recorder(action: ComposerPressAction.queueThenSteer);
 
     ctrl.down(oldRec.delegate);
-    ctrl.cancel();
-    final newTicker = _FakeTicker();
-    final newCtrl = ComposerPressController(ticker: newTicker);
-    final newRec = _Recorder(action: ComposerPressAction.queueThenSteer);
-    newCtrl.down(newRec.delegate);
-    // 旧计时器迟到：controller.cancel() 已取消它；即使被强制回调，generation 也不匹配新控制器。
-    oldTicker.scheduled.single.callback();
+    final stale = ticker.scheduled.single;
+    ctrl.cancel(); // 旧手势取消，但计时器可能已经排队等待回调
+    ctrl.down(newRec.delegate);
+    // 旧计时器迟到：必须被 generation 挡住，不得激活新手势。
+    stale.callback();
     await Future<void>.delayed(Duration.zero);
     expect(oldRec.calls, isEmpty, reason: '旧手势的迟到计时不得触发停止');
     expect(newRec.calls, isEmpty, reason: '旧计时器也不得误激活新手势');
+    expect(ctrl.isPressing, isTrue, reason: '新手势必须仍存活');
     // 新手势自己的计时器仍正常工作。
-    newTicker.fireNext();
+    ticker.fireNext();
     await Future<void>.delayed(Duration.zero);
     expect(newRec.calls, ['steer']);
-    newCtrl.dispose();
+    ctrl.dispose();
+  });
+
+  test('多指同时按住：只保留第一次手势，松手只触发一次短按，重复 up 无动作', () async {
+    final ticker = _FakeTicker();
+    final ctrl = ComposerPressController(ticker: ticker);
+    final rec = _Recorder(action: ComposerPressAction.queueThenSteer);
+
+    ctrl.down(rec.delegate);
+    ctrl.down(rec.delegate); // 第二根手指：不得重置计时/替换 delegate
+    expect(ticker.scheduled, hasLength(1), reason: '多指不得启动第二个计时器');
+    await ctrl.up();
+    expect(rec.calls, ['queue'], reason: '一次按压只执行一次短按语义');
+    await ctrl.up(); // 第二根手指抬起
+    expect(rec.calls, ['queue'], reason: '重复 up 不得二次发送');
+    expect(ctrl.isPressing, isFalse);
+    ctrl.dispose();
+  });
+
+  test('多指 + 长按：第二次 down 不延长/重置，长按只激活一次', () async {
+    final ticker = _FakeTicker();
+    final ctrl = ComposerPressController(ticker: ticker);
+    final rec = _Recorder(action: ComposerPressAction.stopOnLongPress);
+
+    ctrl.down(rec.delegate);
+    ctrl.down(rec.delegate);
+    ticker.fireNext();
+    await Future<void>.delayed(Duration.zero);
+    expect(rec.calls, ['stop']);
+    await ctrl.up();
+    await ctrl.up();
+    expect(rec.calls, ['stop'], reason: '多指松手不得重复停止');
     ctrl.dispose();
   });
 
@@ -238,6 +276,53 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(calls, isEmpty, reason: '状态漂移后不得按陈旧语义停止');
     expect(ctrl.isPressing, isFalse, reason: '漂移应取消本次手势');
+    ctrl.dispose();
+  });
+
+  test('状态漂移：按住有内容期间草稿被清空，长按插话在激活前取消', () async {
+    final ticker = _FakeTicker();
+    final ctrl = ComposerPressController(ticker: ticker);
+    var hasContent = true;
+    final calls = <String>[];
+    final delegate = ComposerPressDelegate(
+      action: ComposerPressAction.queueThenSteer,
+      canActivate: () => hasContent,
+      onProgress: (_) {},
+      onStop: () async => calls.add('stop'),
+      onQueue: () async => calls.add('queue'),
+      onSteer: () async => calls.add('steer'),
+      onSend: () async => calls.add('send'),
+      onLongPressUnavailable: () {},
+    );
+
+    ctrl.down(delegate);
+    hasContent = false; // 用户按住时清空了草稿（要停止须先清空，但不能沿用旧插话语义）
+    ticker.fireNext();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, isEmpty, reason: '内容已清空时不得用旧插话语义发送，也不得自动停止');
+    expect(ctrl.isPressing, isFalse);
+    ctrl.dispose();
+  });
+
+  test('进度：可注入时钟断言半程，大跨度时间推进仍只在门限回调时激活一次', () async {
+    final ticker = _FakeTicker();
+    final clock = _FakeClock();
+    final ctrl = ComposerPressController(ticker: ticker, now: clock.now);
+    final rec = _Recorder(action: ComposerPressAction.stopOnLongPress);
+
+    ctrl.down(rec.delegate);
+    clock.advance(const Duration(milliseconds: 500));
+    expect(ctrl.progress, closeTo(0.5, 0.001), reason: '半程进度必须连续可见');
+    clock.advance(const Duration(seconds: 9, milliseconds: 500));
+    expect(ctrl.progress, 1.0, reason: '超过门限后进度钳制为 1');
+    await Future<void>.delayed(Duration.zero);
+    expect(rec.calls, isEmpty, reason: '时间跳跃本身不激活，只由计时器回调裁决');
+    ticker.fireNext();
+    await Future<void>.delayed(Duration.zero);
+    expect(rec.calls, ['stop'], reason: '大跨度时间推进只停止一次');
+    expect(ctrl.progress, 1.0, reason: '激活后保持完成态直到松手');
+    await ctrl.up();
+    expect(ctrl.progress, 0);
     ctrl.dispose();
   });
 

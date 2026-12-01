@@ -128,6 +128,9 @@ bool isDefinitiveSendRejection(String? code) => switch (code) {
   'invalid-requestId' ||
   'session-not-found' ||
   'no-live-agent' ||
+  // issue #187：strictSteer 在副作用前原子失败（能力不可用/目标非运行）——
+  // 服务端明确未入队、未降级，客户端必须按「未发送+保留草稿」处理，不能走回执猜测。
+  'steer-unavailable' ||
   'agents-unavailable' ||
   'attachment-error' ||
   'send-failed' ||
@@ -548,6 +551,10 @@ class ChatScreen extends StatefulWidget {
   /// 首屏自动补拉历史（默认开）。测试若刻意验证“初次 50 条部分轮次”可关掉。
   final bool autoFillFirstScreen;
 
+  /// issue #187：仅测试注入的时钟（长按进度的半程断言需要可控时间）；
+  /// 生产传 null，控制器回退 DateTime.now。
+  final DateTime Function()? now;
+
   const ChatScreen({
     super.key,
     required this.store,
@@ -558,6 +565,7 @@ class ChatScreen extends StatefulWidget {
     this.gitControllerFactory,
     this.changedSummaryCache,
     this.autoFillFirstScreen = true,
+    this.now,
   });
 
   @override
@@ -1178,9 +1186,8 @@ class _ChatScreenState extends State<ChatScreen> {
       {}; // mobile/frame 无 durable seq，按业务 id 去重
   bool _sending = false;
   // issue #187：composer 主按钮/排队胶囊共用的长按状态机（1s 进度 + 取消 + 竞态防护）。
-  final ComposerPressController _pressCtrl = ComposerPressController(
-    progressInterval: const Duration(milliseconds: 40),
-  );
+  // late final：initState 里注入可选测试时钟（半程进度断言），生产回退 DateTime.now。
+  late final ComposerPressController _pressCtrl;
   double _pressProgress = 0;
   // 仅由「长按插话」手势置位：服务端降级为排队时保留草稿并提示未发送。
   bool _strictSteerInFlight = false;
@@ -1250,6 +1257,10 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void initState() {
     super.initState();
+    _pressCtrl = ComposerPressController(
+      progressInterval: const Duration(milliseconds: 40),
+      now: widget.now,
+    );
     for (final s in widget.store.sessions) {
       if (s.id == widget.store.sessionId) {
         _title = s.label;
@@ -6313,11 +6324,19 @@ class _ChatScreenState extends State<ChatScreen> {
         : ComposerPressAction.stopOnLongPress;
     return ComposerPressDelegate(
       action: action,
-      // issue #187 review：按下时锁定语义，但激活前复核运行态——
-      // 1 秒内会话不再运行则取消，不按陈旧语义停止/插话。
-      // 草稿内容不在此复核：锁定的是「动作类型」，_steerFromComposer 会在执行前
-      // 再核对有内容，_stop 也核对运行态；输入变化不否定已经激活的手势。
-      canActivate: () => running == (_pageAgentStatus == 'running'),
+      // issue #187 review：按下时锁定语义，但激活前复核**全部前置条件**——
+      // 1 秒内会话不再运行、或草稿内容漂移使该动作失效，则取消本次手势，
+      // 绝不按陈旧语义停止/插话：
+      // - 停止手势要求激活时草稿仍为空（有文字/待发送图片时先清空才能停止）；
+      // - 排队/插话手势要求激活时仍有内容（内容被清空则不能插话）。
+      canActivate: () {
+        if (running != (_pageAgentStatus == 'running')) return false;
+        return switch (action) {
+          ComposerPressAction.stopOnLongPress => !_composerHasContent,
+          ComposerPressAction.queueThenSteer => _composerHasContent,
+          ComposerPressAction.sendOnly => true,
+        };
+      },
       onProgress: (p) {
         if (!mounted || _pressProgress == p) return;
         setState(() => _pressProgress = p);
@@ -6339,13 +6358,37 @@ class _ChatScreenState extends State<ChatScreen> {
     );
   }
 
+  /// 主按钮图标：运行中有内容=排队、运行中无内容=停止、空闲=发送。
+  /// 长按进度环内也复用同一图标，保证按住过程中语义不跳变。
+  Widget _composerMainGlyph({required double size}) {
+    final color = DshColors.onBrand(context);
+    if (_pageAgentStatus == 'running') {
+      return _composerHasContent
+          ? Icon(
+              Icons.queue,
+              key: const ValueKey<String>('composer-main-icon-queue'),
+              size: size,
+              color: color,
+            )
+          : Icon(
+              Icons.stop,
+              key: const ValueKey<String>('composer-main-icon-stop'),
+              size: size,
+              color: color,
+            );
+    }
+    return Icon(
+      Icons.arrow_upward,
+      key: const ValueKey<String>('composer-main-icon-send'),
+      size: size,
+      color: color,
+    );
+  }
+
   /// 长按插话：能力不可用/执行失败时绝不降级为排队，也不误停止。
   ///
-  /// _send(null, 'steer') 的既有语义已经保证：
-  /// - agent 空闲 → 只提示并降级为普通发送（按下时锁定 running，通常不会发生）；
-  /// - 图片插话不被接受 → 保留文字与待发送图片（失败分支不清空）；
-  /// - 明确拒绝/结果未知 → _restoreDraftIfUntouched 回填草稿，requestId 幂等。
-  /// 这里额外在动作执行前检查文字是否变化，防止按下后用户改稿导致「插话的却是旧内容」。
+  /// 只走 strictSteer：服务端在任何副作用前原子判定，失败即 4xx（[steer-unavailable]
+  /// 已列入确定性拒绝），客户端提示「未发送并保留草稿」，不借旧 steer 通路（旧通路会先入队）。
   Future<void> _steerFromComposer() async {
     if (!mounted || _sending) return;
     // issue #187：旧宿主没有 strictSteer 能力位 → fail-closed：不发送、不入队、
@@ -6506,7 +6549,8 @@ class _ChatScreenState extends State<ChatScreen> {
       if (!accepted) {
         // v3.0.0：先判 accepted，避免与下方 note 提示产生矛盾（不弹"已排队"却弹"未被接受"）。
         // issue #187：插话能力不接受时明确「未发送 + 保留草稿」，不自动降级为排队。
-        if (mode == 'steer' && _strictSteerInFlight) {
+        // 图片插话在 _send 里传入 wire mode=strictSteer，因此两种形态都要识别。
+        if (_strictSteerInFlight || mode == 'strictSteer') {
           // 图片仍在 _pendingImages、文字未 clear——草稿原样保留，不自动排队。
           showToast(
             context,
@@ -6571,7 +6615,14 @@ class _ChatScreenState extends State<ChatScreen> {
         // v3.0.0(热修 05)：服务端明确拒绝＝未送达——重置 requestId，保留草稿供重发。
         _pendingRequestId = null;
         _pendingSignature = null;
-        showToast(context, '${L10n.t('发送失败：', 'Send failed: ')}$e');
+        // issue #187：strictSteer 的 409 是「副作用前原子失败」，必须明说未发送且草稿保留，
+        // 不能让用户误以为已排队/已发送。
+        showToast(
+          context,
+          _strictSteerInFlight || mode == 'strictSteer'
+              ? L10n.t('插话未发送，草稿已保留：$e', 'Steer not sent — draft kept: $e')
+              : '${L10n.t('发送失败：', 'Send failed: ')}$e',
+        );
         return;
       }
       final receipt = await _resolveUnknownSend(id, requestId);
@@ -6672,8 +6723,9 @@ class _ChatScreenState extends State<ChatScreen> {
     // v2.9.0 review(HIGH)：页级动作绑定本页会话
     final id = _mySessionId ?? widget.store.sessionId;
     if (id == null || _sending) return;
-    // issue #187：会话仍在运行才停止。手势种类已在按下瞬间锁定（空草稿→停止），
-    // 按住期间若用户输入文字，不应改变本次已经激活的停止手势。
+    // issue #187：会话仍在运行才停止。按下时锁定的停止手势会在激活前由
+    // canActivate 复核「草稿仍为空」，按住期间输入文字会取消手势而不是误停止；
+    // 这里再核对运行态，防止激活后到执行前的状态漂移。
     if (_pageAgentStatus != 'running') return;
     AppLog.instance.log('Chat: 请求停止会话 $id');
     try {
@@ -7468,27 +7520,11 @@ class _ChatScreenState extends State<ChatScreen> {
                                               borderRadius:
                                                   BorderRadius.circular(9),
                                             ),
-                                            child:
-                                                _pageAgentStatus == 'running' &&
-                                                    !_composerHasContent
-                                                ? Center(
-                                                    child: Container(
-                                                      width: 10,
-                                                      height: 10,
-                                                      decoration: BoxDecoration(
-                                                        color:
-                                                            DshColors.onBrand(
-                                                              context,
-                                                            ),
-                                                        borderRadius:
-                                                            BorderRadius.circular(
-                                                              2,
-                                                            ),
-                                                      ),
-                                                    ),
-                                                  )
-                                                : _sending
+                                            child: _sending
                                                 ? SizedBox(
+                                                    key: const ValueKey<String>(
+                                                      'composer-main-icon-sending',
+                                                    ),
                                                     width: 15,
                                                     height: 15,
                                                     child:
@@ -7516,22 +7552,58 @@ class _ChatScreenState extends State<ChatScreen> {
                                                                 context,
                                                               ),
                                                         ),
-                                                        Icon(
-                                                          _composerHasContent
-                                                              ? Icons
-                                                                    .arrow_upward
-                                                              : Icons.stop,
+                                                        _composerMainGlyph(
                                                           size: 9,
-                                                          color:
-                                                              DshColors.onBrand(
-                                                                context,
-                                                              ),
                                                         ),
                                                       ],
                                                     ),
                                                   )
+                                                : _pageAgentStatus == 'running'
+                                                ? _composerHasContent
+                                                      // 运行中已有内容：短按排队、长按插话。
+                                                      // 主按钮显示排队语义，而非停止方块。
+                                                      ? Icon(
+                                                          Icons.queue,
+                                                          key:
+                                                              const ValueKey<
+                                                                String
+                                                              >(
+                                                                'composer-main-icon-queue',
+                                                              ),
+                                                          size: 17,
+                                                          color:
+                                                              DshColors.onBrand(
+                                                                context,
+                                                              ),
+                                                        )
+                                                      // 运行中且无内容：长按停止。
+                                                      : Center(
+                                                          child: Container(
+                                                            key:
+                                                                const ValueKey<
+                                                                  String
+                                                                >(
+                                                                  'composer-main-icon-stop',
+                                                                ),
+                                                            width: 10,
+                                                            height: 10,
+                                                            decoration: BoxDecoration(
+                                                              color:
+                                                                  DshColors.onBrand(
+                                                                    context,
+                                                                  ),
+                                                              borderRadius:
+                                                                  BorderRadius.circular(
+                                                                    2,
+                                                                  ),
+                                                            ),
+                                                          ),
+                                                        )
                                                 : Icon(
                                                     Icons.arrow_upward,
+                                                    key: const ValueKey<String>(
+                                                      'composer-main-icon-send',
+                                                    ),
                                                     size: 17,
                                                     color: DshColors.onBrand(
                                                       context,
@@ -8274,7 +8346,8 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   /// issue #187：运行中有内容时的「排队发送」胶囊。短按排队；长按 1s 插话，
-  /// 与右侧主按钮共用同一 [ComposerPressController]，进度以胶囊底色深浅呈现。
+  /// 与右侧主按钮共用同一 [ComposerPressController]；按住期间进度由主按钮进度环
+  /// 统一呈现（同一状态机，两入口不会各自计时）。
   Widget _buildQueueSendPill(BuildContext context) {
     final running = _pageAgentStatus == 'running';
     final label = running && _composerHasContent

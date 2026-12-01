@@ -82,13 +82,16 @@ class ComposerPressController {
     PressTicker? ticker,
     this.duration = const Duration(seconds: 1),
     this.progressInterval,
-  }) : _ticker = ticker ?? _TimerTicker();
+    DateTime Function()? now,
+  }) : _ticker = ticker ?? _TimerTicker(),
+       _now = now ?? DateTime.now;
 
   /// 需求基线：长按约 1 秒。抽出常量便于 UI 文案/测试引用，不随设备或主题改变。
   static const Duration kLongPressDuration = Duration(seconds: 1);
 
   final PressTicker _ticker;
   final Duration duration;
+  final DateTime Function() _now;
 
   /// 连续进度刷新间隔；null 表示只靠宿主外部重绘。
   final Duration? progressInterval;
@@ -109,7 +112,7 @@ class ComposerPressController {
     if (_fired) return 1;
     final downAt = _downAt;
     if (downAt == null) return 0;
-    final elapsed = DateTime.now().difference(downAt).inMicroseconds;
+    final elapsed = _now().difference(downAt).inMicroseconds;
     final total = duration.inMicroseconds;
     if (total <= 0) return 1;
     return (elapsed / total).clamp(0.0, 1.0).toDouble();
@@ -121,7 +124,7 @@ class ComposerPressController {
     final generation = ++_generation;
     _active = delegate;
     _fired = false;
-    _downAt = DateTime.now();
+    _downAt = _now();
     delegate.onProgress(0);
     // 关键修复：捕获 generation，旧计时器回调即使迟到也只匹配自己那一次手势。
     _timer = _ticker.schedule(duration, () => _activate(generation));
