@@ -154,17 +154,27 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('agent-tasks-goto-team')));
     await _settle(tester);
     // #142 已把团队页做成真实 Team 卡；这里只验证切页成功。
-    expect(find.byKey(const ValueKey('agent-team-switch-card')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('agent-team-switch-card')),
+      findsOneWidget,
+    );
   });
 
   testWidgets('旧宿主不支持 / 启用但无任务 / 加载中', (tester) async {
     await _mount(
       tester,
       _Backend(
-        tasksResponse: const {'ok': true, 'supported': false, 'tasks': <Object>[]},
+        tasksResponse: const {
+          'ok': true,
+          'supported': false,
+          'tasks': <Object>[],
+        },
       ),
     );
-    expect(find.byKey(const ValueKey('agent-tasks-unsupported')), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('agent-tasks-unsupported')),
+      findsOneWidget,
+    );
     expect(find.text('当前电脑端不支持共享任务板'), findsOneWidget);
 
     await _mount(
@@ -185,12 +195,14 @@ void main() {
     final loadingBackend = _Backend()..holdTasks = hold;
     await _mount(tester, loadingBackend);
     expect(find.byKey(const ValueKey('agent-tasks-loading')), findsOneWidget);
-    hold.complete(_json({
-      'ok': true,
-      'supported': true,
-      'enabled': true,
-      'tasks': <Object>[],
-    }));
+    hold.complete(
+      _json({
+        'ok': true,
+        'supported': true,
+        'enabled': true,
+        'tasks': <Object>[],
+      }),
+    );
     await _settle(tester);
     expect(find.byKey(const ValueKey('agent-tasks-empty')), findsOneWidget);
   });
@@ -202,9 +214,7 @@ void main() {
         'ok': true,
         'supported': true,
         'enabled': true,
-        'tasks': [
-          _task('task-1', subject: '真实任务', status: 'pending'),
-        ],
+        'tasks': [_task('task-1', subject: '真实任务', status: 'pending')],
       },
     );
     await _mount(tester, backend);
@@ -222,10 +232,26 @@ void main() {
         'supported': true,
         'enabled': true,
         'tasks': [
-          _task('t1', subject: '已完成任务', status: 'completed', ownerId: 's1', ownerName: 'lead'),
+          _task(
+            't1',
+            subject: '已完成任务',
+            status: 'completed',
+            ownerId: 's1',
+            ownerName: 'lead',
+          ),
           _task('t2', subject: '进行中任务', status: 'in_progress', ownerId: 's2'),
-          _task('t3', subject: '待处理任务', status: 'pending', blockedBy: ['t1', 't2']),
-          _task('t4', subject: '被依赖阻塞任务', status: 'pending', blockedBy: ['missing']),
+          _task(
+            't3',
+            subject: '待处理任务',
+            status: 'pending',
+            blockedBy: ['t1', 't2'],
+          ),
+          _task(
+            't4',
+            subject: '被依赖阻塞任务',
+            status: 'pending',
+            blockedBy: ['missing'],
+          ),
           _task('t6', subject: '可认领待处理任务', status: 'pending', ready: true),
           // 服务端应过滤 deleted；这里再放一条验证客户端模型也不会显示未知状态。
           _task('t5', subject: '不应显示', status: 'deleted'),
@@ -243,10 +269,25 @@ void main() {
     expect(find.textContaining('THIS MUST NEVER RENDER'), findsNothing);
     expect(find.text('1 已完成 · 1 进行中 · 3 待处理'), findsOneWidget);
 
-    // 双编码：图标 + 文字都在。
-    expect(find.text('已完成'), findsOneWidget);
-    expect(find.text('进行中'), findsOneWidget);
-    expect(find.text('待处理'), findsOneWidget);
+    // 双编码：图标 + 文字都在（#180 筛选 chip 也带同名文案，按状态 key 精确核对行内标签）。
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('agent-task-status-t1')))
+          .data,
+      '已完成',
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('agent-task-status-t2')))
+          .data,
+      '进行中',
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('agent-task-status-t3')))
+          .data,
+      '被依赖阻塞',
+    );
     expect(find.text('被依赖阻塞'), findsNWidgets(2));
     expect(find.byIcon(Icons.check_circle), findsOneWidget);
     expect(find.byIcon(Icons.radio_button_checked), findsOneWidget);
@@ -272,10 +313,7 @@ void main() {
     expect(find.text('missing（已删除）'), findsOneWidget);
 
     // Semantics：subject + 状态 + 展开状态。
-    expect(
-      find.bySemanticsLabel(RegExp('已完成任务.*已完成')),
-      findsOneWidget,
-    );
+    expect(find.bySemanticsLabel(RegExp('已完成任务.*已完成')), findsOneWidget);
     handle.dispose();
   });
 
@@ -286,9 +324,7 @@ void main() {
         'supported': true,
         'enabled': true,
         'failure': 'checkpoint 损坏',
-        'tasks': [
-          _task('t1', subject: '仍然有效的任务', status: 'in_progress'),
-        ],
+        'tasks': [_task('t1', subject: '仍然有效的任务', status: 'in_progress')],
       },
     );
     await _mount(tester, backend);

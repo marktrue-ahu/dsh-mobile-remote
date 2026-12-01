@@ -8,7 +8,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { apply } from "../lib/index.js";
+import { apply, teamTasksOrderCapabilityOf } from "../lib/index.js";
 
 const CONFIG = {
 	path: "/m",
@@ -50,9 +50,10 @@ class FakeRequest extends EventEmitter {
 	}
 }
 
-function createHarness({ session = null, team = null } = {}) {
+function createHarness({ session = null, team = null, capabilities = null } = {}) {
 	const routes = [];
 	const provided = new Map();
+	if (capabilities) provided.set("capabilities", capabilities);
 	if (session) {
 		provided.set("agents", { get: (id) => id === session.id ? session : undefined });
 		provided.set("sessions", { get: (id) => id === session.id ? session.session : undefined });
@@ -104,6 +105,52 @@ test("team/tasks：旧宿主没有 agentTeams → supported=false，不伪造空
 		assert.equal(res.body.ok, true);
 		assert.equal(res.body.supported, false);
 		assert.deepEqual(res.body.tasks, []);
+		assert.deepEqual(res.body.order, { version: 1, creationOrder: "unconfirmed" });
+	} finally { h.clean(); }
+});
+
+test("#180 创建顺序能力：不按 ID/数组推断，只认显式提供者声明", () => {
+	const ctx = { get: () => undefined };
+	assert.deepEqual(teamTasksOrderCapabilityOf(ctx), { version: 1, creationOrder: "unconfirmed" });
+	// 即使 task id 形如 task-1/task-2，也不能据格式声明创建顺序。
+	const idOnly = {
+		get: (name) => name === "capabilities"
+			? { agentTeams: { taskBoardId: "task-N", version: "0.2.2-rc.5" } }
+			: undefined,
+	};
+	assert.deepEqual(teamTasksOrderCapabilityOf(idOnly), { version: 1, creationOrder: "unconfirmed" });
+	const declared = {
+		get: (name) => name === "capabilities"
+			? { agentTeams: { taskBoard: { creationOrder: true } } }
+			: undefined,
+	};
+	assert.deepEqual(teamTasksOrderCapabilityOf(declared), { version: 1, creationOrder: "confirmed" });
+	const nested = {
+		get: (name) => name === "hostCapabilities"
+			? { agentTeams: { taskBoard: { creationOrder: { confirmed: true } } } }
+			: undefined,
+	};
+	assert.deepEqual(teamTasksOrderCapabilityOf(nested), { version: 1, creationOrder: "confirmed" });
+});
+
+test("#180 team/tasks：响应透出创建顺序能力，且不会重排宿主数组", async () => {
+	const unordered = [
+		{ id: "task-10", subject: "十", status: "pending", blockedBy: [] },
+		{ id: "task-2", subject: "二", status: "pending", blockedBy: [] },
+		{ id: "task-1", subject: "一", status: "pending", blockedBy: [] },
+	];
+	const h = createHarness({
+		session: liveSession,
+		team: { isEnabled: () => true, listTasks: () => unordered },
+	});
+	try {
+		const res = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		assert.deepEqual(res.body.order, { version: 1, creationOrder: "unconfirmed" });
+		assert.deepEqual(
+			res.body.tasks.map((task) => task.id),
+			["task-10", "task-2", "task-1"],
+			"服务端不得按 ID 把宿主顺序改成表面上像创建顺序的次序",
+		);
 	} finally { h.clean(); }
 });
 
@@ -160,6 +207,35 @@ test("team/tasks：投影失败 → 200 + failure，保留 supported/enabled 事
 		assert.equal(res.body.enabled, true);
 		assert.match(res.body.failure, /投影损坏/);
 		assert.deepEqual(res.body.tasks, []);
+	} finally { h.clean(); }
+});
+
+test("#180 team/tasks：任务更新后仍按宿主顺序返回，能力标志不因任务变化而升级", async () => {
+	let tasks = [
+		{ id: "task-1", subject: "一", status: "pending", blockedBy: [], ready: true },
+		{ id: "task-2", subject: "二", status: "pending", blockedBy: [], ready: true },
+	];
+	const h = createHarness({
+		session: liveSession,
+		team: { isEnabled: () => true, listTasks: () => tasks },
+	});
+	try {
+		const before = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		assert.deepEqual(before.body.tasks.map((task) => task.id), ["task-1", "task-2"]);
+		assert.equal(before.body.order.creationOrder, "unconfirmed");
+		// 模拟团队更新：第二个任务变为进行中、并新增一个任务；顺序仍完全由宿主决定。
+		tasks = [
+			{ ...tasks[0], status: "in_progress" },
+			{ ...tasks[1], status: "completed" },
+			{ id: "task-3", subject: "三", status: "pending", blockedBy: [], ready: true },
+		];
+		const after = await call(h.route, { url: "/m/api/team/tasks?sessionId=s1" });
+		assert.deepEqual(after.body.tasks.map((task) => task.id), ["task-1", "task-2", "task-3"]);
+		assert.deepEqual(
+			after.body.tasks.map((task) => task.status),
+			["in_progress", "completed", "pending"],
+		);
+		assert.equal(after.body.order.creationOrder, "unconfirmed");
 	} finally { h.clean(); }
 });
 
