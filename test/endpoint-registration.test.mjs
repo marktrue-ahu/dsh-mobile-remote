@@ -40,16 +40,19 @@ test("每条登记项要么关联真实能力键，要么给出显式豁免理�
 });
 
 test("负向变异（真实源码）：删掉 bootstrap 的 eventTimeline 声明 → 必须报错（G2）", () => {
-	// 在**真实源码副本**上变异，且必须打在 bootstrap 那处——SSE hello 里有一模一样的
-	// `capabilities: { eventTimeline: ... }`，打错地方等于没测（这正是 G2 指出的问题）。
+	// 在**真实源码副本**上变异，且必须打在 bootstrap 那处——SSE hello 也声明了同名
+	// eventTimeline，打错地方等于没测（这正是 G2 指出的问题）。
 	const bootAt = source.search(/rest\s*===\s*["']\/bootstrap["']/);
 	assert.ok(bootAt > 0, "找不到 bootstrap 分派");
-	const mutated = source.slice(0, bootAt) + source.slice(bootAt).replace(/capabilities:\s*\{\s*eventTimeline:/, "capabilities: {");
+	// 能力对象的首个键可能是其它能力（#187 起是 strictSteer），不能假定 eventTimeline 紧跟
+	// `capabilities: {`；按声明名删掉 bootstrap 块里的那一条。
+	const dropEventTimeline = text => text.replace(/[ \t]*eventTimeline: EVENT_TIMELINE_CAPABILITIES,[ \t]*/, "");
+	const mutated = source.slice(0, bootAt) + dropEventTimeline(source.slice(bootAt));
 	assert.notEqual(mutated, source, "变异没生效：bootstrap 的能力声明结构变了");
 	assert.deepEqual(diffRegisteredEndpoints(mutated).undeclaredCapabilities, ["eventTimeline"]);
 
 	// 只改 SSE hello 那处：抽取必须**不受影响**，否则说明抽错了块
-	const helloMutated = source.replace(/capabilities:\s*\{\s*eventTimeline:/, "capabilities: {");
+	const helloMutated = dropEventTimeline(source.slice(0, bootAt)) + source.slice(bootAt);
 	assert.notEqual(helloMutated, source);
 	assert.deepEqual(diffRegisteredEndpoints(helloMutated).undeclaredCapabilities, []);
 });
