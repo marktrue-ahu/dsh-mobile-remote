@@ -24,6 +24,7 @@ import 'turn_outline.dart';
 import 'plugin_update_status.dart';
 import 'update_core.dart';
 import 'version_alignment.dart';
+import 'voice_input.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -368,6 +369,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// App 长按插话直接失败保留草稿，绝不走会入队的旧 steer 通路。
   bool strictSteerSupported = false;
 
+  /// GitLab #181：宿主语音能力只读投影（fail-closed）。
+  /// 旧插件不下发/字段缺失 → supported=false，系统方式由手机侧独立判定。
+  VoiceCapabilities voiceCapabilities = const VoiceCapabilities();
+
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -657,6 +662,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     strictSteerSupported =
         c['strictSteer'] is Map &&
         (c['strictSteer'] as Map)['supported'] == true;
+    // GitLab #181：语音能力（fail-closed）；旧插件缺失 / 字段异常 → supported=false。
+    voiceCapabilities = VoiceCapabilities.fromJson(
+      c['speech'] is Map ? Map<String, dynamic>.from(c['speech'] as Map) : null,
+    );
   }
 
   /// 连接切换/销毁时清空能力位，避免上一个宿主的 `true` 跨连接残留。
@@ -1390,6 +1399,56 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   Future<Map<String, dynamic>> updateManifest() async {
     final d = await getJson('/api/update/manifest');
     return (d['manifest'] as Map<String, dynamic>?) ?? const {};
+  }
+
+  // ── GitLab #181：语音输入（唯一云端/本地识别通路；手机永不持有 Key） ──
+  /// `GET /api/voice/catalog`：权威能力/上限/准备状态（每次现取，不缓存）。
+  ///
+  /// 失败（旧宿主没有端点 / 无 speech 服务）时返回 fail-closed 的
+  /// [VoiceCapabilities]（`supported:false`），调用方据此诚实降级，不静默换方式。
+  Future<VoiceCapabilities> voiceCatalog() async {
+    try {
+      final d = await getJson('/api/voice/catalog');
+      return VoiceCapabilities.fromJson(d);
+    } on ApiException catch (e) {
+      // 鉴权失败必须冒泡（否则会被误当成"宿主没语音服务"）；其余按 fail-closed 处理。
+      if (e.status == 401) rethrow;
+      return VoiceCapabilities(reason: e.code ?? 'voice-unavailable');
+    } catch (_) {
+      return const VoiceCapabilities(reason: 'voice-unavailable');
+    }
+  }
+
+  /// `POST /api/voice/prepare`：**用户确认后**才调用（join-or-start，宿主拥有准备）。
+  Future<Map<String, dynamic>> voicePrepare(String providerId) =>
+      postJson('/api/voice/prepare', {'providerId': providerId});
+
+  /// `POST /api/voice/prepare/cancel`：显式取消准备（轮询停止 ≠ 取消）。
+  Future<Map<String, dynamic>> voicePrepareCancel(String providerId) =>
+      postJson('/api/voice/prepare/cancel', {'providerId': providerId});
+
+  /// `POST /api/voice/transcribe`：一次请求 = 一次调用（云端按秒计费，重试再次计费）。
+  ///
+  /// 只传 `providerId` + 规范 WAV base64；语言由宿主默认 `auto` 决定（契约 §4.3）。
+  /// 失败抛 [ApiException]（`code` 是宿主稳定码，不含音频/Key/上游原文）。
+  Future<VoiceTranscript> voiceTranscribe({
+    required String providerId,
+    required String audioBase64,
+    Duration timeout = const Duration(seconds: 180),
+  }) async {
+    final d = await postJson('/api/voice/transcribe', {
+      'providerId': providerId,
+      'audioBase64': audioBase64,
+    }, timeout: timeout);
+    return VoiceTranscript(
+      text: d['text']?.toString() ?? '',
+      audioSeconds: (d['audioSeconds'] is num)
+          ? (d['audioSeconds'] as num).toDouble()
+          : 0,
+      inferenceSeconds: (d['inferenceSeconds'] is num)
+          ? (d['inferenceSeconds'] as num).toDouble()
+          : 0,
+    );
   }
 
   /// Only the trusted host artifact routes may receive the host token, never external URLs.
