@@ -308,6 +308,7 @@
 | `tool/result` | `{ callId, name, isError, text, images? }`；长结果可通过详情端点获取；**不再下发 `files`**（issue #1 需求变更：工具产出文件不上时间线；图片仍带 `images`） |
 | `tool/ptc-dispatch-start` | PTC 子调用开始（v3.4，issue #68）：`{ turn?, step?, rootCallId?, parentCallId, callId, name?, status: "running", summary? }`；`callId` 即内核对 `subCallId`，**不下发** `arguments` 原文 / `meta`；仍属 debug-only（见 §6.24.1） |
 | `tool/ptc-dispatch` | PTC 子调用落定（v3.4，issue #68）：同上 + `{ status: "success" \| "failed", isError, text?, error? }`；`text` 仅失败时下发且只含**合法安全码**（`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`：合法 `error.code` 优先、否则合法 `error.name`，≤500），`error` 仅 `{ name, code }` 且两者都合法才下发；超 50 子调用时下发最小 `truncated: true` 通知（见 §6.24.1） |
+| `developer/message` | 仅当 `message.source.kind === "tool-registry"` 且 content 每块严格为 `{ type: "tool-addition" \| "tool-removal", toolName }`（≤64 块、单个名称 ≤300 字符、无控制字符/额外字段）时下发 `{ toolChanges: { added: string[], removed: string[] } }`（issue #184，字段级 allow-list）。**不下发** `headerSeq`（request/header 事件序号，不是 callId，不能作为工具调用关联凭据）、`turn`/`step`、原始 `message`/`source`/`content`；其余开发者消息（系统提示、上下文快照、request/header 等）与任何未知形状一律只保留 `type`/`seq`，`/event-detail` 对 `developer/message` fail-closed |
 | `turn/start` | `{ turn: number }` |
 | `turn/end` | `{ turn: number, reason: object }` |
 | 其他可见事件 | 保留 `type`、`seq`，未知类型使用通用卡保留顺序；不提供详情指针，也不允许通过 3.5b 读取原始载荷 |

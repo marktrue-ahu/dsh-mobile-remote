@@ -5058,6 +5058,32 @@ class _ChatScreenState extends State<ChatScreen> {
     _turnProcess.observe(ev);
     _processVersion++;
     switch (ev.type) {
+      case 'developer/message': {
+        // issue #184：工具注入（真实 DSH 的 tool-registry developer/message）按 DSH 本体
+        // 的"工具变更"语义折叠成独立记录；只有服务端严格投影出的 toolChanges 才展示，
+        // 其它 developer 消息保持原来的 opaque 可见事件。绝不按 headerSeq/时间猜关联，
+        // 因此不并入任何工具过程区域，也不产生重复卡片。
+        final changes = timelineToolRegistryChangeOf(d);
+        if (changes == null) {
+          // 非 tool-registry / 旧宿主无投影：维持原来的 opaque 可见事件（标题为裸类型名），
+          // 绝不被通用标题映射谎称成"工具变更"（review P2）。
+          _appendVisibleEvent(out, ev, history: history);
+          break;
+        }
+        final item = _MsgItem.event(
+          eventType: ev.type,
+          // 标题只属于受限投影卡片；opaque developer/message 不走这里。
+          text: L10n.t('工具变更', 'Tool changes'),
+          seq: ev.seq,
+          toolChanges: changes,
+        );
+        if (history) {
+          out.add(item);
+        } else {
+          out.insert(0, item);
+        }
+        break;
+      }
       case 'deliverables/presented':
         // issue #53（§6.20）：交付文件声明收进轮末交付卡，不生成通用事件卡；
         // 旧插件没有投影 data 时退回 default（调试可见），普通模式不出现空白卡。
@@ -10342,6 +10368,8 @@ class _ChatScreenState extends State<ChatScreen> {
       case _MsgKind.event:
         // 协议/运行时元数据在普通模式不渲染（模型里仍保留 seq 与详情指针）；
         // 调试模式完整呈现。可见性判据与模型侧共用同一实现。
+        // issue #184：工具变更折叠行同样必须先过这道门——样式调整不得扩大普通模式可见面
+        //（即使将来 developer/message 被归入调试专属，折叠行也不会漏出来）。
         if (!timelineTypeVisibleIn(
           widget.store.timelineDebug
               ? TimelineMode.debug
@@ -10349,6 +10377,33 @@ class _ChatScreenState extends State<ChatScreen> {
           item.eventType ?? '',
         )) {
           return const SizedBox.shrink();
+        }
+        // issue #184：工具注入的受限变更投影独立折叠展示（默认收起）。
+        // 它不进入工具过程块（headerSeq 不是 callId，无法可靠关联），
+        // 只在原 developer/message 位置出现一次；展开态按 seq 持久化。
+        if (item.toolChanges != null) {
+          final changeKey = 'toolchange:${item.seq ?? item.text}';
+          final changeExpanded =
+              widget.store.reasoningOverrideOf(_mySessionId ?? '', changeKey) ??
+              false;
+          return Padding(
+            padding: EdgeInsets.only(bottom: lastInList ? 0 : 10),
+            child: _ToolRegistryChangeCard(
+              key: ValueKey<String>(changeKey),
+              changes: item.toolChanges!,
+              seq: item.seq,
+              expanded: changeExpanded,
+              onToggle: (value) {
+                widget.store.setReasoningOverride(
+                  _mySessionId ?? '',
+                  changeKey,
+                  value,
+                );
+                setState(() {});
+                _onContentLayoutChanged();
+              },
+            ),
+          );
         }
         return Padding(
           padding: const EdgeInsets.only(bottom: 10),
@@ -10472,6 +10527,10 @@ class _MsgItem {
   /// issue #68（M3 Batch 2-C）：PTC 子调用树（仅根工具卡携带；默认收起）。
   final List<ToolSubCall> subCalls;
   final bool subCallsTruncated;
+
+  /// issue #184：tool-registry developer/message 的字段级受限增删投影。
+  /// 只由服务端严格投影填充；null 表示不是工具变更事件（走普通事件卡/其它分支）。
+  final ToolRegistryChange? toolChanges;
   _MsgItem.user(
     this.text, {
     this.seq,
@@ -10503,7 +10562,8 @@ class _MsgItem {
        callSummary = null,
        resultSummary = null,
        subCalls = const <ToolSubCall>[],
-       subCallsTruncated = false;
+       subCallsTruncated = false,
+       toolChanges = null;
   _MsgItem.assistant(
     this.text, {
     this.usage,
@@ -10535,7 +10595,8 @@ class _MsgItem {
        resultSummary = null,
        subCalls = const <ToolSubCall>[],
        subCallsTruncated = false,
-       detailLoaded = false;
+       detailLoaded = false,
+       toolChanges = null;
   _MsgItem.divider(this.text, {this.seq})
     : kind = _MsgKind.divider,
       latestSeq = seq,
@@ -10565,7 +10626,8 @@ class _MsgItem {
       resultSummary = null,
       subCalls = const <ToolSubCall>[],
       subCallsTruncated = false,
-      detailLoaded = false;
+      detailLoaded = false,
+      toolChanges = null;
   _MsgItem.tool({
     required this.toolCallId,
     required this.toolName,
@@ -10597,7 +10659,8 @@ class _MsgItem {
        reasoning = null,
        sourceKind = null,
        eventType = 'tool/activity',
-       detailLoaded = false;
+       detailLoaded = false,
+       toolChanges = null;
   _MsgItem.event({
     required this.eventType,
     required this.text,
@@ -10613,6 +10676,7 @@ class _MsgItem {
     this.detailErrorCode,
     this.toolError = false,
     this.detailTextChars,
+    this.toolChanges,
   }) : kind = _MsgKind.event,
        latestSeq = latestSeq ?? seq,
        detailSeq = detailSeq ?? seq,
@@ -10789,6 +10853,124 @@ class _MsgItem {
 }
 
 // ── 气泡组件 ──
+/// issue #184：tool-registry developer/message 的受限工具变更折叠行。
+/// 折叠态只显示 DSH 本体同款计数摘要（新增/移除数量），展开态列出工具名；
+/// 数据只来自服务端 `toolChanges` 严格投影，不读 rawData、不读原始 developer 载荷。
+class _ToolRegistryChangeCard extends StatelessWidget {
+  final ToolRegistryChange changes;
+  final int? seq;
+  final bool expanded;
+  final ValueChanged<bool> onToggle;
+
+  const _ToolRegistryChangeCard({
+    super.key,
+    required this.changes,
+    this.seq,
+    required this.expanded,
+    required this.onToggle,
+  });
+
+  String get _summary {
+    if (changes.added.isNotEmpty && changes.removed.isNotEmpty) {
+      return L10n.t(
+        '新增 ${changes.added.length} 项 · 移除 ${changes.removed.length} 项',
+        '${changes.added.length} added · ${changes.removed.length} removed',
+      );
+    }
+    if (changes.added.isNotEmpty) {
+      return L10n.t('新增 ${changes.added.length} 项', '${changes.added.length} added');
+    }
+    return L10n.t('移除 ${changes.removed.length} 项', '${changes.removed.length} removed');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ink3 = DshColors.ink3(context);
+    return Container(
+      width: double.infinity,
+      key: const Key('tool-registry-change-card'),
+      decoration: BoxDecoration(
+        color: DshColors.surface(context),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: DshColors.line(context)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          InkWell(
+            onTap: () => onToggle(!expanded),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  Icon(Icons.tune_outlined, size: 15, color: ink3),
+                  const SizedBox(width: 7),
+                  Expanded(
+                    child: Text(
+                      L10n.t('工具变更', 'Tool changes'),
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        color: ink3,
+                        fontWeight: FontWeight.w600,
+                      ),
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  if (seq != null)
+                    Text('#$seq',
+                        style: TextStyle(fontSize: 10, color: ink3)),
+                  const SizedBox(width: 4),
+                  Text(_summary,
+                      style: TextStyle(fontSize: 11, color: ink3)),
+                  const SizedBox(width: 4),
+                  Icon(
+                    expanded ? Icons.keyboard_arrow_up : Icons.keyboard_arrow_down,
+                    size: 16,
+                    color: ink3,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          if (expanded)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 10),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 260),
+                child: SingleChildScrollView(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if (changes.added.isNotEmpty)
+                        Text(
+                          L10n.t(
+                            '新增：${changes.added.join('、')}',
+                            'Added: ${changes.added.join(', ')}',
+                          ),
+                          style: TextStyle(fontSize: 12, height: 1.4, color: ink3),
+                        ),
+                      if (changes.removed.isNotEmpty)
+                        Padding(
+                          padding: const EdgeInsets.only(top: 6),
+                          child: Text(
+                            L10n.t(
+                              '移除：${changes.removed.join('、')}',
+                              'Removed: ${changes.removed.join(', ')}',
+                            ),
+                            style: TextStyle(fontSize: 12, height: 1.4, color: ink3),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
 /// v3.1.4（issue #12）：系统注入消息折叠块——默认收起成一行摘要，点按展开正文。
 /// 展开状态复用「思维链」同一套每消息覆盖存储（键前缀 `inj:`），列表回收重建不丢。
 /// 判定依据是内核 `createUserMessage({source}).kind`（非 "user" 即注入），比关键词黑名单可靠。

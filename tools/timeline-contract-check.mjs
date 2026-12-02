@@ -83,6 +83,33 @@ check("详情 allow-list 只放行 App 真正消费的类型", ["user/message", 
 check("详情 allow-list 拒绝协议元数据/未知/未命名类型", ["session/title", "model/selection", "approval/asked", "question/requested", "session/jobs", "subagent/descriptor", "future/visible", "request/something-new", "session/title-llm-request"].every((type) => mod.isDetailVisibleType(type) === false));
 check("实时草稿类型无详情可读（未落 durable 历史）", mod.isDetailVisibleType("assistant/chunk") === false && mod.isDetailVisibleType("assistant/live-chunk") === false);
 
+// issue #184（评论 4240）：tool-registry developer/message 的字段级受限增删投影。
+// 只认 source.kind=tool-registry + 严格块形状；headerSeq（request/header 序号，非 callId）
+// 不下发、不做调用关联；其余开发者消息保持 opaque；详情端点 fail-closed。
+const registryChange = mod.summarizeEvent({
+  seq: 45,
+  type: "developer/message",
+  time: 1730000000123,
+  data: {
+    turn: 2, step: 3, headerSeq: 9,
+    message: {
+      id: "dev-45", role: "developer", source: { kind: "tool-registry" },
+      content: [{ type: "tool-addition", toolName: "read_file" }, { type: "tool-removal", toolName: "old_tool" }],
+    },
+  },
+});
+check("工具注入摘要只下发 toolChanges.{added,removed}", JSON.stringify(registryChange.data) === JSON.stringify({ toolChanges: { added: ["read_file"], removed: ["old_tool"] } }), JSON.stringify(registryChange.data));
+const registryWire = JSON.stringify(registryChange);
+check("工具注入摘要不含 headerSeq/turn/step/原始 developer 载荷", !registryWire.includes("headerSeq") && !registryWire.includes('"turn"') && !registryWire.includes('"step"') && !registryWire.includes("dev-45") && !registryWire.includes("tool-addition"), registryWire);
+check("工具注入事件保留事件保真（seq/time/可见性）", registryChange.seq === 45 && registryChange.time === 1730000000123 && mod.isLiveTimelineRecord({ seq: 45, type: "developer/message", data: {} }) === true);
+check("工具注入摘要不声明详情指针，详情 allow-list 拒绝 developer/message", registryChange.detail === undefined && mod.isDetailVisibleType("developer/message") === false);
+check("非 tool-registry / 非法块形状的开发者消息保持 opaque", [
+  { type: "developer/message", data: { message: { source: { kind: "system-prompt" }, content: [{ type: "text", text: "SECRET" }] } } },
+  { type: "developer/message", data: { message: { source: { kind: "tool-registry" }, content: [{ type: "tool-addition" }] } } },
+  { type: "developer/message", data: { message: { source: { kind: "tool-registry" }, content: "not-array" } } },
+  { type: "developer/message", data: {} },
+].every((event) => mod.summarizeEvent(event).data === undefined));
+
 const toolDelta = mod.summarizeEvent({
   seq: 9,
   type: "assistant/chunk",
