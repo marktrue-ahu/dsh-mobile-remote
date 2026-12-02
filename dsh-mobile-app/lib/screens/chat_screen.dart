@@ -591,6 +591,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final _inputCtrl = _SlashHighlightController();
   // ── GitLab #181：语音输入（flow 只在页面存活期间存在；音频只在其内存里） ──
   VoiceFlow? _voiceFlow;
+
+  /// init 尚未完成的 flow（#190：页面在能力探测完成前销毁时也要能 dispose，
+  /// 否则原生能力探测的有界定时器会悬挂）。
+  VoiceFlow? _voiceFlowPending;
   String? _voiceSessionAtStart;
   int _voiceEpochAtStart = 0;
   // issue #97：菜单在输入框上方/composer 外；用 composer 位置计算可用最大高度。
@@ -1411,8 +1415,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _slashScroll.dispose();
     _inputCtrl.removeListener(_onDraftChanged);
     WidgetsBinding.instance.removeObserver(this);
-    _voiceFlow?.dispose();
+    final activeVoice = _voiceFlow;
+    final pendingVoice = _voiceFlowPending;
     _voiceFlow = null;
+    _voiceFlowPending = null;
+    activeVoice?.dispose();
+    if (pendingVoice != null && !identical(pendingVoice, activeVoice)) {
+      pendingVoice.dispose();
+    }
     _scrollCtrl.removeListener(_onScrollTick);
     widget.store.removeChatListener(_handleEvent); // v2.7.2 review(M1)
     widget.store.removeListener(_onStoreChanged);
@@ -7738,19 +7748,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
       prefs: widget.voicePrefs ?? const VoicePrefs(),
     );
+    _voiceFlowPending = flow;
     flow.onTranscript = _onVoiceTranscript;
     flow.onFailure = _onVoiceFailure;
     try {
       await flow.init();
     } catch (_) {
       // 能力/偏好读取失败：入口不显示，文字输入不受影响。
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
       flow.dispose();
       return;
     }
     if (!mounted) {
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
       flow.dispose();
       return;
     }
+    if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
     setState(() => _voiceFlow = flow);
   }
 
@@ -7842,7 +7856,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       case VoiceStartOutcome.needsCloudConsent:
         break;
       case VoiceStartOutcome.needsPreparation:
-        await _openVoiceMethodPanel();
+        showToast(
+          context,
+          L10n.t(
+            '电脑端模型尚未准备好，请到「设置 → 对话 → 语音识别方式」准备模型。',
+            'The host model is not ready; prepare it in Settings → Chat → Voice input method.',
+          ),
+        );
         break;
       case VoiceStartOutcome.permissionDenied:
         showToast(context, voiceReasonText(VoiceReason.permissionDenied));
@@ -7861,7 +7881,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         showToast(context, voiceReasonText(VoiceReason.credentialsMissing));
         break;
       case VoiceStartOutcome.unavailable:
-        showToast(context, voiceReasonText(VoiceReason.methodUnavailable));
+        showToast(
+          context,
+          flow.method == VoiceMethod.system
+              ? L10n.t(
+                  '手机没有可用的系统语音识别服务，请改用电脑端识别。',
+                  'No usable system speech recognition service; use computer recognition instead.',
+                )
+              : voiceReasonText(VoiceReason.methodUnavailable),
+        );
         break;
       case VoiceStartOutcome.abortedByBackground:
         // 启动途中被切后台/取消：什么都不启动，也不提示（避免打扰）。
@@ -7888,23 +7916,60 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     await _onVoiceTap();
   }
 
-  Future<void> _openVoiceMethodPanel() async {
+  /// GitLab #190：失败卡片上的「改用电脑端」——**持久化**切到电脑端本地识别，
+  /// 并提示重新录音（不自动开麦、不自动上传）。设置页通过同一份偏好同步显示。
+  Future<void> _useComputerInstead() async {
     final flow = _voiceFlow;
     if (flow == null) return;
-    await showModalBottomSheet<void>(
-      context: context,
-      backgroundColor: Theme.of(context).colorScheme.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      builder: (ctx) => VoiceMethodSheet(
-        flow: flow,
-        onChoose: (method) async {
-          final changed = await flow.chooseMethod(method);
-          if (changed && ctx.mounted) Navigator.of(ctx).pop();
-        },
+    // 当前处于 awaitingDecision（可能还有保留段）：先丢弃本段，再切换方式。
+    await flow.discard();
+    if (!mounted) return;
+    final changed = await flow.chooseMethod(VoiceMethod.hostLocal);
+    if (!mounted) return;
+    if (!changed) {
+      showToast(
+        context,
+        L10n.t('暂时无法切换识别方式，请稍后重试。', 'Cannot switch method right now; try again shortly.'),
+      );
+      return;
+    }
+    final availability = flow.capsFor(VoiceMethod.hostLocal);
+    if (availability == VoiceAvailability.unavailable) {
+      showToast(
+        context,
+        L10n.t(
+          '已切换到电脑端本地识别，但电脑端语音服务当前不可用：请检查电脑端连接与语音服务。',
+          'Switched to computer recognition, but the host speech service is unavailable. Check the connection and speech service.',
+        ),
+      );
+      return;
+    }
+    if (availability == VoiceAvailability.needsPreparation) {
+      showToast(
+        context,
+        L10n.t(
+          '已切换到电脑端本地识别；模型尚未准备好，请到「设置 → 对话 → 语音识别方式」准备模型。',
+          'Switched to computer recognition; the model is not ready. Prepare it in Settings → Chat → Voice input method.',
+        ),
+      );
+      return;
+    }
+    showToast(
+      context,
+      L10n.t(
+        '已切换到电脑端本地识别，请重新录音。',
+        'Switched to computer recognition; record again.',
       ),
     );
+  }
+
+  /// GitLab #190：复制失败诊断（纯文本；不含音频/转写文本/令牌/路径）。
+  Future<void> _copyVoiceDiagnostics() async {
+    final details = _voiceFlow?.failureDetails;
+    if (details == null) return;
+    await Clipboard.setData(ClipboardData(text: voiceDiagnosticText(details)));
+    if (!mounted) return;
+    showToast(context, L10n.t('诊断信息已复制。', 'Diagnostics copied.'));
   }
 
   Widget _voiceMicButton() {
@@ -7916,7 +7981,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         flow: flow,
         enabled: _mySessionId != null,
         onTap: _onVoiceTap,
-        onLongPress: _openVoiceMethodPanel,
       ),
     );
   }
@@ -7935,7 +7999,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         onCancelRecording: () => flow.cancel(),
         onDiscard: () => flow.discard(),
         onCancelPrepare: () => flow.cancelPrepare(),
-        onPickMethod: _openVoiceMethodPanel,
+        onUseComputer: _useComputerInstead,
+        onCopyDiagnostics: _copyVoiceDiagnostics,
       ),
     );
   }
@@ -8010,16 +8075,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               ),
               onTap: () => Navigator.of(ctx).pop('download-file'),
             ),
-            // GitLab #181：语音输入方式（默认系统；按设备记住）
-            ListTile(
-              dense: true,
-              leading: const Icon(Icons.mic_none_rounded, size: 20),
-              title: Text(
-                L10n.t('语音输入方式', 'Voice input method'),
-                style: const TextStyle(fontSize: 14),
-              ),
-              onTap: () => Navigator.of(ctx).pop('voice-method'),
-            ),
             ListTile(
               dense: true,
               leading: const Icon(Icons.code, size: 20),
@@ -8049,10 +8104,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     }
     if (choice == 'download-file') {
       await _downloadFile();
-      return;
-    }
-    if (choice == 'voice-method') {
-      await _openVoiceMethodPanel();
       return;
     }
     await _showCommandMenu();

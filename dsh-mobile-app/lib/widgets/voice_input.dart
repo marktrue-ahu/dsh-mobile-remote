@@ -104,18 +104,123 @@ String voiceSetupEstimateText(VoiceSetupEstimate? estimate) {
   );
 }
 
+/// 失败卡片的稳定错误码标签：`ERROR_CLIENT(5)`；无 numeric code 时只给短码。
+String voiceErrorCodeLabel(VoiceFailureDetails details) {
+  final code = details.errorCode;
+  if (code == null) return details.reasonCode ?? '';
+  return '${systemErrorConstantName(code)}($code)';
+}
+
+/// 识别器环境摘要（失败卡片第二行；只含白名单字段）。
+String voiceDiagnosticEnvironment(VoiceRecognitionDiagnostics? diagnostics) {
+  if (diagnostics == null) return '';
+  final parts = <String>[
+    diagnostics.recognitionAvailable
+        ? L10n.t('系统识别服务可用', 'System recognizer available')
+        : L10n.t('无系统识别服务', 'No system recognizer'),
+    if (diagnostics.recognizerService.isNotEmpty) diagnostics.recognizerService,
+    diagnostics.languageTag.isEmpty
+        ? L10n.t('language=系统默认', 'language=system default')
+        : 'language=${diagnostics.languageTag}',
+    if (diagnostics.deviceLocale.isNotEmpty) 'locale=${diagnostics.deviceLocale}',
+    if (diagnostics.sdkInt > 0) 'SDK ${diagnostics.sdkInt}',
+  ];
+  return parts.join(' · ');
+}
+
+/// 按 numeric code / 稳定短码给出可操作提示（不静默降级、不自动换服务）。
+String voiceFailureHint(VoiceFailureDetails details) {
+  final code = details.errorCode;
+  final reason = details.reasonCode;
+  if (code == 12 || code == 13) {
+    return L10n.t(
+      '系统缺少所需语言包，请安装语言包，或改用电脑端识别。',
+      'The system is missing the required language pack; install it or use computer recognition.',
+    );
+  }
+  if (code == 1 || code == 2 || code == 4 || code == 11 || reason == 'network') {
+    return L10n.t(
+      '系统识别服务的网络不可达，请检查网络，或改用电脑端识别。',
+      'The system recognizer cannot reach the network; check your connection or use computer recognition.',
+    );
+  }
+  if (code == 8 || code == 10 || reason == 'busy') {
+    return L10n.t(
+      '系统识别服务忙，请稍后重试，或改用电脑端识别。',
+      'The system recognizer is busy; try again shortly or use computer recognition.',
+    );
+  }
+  if (code == 9 || reason == 'permission') {
+    return L10n.t(
+      '系统识别缺少麦克风权限，请在系统设置中允许后重试。',
+      'The system recognizer lacks microphone permission; allow it in system settings and retry.',
+    );
+  }
+  if (code == 3 || code == 5 || reason == 'audio') {
+    return L10n.t(
+      '录音链路异常（麦克风可能被其它应用占用），请重新录音或改用电脑端识别。',
+      'The audio path failed (the microphone may be in use by another app); record again or use computer recognition.',
+    );
+  }
+  if (code == 6 || code == 7 || reason == 'no-match') {
+    return L10n.t(
+      '没有检测到语音或没听清，请靠近麦克风重新录音。',
+      'No speech was detected or it was unclear; move closer and record again.',
+    );
+  }
+  if (details.diagnostics?.recognitionAvailable == false) {
+    return L10n.t(
+      '设备没有可用的系统语音识别服务，请改用电脑端识别。',
+      'No system speech recognition service is available; use computer recognition instead.',
+    );
+  }
+  return L10n.t(
+    '系统识别失败；请重新录音，或改用电脑端识别。',
+    'System recognition failed; record again or use computer recognition.',
+  );
+}
+
+/// 「复制诊断信息」的纯文本（不含音频、转写文本、令牌、用户名、路径）。
+String voiceDiagnosticText(VoiceFailureDetails details) {
+  final b = StringBuffer();
+  b.writeln(L10n.t('语音识别诊断', 'Voice recognition diagnostics'));
+  b.writeln('method: ${details.method.storageKey}');
+  final reason = details.reasonCode;
+  if (reason != null && reason.isNotEmpty) b.writeln('reason: $reason');
+  final code = details.errorCode;
+  if (code != null) {
+    b.writeln('errorCode: $code (${systemErrorConstantName(code)})');
+  }
+  final diagnostics = details.diagnostics;
+  if (diagnostics != null) {
+    b.writeln('recognitionAvailable: ${diagnostics.recognitionAvailable}');
+    if (diagnostics.recognizerService.isNotEmpty) {
+      b.writeln('recognizerService: ${diagnostics.recognizerService}');
+    }
+    b.writeln(
+      'languageTag: ${diagnostics.languageTag.isEmpty ? '(system default)' : diagnostics.languageTag}',
+    );
+    if (diagnostics.deviceLocale.isNotEmpty) {
+      b.writeln('deviceLocale: ${diagnostics.deviceLocale}');
+    }
+    if (diagnostics.sdkInt > 0) b.writeln('sdkInt: ${diagnostics.sdkInt}');
+  }
+  b.writeln('occurredAt: ${details.at.toUtc().toIso8601String()}');
+  return b.toString().trimRight();
+}
+
 /// 麦克风按钮（视觉 32×32，命中区 44dp；录音中同位置变「停止」）。
+///
+/// GitLab #190：方式切换已收口到设置页，长按不再承担选择方式（也不再有隐藏手势）。
 class VoiceMicButton extends StatelessWidget {
   final VoiceFlow flow;
   final VoidCallback onTap;
-  final VoidCallback onLongPress;
   final bool enabled;
 
   const VoiceMicButton({
     super.key,
     required this.flow,
     required this.onTap,
-    required this.onLongPress,
     this.enabled = true,
   });
 
@@ -128,12 +233,11 @@ class VoiceMicButton extends StatelessWidget {
         : DshColors.ink2(context);
     final tooltip = recording
         ? L10n.t('结束录音', 'Stop recording')
-        : L10n.t('语音输入（长按选择方式）', 'Voice input (long press for method)');
+        : L10n.t('语音输入', 'Voice input');
     return Tooltip(
       message: tooltip,
       child: InkWell(
         onTap: enabled && !busy ? onTap : null,
-        onLongPress: enabled && !busy ? onLongPress : null,
         borderRadius: BorderRadius.circular(22),
         child: SizedBox(
           width: 44,
@@ -171,7 +275,12 @@ class VoiceStatusCard extends StatelessWidget {
   final VoidCallback onCancelRecording;
   final VoidCallback onDiscard;
   final VoidCallback onCancelPrepare;
-  final VoidCallback onPickMethod;
+
+  /// 失败恢复动作「改用电脑端」（不是方式选择器；点击后持久化切换）。
+  final VoidCallback onUseComputer;
+
+  /// 复制诊断信息（纯文本；由调用方写剪贴板并提示）。
+  final VoidCallback onCopyDiagnostics;
 
   const VoiceStatusCard({
     super.key,
@@ -181,7 +290,8 @@ class VoiceStatusCard extends StatelessWidget {
     required this.onCancelRecording,
     required this.onDiscard,
     required this.onCancelPrepare,
-    required this.onPickMethod,
+    required this.onUseComputer,
+    required this.onCopyDiagnostics,
   });
 
   bool get _visible =>
@@ -294,6 +404,11 @@ class VoiceStatusCard extends StatelessWidget {
       case VoiceUiPhase.awaitingDecision:
         final retained = flow.hasRetainedClip;
         final interrupted = flow.reason == VoiceReason.backgrounded;
+        final failure = interrupted ? null : flow.failureDetails;
+        final codeLabel = failure == null ? '' : voiceErrorCodeLabel(failure);
+        final environment = failure == null
+            ? ''
+            : voiceDiagnosticEnvironment(failure.diagnostics);
         return _shell(
           context,
           icon: Icons.info_outline_rounded,
@@ -333,6 +448,40 @@ class VoiceStatusCard extends StatelessWidget {
                   style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
                 ),
               ),
+            // GitLab #190：失败时显示稳定原因 + numeric code + 环境摘要 + 可操作提示，
+            // 让用户能贴出来定位（只含白名单字段，不含音频/转写文本/路径）。
+            if (failure != null) ...[
+              if (codeLabel.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 4),
+                  child: Text(
+                    (failure.errorCode != null
+                            ? L10n.t('错误码：', 'Error code: ')
+                            : L10n.t('原因：', 'Reason: ')) +
+                        codeLabel,
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w600,
+                      color: DshColors.ink2(context),
+                    ),
+                  ),
+                ),
+              if (environment.isNotEmpty)
+                Padding(
+                  padding: const EdgeInsets.only(top: 2),
+                  child: Text(
+                    environment,
+                    style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+                  ),
+                ),
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  voiceFailureHint(failure),
+                  style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                ),
+              ),
+            ],
           ],
           actions: [
             if (retained)
@@ -350,9 +499,14 @@ class VoiceStatusCard extends StatelessWidget {
                 child: Text(L10n.t('重新录音', 'Record again')),
               ),
             TextButton(
-              onPressed: onPickMethod,
+              onPressed: onUseComputer,
               child: Text(L10n.t('改用电脑端', 'Use computer')),
             ),
+            if (failure != null)
+              TextButton(
+                onPressed: onCopyDiagnostics,
+                child: Text(L10n.t('复制诊断信息', 'Copy diagnostics')),
+              ),
             TextButton(
               onPressed: onDiscard,
               child: Text(L10n.t('丢弃', 'Discard')),
@@ -402,189 +556,6 @@ class VoiceStatusCard extends StatelessWidget {
             Wrap(spacing: 2, alignment: WrapAlignment.end, children: actions),
         ],
       ),
-    );
-  }
-}
-
-/// 方式选择面板（底部弹层）：逐项诚实状态 + 准备入口 + 云端告知要点。
-class VoiceMethodSheet extends StatelessWidget {
-  final VoiceFlow flow;
-  final Future<void> Function(VoiceMethod method) onChoose;
-
-  const VoiceMethodSheet({
-    super.key,
-    required this.flow,
-    required this.onChoose,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return SafeArea(
-      child: ListenableBuilder(
-        listenable: flow,
-        builder: (context, _) {
-          final local = flow.capabilities.providerOf(VoiceMethod.hostLocal);
-          return SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(20, 14, 20, 4),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.mic_none_rounded, size: 16),
-                      const SizedBox(width: 6),
-                      Text(
-                        L10n.t('语音输入方式', 'Voice input method'),
-                        style: const TextStyle(
-                          fontSize: 13,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                _tile(
-                  context,
-                  method: VoiceMethod.system,
-                  title: L10n.t('手机系统识别', 'Phone system recognition'),
-                  notes: [
-                    L10n.t(
-                      '语音由系统识别服务处理，可能联网。',
-                      'Audio is processed by the system recognizer and may use the network.',
-                    ),
-                    L10n.t(
-                      '失败后无法保留这段音频（Android 限制），只能重新录音。',
-                      'Android cannot keep the clip on failure; record again instead.',
-                    ),
-                  ],
-                ),
-                _tile(
-                  context,
-                  method: VoiceMethod.hostLocal,
-                  title: L10n.t('电脑端本地识别（SenseVoice）', 'Computer local (SenseVoice)'),
-                  notes: [
-                    L10n.t(
-                      '音频只送到你自己的电脑，模型准备需你确认后才会下载。',
-                      'Audio goes only to your computer; the model is downloaded only after you confirm.',
-                    ),
-                    if (flow.capsFor(VoiceMethod.hostLocal) ==
-                        VoiceAvailability.needsPreparation) ...[
-                      voiceSetupEstimateText(local?.setupEstimate),
-                      if (flow.phase == VoiceUiPhase.preparing)
-                        L10n.t('正在准备…', 'Preparing…'),
-                    ],
-                  ],
-                  extra: flow.capsFor(VoiceMethod.hostLocal) ==
-                          VoiceAvailability.needsPreparation
-                      ? Row(
-                          children: [
-                            if (flow.phase == VoiceUiPhase.preparing)
-                              TextButton(
-                                onPressed: flow.cancelPrepare,
-                                child: Text(L10n.t('取消准备', 'Cancel preparation')),
-                              )
-                            else
-                              TextButton(
-                                onPressed: flow.prepareHostLocal,
-                                child: Text(L10n.t('准备模型', 'Prepare model')),
-                              ),
-                          ],
-                        )
-                      : null,
-                ),
-                _tile(
-                  context,
-                  method: VoiceMethod.deepSeekCloud,
-                  title: L10n.t('DeepSeek 云端 ASR', 'DeepSeek cloud ASR'),
-                  notes: [
-                    L10n.t(
-                      '音频发送到 DeepSeek 官方 ASR（api.deepseek.com），由电脑端已配置的凭据调用。',
-                      'Audio is sent to DeepSeek ASR (api.deepseek.com) using the credentials configured on your computer.',
-                    ),
-                    L10n.t(
-                      '按音频时长计费（官方文档：0.78 元/小时，限时 0.39 元/小时；以使用时官方文档为准）。最长 120 秒，重试会再次计费。',
-                      'Billed by audio duration (official: ¥0.78/hour, limited-time ¥0.39/hour; see official docs). Max 120 s; retries are billed again.',
-                    ),
-                    if (flow.capsFor(VoiceMethod.deepSeekCloud) ==
-                        VoiceAvailability.unavailable)
-                      L10n.t(
-                        '不可用：请在电脑端 设置 → 模型 填写 DEEPSEEK_API_KEY。',
-                        'Unavailable: set DEEPSEEK_API_KEY on the computer (Settings → Models).',
-                      ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-              ],
-            ),
-          );
-        },
-      ),
-    );
-  }
-
-  Widget _tile(
-    BuildContext context, {
-    required VoiceMethod method,
-    required String title,
-    required List<String> notes,
-    Widget? extra,
-  }) {
-    final availability = flow.capsFor(method);
-    final selected = flow.method == method;
-    final selectable =
-        availability != VoiceAvailability.unavailable && flow.phase == VoiceUiPhase.idle;
-    return ListTile(
-      dense: true,
-      enabled: selectable,
-      leading: Icon(
-        selected ? Icons.radio_button_checked : Icons.radio_button_unchecked,
-        size: 20,
-        color: selected ? DshColors.brand(context) : DshColors.ink3(context),
-      ),
-      title: Row(
-        children: [
-          Expanded(
-            child: Text(title, style: const TextStyle(fontSize: 14)),
-          ),
-          Text(
-            voiceAvailabilityLabel(method, availability),
-            style: TextStyle(
-              fontSize: 11,
-              color: availability == VoiceAvailability.available
-                  ? DshColors.ok(context)
-                  : DshColors.ink3(context),
-            ),
-          ),
-        ],
-      ),
-      subtitle: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          // 契约 §3.8：方式面板必须显示该方式的录音上限。
-          Padding(
-            padding: const EdgeInsets.only(top: 2),
-            child: Text(
-              L10n.t(
-                '最长 ${flow.capabilities.maxDurationFor(method)} 秒',
-                'Up to ${flow.capabilities.maxDurationFor(method)}s',
-              ),
-              style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
-            ),
-          ),
-          for (final note in notes)
-            Padding(
-              padding: const EdgeInsets.only(top: 2),
-              child: Text(
-                note,
-                style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
-              ),
-            ),
-          ?extra,
-        ],
-      ),
-      onTap: selectable ? () => onChoose(method) : null,
     );
   }
 }

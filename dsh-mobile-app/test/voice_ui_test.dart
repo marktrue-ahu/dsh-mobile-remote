@@ -13,6 +13,7 @@ import 'package:dsh_mobile_app/voice_input.dart';
 import 'package:dsh_mobile_app/voice_native.dart';
 import 'package:dsh_mobile_app/voice_prefs.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -258,7 +259,7 @@ void main() {
       await tapMic(tester);
       await tester.tap(find.byIcon(Icons.stop_rounded).first);
       await tester.pump();
-      platform.emit(const VoiceNativeEvent('error', code: 'no-match'));
+      platform.emit(const VoiceNativeEvent('error', reason: 'no-match'));
       await tester.pump(const Duration(milliseconds: 100));
       await tester.pump();
 
@@ -358,22 +359,10 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
     });
 
-  group('方式面板（诚实状态 + 准备入口）', () {
-    testWidgets('三种方式 + 未验证/需准备标注，准备要先由用户点', (tester) async {
+  group('方式入口收口与失败诊断（#190）', () {
+    testWidgets('长按麦克风与 + 菜单都不再提供方式选择', (tester) async {
       final platform = FakeVoicePlatform();
       final backend = FakeBackend();
-      (backend.catalog['providers'] as List)[0] = {
-        'id': 'sensevoice-local',
-        'name': 'SenseVoice',
-        'location': 'host-local',
-        'preparation': 'unprepared',
-        'setupEstimate': {
-          'diskBytes': 250000000,
-          'memoryBytes': 400000000,
-          'minutesMin': 1,
-          'minutesMax': 10,
-        },
-      };
       addTearDown(platform.controller.close);
       await pumpChat(
         tester,
@@ -382,33 +371,116 @@ void main() {
         platform: platform,
       );
 
+      // 长按不再打开方式面板（入口已收口到设置页）。
       await tester.longPress(micButton());
       await tester.pumpAndSettle();
+      expect(find.text('语音输入方式'), findsNothing);
+      expect(find.text('手机系统识别'), findsNothing);
 
-      expect(find.text('语音输入方式'), findsWidgets);
-      expect(find.text('手机系统识别'), findsOneWidget);
-      expect(find.textContaining('电脑端本地识别'), findsOneWidget);
-      expect(find.textContaining('DeepSeek 云端 ASR'), findsOneWidget);
-      // 诚实口径：系统方式可能联网 + 未验证。
-      expect(find.textContaining('可能联网'), findsWidgets);
-      expect(find.textContaining('未验证'), findsWidgets);
-      // 未准备：显示准备按钮与资源估算（来自宿主数字），不静默下载。
-      expect(find.text('准备模型'), findsOneWidget);
-      // 估算来自宿主数字（250_000_000 B → ceil 到 239 MB），不是硬编码文案。
-      expect(find.textContaining('239 MB'), findsWidgets);
-      expect(
-        backend.paths.contains('/m/api/voice/prepare'),
-        false,
-        reason: '没有用户点「准备模型」就绝不能 prepare',
+      // + 菜单只剩原有项，不再有「语音输入方式」。
+      await tester.tap(find.byIcon(Icons.add).first);
+      await tester.pumpAndSettle();
+      expect(find.text('语音输入方式'), findsNothing);
+      expect(find.text('拍照'), findsOneWidget);
+      expect(find.text('命令'), findsOneWidget);
+    });
+
+    testWidgets('系统失败卡片：稳定原因 + numeric code + 环境摘要 + 复制诊断', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
       );
 
-      await tester.tap(find.text('准备模型'));
+      await tapMic(tester);
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(backend.paths, contains('/m/api/voice/prepare'));
-      // 页面销毁即停止轮询（不留下悬挂定时器）。
-      await tester.pumpWidget(const SizedBox.shrink());
+      platform.emit(const VoiceNativeEvent(
+        'error',
+        reason: 'audio',
+        errorCode: 5,
+        diagnostics: VoiceRecognitionDiagnostics(
+          recognitionAvailable: true,
+          recognizerService: 'com.google.android.googlequicksearchbox',
+          languageTag: 'zh-CN',
+          deviceLocale: 'zh-CN',
+          sdkInt: 34,
+        ),
+      ));
+      await tester.pump(const Duration(milliseconds: 100));
       await tester.pump();
+
+      // 稳定原因 + numeric code + Android 常量名。
+      expect(find.textContaining('ERROR_CLIENT(5)'), findsWidgets);
+      // 环境摘要（白名单字段）。
+      expect(find.textContaining('com.google.android.googlequicksearchbox'), findsWidgets);
+      expect(find.textContaining('zh-CN'), findsWidgets);
+      expect(find.textContaining('SDK 34'), findsWidgets);
+      // 可操作提示（audio → 麦克风可能被占用）。
+      expect(find.textContaining('麦克风可能被其它应用占用'), findsWidgets);
+
+      // 复制诊断：捕获 Clipboard.setData，并断言纯文本不含敏感字段。
+      String? copied;
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async {
+          if (call.method == 'Clipboard.setData') {
+            copied = (call.arguments as Map)['text'] as String?;
+          }
+          return null;
+        },
+      );
+      await tester.tap(find.text('复制诊断信息'));
+      await tester.pump();
+      expect(copied, isNotNull);
+      expect(copied, contains('errorCode: 5 (ERROR_CLIENT)'));
+      expect(copied, contains('recognizerService: com.google.android.googlequicksearchbox'));
+      expect(copied, contains('sdkInt: 34'));
+      for (final forbidden in ['token', 'audioBase64', 'DEEPSEEK', '/home/', 'username']) {
+        expect(copied, isNot(contains(forbidden)));
+      }
+      expect(find.textContaining('诊断信息已复制'), findsWidgets);
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      );
+    });
+
+    testWidgets('改用电脑端：持久化切换并提示重新录音', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump();
+      platform.emit(const VoiceNativeEvent('error', reason: 'no-match'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.pump();
+      expect(find.text('改用电脑端'), findsWidgets);
+
+      await tester.tap(find.text('改用电脑端'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getString(VoicePrefs.methodKey), 'host-local');
+      expect(find.textContaining('已切换到电脑端本地识别'), findsWidgets);
+      // 不自动开麦：没有任何新的录音启动。
+      expect(
+        platform.calls.where((c) => c.startsWith('startRecording')).length,
+        0,
+      );
     });
 
     testWidgets('云端未同意时先弹告知；同意后才开始录音并记住', (tester) async {

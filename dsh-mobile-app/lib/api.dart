@@ -373,6 +373,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 旧插件不下发/字段缺失 → supported=false，系统方式由手机侧独立判定。
   VoiceCapabilities voiceCapabilities = const VoiceCapabilities();
 
+  /// GitLab #190：宿主是否接受只读的语音失败诊断上报（`POST /voice/diagnostics`）。
+  /// 旧插件不下发 → false，App 只保留本地诊断卡与复制，不上报、不重试。
+  bool voiceDiagnosticsSupported = false;
+
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -666,6 +670,10 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     voiceCapabilities = VoiceCapabilities.fromJson(
       c['speech'] is Map ? Map<String, dynamic>.from(c['speech'] as Map) : null,
     );
+    // GitLab #190：诊断上报端点能力位；旧插件缺失 → 不上报。
+    voiceDiagnosticsSupported =
+        c['voiceDiagnostics'] is Map &&
+        (c['voiceDiagnostics'] as Map)['supported'] == true;
   }
 
   /// 连接切换/销毁时清空能力位，避免上一个宿主的 `true` 跨连接残留。
@@ -1426,6 +1434,19 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// `POST /api/voice/prepare/cancel`：显式取消准备（轮询停止 ≠ 取消）。
   Future<Map<String, dynamic>> voicePrepareCancel(String providerId) =>
       postJson('/api/voice/prepare/cancel', {'providerId': providerId});
+
+  /// `POST /api/voice/diagnostics`：把一条**已白名单化**的失败摘要交给宿主日志
+  /// （GitLab #190）。只读、best-effort：调用方只在能力位为真时调用，并吞掉所有异常。
+  ///
+  /// 请求体只允许 method/reason/errorCode/diagnostics/occurredAt；绝不带音频、
+  /// 转写文本、令牌、用户名、路径或会话 id（宿主侧同样按白名单拒绝未知键）。
+  Future<void> voiceDiagnosticReport(Map<String, dynamic> body) async {
+    await postJson(
+      '/api/voice/diagnostics',
+      body,
+      timeout: const Duration(seconds: 8),
+    );
+  }
 
   /// `POST /api/voice/transcribe`：一次请求 = 一次调用（云端按秒计费，重试再次计费）。
   ///
