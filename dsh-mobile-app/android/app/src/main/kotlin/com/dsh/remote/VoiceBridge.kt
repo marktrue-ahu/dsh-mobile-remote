@@ -16,8 +16,10 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.speech.RecognitionListener
+import android.speech.RecognitionService
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.util.Log
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.plugin.common.BinaryMessenger
@@ -25,6 +27,7 @@ import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
@@ -100,6 +103,14 @@ class VoiceBridge(
 
     /** 本轮系统识别的会话 id；null = 旧版客户端。录音与系统识别互斥，至多一个活跃。 */
     @Volatile private var recognizerSessionId: String? = null
+
+    /**
+     * 本轮实际下发给 `EXTRA_LANGUAGE` 的值（空串 = 未下发，交由系统默认）。
+     *
+     * GitLab #190：失败诊断要能回答「到底用哪个 locale 识别的」——只记录**实际**下发值，
+     * 不在失败时重新猜一个。
+     */
+    @Volatile private var recognizerLanguageTag: String = ""
 
     // ── 音频焦点 ──────────────────────────────────────────────────
     private var focusRequest: AudioFocusRequest? = null
@@ -215,6 +226,70 @@ class VoiceBridge(
             "recognizerServiceAvailable" to recognitionAvailable,
             "onDeviceAvailable" to onDevice,
             "microphoneGranted" to hasPermission(),
+            "sdkInt" to Build.VERSION.SDK_INT,
+            // GitLab #190：设置页/诊断展示用（只是包名，不含路径或用户数据）。
+            "recognizerService" to recognizerServicePackage(),
+        )
+    }
+
+    /**
+     * 当前系统识别服务包名（只读、安全）。
+     *
+     * 优先取系统设置里的默认语音识别服务（`voice_recognition_service`），
+     * 回退到已注册的 `RecognitionService` 列表第一个；取不到给空串（不猜）。
+     * 只返回包名，绝不返回组件/路径。
+     */
+    private fun recognizerServicePackage(): String {
+        val fromSetting = try {
+            Settings.Secure.getString(activity.contentResolver, "voice_recognition_service")
+        } catch (e: Exception) {
+            null
+        }
+        val packageFromSetting = fromSetting?.substringBefore('/')?.trim().orEmpty()
+        if (packageFromSetting.isNotEmpty()) return packageFromSetting
+        return try {
+            val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+            val services = if (Build.VERSION.SDK_INT >= 33) {
+                activity.packageManager.queryIntentServices(
+                    intent,
+                    PackageManager.ResolveInfoFlags.of(0),
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                activity.packageManager.queryIntentServices(intent, 0)
+            }
+            services.firstOrNull()?.serviceInfo?.packageName.orEmpty()
+        } catch (e: Exception) {
+            ""
+        }
+    }
+
+    /**
+     * GitLab #190：系统识别环境摘要（随 `error` 事件下发，并写入 `Log.w` 一行）。
+     *
+     * 只含白名单字段：识别可用性、服务包名、实际下发的 language、设备 locale、SDK。
+     * 绝不含音频、转写文本、路径、用户名或凭据。
+     */
+    private fun recognizerDiagnostics(): Map<String, Any?> {
+        val available = try {
+            SpeechRecognizer.isRecognitionAvailable(activity)
+        } catch (e: Exception) {
+            false
+        }
+        return mapOf(
+            "recognitionAvailable" to available,
+            "recognizerService" to SystemRecognitionError.safe(
+                recognizerServicePackage(),
+                SystemRecognitionError.MAX_SERVICE_CHARS,
+            ),
+            "languageTag" to SystemRecognitionError.safe(
+                recognizerLanguageTag,
+                SystemRecognitionError.MAX_LOCALE_CHARS,
+            ),
+            "deviceLocale" to SystemRecognitionError.safe(
+                Locale.getDefault().toLanguageTag(),
+                SystemRecognitionError.MAX_LOCALE_CHARS,
+            ),
             "sdkInt" to Build.VERSION.SDK_INT,
         )
     }
@@ -575,6 +650,8 @@ class VoiceBridge(
             return
         }
         val languageTag = call.argument<String>("languageTag")
+        // GitLab #190：记录**实际**下发的 locale（空 = 未下发），供失败诊断使用。
+        val extraLanguage = languageTag?.takeIf { it.isNotBlank() }.orEmpty()
         val maxSeconds = ((call.argument<Int>("maxSeconds") ?: 120).coerceIn(1, MAX_SECONDS_LIMIT))
         val session = ++recognizerSession
         val sr = try {
@@ -585,6 +662,7 @@ class VoiceBridge(
         }
         recognizer = sr
         recognizerSessionId = sessionId
+        recognizerLanguageTag = extraLanguage
         // 回调与会话绑定：使用启动时捕获的 id，而不是回调时的全局字段
         //（后者可能已被新会话替换，会把旧结果误当成新一轮的）。
         val listenerSessionId = sessionId
@@ -623,8 +701,8 @@ class VoiceBridge(
             putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             // 允许联网（UI 必须提示「语音由系统识别服务处理，可能联网」）。
             putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, false)
-            if (!languageTag.isNullOrBlank()) {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, languageTag)
+            if (extraLanguage.isNotEmpty()) {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, extraLanguage)
             }
             // 服务侧静音/超时上限交给系统；Dart 侧另有计时器双保险。
             putExtra(
@@ -671,7 +749,30 @@ class VoiceBridge(
 
     private fun onRecognizerError(session: Int, error: Int, sessionId: String?) {
         if (session != recognizerSession) return
-        emit(mapOf("type" to "error", "code" to systemErrorCode(error)), sessionId)
+        // GitLab #190：保留 numeric code + 环境摘要，并落一行稳定日志（只含字段摘要）。
+        val diagnostics = recognizerDiagnostics()
+        val reason = SystemRecognitionError.reasonFor(error)
+        Log.w(
+            "VoiceBridge",
+            SystemRecognitionError.diagnosticLine(
+                reason = reason,
+                code = error,
+                recognitionAvailable = diagnostics["recognitionAvailable"] == true,
+                service = diagnostics["recognizerService"]?.toString().orEmpty(),
+                languageTag = diagnostics["languageTag"]?.toString().orEmpty(),
+                deviceLocale = diagnostics["deviceLocale"]?.toString().orEmpty(),
+                sdkInt = (diagnostics["sdkInt"] as? Int) ?: 0,
+            ),
+        )
+        emit(
+            mapOf(
+                "type" to "error",
+                "reason" to reason,
+                "code" to error,
+                "diagnostics" to diagnostics,
+            ),
+            sessionId,
+        )
         destroyRecognizer()
     }
 
@@ -680,28 +781,10 @@ class VoiceBridge(
         return list?.firstOrNull()?.takeIf { it.isNotBlank() }
     }
 
-    /** 系统错误码 → 稳定短码（契约 §3.5；不透传系统原文）。 */
-    private fun systemErrorCode(error: Int): String = when (error) {
-        SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "permission"
-        SpeechRecognizer.ERROR_NO_MATCH,
-        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
-        -> "no-match"
-        SpeechRecognizer.ERROR_NETWORK,
-        SpeechRecognizer.ERROR_NETWORK_TIMEOUT,
-        SpeechRecognizer.ERROR_SERVER,
-        SpeechRecognizer.ERROR_SERVER_DISCONNECTED,
-        -> "network"
-        SpeechRecognizer.ERROR_RECOGNIZER_BUSY,
-        SpeechRecognizer.ERROR_TOO_MANY_REQUESTS,
-        -> "busy"
-        SpeechRecognizer.ERROR_AUDIO,
-        SpeechRecognizer.ERROR_CLIENT,
-        -> "audio"
-        else -> "system"
-    }
 
     /** destroy 有且仅有一次（契约 §3.5）；每个终态路径都会走到这里。 */
     private fun destroyRecognizer() {
+        recognizerLanguageTag = ""
         val sr = recognizer ?: return
         recognizer = null
         recognizerSessionId = null
@@ -777,7 +860,17 @@ class VoiceBridge(
         }
         if (recognizer != null) {
             val sessionId = recognizerSessionId
-            emit(mapOf("type" to "error", "code" to "audio"), sessionId)
+            // 切后台是取消（不是识别失败）：保留稳定 reason，但不带 numeric code。
+            // 诊断摘要仍随事件下发，Dart 侧按会话归属决定是否采用（旧轮次会被丢弃）。
+            emit(
+                mapOf(
+                    "type" to "error",
+                    "reason" to "audio",
+                    "code" to null,
+                    "diagnostics" to recognizerDiagnostics(),
+                ),
+                sessionId,
+            )
             destroyRecognizer()
         }
     }

@@ -217,7 +217,8 @@ void main() {
         'type': 'error',
         'code': 'no-match',
       })!;
-      expect(error.code, 'no-match');
+      expect(error.reason, 'no-match');
+      expect(error.errorCode, isNull);
       final finalResult = VoiceNativeEvent.fromMap({
         'type': 'final',
         'text': '识别文字',

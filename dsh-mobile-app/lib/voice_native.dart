@@ -22,23 +22,29 @@ class VoiceNativeCapability {
   final bool microphoneGranted;
   final int sdkInt;
 
+  /// 系统识别服务包名（GitLab #190；旧原生不带 → 空串）。
+  final String recognizerService;
+
   const VoiceNativeCapability({
     this.platformAvailable = false,
     this.recognizerServiceAvailable = false,
     this.onDeviceAvailable = false,
     this.microphoneGranted = false,
     this.sdkInt = 0,
+    this.recognizerService = '',
   });
 
   factory VoiceNativeCapability.fromMap(Map<Object?, Object?> map) {
     bool flag(Object? v) => v == true;
     final sdk = map['sdkInt'];
+    final service = map['recognizerService']?.toString() ?? '';
     return VoiceNativeCapability(
       platformAvailable: flag(map['platformAvailable']),
       recognizerServiceAvailable: flag(map['recognizerServiceAvailable']),
       onDeviceAvailable: flag(map['onDeviceAvailable']),
       microphoneGranted: flag(map['microphoneGranted']),
       sdkInt: sdk is int ? sdk : 0,
+      recognizerService: service.length <= 128 ? service : service.substring(0, 128),
     );
   }
 
@@ -47,6 +53,7 @@ class VoiceNativeCapability {
         platformAvailable: platformAvailable,
         microphoneGranted: microphoneGranted,
         recognizerServiceAvailable: recognizerServiceAvailable,
+        recognizerService: recognizerService,
       );
 }
 
@@ -90,9 +97,16 @@ class VoiceNativeEvent {
   final String type;
   final double? rms;
   final String? cause;
+
+  /// 稳定短码（契约 §3.5）。旧原生把短码放在 `code` 里，这里做兼容读取。
   final String? reason;
   final String? text;
-  final String? code;
+
+  /// 原始 numeric code（GitLab #190；仅 `error`，旧原生/后台取消可能为 null）。
+  final int? errorCode;
+
+  /// 识别器环境摘要（GitLab #190；旧原生不带 → null）。
+  final VoiceRecognitionDiagnostics? diagnostics;
 
   /// 事件发生那一刻的原生会话 id（`<instance>:<generation>`）。
   ///
@@ -105,7 +119,8 @@ class VoiceNativeEvent {
     this.cause,
     this.reason,
     this.text,
-    this.code,
+    this.errorCode,
+    this.diagnostics,
     this.sessionId,
   });
 
@@ -114,13 +129,19 @@ class VoiceNativeEvent {
     final type = raw['type']?.toString() ?? '';
     if (type.isEmpty) return null;
     final rms = raw['rms'];
+    // GitLab #190：新原生给 reason + numeric code；旧原生只有字符串 code。
+    final rawReason = raw['reason'];
+    final rawCode = raw['code'];
+    final legacyCode = rawCode is String ? rawCode : null;
+    final numericCode = rawCode is num ? rawCode.toInt() : null;
     return VoiceNativeEvent(
       type,
       rms: rms is num ? rms.toDouble() : null,
       cause: raw['cause']?.toString(),
-      reason: raw['reason']?.toString(),
+      reason: rawReason?.toString() ?? legacyCode,
       text: raw['text']?.toString(),
-      code: raw['code']?.toString(),
+      errorCode: numericCode,
+      diagnostics: VoiceRecognitionDiagnostics.fromJson(raw['diagnostics']),
       sessionId: raw['sessionId']?.toString(),
     );
   }

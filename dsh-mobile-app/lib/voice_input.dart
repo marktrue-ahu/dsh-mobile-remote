@@ -207,10 +207,14 @@ class VoiceSystemCapability {
   /// 有至少一个能处理识别的系统服务（Android 上 SpeechRecognizer 需系统服务）。
   final bool recognizerServiceAvailable;
 
+  /// 系统识别服务包名（仅设置页/诊断展示；旧原生不带 → 空串）。
+  final String recognizerService;
+
   const VoiceSystemCapability({
     this.platformAvailable = false,
     this.microphoneGranted = false,
     this.recognizerServiceAvailable = false,
+    this.recognizerService = '',
   });
 
   /// 平台不支持 → unavailable；支持但未授权/无服务 → unverified（可引导用户授权/检查服务）；
@@ -222,6 +226,107 @@ class VoiceSystemCapability {
     }
     return VoiceAvailability.unverified; // 同段重试未真机验证，绝不标 available。
   }
+}
+
+/// 系统识别失败时原生返回的环境摘要（GitLab #190）。
+///
+/// 只含白名单字段：识别器可用性、服务包名、实际下发的 language、设备 locale、SDK。
+/// **绝不含**音频、转写文本、路径、用户名或凭据；上报/复制都只走这里。
+class VoiceRecognitionDiagnostics {
+  final bool recognitionAvailable;
+  final String recognizerService;
+  final String languageTag;
+  final String deviceLocale;
+  final int sdkInt;
+
+  const VoiceRecognitionDiagnostics({
+    this.recognitionAvailable = false,
+    this.recognizerService = '',
+    this.languageTag = '',
+    this.deviceLocale = '',
+    this.sdkInt = 0,
+  });
+
+  /// 旧原生不带该字段 → null（不猜环境）。
+  static VoiceRecognitionDiagnostics? fromJson(Object? raw) {
+    if (raw is! Map) return null;
+    String str(Object? v, int max) {
+      final s = v?.toString() ?? '';
+      final oneLine = s.replaceAll(RegExp(r'[\s\x00-\x1f]'), '_');
+      return oneLine.length <= max ? oneLine : oneLine.substring(0, max);
+    }
+
+    final sdk = raw['sdkInt'];
+    return VoiceRecognitionDiagnostics(
+      recognitionAvailable: raw['recognitionAvailable'] == true,
+      recognizerService: str(raw['recognizerService'], 128),
+      languageTag: str(raw['languageTag'], 35),
+      deviceLocale: str(raw['deviceLocale'], 35),
+      sdkInt: sdk is int ? sdk : 0,
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'recognitionAvailable': recognitionAvailable,
+        'recognizerService': recognizerService,
+        'languageTag': languageTag,
+        'deviceLocale': deviceLocale,
+        'sdkInt': sdkInt,
+      };
+}
+
+/// 一次失败的诊断快照（GitLab #190；UI 复制与宿主上报共用同一份数据）。
+///
+/// [reasonCode] 是契约 §3.5 的稳定短码；[errorCode] 是 Android numeric code。
+/// 宿主方式/云端方式没有原生 numeric code（null），仍可上报 method + reason。
+class VoiceFailureDetails {
+  final VoiceMethod method;
+  final String? reasonCode;
+  final int? errorCode;
+  final VoiceRecognitionDiagnostics? diagnostics;
+  final DateTime at;
+
+  const VoiceFailureDetails({
+    required this.method,
+    required this.at,
+    this.reasonCode,
+    this.errorCode,
+    this.diagnostics,
+  });
+
+  /// 上报给宿主的白名单 JSON（不包含音频/文本/令牌/路径/会话 id）。
+  Map<String, dynamic> toReportJson() => {
+        'schema': 1,
+        'method': method.storageKey,
+        if (reasonCode != null) 'reason': reasonCode,
+        'errorCode': errorCode,
+        if (diagnostics != null) 'diagnostics': diagnostics!.toJson(),
+        'occurredAt': at.toUtc().toIso8601String(),
+      };
+}
+
+/// Android `SpeechRecognizer.ERROR_*` numeric code → 常量名（未知值给 ERROR_CODE_n）。
+///
+/// 纯展示映射：不改语义、不猜原因；数值与 Android 公开常量一致。
+String systemErrorConstantName(int? code) {
+  if (code == null) return '';
+  return switch (code) {
+    1 => 'ERROR_NETWORK_TIMEOUT',
+    2 => 'ERROR_NETWORK',
+    3 => 'ERROR_AUDIO',
+    4 => 'ERROR_SERVER',
+    5 => 'ERROR_CLIENT',
+    6 => 'ERROR_SPEECH_TIMEOUT',
+    7 => 'ERROR_NO_MATCH',
+    8 => 'ERROR_RECOGNIZER_BUSY',
+    9 => 'ERROR_INSUFFICIENT_PERMISSIONS',
+    10 => 'ERROR_TOO_MANY_REQUESTS',
+    11 => 'ERROR_SERVER_DISCONNECTED',
+    12 => 'ERROR_LANGUAGE_NOT_SUPPORTED',
+    13 => 'ERROR_LANGUAGE_UNAVAILABLE',
+    14 => 'ERROR_CANNOT_CHECK_SUPPORT',
+    _ => 'ERROR_CODE_$code',
+  };
 }
 
 /// 宿主语音能力投影（fail-closed：缺字段即不可用，不猜测）。

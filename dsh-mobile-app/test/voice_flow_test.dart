@@ -426,6 +426,90 @@ void main() {
       await flow.cancel();
       flow.dispose();
     });
+
+    test('设置页切换方式后，另一实例（会话页）在 idle 时同步（#190）', () async {
+      final prefs = const VoicePrefs();
+      final chatFlow = makeFlow(FakeVoicePlatform(), FakeHostBackend(), prefs: prefs);
+      final settingsFlow = makeFlow(
+        FakeVoicePlatform(),
+        FakeHostBackend(),
+        prefs: prefs,
+      );
+      await chatFlow.init();
+      await settingsFlow.init();
+      expect(chatFlow.method, VoiceMethod.system);
+
+      // 设置页写入偏好 → 会话页收到代数通知并重新读取。
+      expect(await settingsFlow.chooseMethod(VoiceMethod.hostLocal), true);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(chatFlow.method, VoiceMethod.hostLocal);
+
+      chatFlow.dispose();
+      settingsFlow.dispose();
+    });
+
+    test('系统失败：能力位为真时 best-effort 上报白名单 JSON（#190）', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final api = host.api()..voiceDiagnosticsSupported = true;
+      final flow = VoiceFlow(api: api, platform: platform);
+      await flow.init();
+      expect(await flow.start(languageTag: 'zh-CN'), VoiceStartOutcome.started);
+      final stopping = flow.stop();
+      await Future<void>.delayed(Duration.zero);
+      platform.emit(const VoiceNativeEvent(
+        'error',
+        reason: 'audio',
+        errorCode: 5,
+        diagnostics: VoiceRecognitionDiagnostics(
+          recognitionAvailable: true,
+          recognizerService: 'com.google.android.googlequicksearchbox',
+          languageTag: 'zh-CN',
+          deviceLocale: 'zh-CN',
+          sdkInt: 34,
+        ),
+      ));
+      await stopping;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(host.paths, contains('/m/api/voice/diagnostics'));
+      final report = host.bodies.firstWhere((b) => b['schema'] == 1);
+      expect(report.keys.toSet(), {
+        'schema',
+        'method',
+        'reason',
+        'errorCode',
+        'diagnostics',
+        'occurredAt',
+      });
+      expect(report['method'], 'system');
+      expect(report['reason'], 'audio');
+      expect(report['errorCode'], 5);
+      final diagnostics = report['diagnostics'] as Map<String, dynamic>;
+      expect(diagnostics['recognizerService'],
+          'com.google.android.googlequicksearchbox');
+      expect(diagnostics['sdkInt'], 34);
+      final wire = jsonEncode(report);
+      for (final forbidden in ['audioBase64', 'token', 'text', '/home/']) {
+        expect(wire, isNot(contains(forbidden)));
+      }
+      flow.dispose();
+    });
+
+    test('旧宿主（能力位缺失）：失败不上报，不报错（#190）', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      expect(await flow.start(languageTag: 'zh-CN'), VoiceStartOutcome.started);
+      final stopping = flow.stop();
+      await Future<void>.delayed(Duration.zero);
+      platform.emit(const VoiceNativeEvent('error', reason: 'no-match'));
+      await stopping;
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(host.paths, isNot(contains('/m/api/voice/diagnostics')));
+      flow.dispose();
+    });
   });
 
   group('系统方式：识别结果只回调，不发送、不保留同段', () {
@@ -468,7 +552,7 @@ void main() {
       await flow.start();
       final stopping = flow.stop();
       await Future<void>.delayed(Duration.zero);
-      platform.emit(const VoiceNativeEvent('error', code: 'no-match'));
+      platform.emit(const VoiceNativeEvent('error', reason: 'no-match'));
       await stopping;
 
       expect(reasons, [VoiceReason.recognitionFailed]);
@@ -494,7 +578,7 @@ void main() {
         await flow.start();
         final stopping = flow.stop();
         await Future<void>.delayed(Duration.zero);
-        platform.emit(VoiceNativeEvent('error', code: pair.key));
+        platform.emit(VoiceNativeEvent('error', reason: pair.key));
         await stopping;
         expect(reasons, [pair.value]);
         flow.dispose();
@@ -1457,7 +1541,7 @@ void main() {
       ));
       platform.emit(const VoiceNativeEvent(
         'error',
-        code: 'no-match',
+        reason: 'no-match',
         sessionId: 'other-instance:99',
       ));
       // 等一次原生事件投递（旧实现会在这里用旧 final 收尾，故不能 0 延迟就断言）。

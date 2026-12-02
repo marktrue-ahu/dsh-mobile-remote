@@ -121,6 +121,12 @@ class VoiceFlow extends ChangeNotifier {
   /// `_systemResult` 的归属代次（0 = 无）；只有归属轮次能完成它。
   int _systemGeneration = 0;
 
+  /// 最近一次系统识别失败的诊断快照（GitLab #190；成功后/新录音时清空）。
+  VoiceFailureDetails? _failureDetails;
+
+  /// 方式偏好跨页变更监听（设置页写入 → 本实例在 idle 时立即跟上）。
+  VoidCallback? _methodRevisionListener;
+
   /// 转写成功（UI 负责插入光标/选区；**不发送**）。
   void Function(VoiceTranscript transcript)? onTranscript;
 
@@ -137,6 +143,9 @@ class VoiceFlow extends ChangeNotifier {
   VoiceReason get reason => _reason;
   double get level => _level;
   bool get isRecording => _phase == VoiceUiPhase.recording;
+
+  /// 最近一次系统识别失败的诊断快照（无失败 → null）。
+  VoiceFailureDetails? get failureDetails => _failureDetails;
   bool get isBusy =>
       _phase == VoiceUiPhase.starting ||
       _phase == VoiceUiPhase.recognizing ||
@@ -164,9 +173,32 @@ class VoiceFlow extends ChangeNotifier {
   Future<void> init() async {
     final stored = await prefs.loadMethod();
     _method = stored ?? VoiceMethod.system;
+    // GitLab #190：设置页写入方式后，本实例（会话页）在 idle 时立刻跟上，
+    // 避免「设置说电脑端、语音面板还在系统」的双真相。
+    if (_methodRevisionListener == null) {
+      void listener() => _onMethodPreferenceChanged();
+      _methodRevisionListener = listener;
+      VoicePrefs.methodRevision.addListener(listener);
+    }
     await refreshSystemCapability();
     _ensureEventSubscription();
     await refreshCatalog();
+  }
+
+  void _onMethodPreferenceChanged() {
+    if (_disposed) return;
+    if (_phase != VoiceUiPhase.idle) return;
+    unawaited(_reloadMethodFromPrefs());
+  }
+
+  Future<void> _reloadMethodFromPrefs() async {
+    final stored = await prefs.loadMethod();
+    final next = stored ?? VoiceMethod.system;
+    if (_disposed || _phase != VoiceUiPhase.idle || next == _method) return;
+    _method = next;
+    _reason = VoiceReason.none;
+    _failureDetails = null;
+    _notify();
   }
 
   /// 只在原生通道确实存在时订阅事件流。
@@ -220,6 +252,7 @@ class VoiceFlow extends ChangeNotifier {
     _controllerGeneration = 0;
     _method = next;
     _reason = VoiceReason.none;
+    _failureDetails = null;
     await prefs.saveMethod(next);
     _notify();
     return true;
@@ -257,9 +290,21 @@ class VoiceFlow extends ChangeNotifier {
   /// phase/controller/定时器/system 结果，也不得停掉新一轮的原生会话。
   Future<VoiceStartOutcome> start({String? languageTag}) async {
     if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
+    // GitLab #190：设置页可能刚改过方式；每次开录前现取一次偏好（同一份存储），
+    // 保证「切换后立即生效」，不依赖跨页通知是否正好在 idle 时到达。
+    try {
+      final stored = await prefs.loadMethod();
+      if (_disposed) return VoiceStartOutcome.abortedByBackground;
+      if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
+      _method = stored ?? VoiceMethod.system;
+    } catch (_) {
+      // 偏好读取失败：沿用当前方式（fail-open 只影响方式选择，不影响隐私边界）。
+    }
+    if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
     final generation = ++_flowGeneration;
     _phase = VoiceUiPhase.starting;
     _reason = VoiceReason.none;
+    _failureDetails = null;
     _notify();
     bool stale() => _disposed || generation != _flowGeneration || !_foreground;
 
@@ -594,6 +639,7 @@ class VoiceFlow extends ChangeNotifier {
     _phase = VoiceUiPhase.idle;
     _level = 0;
     _reason = VoiceReason.none;
+    _failureDetails = null;
     _notify();
   }
 
@@ -618,6 +664,7 @@ class VoiceFlow extends ChangeNotifier {
     _phase = VoiceUiPhase.idle;
     _level = 0;
     _reason = VoiceReason.none;
+    _failureDetails = null;
     _notify();
   }
 
@@ -790,6 +837,11 @@ class VoiceFlow extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    final revisionListener = _methodRevisionListener;
+    if (revisionListener != null) {
+      VoicePrefs.methodRevision.removeListener(revisionListener);
+      _methodRevisionListener = null;
+    }
     _prepareToken++;
     _flowGeneration++;
     _autoStop?.cancel();
@@ -828,6 +880,7 @@ class VoiceFlow extends ChangeNotifier {
     if (result.ok && result.transcript != null) {
       _phase = VoiceUiPhase.idle;
       _reason = VoiceReason.none;
+      _failureDetails = null;
       _notify();
       onTranscript?.call(result.transcript!);
       return;
@@ -839,6 +892,13 @@ class VoiceFlow extends ChangeNotifier {
       _notify();
       return;
     }
+    // GitLab #190：宿主方式/云端方式没有原生诊断字段，但仍保留一条 method+reason
+    // 快照供上报；系统方式优先用原生事件里更完整的快照（含 numeric code/环境）。
+    _failureDetails ??= VoiceFailureDetails(
+      method: _method,
+      reasonCode: reason.wireName,
+      at: DateTime.now(),
+    );
     final controller = _controller;
     final awaiting = _method == VoiceMethod.system ||
         (controller != null &&
@@ -846,6 +906,31 @@ class VoiceFlow extends ChangeNotifier {
     _phase = awaiting ? VoiceUiPhase.awaitingDecision : VoiceUiPhase.idle;
     _notify();
     onFailure?.call(reason);
+    // best-effort 上报：只落到电脑端日志，不改变本地 UI；旧宿主/失败一律静默。
+    unawaited(_reportDiagnostic(reason));
+  }
+
+  /// GitLab #190：把一条已白名单化的失败摘要交给宿主日志（仅能力位为真时）。
+  ///
+  /// 不 await、不抛错、不重试；请求体只含 method/reason/errorCode/环境摘要/时间。
+  Future<void> _reportDiagnostic(VoiceReason reason) async {
+    if (!api.voiceDiagnosticsSupported) return;
+    if (reason == VoiceReason.none ||
+        reason == VoiceReason.recordingCancelled ||
+        reason == VoiceReason.backgrounded) {
+      return;
+    }
+    final details = _failureDetails ??
+        VoiceFailureDetails(
+          method: _method,
+          reasonCode: reason.wireName,
+          at: DateTime.now(),
+        );
+    try {
+      await api.voiceDiagnosticReport(details.toReportJson());
+    } catch (_) {
+      // 诊断上报是 best-effort：宿主未连接/旧宿主/限流都不影响用户流程。
+    }
   }
 
   /// 可取消的轮询等待：取消准备/页面销毁时立刻醒过来，不留下悬挂定时器。
@@ -937,9 +1022,19 @@ class VoiceFlow extends ChangeNotifier {
         }
         break;
       case 'error':
+        // GitLab #190：保留稳定短码 + numeric code + 环境摘要，供失败卡片/复制/上报。
+        // 后台取消（code null / reason audio）也会走这里，但最终 reason 由 Dart 侧
+        // interrupt 的 backgrounded 覆盖，且 backgrounded 不会上报。
+        _failureDetails = VoiceFailureDetails(
+          method: VoiceMethod.system,
+          reasonCode: event.reason,
+          errorCode: event.errorCode,
+          diagnostics: event.diagnostics,
+          at: DateTime.now(),
+        );
         _completeSystem(
           _systemResult,
-          VoiceRecognizerFailure(VoiceReason.fromSystemErrorCode(event.code)),
+          VoiceRecognizerFailure(VoiceReason.fromSystemErrorCode(event.reason)),
         );
         break;
       case 'partial':
