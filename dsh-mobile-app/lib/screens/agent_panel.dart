@@ -21,6 +21,7 @@ import '../message_index.dart';
 import '../models.dart';
 import '../store.dart';
 import '../team.dart';
+import '../team_task_prefs.dart';
 import '../team_tasks.dart';
 import '../theme.dart';
 import '../toast.dart';
@@ -104,6 +105,9 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
   bool _tasksRequested = false;
   String? _expandedTaskId;
 
+  // #180：筛选/排序偏好跨主会话共享；默认最新在上 + 全部。
+  TeamTaskPrefs _taskPrefs = const TeamTaskPrefs();
+
   Api get _api => widget.apiClient ?? api;
 
   @override
@@ -111,6 +115,30 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
     super.initState();
     _tabs.addListener(_onTabChanged);
     _load();
+    _loadTaskPrefs();
+  }
+
+  Future<void> _loadTaskPrefs() async {
+    try {
+      final prefs = await TeamTaskPrefs.load();
+      if (!mounted) return;
+      setState(() => _taskPrefs = prefs);
+    } catch (_) {
+      // 偏好损坏/读取失败：保留默认，不阻塞任务板。
+    }
+  }
+
+  Future<void> _setTaskPrefs({
+    TeamTaskFilter? filter,
+    TeamTaskSort? sort,
+  }) async {
+    final next = _taskPrefs.copyWith(filter: filter, sort: sort);
+    setState(() => _taskPrefs = next);
+    try {
+      await next.save();
+    } catch (_) {
+      // 写失败仍保留本次会话选择；不把偏好错误伪装成任务板错误。
+    }
   }
 
   void _onTabChanged() {
@@ -139,6 +167,11 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
               supported: board.supported,
               enabled: board.enabled,
               tasks: previous!.tasks,
+              // #180 复审 P2：顺序证据属于它描述的那份列表——保留旧任务时必须同时保留
+              // 旧的 direction/source，绝不把失败响应里的新声明贴到旧列表上（否则旧列表会
+              // 被按新方向渲染，甚至把未确认的旧列表误升级成“可排序”）。
+              creationOrderDirection: previous.creationOrderDirection,
+              creationOrderSource: previous.creationOrderSource,
               failure: board.failure,
               unavailable: board.unavailable,
             )
@@ -634,10 +667,11 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
     }
 
     final failure = board.failure;
-    final tasks = board.tasks;
+    final allTasks = board.tasks;
     final refreshError = _tasksError;
-    final summary = _TaskSummary(tasks: tasks);
-    if (tasks.isEmpty &&
+    // #180：统计永远按全量，筛选只改变列表。
+    final summary = _TaskSummary(tasks: allTasks);
+    if (allTasks.isEmpty &&
         failure == null &&
         refreshError == null &&
         !board.unavailable) {
@@ -651,7 +685,7 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
         ),
       );
     }
-    if (tasks.isEmpty && board.unavailable) {
+    if (allTasks.isEmpty && board.unavailable) {
       return _TaskEmptyState(
         key: const ValueKey('agent-tasks-unavailable'),
         icon: Icons.hourglass_empty,
@@ -692,32 +726,216 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
                     'Invalid persisted task record: $failure',
                   ),
           ),
-        if (tasks.isNotEmpty) summary,
+        if (allTasks.isNotEmpty) summary,
+        _TaskBoardControls(
+          prefs: _taskPrefs,
+          creationOrderDirection: board.creationOrderDirection,
+          creationOrderSource: board.creationOrderSource,
+          onFilter: (filter) => _setTaskPrefs(filter: filter),
+          onSort: (sort) => _setTaskPrefs(sort: sort),
+        ),
         Expanded(
-          child: ListView.separated(
-            padding: EdgeInsets.zero,
-            itemCount: tasks.length,
-            separatorBuilder: (_, _) => Divider(
-              height: 1,
-              thickness: 1,
-              color: Theme.of(context).dividerColor.withValues(alpha: 0.5),
+          child: _FilteredTaskList(
+            allTasks: allTasks,
+            prefs: _taskPrefs,
+            creationOrderDirection: board.creationOrderDirection,
+            expandedTaskId: _expandedTaskId,
+            onExpand: (id) => setState(
+              () => _expandedTaskId = _expandedTaskId == id ? null : id,
             ),
-            itemBuilder: (_, index) {
-              final task = tasks[index];
-              return _TaskBoardRow(
-                task: task,
-                byId: {for (final item in tasks) item.id: item},
-                expanded: _expandedTaskId == task.id,
-                onTap: () => setState(
-                  () => _expandedTaskId = _expandedTaskId == task.id
-                      ? null
-                      : task.id,
-                ),
-              );
-            },
+            onResetFilter: () => _setTaskPrefs(filter: TeamTaskFilter.all),
           ),
         ),
       ],
+    );
+  }
+}
+
+class _FilteredTaskList extends StatelessWidget {
+  const _FilteredTaskList({
+    required this.allTasks,
+    required this.prefs,
+    required this.creationOrderDirection,
+    required this.expandedTaskId,
+    required this.onExpand,
+    required this.onResetFilter,
+  });
+
+  final List<TeamTask> allTasks;
+  final TeamTaskPrefs prefs;
+  final TeamTaskOrderDirection? creationOrderDirection;
+  final String? expandedTaskId;
+  final void Function(String id) onExpand;
+  final VoidCallback onResetFilter;
+
+  @override
+  Widget build(BuildContext context) {
+    final filtered = filterTeamTasks(allTasks, prefs.filter);
+    final tasks = applyTeamTaskSort(
+      filtered,
+      direction: creationOrderDirection,
+      sort: prefs.sort,
+    );
+    if (tasks.isEmpty) {
+      return _TaskEmptyState(
+        key: const ValueKey('agent-tasks-filter-empty'),
+        icon: Icons.filter_alt_off_outlined,
+        title: L10n.t('当前筛选没有任务', 'No tasks match this filter'),
+        detail: L10n.t(
+          '切换为「全部」可恢复查看所有任务。',
+          'Switch to “All” to see every task again.',
+        ),
+        action: FilledButton(
+          key: const ValueKey('agent-tasks-filter-reset'),
+          onPressed: onResetFilter,
+          child: Text(L10n.t('显示全部', 'Show all')),
+        ),
+      );
+    }
+    return ListView.separated(
+      padding: EdgeInsets.zero,
+      itemCount: tasks.length,
+      separatorBuilder: (_, _) => Divider(
+        height: 1,
+        thickness: 1,
+        color: Theme.of(context).dividerColor.withValues(alpha: 0.5),
+      ),
+      itemBuilder: (_, index) {
+        final task = tasks[index];
+        return _TaskBoardRow(
+          task: task,
+          byId: {for (final item in allTasks) item.id: item},
+          expanded: expandedTaskId == task.id,
+          onTap: () => onExpand(task.id),
+        );
+      },
+    );
+  }
+}
+
+class _TaskBoardControls extends StatelessWidget {
+  const _TaskBoardControls({
+    required this.prefs,
+    required this.creationOrderDirection,
+    required this.creationOrderSource,
+    required this.onFilter,
+    required this.onSort,
+  });
+
+  final TeamTaskPrefs prefs;
+  final TeamTaskOrderDirection? creationOrderDirection;
+  final TeamTaskOrderSource creationOrderSource;
+  final void Function(TeamTaskFilter filter) onFilter;
+  final void Function(TeamTaskSort sort) onSort;
+
+  @override
+  Widget build(BuildContext context) {
+    // #180：没有方向就没有创建先后——禁用排序并说明原因，不假装“最新在上”。
+    final confirmed = creationOrderDirection != null;
+    // 自核验排序必须明示依据，避免被误读成“宿主声明了创建顺序”。
+    final selfChecked =
+        confirmed && creationOrderSource == TeamTaskOrderSource.responseSelfCheck;
+    return Padding(
+      key: const ValueKey('agent-tasks-controls'),
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              for (final filter in TeamTaskFilter.values)
+                _TaskChoiceChip(
+                  key: ValueKey(
+                    'agent-tasks-filter-${TeamTaskPrefs.filterKey(filter)}',
+                  ),
+                  label: _filterLabel(filter),
+                  selected: prefs.filter == filter,
+                  onTap: () => onFilter(filter),
+                ),
+            ],
+          ),
+          const SizedBox(height: 6),
+          // 大字号下两个排序chip与提示各自换行，不用 Row+Expanded 硬挤。
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _TaskChoiceChip(
+                key: const ValueKey('agent-tasks-sort-newest'),
+                label: Text(L10n.t('最新在前', 'Newest first')),
+                selected:
+                    confirmed && prefs.sort == TeamTaskSort.newestFirst,
+                enabled: confirmed,
+                onTap: () => onSort(TeamTaskSort.newestFirst),
+              ),
+              _TaskChoiceChip(
+                key: const ValueKey('agent-tasks-sort-oldest'),
+                label: Text(L10n.t('最早在前', 'Oldest first')),
+                selected: confirmed && prefs.sort == TeamTaskSort.oldestFirst,
+                enabled: confirmed,
+                onTap: () => onSort(TeamTaskSort.oldestFirst),
+              ),
+            ],
+          ),
+          if (selfChecked) ...[
+            const SizedBox(height: 2),
+            Text(
+              L10n.t(
+                '顺序依据宿主任务 ID 单调性核验，非宿主显式能力声明',
+                'Order verified by host task-ID monotonicity, not a host capability declaration',
+              ),
+              key: const ValueKey('agent-tasks-order-self-check'),
+              style: TextStyle(fontSize: 10.5, color: DshColors.ink3(context)),
+            ),
+          ],
+          if (!confirmed) ...[
+            const SizedBox(height: 2),
+            Text(
+              L10n.t(
+                '宿主未提供可核验的创建顺序，暂按原顺序显示',
+                'Creation order unconfirmed; keeping host order',
+              ),
+              key: const ValueKey('agent-tasks-order-unconfirmed'),
+              style: TextStyle(fontSize: 10.5, color: DshColors.ink3(context)),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+Widget _filterLabel(TeamTaskFilter filter) => switch (filter) {
+  TeamTaskFilter.all => Text(L10n.t('全部', 'All')),
+  TeamTaskFilter.pending => Text(L10n.t('待处理', 'Pending')),
+  TeamTaskFilter.inProgress => Text(L10n.t('进行中', 'In progress')),
+  TeamTaskFilter.completed => Text(L10n.t('已完成', 'Completed')),
+};
+
+class _TaskChoiceChip extends StatelessWidget {
+  const _TaskChoiceChip({
+    super.key,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.enabled = true,
+  });
+
+  final Widget label;
+  final bool selected;
+  final VoidCallback onTap;
+  final bool enabled;
+
+  @override
+  Widget build(BuildContext context) {
+    return ChoiceChip(
+      label: label,
+      selected: selected,
+      onSelected: enabled ? (_) => onTap() : null,
+      visualDensity: VisualDensity.compact,
     );
   }
 }
