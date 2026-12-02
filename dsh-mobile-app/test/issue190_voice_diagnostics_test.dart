@@ -2,6 +2,7 @@
 //
 // 覆盖：numeric code 常量名、原生事件新旧 wire 兼容、环境摘要白名单/截断、
 // 上报 JSON 白名单、诊断复制文本不含敏感字段、三方式前置条件三态。
+import 'package:dsh_mobile_app/api.dart';
 import 'package:dsh_mobile_app/voice_input.dart';
 import 'package:dsh_mobile_app/voice_native.dart';
 import 'package:dsh_mobile_app/voice_settings.dart';
@@ -9,6 +10,22 @@ import 'package:dsh_mobile_app/widgets/voice_input.dart' as voice_ui;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  group('宿主能力位（旧宿主回退）', () {
+    test('voiceDiagnostics 能力位：声明才上报，缺失/异常一律 false', () {
+      final api = Api();
+      api.applyCapabilities({
+        'voiceDiagnostics': {'version': 1, 'supported': true},
+      });
+      expect(api.voiceDiagnosticsSupported, true);
+      api.applyCapabilities({});
+      expect(api.voiceDiagnosticsSupported, false);
+      api.applyCapabilities({
+        'voiceDiagnostics': {'version': 1, 'supported': 'yes'},
+      });
+      expect(api.voiceDiagnosticsSupported, false);
+    });
+  });
+
   group('numeric code → Android 常量名', () {
     test('已知码与未知码', () {
       expect(systemErrorConstantName(1), 'ERROR_NETWORK_TIMEOUT');

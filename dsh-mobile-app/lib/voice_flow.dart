@@ -980,7 +980,8 @@ class VoiceFlow extends ChangeNotifier {
       'network',
       'system',
     };
-    if (!nativeReasons.contains(report['reason'])) {
+    if (report['reason'] is! String ||
+        !nativeReasons.contains(report['reason'])) {
       report['reason'] = 'system';
     }
     try {

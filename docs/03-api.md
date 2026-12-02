@@ -130,6 +130,7 @@
 
 - `capabilities.turnTail`：轮末页脚能力位（v3.3，issue #52/#53）：宿主注册了 `workspaceChanges` 服务时返回 `{ "version": 1, "presented": true, "changed": true, "changesDiff": true }`，否则 `presented` 仍可为真而 `changed`/`changesDiff` 为假；旧插件不下发该字段，App 据此不渲染轮末卡片与展示模式设置。判据与字段详见 §6.20，SSE hello 同名字段与之同判据、同形状。
 - `capabilities.toolCards`：工具卡结构化能力位（v3.3，issue #54）：`{ "version": 1, "tools": [本插件实际投影的工具名…] }`；bootstrap 与 SSE hello 同判据，App 逐工具决定专用卡或通用卡，缺失时全部通用卡（见 §6.24）。v3.4（issue #68）追加 `ptc: { "version": 1 }`：新 App 据此把 PTC 子调用合入根工具卡；旧 App 忽略该键，`version`/`tools` 语义不变（见 §6.24.1）。
+- `capabilities.voiceDiagnostics`：语音系统识别失败诊断上报能力位（v3.3.2，issue #190）：`{ "version": 1, "supported": true }`；bootstrap 与 SSE hello 同形状。旧宿主不声明 → App 只保留本地诊断卡与复制，不上报、不重试（见 §6.29）。
 - `plugin.hostId`：宿主**稳定身份**（随机 UUID，持久化于插件状态目录；与访问口令、`instanceId` 无关，issue #60 R15）。手机用它隔离通知账本（同口令的不同宿主不得互相撤销）；旧插件缺失该字段时 App 回退既有 scope。
 
 - 未认证：`401`（见通用约定）。
@@ -384,6 +385,7 @@
 | GET | `/m/api/diagnostics` | 环境诊断（服务端端点实测，v2.1） |
 | GET | `/m/api/balance` | DeepSeek 官方余额（服务端代查，v2.1） |
 | GET | `/m/api/account-usage` | 用量与额度（服务端代查，v3.1.5） |
+| POST | `/m/api/voice/diagnostics` | 系统识别失败诊断摘要（只写宿主日志；v3.3.2，issue #190） |
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
@@ -1748,3 +1750,52 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   - `transaction`：`{opId, phase, rolledBack, terminal, result:{ok,reason}}` 的窄投影（自更新事务的权威事实，供人工核对；不含 release/路径原文）。
 - 手机端提示：`plugin-mutation-busy` →「已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试」；`plugin-mutation-result-unknown` → 明确写出「结果未知，手机端不能自动恢复，也不会判定为成功或已回滚，请在电脑端核对并移除遗留锁后重试」；`plugin-mutation-lock-unavailable` →「电脑端插件锁暂时不可用，本次没有开始任何操作，请稍后重试」（不暗示有操作在跑）。
 - 未验证（真机/多实例边界）：跨手机真机并发验收；同一 profile 的不同路径别名（符号链接已由 realpath 归并，仅单测覆盖）；同一 profile 多宿主实例同时运行。
+
+
+### 6.29 POST /m/api/voice/diagnostics（语音系统识别失败诊断摘要，v3.3.2，issue #190）
+
+**用途**：手机端系统识别（Android `SpeechRecognizer`）失败时，把一条**已白名单化**的摘要交给电脑端日志，便于用户贴日志定位（无识别服务 / 语言包缺失 / 网络不可达 / 识别器忙 / 录音链路异常）。宿主只写一行日志，不落盘、不转发、不进会话/SSE/`/diagnostics`。
+
+- **方法/鉴权**：仅 `POST`；走全局 `/m/api` 鉴权门（`x-mobile-token`/cookie），非 GET/HEAD 同时受既有跨站拦截与失败限流。GET/HEAD → 405。
+- **请求体（≤4 KiB；未知键整条拒绝，不做宽容解析）**：
+
+  ```json
+  {
+    "schema": 1,
+    "method": "system",
+    "reason": "audio",
+    "errorCode": 5,
+    "diagnostics": {
+      "recognitionAvailable": true,
+      "recognizerService": "com.google.android.googlequicksearchbox",
+      "languageTag": "zh-CN",
+      "deviceLocale": "zh-CN",
+      "sdkInt": 34
+    },
+    "occurredAt": "2026-12-02T17:00:00.000Z"
+  }
+  ```
+
+  | 字段 | 类型 | 约束 |
+  |---|---|---|
+  | `schema` | int | 必须为 `1` |
+  | `method` | string | `system` / `host-local` / `deepseek-cloud`；**当前 App 只上报 `system`**（宿主本地/云端失败已由 `voice-adapter` 以稳定码写宿主日志） |
+  | `reason` | string | 契约 §3.5 短码：`permission`/`audio`/`busy`/`no-match`/`timeout`/`network`/`system` |
+  | `errorCode` | int? | `null` 或 `-1..10000`（Android numeric code） |
+  | `diagnostics` | object? | 可选；出现时五个键必须齐全：`recognitionAvailable`(bool)、`recognizerService`(`[A-Za-z0-9._-]{0,128}`)、`languageTag`/`deviceLocale`(`[A-Za-z0-9-]{0,35}`)、`sdkInt`(0..1000) |
+  | `occurredAt` | string | ISO-8601，≤32 字符，可被 `Date.parse` 解析 |
+
+  **明确不接受**：音频/字节/base64、转写文本、用户名、token、绝对路径、自由文本 message、sessionId、宿主地址。
+- **大小上限**：声明 `content-length > 4096` → 413 `payload-too-large`；读取时以 4096 为硬上限。
+- **限流**：进程内滑动窗口，60s 最多 10 条、两条之间至少 2s；超限 429 `diagnostic-rate-limited` + `retry-after`（秒）。App 侧 best-effort：不重试、不影响 UI。
+- **落盘与级别**：仅 `ctx.logger.warn` 一行：
+
+  ```text
+  mobile-remote: voice-diagnostic method=system reason=audio code=5 at=2026-12-02T17:00:00.000Z recognitionAvailable=true service=com.google.android.googlequicksearchbox language=zh-CN locale=zh-CN sdk=34
+  ```
+
+  所有值先经白名单/正则/数值范围校验后才拼接；拒绝路径不打印请求体（防日志注入）。
+- **成功/失败**：200 `{ok:true, logged:true}`；400 `invalid-diagnostic`（固定 `detail` 省略，不回显）；413 `payload-too-large`；429 `diagnostic-rate-limited`；503 `diagnostic-unavailable`（日志写入异常）。任何失败都不产生副作用。
+- **旧宿主回退**：bootstrap 与 SSE `hello` 的 `capabilities.voiceDiagnostics` 为 `{version:1, supported:true}`；旧宿主不声明该键 → App 只显示本地诊断卡与复制入口，**不上报、不重试**。
+- **隐私**：本端点不接收也不记录音频、转写文本、用户名、token、绝对路径或自由文本；`recognizerService` 只允许包名样式，`languageTag`/`deviceLocale` 只允许 BCP47 样式。
+- **未验证**：真机系统识别失败的真实分布、真实宿主日志落盘、真实旧宿主回退（单测只覆盖路由/白名单/限流/日志格式）。
