@@ -162,7 +162,15 @@ function toolEnv(fixture, { aapt = true } = {}) {
 	const pathValue = aapt
 		? pathJoin([fixture.binDir, process.env.PATH ?? ""])
 		: pathJoin([dirname(process.execPath), "/usr/bin", "/bin"]);
-	return { ...process.env, HOME: fixture.home, PATH: pathValue };
+	const env = { ...process.env, HOME: fixture.home, PATH: pathValue };
+	if (!aapt) {
+		// 2026-12-01：`findApkTools` 除了 PATH 还会从 ANDROID_HOME/ANDROID_SDK_ROOT 的
+		// build-tools 发现 SDK 自带 aapt；只清 PATH 在装有 Android SDK 的机器上会误判成
+		// 「有 aapt 但执行失败」。模拟“无 aapt”时必须同时移除 SDK 变量，否则门禁假红。
+		delete env.ANDROID_HOME;
+		delete env.ANDROID_SDK_ROOT;
+	}
+	return env;
 }
 
 function buildCarrier(fixture, { appVersion = fixture.appVersion ?? APP_VERSION, aapt = true, pluginTgz = fixture.tgz } = {}) {
