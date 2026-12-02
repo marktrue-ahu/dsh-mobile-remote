@@ -929,13 +929,16 @@ class VoiceFlow extends ChangeNotifier {
       _notify();
       return;
     }
-    // GitLab #190：宿主方式/云端方式没有原生诊断字段，但仍保留一条 method+reason
-    // 快照供上报；系统方式优先用原生事件里更完整的快照（含 numeric code/环境）。
-    _failureDetails ??= VoiceFailureDetails(
-      method: _method,
-      reasonCode: reason.wireName,
-      at: DateTime.now(),
-    );
+    // GitLab #190：只有系统方式有原生诊断（numeric code/环境摘要）；宿主方式的
+    // 失败码已由宿主 voice-adapter 以稳定码写日志，这里不重复上报。
+    // 系统方式优先用原生事件里更完整的快照；无原生事件（如 60s 超时）用短码兜底。
+    if (_method == VoiceMethod.system) {
+      _failureDetails ??= VoiceFailureDetails(
+        method: _method,
+        reasonCode: reason.wireName,
+        at: DateTime.now(),
+      );
+    }
     final controller = _controller;
     final awaiting = _method == VoiceMethod.system ||
         (controller != null &&
@@ -957,14 +960,31 @@ class VoiceFlow extends ChangeNotifier {
         reason == VoiceReason.backgrounded) {
       return;
     }
+    // 只上报系统方式失败：宿主本地/云端失败已由 voice-adapter 写稳定码日志。
+    if (_method != VoiceMethod.system) return;
     final details = _failureDetails ??
         VoiceFailureDetails(
-          method: _method,
+          method: VoiceMethod.system,
           reasonCode: reason.wireName,
           at: DateTime.now(),
         );
+    if (details.method != VoiceMethod.system) return;
+    final report = details.toReportJson();
+    // 契约 reason 只接受原生短码；App 侧原因码（如 recognitionFailed）归并为 system。
+    const nativeReasons = {
+      'permission',
+      'audio',
+      'busy',
+      'no-match',
+      'timeout',
+      'network',
+      'system',
+    };
+    if (!nativeReasons.contains(report['reason'])) {
+      report['reason'] = 'system';
+    }
     try {
-      await api.voiceDiagnosticReport(details.toReportJson());
+      await api.voiceDiagnosticReport(report);
     } catch (_) {
       // 诊断上报是 best-effort：宿主未连接/旧宿主/限流都不影响用户流程。
     }

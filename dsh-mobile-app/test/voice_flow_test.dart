@@ -496,6 +496,21 @@ void main() {
       flow.dispose();
     });
 
+    test('宿主方式失败不上报（宿主已按稳定码记日志，#190）', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend()..transcribeError = 'transcription-failed';
+      final api = host.api()..voiceDiagnosticsSupported = true;
+      final flow = VoiceFlow(api: api, platform: platform);
+      await flow.init();
+      expect(await flow.start(languageTag: 'zh-CN'), VoiceStartOutcome.started);
+      await flow.stop();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(host.paths, isNot(contains('/m/api/voice/diagnostics')));
+      expect(flow.failureDetails, isNull);
+      flow.dispose();
+    });
+
     test('旧宿主（能力位缺失）：失败不上报，不报错（#190）', () async {
       final platform = FakeVoicePlatform();
       final host = FakeHostBackend();
