@@ -522,6 +522,9 @@ test('手机自更新（宿主管理器通道）覆盖全事务：进行中管�
     config: { pluginUpdateManifest: 'npm' },
     pluginUpdates: {
       npmPackageView,
+      // 注入宿主管理器结论：探测是异步的，首请求可能还没 settle；不能靠环境变量
+      // DSH_PROFILE 等让测试在开发机上碰巧变绿（CI 未设置 DSH_* 时必红）。
+      hostCapabilities: { managerAvailable: true, updatable: true, state: 'ready', channel: 'host-manager', hmrAvailable: false, hmrReason: '', managerReason: '', installedVersion: '', packageName: PLUGIN_PACKAGE },
       capabilities: () => ({ canSelfUpdate: true, updateChannel: 'host-manager' }),
       schedule: (fn) => { jobs.push(fn); },
       runHostUpdate: async () => { await updateGate; return { ok: true }; },
@@ -624,6 +627,9 @@ test('自更新入口同样结算遗留锁：事务已终态时不会被一把�
     config: { pluginUpdateManifest: 'npm' },
     pluginUpdates: {
       npmPackageView,
+      // 注入宿主管理器结论：探测是异步的，首请求可能还没 settle；不能靠环境变量
+      // DSH_PROFILE 等让测试在开发机上碰巧变绿（CI 未设置 DSH_* 时必红）。
+      hostCapabilities: { managerAvailable: true, updatable: true, state: 'ready', channel: 'host-manager', hmrAvailable: false, hmrReason: '', managerReason: '', installedVersion: '', packageName: PLUGIN_PACKAGE },
       capabilities: () => ({ canSelfUpdate: true, updateChannel: 'host-manager' }),
       schedule: (fn) => { jobs.push(fn); },
       runHostUpdate: async () => ({ ok: true }),
