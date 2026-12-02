@@ -1,5 +1,7 @@
-// 手机端“用量与额度”详情页。
+// 手机端“用量与额度”详情页与可复用面板。
 // 余额与配额按来源独立展示；配额窗口不相加，凭据永不下发到 App。
+// issue #182：上下文抽屉复用本文件的数据来源、刷新/加载/失败语义与隐私提示，
+// 通过 UsageDetailView 在详情页和抽屉中共用同一套实现，避免两处口径漂移。
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -10,28 +12,56 @@ import '../models.dart';
 import '../store.dart';
 import '../theme.dart';
 
-class UsageScreen extends StatefulWidget {
+/// 独立页面：保留原有路由入口，内容与 AppBar 由 [UsageDetailView] 提供。
+class UsageScreen extends StatelessWidget {
   final AppStore store;
   final UsageSnapshot? initial;
 
   const UsageScreen({super.key, required this.store, this.initial});
 
   @override
-  State<UsageScreen> createState() => _UsageScreenState();
+  Widget build(BuildContext context) {
+    return UsageDetailView(store: store, initial: initial);
+  }
 }
 
-class _UsageScreenState extends State<UsageScreen> {
+/// 可复用“用量与额度”面板。
+///
+/// 传入 [api] 以便抽屉复用调用方已配置的 Api；缺省仍用全局 Api。
+/// [embedded] 为 true 时省略页面级 AppBar 与 Swipe Refresh 的外层材料，
+/// 但数据来源、状态文案、独立来源/窗口展示与隐私语义与设置页完全一致。
+class UsageDetailView extends StatefulWidget {
+  final AppStore? store;
+  final UsageSnapshot? initial;
+  final Api? api;
+  final bool embedded;
+
+  const UsageDetailView({
+    super.key,
+    this.store,
+    this.initial,
+    this.api,
+    this.embedded = false,
+  });
+
+  @override
+  State<UsageDetailView> createState() => UsageDetailViewState();
+}
+
+class UsageDetailViewState extends State<UsageDetailView> {
   UsageSnapshot? _snapshot;
   String? _errorCode; // partial | outdated | failed
   bool _loading = false;
   Timer? _clock;
   DateTime _now = DateTime.now();
 
+  Api get _api => widget.api ?? api;
+
   @override
   void initState() {
     super.initState();
     _snapshot = widget.initial;
-    widget.store.addListener(_onStoreChanged);
+    widget.store?.addListener(_onStoreChanged);
     _clock = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() => _now = DateTime.now());
     });
@@ -41,7 +71,7 @@ class _UsageScreenState extends State<UsageScreen> {
   @override
   void dispose() {
     _clock?.cancel();
-    widget.store.removeListener(_onStoreChanged);
+    widget.store?.removeListener(_onStoreChanged);
     super.dispose();
   }
 
@@ -62,6 +92,8 @@ class _UsageScreenState extends State<UsageScreen> {
         _ => null,
       };
 
+  Future<void> refresh() => _refresh();
+
   Future<void> _refresh() async {
     if (_loading) return;
     setState(() {
@@ -69,7 +101,7 @@ class _UsageScreenState extends State<UsageScreen> {
       _errorCode = null;
     });
     try {
-      final snapshot = await api.accountUsage(refresh: true);
+      final snapshot = await _api.accountUsage(refresh: true);
       if (!mounted) return;
       setState(() {
         _snapshot = snapshot;
@@ -90,12 +122,14 @@ class _UsageScreenState extends State<UsageScreen> {
 
   @override
   Widget build(BuildContext context) {
-    final snapshot = _snapshot;
+    if (widget.embedded) {
+      return _content(context);
+    }
     return Scaffold(
       appBar: AppBar(
         leading: IconButton(
           icon: const Icon(Icons.arrow_back, size: 20),
-          onPressed: () => Navigator.of(context).pop(),
+          onPressed: () => Navigator.of(context).maybePop(),
         ),
         title: Text(
           L10n.t('用量与额度', 'Usage & Allowance'),
@@ -115,52 +149,57 @@ class _UsageScreenState extends State<UsageScreen> {
           ),
         ],
       ),
-      body: RefreshIndicator(
-        onRefresh: _refresh,
-        child: ListView(
-          physics: const AlwaysScrollableScrollPhysics(),
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
-          children: [
-            Text(
-              L10n.t(
-                '各提供方独立显示余额或配额；不同窗口与来源不会相加。',
-                'Balances and quota windows are shown independently; windows and sources are never added together.',
-              ),
-              style: TextStyle(
-                fontSize: 12,
-                height: 1.5,
-                color: DshColors.ink3(context),
-              ),
+      body: _content(context),
+    );
+  }
+
+  Widget _content(BuildContext context) {
+    final snapshot = _snapshot;
+    return RefreshIndicator(
+      onRefresh: _refresh,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 28),
+        children: [
+          Text(
+            L10n.t(
+              '各提供方独立显示余额或配额；不同窗口与来源不会相加。',
+              'Balances and quota windows are shown independently; windows and sources are never added together.',
             ),
-            if (_errorText != null) ...[
-              const SizedBox(height: 10),
-              _notice(_errorText!, Icons.info_outline, DshColors.warn(context)),
-            ],
-            const SizedBox(height: 12),
-            if (snapshot == null && _loading)
-              const Padding(
-                padding: EdgeInsets.only(top: 90),
-                child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
-              )
-            else if (snapshot == null || snapshot.sources.isEmpty)
-              _emptyState(snapshot)
-            else ...[
-              for (final source in snapshot.sources) _sourceCard(source),
-              if (snapshot.fetchedAt != null) ...[
-                const SizedBox(height: 4),
-                Center(
-                  child: Text(
-                    '${L10n.t('最近更新：', 'Last updated: ')}${_formatDate(snapshot.fetchedAt!)}',
-                    style: TextStyle(
-                      fontSize: 11,
-                      color: DshColors.ink3(context),
-                    ),
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.5,
+              color: DshColors.ink3(context),
+            ),
+          ),
+          if (_errorText != null) ...[
+            const SizedBox(height: 10),
+            _notice(_errorText!, Icons.info_outline, DshColors.warn(context)),
+          ],
+          const SizedBox(height: 12),
+          if (snapshot == null && _loading)
+            const Padding(
+              padding: EdgeInsets.only(top: 90),
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+            )
+          else if (snapshot == null || snapshot.sources.isEmpty)
+            _emptyState(snapshot)
+          else ...[
+            for (final source in snapshot.sources) _sourceCard(source),
+            if (snapshot.fetchedAt != null) ...[
+              const SizedBox(height: 4),
+              Center(
+                child: Text(
+                  '${L10n.t('最近更新：', 'Last updated: ')}${_formatDate(snapshot.fetchedAt!)}',
+                  style: TextStyle(
+                    fontSize: 11,
+                    color: DshColors.ink3(context),
                   ),
                 ),
-              ],
+              ),
             ],
           ],
-        ),
+        ],
       ),
     );
   }
@@ -286,8 +325,11 @@ class _UsageScreenState extends State<UsageScreen> {
               : '${source.currency} ');
     final amount = source.amountNumber;
     final amountColor = source.available ? DshColors.brand(context) : DshColors.ink3(context);
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.end,
+    // issue #182：窄屏/大字号下金额与说明可能换行，避免 Row 溢出。
+    return Wrap(
+      crossAxisAlignment: WrapCrossAlignment.end,
+      spacing: 8,
+      runSpacing: 2,
       children: [
         Text(
           currency,
@@ -305,7 +347,6 @@ class _UsageScreenState extends State<UsageScreen> {
             color: amountColor,
           ),
         ),
-        const SizedBox(width: 8),
         Padding(
           padding: const EdgeInsets.only(bottom: 4),
           child: Text(
