@@ -10,6 +10,7 @@ import 'package:dsh_mobile_app/api.dart';
 import 'package:dsh_mobile_app/voice_flow.dart';
 import 'package:dsh_mobile_app/voice_input.dart';
 import 'package:dsh_mobile_app/voice_native.dart';
+import 'package:dsh_mobile_app/voice_prefs.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -24,12 +25,33 @@ class FakeVoicePlatform implements VoicePlatform {
   VoiceNativeCapability? capabilityResult;
   List<int> pcm = List<int>.filled(3200, 1);
   bool stopRecordingThrows = false;
+
+  /// 只让**下一次**原生启动抛错（验证旧轮的迟到失败不覆盖新一轮）。
   Object? startError;
+
+  /// 原生侧真实会话状态（复审 P1：断言「phase=idle 但原生在采」不存在）。
+  bool recordingActive = false;
+  bool systemActive = false;
+  int abortCount = 0;
+  int cancelSystemCount = 0;
 
   /// 可控阻塞点（复审 P1：验证 start 在 catalog/权限/原生启动 await 期间被后台打断）。
   Completer<VoicePermission>? permissionGate;
   Completer<void>? systemStartGate;
   Completer<void>? recordingStartGate;
+
+  /// 一次性阻塞点：只挂住**第一次** abortRecording（验证 interrupt 的 await 与新一轮交错）。
+  Completer<void>? abortGate;
+  bool _abortGateUsed = false;
+
+  /// 调用真的进入假实现（确定性交错：用它们对齐时序，不靠 sleep）。
+  Completer<void>? permissionEntered;
+  Completer<void>? recordingStartEntered;
+  Completer<void>? systemStartEntered;
+
+  void _mark(Completer<void>? signal) {
+    if (signal != null && !signal.isCompleted) signal.complete();
+  }
 
   @override
   Stream<VoiceNativeEvent> get events => controller.stream;
@@ -51,6 +73,7 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<VoicePermission> requestPermission() async {
     calls.add('requestPermission');
+    _mark(permissionEntered);
     final gate = permissionGate;
     if (gate != null) return gate.future;
     return permission;
@@ -65,14 +88,21 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<void> startRecording({int maxSeconds = 120}) async {
     calls.add('startRecording:$maxSeconds');
+    _mark(recordingStartEntered);
     final gate = recordingStartGate;
     if (gate != null) await gate.future;
-    if (startError != null) throw startError!;
+    final error = startError;
+    if (error != null) {
+      startError = null;
+      throw error;
+    }
+    recordingActive = true;
   }
 
   @override
   Future<VoicePcmClip> stopRecording() async {
     calls.add('stopRecording');
+    recordingActive = false;
     if (stopRecordingThrows) throw const VoicePlatformException('voice-no-audio');
     return VoicePcmClip(pcm16le: pcm, frames: pcm.length ~/ 2);
   }
@@ -80,6 +110,15 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<void> abortRecording() async {
     calls.add('abortRecording');
+    abortCount++;
+    // 先按「调用当下」生效，再等闸门：避免闸门放开后误清掉新一轮的会话状态。
+    recordingActive = false;
+    systemActive = false;
+    final gate = abortGate;
+    if (gate != null && !_abortGateUsed) {
+      _abortGateUsed = true;
+      await gate.future;
+    }
   }
 
   @override
@@ -88,9 +127,15 @@ class FakeVoicePlatform implements VoicePlatform {
     int maxSeconds = 120,
   }) async {
     calls.add('startSystemRecognition:$maxSeconds');
+    _mark(systemStartEntered);
     final gate = systemStartGate;
     if (gate != null) await gate.future;
-    if (startError != null) throw startError!;
+    final error = startError;
+    if (error != null) {
+      startError = null;
+      throw error;
+    }
+    systemActive = true;
   }
 
   @override
@@ -101,6 +146,8 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<void> cancelSystemRecognition() async {
     calls.add('cancelSystemRecognition');
+    cancelSystemCount++;
+    systemActive = false;
   }
 }
 
@@ -143,6 +190,12 @@ class FakeHostBackend {
   /// 阻塞 catalog 返回（验证「start 在 catalog await 期间切后台」）。
   Completer<void>? catalogGate;
 
+  /// catalog 返回失败（验证「旧轮迟到的失败不得覆盖新一轮能力」）。
+  bool catalogError = false;
+
+  /// catalog 请求真的进入假宿主（确定性交错）。
+  Completer<void>? catalogEntered;
+
   Api api() {
     final client = MockClient((request) async {
       paths.add(request.url.path);
@@ -151,8 +204,15 @@ class FakeHostBackend {
           : jsonDecode(request.body) as Map<String, dynamic>;
       if (body.isNotEmpty) bodies.add(body);
       if (request.url.path.endsWith('/voice/catalog')) {
+        final entered = catalogEntered;
+        if (entered != null && !entered.isCompleted) entered.complete();
         final gate = catalogGate;
         if (gate != null) await gate.future;
+        if (catalogError) {
+          return http.Response(
+              jsonEncode({'error': 'voice-unavailable'}), 503,
+              headers: {'content-type': 'application/json'});
+        }
         return http.Response(jsonEncode(catalog), 200,
             headers: {'content-type': 'application/json'});
       }
@@ -186,11 +246,32 @@ VoiceFlow makeFlow(
   FakeVoicePlatform platform,
   FakeHostBackend host, {
   Duration poll = const Duration(milliseconds: 5),
+  VoicePrefs? prefs,
 }) => VoiceFlow(
   api: host.api(),
   platform: platform,
   pollInterval: poll,
+  prefs: prefs ?? const VoicePrefs(),
 );
+
+/// 只把云端的「首次告知」读取换成可控 Future（验证迟到的同意检查不得覆盖新一轮）。
+class GatedConsentPrefs extends VoicePrefs {
+  GatedConsentPrefs(this._firstCheck);
+
+  final Future<bool> _firstCheck;
+  final Completer<void> entered = Completer<void>();
+  int cloudConsentCalls = 0;
+
+  @override
+  Future<bool> cloudConsentGiven() {
+    cloudConsentCalls++;
+    if (cloudConsentCalls == 1) {
+      if (!entered.isCompleted) entered.complete();
+      return _firstCheck;
+    }
+    return Future<bool>.value(true);
+  }
+}
 
 void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
@@ -778,6 +859,368 @@ void main() {
       expect(platform.calls, contains('startRecording:120'));
       await flow.cancel();
       expect(flow.phase, VoiceUiPhase.idle);
+      flow.dispose();
+    });
+  });
+
+  // 复审 P1（并发）：旧 start 的 stale 清理绝不能取消/覆盖新一轮录音。
+  //
+  // 时序骨架：轮1 卡在 catalog/权限/原生启动 → 切后台（interrupt 作废轮1）→
+  // 回前台轮2 正常 recording → 轮1 的 await 这才返回（stale）→ 必须只清理轮1自己。
+  group('并发 P1：旧 start 的 stale 清理不得取消新一轮', () {
+    /// 不变量：UI 回 idle 时原生不得还在采音（否则用户没有任何入口停）。
+    void expectNoHiddenCapture(FakeVoicePlatform platform, VoiceFlow flow) {
+      if (flow.phase == VoiceUiPhase.idle) {
+        expect(platform.recordingActive, false, reason: 'phase=idle 但原生仍在采音');
+        expect(platform.systemActive, false, reason: 'phase=idle 但系统识别仍在采音');
+      }
+    }
+
+    test('a) 轮1 卡 catalog（成功迟到）→ 轮2 录音不受影响、能正常 stop', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final catalogGate = Completer<void>();
+      final catalogEntered = Completer<void>();
+      host.catalogGate = catalogGate;
+      host.catalogEntered = catalogEntered;
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await catalogEntered.future;
+      expect(flow.phase, VoiceUiPhase.starting);
+      await flow.handleAppLifecycle(false);
+      expect(flow.phase, VoiceUiPhase.idle);
+      await flow.handleAppLifecycle(true);
+
+      // 轮2 的 catalog 直通（轮1 的请求还挂在旧闸门上）。
+      host.catalogGate = null;
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+      final abortsBefore = platform.abortCount;
+
+      catalogGate.complete();
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      // 关键：旧轮不得把新一轮置 idle、不得 cancel 新一轮的 controller。
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(flow.isRecording, true);
+      expect(platform.recordingActive, true);
+      expect(platform.abortCount, abortsBefore);
+      expectNoHiddenCapture(platform, flow);
+
+      // 轮2 controller 未被 cancel：stop 不早退、能拿到结果、且不自动发送消息。
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.recordingActive, false);
+      expect(host.paths.where((p) => p.contains('/api/send')), isEmpty);
+      flow.dispose();
+    });
+
+    test('a2) 轮1 卡 catalog（失败迟到）→ 不覆盖轮2 能力快照与状态', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final catalogGate = Completer<void>();
+      final catalogEntered = Completer<void>();
+      host.catalogGate = catalogGate;
+      host.catalogEntered = catalogEntered;
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await catalogEntered.future;
+      await flow.handleAppLifecycle(false);
+      await flow.handleAppLifecycle(true);
+
+      host.catalogGate = null;
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+
+      host.catalogError = true; // 轮1 的 catalog 迟到且失败
+      catalogGate.complete();
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(flow.phase, VoiceUiPhase.recording);
+      // 旧轮的失败不得把新一轮的可用性打成不可用。
+      expect(flow.availability, VoiceAvailability.available);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      flow.dispose();
+    });
+
+    test('轮1 卡权限申请 → 权限迟到：不改 phase、轮2 不早退', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final permissionGate = Completer<VoicePermission>();
+      final permissionEntered = Completer<void>();
+      platform.permissionGate = permissionGate;
+      platform.permissionEntered = permissionEntered;
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await permissionEntered.future;
+      expect(platform.calls, contains('requestPermission'));
+      await flow.handleAppLifecycle(false);
+      await flow.handleAppLifecycle(true);
+
+      platform.permissionGate = null;
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(platform.recordingActive, true);
+      final abortsBefore = platform.abortCount;
+
+      permissionGate.complete(VoicePermission.granted);
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.abortCount, abortsBefore);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      flow.dispose();
+    });
+
+    test('b) 轮1 原生启动悬挂 → 后台 → 轮2 开始 → 轮1 迟到成功：只停轮1', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final recordingGate = Completer<void>();
+      final recordingEntered = Completer<void>();
+      platform.recordingStartGate = recordingGate;
+      platform.recordingStartEntered = recordingEntered;
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await recordingEntered.future;
+      expect(platform.calls, contains('startRecording:120'));
+      await flow.handleAppLifecycle(false);
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.abortCount, 1);
+      await flow.handleAppLifecycle(true);
+
+      platform.recordingStartGate = null;
+      final second = flow.start(); // 轮2 等轮1 的原生启动 settle 后才占用原生
+      recordingGate.complete(); // 轮1 原生迟到「成功开麦」
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(await second, VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+      // 轮1 迟到的会话被自己停掉；两次 abort 都在轮2 占用原生之前，未误停轮2。
+      expect(platform.abortCount, 2);
+      expectNoHiddenCapture(platform, flow);
+
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.recordingActive, false);
+      flow.dispose();
+    });
+
+    test('轮1 原生启动迟到抛错：不改轮2 的 phase/reason', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final recordingGate = Completer<void>();
+      final recordingEntered = Completer<void>();
+      platform.recordingStartGate = recordingGate;
+      platform.recordingStartEntered = recordingEntered;
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await recordingEntered.future;
+      await flow.handleAppLifecycle(false);
+      await flow.handleAppLifecycle(true);
+
+      platform.recordingStartGate = null;
+      final second = flow.start();
+      platform.startError = const VoicePlatformException('voice-recorder-busy');
+      recordingGate.complete();
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(await second, VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(flow.reason, VoiceReason.none);
+      expect(platform.abortCount, 1);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      flow.dispose();
+    });
+
+    test('云端同意检查迟到（未同意）：不覆盖轮2、不弹同意框', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'deepseek-cloud'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final consentGate = Completer<bool>();
+      final prefs = GatedConsentPrefs(consentGate.future);
+      final flow = makeFlow(platform, host, prefs: prefs);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start(); // 轮1 卡在「首次告知」读取
+      await prefs.entered.future;
+      expect(flow.phase, VoiceUiPhase.starting);
+      await flow.handleAppLifecycle(false);
+      await flow.handleAppLifecycle(true);
+
+      expect(await flow.start(), VoiceStartOutcome.started); // 轮2：用户已同意
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+
+      consentGate.complete(false); // 轮1 的检查迟到且为「未同意」
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(flow.reason, VoiceReason.none);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(host.bodies.last['providerId'], 'deepseek-cloud');
+      flow.dispose();
+    });
+
+    test('c) interrupt 等待原生取消期间新一轮起步：返回后不覆盖新一轮', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final recordingGate = Completer<void>();
+      final recordingEntered = Completer<void>();
+      final abortGate = Completer<void>();
+      platform.recordingStartGate = recordingGate;
+      platform.recordingStartEntered = recordingEntered;
+      platform.abortGate = abortGate;
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await recordingEntered.future;
+      expect(platform.calls, contains('startRecording:120'));
+
+      final interrupting = flow.interrupt(); // 第一次 abort 被闸门挂住
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.abortCount, 1);
+
+      platform.recordingStartGate = null;
+      recordingGate.complete(); // 轮1 原生 settle → stale 清理 → 释放原生闸门
+      final second = flow.start();
+      expect(await second, VoiceStartOutcome.started);
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+
+      abortGate.complete(); // 放开 interrupt 还在等的 abort
+      await interrupting;
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+      expect(platform.abortCount, 2);
+
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.recordingActive, false);
+      flow.dispose();
+    });
+
+    test('d) 轮1 stale 返回后轮2 录音中切后台：等待决定、无重叠采集', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final catalogGate = Completer<void>();
+      final catalogEntered = Completer<void>();
+      host.catalogGate = catalogGate;
+      host.catalogEntered = catalogEntered;
+      final flow = makeFlow(platform, host);
+      await flow.init();
+
+      final first = flow.start();
+      await catalogEntered.future;
+      await flow.handleAppLifecycle(false);
+      await flow.handleAppLifecycle(true);
+
+      host.catalogGate = null;
+      expect(await flow.start(), VoiceStartOutcome.started);
+      catalogGate.complete();
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(flow.phase, VoiceUiPhase.recording);
+
+      await flow.handleAppLifecycle(false);
+      expect(flow.phase, VoiceUiPhase.awaitingDecision);
+      expect(flow.isRecording, false);
+      expect(platform.recordingActive, false); // 采集已停，不是「idle 但还在采」
+      expect(flow.hasRetainedClip, true);
+      expect(host.paths, isNot(contains('/m/api/voice/transcribe'))); // 不自动上传
+      expectNoHiddenCapture(platform, flow);
+      flow.dispose();
+    });
+
+    test('系统方式：轮1 原生识别启动迟到 → 只取消轮1，轮2 能 stop 拿到结果', () async {
+      final platform = FakeVoicePlatform();
+      final systemGate = Completer<void>();
+      final systemEntered = Completer<void>();
+      platform.systemStartGate = systemGate;
+      platform.systemStartEntered = systemEntered;
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      final first = flow.start();
+      await systemEntered.future;
+      expect(platform.calls, contains('startSystemRecognition:120'));
+      await flow.handleAppLifecycle(false);
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.cancelSystemCount, 1);
+      await flow.handleAppLifecycle(true);
+
+      platform.systemStartGate = null;
+      final second = flow.start();
+      systemGate.complete();
+      expect(await first, VoiceStartOutcome.abortedByBackground);
+      expect(await second, VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.systemActive, true);
+      expect(platform.cancelSystemCount, 2);
+
+      final stopping = flow.stop();
+      await Future<void>.delayed(Duration.zero);
+      platform.emit(const VoiceNativeEvent('final', text: '轮2 系统结果'));
+      await stopping;
+      expect(transcripts.single.text, '轮2 系统结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(host.paths.where((p) => p.contains('/voice/transcribe')), isEmpty);
+      flow.dispose();
+    });
+
+    test('对照：正常单轮 start→stop 不受影响', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(flow.phase, VoiceUiPhase.recording);
+      expect(platform.recordingActive, true);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      expect(platform.recordingActive, false);
+      expect(platform.abortCount, 0);
       flow.dispose();
     });
   });

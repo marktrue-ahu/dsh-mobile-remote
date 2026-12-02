@@ -77,6 +77,9 @@ class VoiceFlow extends ChangeNotifier {
   VoiceSystemCapability _system = const VoiceSystemCapability();
   VoiceMethod _method = VoiceMethod.system;
   VoiceController? _controller;
+
+  /// `_controller` 的归属代次（0 = 无）；旧轮清理不得动别人的 controller。
+  int _controllerGeneration = 0;
   VoiceUiPhase _phase = VoiceUiPhase.idle;
   VoiceReason _reason = VoiceReason.none;
   double _level = 0;
@@ -87,10 +90,23 @@ class VoiceFlow extends ChangeNotifier {
   bool _foreground = true;
   int _prepareToken = 0;
   int _flowGeneration = 0;
+
+  /// 原生会话归属：最近一次占用原生（录音 / 系统识别）的代次；0 = 无会话。
+  ///
+  /// 只有归属代次自己的清理才允许 abort/cancel 原生：旧轮的迟到清理绝不停掉新一轮。
+  int _nativeGeneration = 0;
+
+  /// 原生启动串行闸门：上一轮原生启动（含其 stale 清理）真正 settle 前，
+  /// 下一轮不得占用原生，避免「旧轮取消掉新轮会话」的竞态（Dart 层序列化，
+  /// 不引入原生会话 ID、不改通道协议）。
+  Future<void> _nativeStartBarrier = Future<void>.value();
   Timer? _autoStop;
   Timer? _pollTimer;
   Completer<void>? _pollWait;
   Completer<VoiceTranscript>? _systemResult;
+
+  /// `_systemResult` 的归属代次（0 = 无）；只有归属轮次能完成它。
+  int _systemGeneration = 0;
 
   /// 转写成功（UI 负责插入光标/选区；**不发送**）。
   void Function(VoiceTranscript transcript)? onTranscript;
@@ -149,11 +165,23 @@ class VoiceFlow extends ChangeNotifier {
 
   /// 刷新 catalog（每次现取；失败 → fail-closed，不缓存旧 true）。
   Future<void> refreshCatalog() async {
+    _caps = await _fetchCatalog();
+    _notify();
+  }
+
+  Future<VoiceCapabilities> _fetchCatalog() async {
     try {
-      _caps = await api.voiceCatalog();
+      return await api.voiceCatalog();
     } catch (_) {
-      _caps = const VoiceCapabilities(reason: 'voice-unavailable');
+      return const VoiceCapabilities(reason: 'voice-unavailable');
     }
+  }
+
+  /// start 里的 catalog 刷新：陈旧轮次的迟到结果（含失败）不得覆盖新一轮的能力快照。
+  Future<void> _refreshCatalogFor(int generation) async {
+    final caps = await _fetchCatalog();
+    if (_disposed || generation != _flowGeneration) return;
+    _caps = caps;
     _notify();
   }
 
@@ -168,6 +196,7 @@ class VoiceFlow extends ChangeNotifier {
     _flowGeneration++;
     _controller?.cancel();
     _controller = null;
+    _controllerGeneration = 0;
     _method = next;
     _reason = VoiceReason.none;
     await prefs.saveMethod(next);
@@ -200,6 +229,11 @@ class VoiceFlow extends ChangeNotifier {
   ///
   /// **第一行就标记 starting 并捕获代次**：catalog、权限、原生启动任一 await 期间
   /// 切后台/取消都会让本次启动作废，绝不在 await 返回后偷偷开麦（契约 §3.6）。
+  ///
+  /// 并发约定（复审 P1）：每次 start 都是独立「轮次」；该轮自己的 controller、
+  /// 系统识别 completer、原生会话、定时器都带代次归属。陈旧轮次（代次已被
+  /// 后台/取消/新一轮取代）只能清理**自己**的局部资源，不得改当前轮的
+  /// phase/controller/定时器/system 结果，也不得停掉新一轮的原生会话。
   Future<VoiceStartOutcome> start({String? languageTag}) async {
     if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
     final generation = ++_flowGeneration;
@@ -208,8 +242,8 @@ class VoiceFlow extends ChangeNotifier {
     _notify();
     bool stale() => _disposed || generation != _flowGeneration || !_foreground;
 
-    await refreshCatalog();
-    if (stale()) return _abortStart();
+    await _refreshCatalogFor(generation);
+    if (stale()) return _abortStart(generation);
 
     final availability = this.availability;
     switch (availability) {
@@ -217,16 +251,19 @@ class VoiceFlow extends ChangeNotifier {
         if (_method == VoiceMethod.deepSeekCloud &&
             provider?.configured == false) {
           return _failStart(
+            generation,
             VoiceReason.credentialsMissing,
             VoiceStartOutcome.cloudNotConfigured,
           );
         }
         return _failStart(
+          generation,
           VoiceReason.methodUnavailable,
           VoiceStartOutcome.unavailable,
         );
       case VoiceAvailability.needsPreparation:
         return _failStart(
+          generation,
           VoiceReason.providerUnprepared,
           VoiceStartOutcome.needsPreparation,
         );
@@ -235,12 +272,18 @@ class VoiceFlow extends ChangeNotifier {
         break;
     }
     if (_method == VoiceMethod.deepSeekCloud && !await cloudConsentGiven()) {
-      return _failStart(VoiceReason.none, VoiceStartOutcome.needsCloudConsent);
+      // 陈旧轮次不得把新一轮的 starting 改成 idle/needsCloudConsent（会错误弹同意框）。
+      if (stale()) return _abortStart(generation);
+      return _failStart(
+        generation,
+        VoiceReason.none,
+        VoiceStartOutcome.needsCloudConsent,
+      );
     }
-    if (stale()) return _abortStart();
+    if (stale()) return _abortStart(generation);
 
     final permission = await platform.requestPermission();
-    if (stale()) return _abortStart();
+    if (stale()) return _abortStart(generation);
     _system = VoiceSystemCapability(
       platformAvailable: _system.platformAvailable,
       microphoneGranted: permission.isGranted,
@@ -249,6 +292,7 @@ class VoiceFlow extends ChangeNotifier {
     _notify();
     if (!permission.isGranted) {
       return _failStart(
+        generation,
         VoiceReason.permissionDenied,
         permission == VoicePermission.permanentlyDenied
             ? VoiceStartOutcome.permissionPermanentlyDenied
@@ -265,15 +309,29 @@ class VoiceFlow extends ChangeNotifier {
       retainFailedClip: _method != VoiceMethod.system,
     );
     _controller = controller;
+    _controllerGeneration = generation;
     if (!controller.start()) {
-      return _failStart(VoiceReason.none, VoiceStartOutcome.busy);
+      return _failStart(generation, VoiceReason.none, VoiceStartOutcome.busy);
     }
     final limit = controller.maxDurationSeconds;
+    Completer<VoiceTranscript>? systemWait;
+    // 原生会话一次只允许一轮占用：先排队（等上一轮原生启动及其 stale 清理 settle），
+    // 再复核代次/前台；期间若有新一轮起步，本轮不占用原生、直接作废。
+    final previousNativeStart = _nativeStartBarrier;
+    final nativeStartDone = Completer<void>();
+    _nativeStartBarrier = nativeStartDone.future;
     try {
+      await previousNativeStart;
+      if (stale()) {
+        return _abortStart(generation, controller: controller);
+      }
+      _nativeGeneration = generation;
       if (_method == VoiceMethod.system) {
-        _systemResult = Completer<VoiceTranscript>();
-        // 中断/取消路径可能先完成这个 Future：先挂一个空监听，避免 unhandled error。
-        _systemResult!.future.ignore();
+        systemWait = Completer<VoiceTranscript>();
+        // 中断/取消路径可能先完成这个 Future：先挂空监听，避免 unhandled error。
+        systemWait.future.ignore();
+        _systemResult = systemWait;
+        _systemGeneration = generation;
         await platform.startSystemRecognition(
           languageTag: languageTag,
           maxSeconds: limit,
@@ -281,35 +339,63 @@ class VoiceFlow extends ChangeNotifier {
       } else {
         await platform.startRecording(maxSeconds: limit);
       }
+      // 原生启动回调返回后必须再复核：await 期间可能已切后台/被取消。
+      if (stale()) {
+        // 本轮仍握着串行闸门：此刻不可能有新一轮占用原生，停掉本轮的会话即可。
+        await _cancelNative();
+        _nativeGeneration = 0;
+        return _abortStart(
+          generation,
+          controller: controller,
+          systemResult: systemWait,
+        );
+      }
     } on VoicePlatformException catch (e) {
+      // 陈旧轮次的原生失败同样不得改新一轮的 phase/reason；只清本轮 controller。
       controller.cancel();
+      if (_nativeGeneration == generation) _nativeGeneration = 0;
+      if (stale()) {
+        return _abortStart(
+          generation,
+          controller: controller,
+          systemResult: systemWait,
+        );
+      }
       return _failStart(
+        generation,
         e.code == 'voice-permission'
             ? VoiceReason.permissionDenied
             : VoiceReason.methodUnavailable,
         VoiceStartOutcome.failed,
       );
-    }
-    // 原生启动回调返回后必须再复核：await 期间可能已切后台/被取消。
-    if (stale()) {
-      // 原生可能真的开了麦：立刻停掉（无采集时调用是幂等空操作）。
-      await _cancelNative();
-      controller.cancel();
-      return _abortStart();
+    } finally {
+      nativeStartDone.complete();
     }
     _phase = VoiceUiPhase.recording;
     _level = 0;
-    // Dart 侧计时器双保险：原生到点也会发 autoStopped。
+    // Dart 侧计时器双保险：原生到点也会发 autoStopped。回调带代次守卫：
+    // 旧轮遗留的定时器不得替新一轮 stop()。
     _autoStop = Timer(Duration(seconds: limit), () {
+      if (_disposed ||
+          generation != _flowGeneration ||
+          _phase != VoiceUiPhase.recording) {
+        return;
+      }
       unawaited(stop());
     });
     _notify();
     return VoiceStartOutcome.started;
   }
 
-  /// 启动前置检查失败：回到 idle 并给出稳定原因。
-  VoiceStartOutcome _failStart(VoiceReason reason, VoiceStartOutcome outcome) {
-    if (_phase == VoiceUiPhase.starting) {
+  /// 启动前置检查失败：只有仍是当前轮时才回到 idle 并给出稳定原因。
+  VoiceStartOutcome _failStart(
+    int generation,
+    VoiceReason reason,
+    VoiceStartOutcome outcome,
+  ) {
+    if (!_disposed &&
+        generation == _flowGeneration &&
+        _phase == VoiceUiPhase.starting) {
       _phase = VoiceUiPhase.idle;
       _reason = reason;
       _notify();
@@ -317,13 +403,46 @@ class VoiceFlow extends ChangeNotifier {
     return outcome;
   }
 
-  /// 启动途中被后台/取消：丢弃本次启动（若原生已启动，调用方先 cancel 原生）。
-  VoiceStartOutcome _abortStart() {
-    _controller?.cancel();
-    _controller = null;
+  /// 启动途中被后台/取消：丢弃本次启动（若本轮已占用原生，调用方先停原生）。
+  ///
+  /// 只清理**本代次自己的**局部资源；只有代次仍是当前轮时才允许改共享状态
+  /// （phase/controller/定时器/system 结果）。旧轮的迟到清理绝不碰新一轮。
+  VoiceStartOutcome _abortStart(
+    int generation, {
+    VoiceController? controller,
+    Completer<VoiceTranscript>? systemResult,
+  }) {
+    controller?.cancel();
     _completeSystem(
+      systemResult,
       const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
     );
+    if (systemResult != null && identical(_systemResult, systemResult)) {
+      _systemResult = null;
+      _systemGeneration = 0;
+    }
+    if (controller != null && identical(_controller, controller)) {
+      _controller = null;
+      _controllerGeneration = 0;
+    }
+    if (generation != _flowGeneration || _disposed) {
+      return VoiceStartOutcome.abortedByBackground;
+    }
+    _autoStop?.cancel();
+    _autoStop = null;
+    if (_controllerGeneration == generation) {
+      _controller?.cancel();
+      _controller = null;
+      _controllerGeneration = 0;
+    }
+    if (_systemGeneration == generation) {
+      _completeSystem(
+        _systemResult,
+        const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
+      );
+      _systemResult = null;
+      _systemGeneration = 0;
+    }
     _phase = VoiceUiPhase.idle;
     _level = 0;
     _reason = VoiceReason.backgrounded;
@@ -351,6 +470,7 @@ class VoiceFlow extends ChangeNotifier {
           await platform.stopSystemRecognition();
         } on VoicePlatformException {
           _completeSystem(
+            wait,
             const VoiceRecognizerFailure(VoiceReason.recognitionFailed),
           );
         }
@@ -419,7 +539,15 @@ class VoiceFlow extends ChangeNotifier {
   Future<void> discard() async {
     _flowGeneration++;
     _autoStop?.cancel();
+    _autoStop = null;
     _controller?.discard();
+    _controller = null;
+    _controllerGeneration = 0;
+    final wait = _takeSystemResult();
+    _completeSystem(
+      wait,
+      const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
+    );
     _phase = VoiceUiPhase.idle;
     _level = 0;
     _reason = VoiceReason.none;
@@ -428,13 +556,22 @@ class VoiceFlow extends ChangeNotifier {
 
   /// 用户取消（录音中/等待决定）：丢弃音频，回 idle。
   Future<void> cancel() async {
-    _flowGeneration++;
+    final round = _flowGeneration;
+    final generation = ++_flowGeneration;
     _autoStop?.cancel();
+    _autoStop = null;
     _controller?.cancel();
+    _controller = null;
+    _controllerGeneration = 0;
+    final wait = _takeSystemResult();
     _completeSystem(
+      wait,
       const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
     );
-    await _cancelNative();
+    // 只停被取消那一轮的原生会话（本轮的才可能归属它；幂等）。
+    await _stopNativeThrough(round);
+    // await 期间可能已有新一轮起步：只清理本轮，绝不覆盖新一轮状态。
+    if (_disposed || generation != _flowGeneration) return;
     _phase = VoiceUiPhase.idle;
     _level = 0;
     _reason = VoiceReason.none;
@@ -444,19 +581,27 @@ class VoiceFlow extends ChangeNotifier {
   /// 后台/来电中断：停录并进入等待决定，绝不自动上传。
   Future<void> interrupt() async {
     _autoStop?.cancel();
+    _autoStop = null;
     if (_phase == VoiceUiPhase.starting) {
-      // 启动途中（catalog/权限/原生启动 await）：作废代次并尽力停掉可能已启动的原生。
-      _flowGeneration++;
-      await _cancelNative();
-      _controller?.cancel();
+      // 启动途中（catalog/权限/原生启动 await）：同步作废代次并清掉本轮状态
+      // （回前台的新一轮立刻可启动），再停掉**被作废的**那一轮可能已开麦的原生。
+      final round = _flowGeneration;
+      ++_flowGeneration;
+      final controller = _controller;
       _controller = null;
+      _controllerGeneration = 0;
+      final wait = _takeSystemResult();
       _completeSystem(
+        wait,
         const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
       );
+      controller?.cancel();
       _phase = VoiceUiPhase.idle;
       _level = 0;
       _reason = VoiceReason.backgrounded;
       _notify();
+      // 状态先落地、再等原生：await 期间回前台的新一轮不会被这里覆盖。
+      await _stopNativeThrough(round);
       return;
     }
     if (_phase == VoiceUiPhase.recognizing) {
@@ -470,11 +615,13 @@ class VoiceFlow extends ChangeNotifier {
       return;
     }
     if (_phase != VoiceUiPhase.recording) return;
+    final round = _flowGeneration;
+    ++_flowGeneration;
     final controller = _controller;
     if (_method == VoiceMethod.system) {
-      _flowGeneration++;
-      await _cancelNative();
+      final wait = _takeSystemResult();
       _completeSystem(
+        wait,
         const VoiceRecognizerFailure(VoiceReason.backgrounded),
       );
       controller?.interruptForBackground();
@@ -482,11 +629,16 @@ class VoiceFlow extends ChangeNotifier {
       _level = 0;
       _reason = VoiceReason.backgrounded;
       _notify();
+      // 状态先落地、再等原生取消：await 期间的新一轮不会被这里覆盖。
+      await _stopNativeThrough(round);
       return;
     }
-    _flowGeneration++;
+    final generation = _flowGeneration;
     try {
       final clip = await platform.stopRecording();
+      if (_nativeGeneration == round) _nativeGeneration = 0;
+      // await 期间可能已有新一轮起步：本轮字节直接丢弃，不改新一轮状态。
+      if (generation != _flowGeneration) return;
       if (clip.pcm16le.isEmpty) {
         controller?.interruptForBackground();
       } else {
@@ -498,9 +650,12 @@ class VoiceFlow extends ChangeNotifier {
         controller?.retainInterruptedClip(wav);
       }
     } on Object {
+      if (_nativeGeneration == round) _nativeGeneration = 0;
+      if (generation != _flowGeneration) return;
       // 原生已停/无字节：仍进入等待决定（用户可重新录音），不静默丢流程。
       controller?.interruptForBackground();
     }
+    if (generation != _flowGeneration) return;
     _phase = VoiceUiPhase.awaitingDecision;
     _level = 0;
     _reason = VoiceReason.backgrounded;
@@ -588,15 +743,20 @@ class VoiceFlow extends ChangeNotifier {
     _prepareToken++;
     _flowGeneration++;
     _autoStop?.cancel();
+    _autoStop = null;
     _cancelPollWait();
     _controller?.cancel();
+    final wait = _takeSystemResult();
     _completeSystem(
+      wait,
       const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
     );
+    _nativeGeneration = 0;
     unawaited(_cancelNative());
     _sub?.cancel();
     _sub = null;
     _controller = null;
+    _controllerGeneration = 0;
     super.dispose();
   }
 
@@ -653,17 +813,39 @@ class VoiceFlow extends ChangeNotifier {
     if (wait != null && !wait.isCompleted) wait.complete();
   }
 
+  /// 停掉原生会话：只允许对**已被取代/被取消**的轮次执行（`owner <= round`）。
+  ///
+  /// 新一轮已占用的原生会话绝不触碰；无会话时是空操作（幂等）。
+  Future<void> _stopNativeThrough(int round) async {
+    final owner = _nativeGeneration;
+    if (owner == 0 || owner > round) return;
+    _nativeGeneration = 0;
+    await _cancelNative();
+  }
+
   Future<void> _cancelNative() async {
+    // 两条消息必须先发出去再等结果：否则 await abort 期间新一轮的
+    // startSystemRecognition 可能先到，随后这条 cancel 会误杀它的会话。
+    final abort = _quietly(platform.abortRecording);
+    final cancelSystem = _quietly(platform.cancelSystemRecognition);
+    await abort;
+    await cancelSystem;
+  }
+
+  Future<void> _quietly(Future<void> Function() op) async {
     try {
-      await platform.abortRecording();
-    } catch (_) {}
-    try {
-      await platform.cancelSystemRecognition();
+      await op();
     } catch (_) {}
   }
 
-  void _completeSystem(Object error) {
+  Completer<VoiceTranscript>? _takeSystemResult() {
     final wait = _systemResult;
+    _systemResult = null;
+    _systemGeneration = 0;
+    return wait;
+  }
+
+  void _completeSystem(Completer<VoiceTranscript>? wait, Object error) {
     if (wait != null && !wait.isCompleted) {
       wait.completeError(error);
     }
@@ -694,6 +876,7 @@ class VoiceFlow extends ChangeNotifier {
         break;
       case 'error':
         _completeSystem(
+          _systemResult,
           VoiceRecognizerFailure(VoiceReason.fromSystemErrorCode(event.code)),
         );
         break;
