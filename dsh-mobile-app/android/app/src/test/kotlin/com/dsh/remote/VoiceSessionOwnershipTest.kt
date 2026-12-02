@@ -31,4 +31,33 @@ class VoiceSessionOwnershipTest {
         assertTrue(VoiceSessionOwnership.matches("vf1:1", "vf1:1", "vf1:1"))
         assertFalse(VoiceSessionOwnership.matches("vf1:2", "vf1:1", "vf1:1"))
     }
+
+    @Test
+    fun `读线程收尾：只有自己仍是当前会话才清全局`() {
+        val mine = Any()
+        val other = Any()
+        // 同一 record + 同一 id：可以清。
+        assertTrue(
+            VoiceSessionOwnership.shouldClearGlobal(
+                sessionId = "vf1:1",
+                recordingSessionId = "vf1:1",
+                currentRecord = mine,
+                ownRecord = mine,
+            ),
+        )
+        // 旧客户端（无 id）且 record 仍是自己：可以清。
+        assertTrue(
+            VoiceSessionOwnership.shouldClearGlobal(null, "vf1:1", mine, mine),
+        )
+        // 全局已换成别人的 record：绝不能清（TOCTOU 的关键）。
+        assertFalse(
+            VoiceSessionOwnership.shouldClearGlobal("vf1:1", "vf1:1", other, mine),
+        )
+        // 会话 id 已被新会话替换：不能清。
+        assertFalse(
+            VoiceSessionOwnership.shouldClearGlobal("vf1:1", "vf1:2", mine, mine),
+        )
+        // 全局已空：不能清（幂等，只释放自己）。
+        assertFalse(VoiceSessionOwnership.shouldClearGlobal("vf1:1", null, null, mine))
+    }
 }

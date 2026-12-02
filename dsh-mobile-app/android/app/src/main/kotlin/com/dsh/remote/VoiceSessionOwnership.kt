@@ -14,4 +14,24 @@ package com.dsh.remote
 internal object VoiceSessionOwnership {
     fun matches(requested: String?, recording: String?, buffered: String?): Boolean =
         requested == null || requested == recording || requested == buffered
+
+    /**
+     * 读线程收尾时是否允许清全局会话状态（#181 TOCTOU 闭包）。
+     *
+     * 判定必须是「对象同一性 **且** 会话 id 仍匹配」：当前 AudioRecord 已换成别人的、
+     * 或会话 id 已被替换，都不能清全局——只能释放自己捕获的 record。
+     *
+     * 该判定与随后的清理在 **main 线程串行**执行（读线程通过 `mainHandler.post` 提交），
+     * 因此判定与写入之间不会插入 start/stop（单写线程不变式，见 VoiceBridge 类注释）。
+     * [currentRecord]/[ownRecord] 用 Any? 只为可单测，不引入 Android 类型。
+     */
+    fun shouldClearGlobal(
+        sessionId: String?,
+        recordingSessionId: String?,
+        currentRecord: Any?,
+        ownRecord: Any?,
+    ): Boolean {
+        if (ownRecord == null || currentRecord !== ownRecord) return false
+        return sessionId == null || sessionId == recordingSessionId
+    }
 }

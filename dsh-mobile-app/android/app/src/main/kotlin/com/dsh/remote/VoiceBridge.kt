@@ -42,6 +42,15 @@ import kotlin.math.sqrt
  * - 无前台服务：只在前台录音；切后台/来电停采集，已采字节留给 Dart 决定（识别或丢弃）。
  * - 错误只回稳定码（`voice-permission` / `voice-recorder-busy` / `voice-unavailable` 等），
  *   不透传系统原文、路径或用户内容。
+ *
+ * 线程模型（#181 并发 P1，TOCTOU 闭合）：
+ * - **全局会话状态（audioRecord / recording / recordingSessionId / recordBuffer /
+ *   recordBufferSessionId / recordFuture / recognizer*）的唯一写线程是 main。**
+ *   startRecording / stopCapture / stopRecording / onAppBackground / 读线程收尾
+ *   全部在主线程串行执行，因此「比较 owner → 清理」之间不会插入其它会话操作，无需锁。
+ * - 读线程只用 volatile 快照（recording / recordingSessionId）决定是否继续，只写
+ *   自己捕获的 ByteArrayOutputStream、只 emit 带自己 sessionId 的事件；退出时
+ *   `finishCapture` 把全局清理 post 到 main 串行执行，绝不直接改全局引用。
  */
 class VoiceBridge(
     private val activity: FlutterActivity,
@@ -71,7 +80,6 @@ class VoiceBridge(
     private val recordExecutor: ExecutorService = Executors.newSingleThreadExecutor()
     private var audioRecord: AudioRecord? = null
     private var recordFuture: Future<*>? = null
-    private var recordThread: Thread? = null
     @Volatile private var recording = false
     private var recordBuffer: ByteArrayOutputStream? = null
 
@@ -346,18 +354,13 @@ class VoiceBridge(
         val bufferSize = minBuffer * 2
         // 线程启动处捕获 owner 三元组 + 上限，读循环内不再读全局会话状态。
         recordFuture = recordExecutor.submit {
-            recordThread = Thread.currentThread()
-            try {
-                readLoop(
-                    sessionId = sessionId,
-                    record = record,
-                    buffer = buffer,
-                    maxBytes = maxBytes,
-                    bufferSize = bufferSize,
-                )
-            } finally {
-                recordThread = null
-            }
+            readLoop(
+                sessionId = sessionId,
+                record = record,
+                buffer = buffer,
+                maxBytes = maxBytes,
+                bufferSize = bufferSize,
+            )
         }
         result.success(mapOf("started" to true))
     }
@@ -416,14 +419,31 @@ class VoiceBridge(
         }
     }
 
-    /** 读循环退出：释放自己的 record；仍是全局当前会话时才清全局引用与焦点。 */
+    /**
+     * 读循环退出：只做局部收尾，全局清理 **post 到 main** 执行。
+     *
+     * 为什么不能就地清理（TOCTOU）：读线程比较 `audioRecord === record` 之后若被挂起，
+     * 主线程可能已经 stopCapture → B startRecording 换上新的 record/id；读线程再写
+     * 全局就会把 B 的所有权清掉。收敛到 main 后，「比较 + 清理」与 start/stop 在同一
+     * 线程串行，窗口消失。
+     */
     private fun finishCapture(sessionId: String?, record: AudioRecord) {
-        val isCurrent = audioRecord === record &&
-            (sessionId == null || sessionId == recordingSessionId)
-        if (isCurrent) {
+        mainHandler.post { finishCaptureOnMain(sessionId, record) }
+    }
+
+    /** main 线程上的收尾（唯一写全局的地方之一）：owner 仍是自己才清全局。 */
+    private fun finishCaptureOnMain(sessionId: String?, record: AudioRecord) {
+        val clear = VoiceSessionOwnership.shouldClearGlobal(
+            sessionId = sessionId,
+            recordingSessionId = recordingSessionId,
+            currentRecord = audioRecord,
+            ownRecord = record,
+        )
+        if (clear) {
             recording = false
             audioRecord = null
             recordingSessionId = null
+            recordFuture = null
             abandonAudioFocus()
         }
         releaseRecord(record)
@@ -503,19 +523,19 @@ class VoiceBridge(
         val bufferOwner = recordBufferSessionId
         val owner = sessionId ?: recordingSessionId ?: bufferOwner
         if (record != null) {
+            // 本方法只在 main 线程调用（method channel / 生命周期 / 焦点回调），
+            // 「判断 owner → 清全局」之间不会有其它会话操作插入；join 期间 main 被
+            // 占住，读线程的收尾 post 只会排在后面并重新校验 owner。
             recording = false
             audioRecord = null
             recordingSessionId = null
             val future = recordFuture
             recordFuture = null
-            // 从读循环自身调用时不能 join 自己；超时不代表线程已死——owner 校验兜底。
-            if (Thread.currentThread() !== recordThread) {
-                try {
-                    future?.get(800, TimeUnit.MILLISECONDS)
-                } catch (e: Exception) {
-                    // 读循环仍在收尾：release() 会打断 read()，且它只能操作自己捕获的
-                    // record/buffer（finishCapture 的 owner 校验），不会误伤新会话。
-                }
+            try {
+                future?.get(800, TimeUnit.MILLISECONDS)
+            } catch (e: Exception) {
+                // 超时不代表线程已死：release() 会打断 read()，且读线程只能操作自己
+                // 捕获的 record/buffer；它 post 的收尾会在 main 上重新校验 owner。
             }
             releaseRecord(record)
             abandonAudioFocus()

@@ -92,7 +92,9 @@ class FakeVoicePlatform implements VoicePlatform {
       },
       onCancel: () {
         nativeCancelCount++;
-        _nativeSinks.remove(sink);
+        // 忠实复刻 Kotlin `VoiceBridge.onCancel`：**无条件** eventSink = null，
+        // 不按身份移除——任一订阅取消都会让所有订阅者收不到事件。
+        _nativeSinks.clear();
       },
     );
     return sink.stream;
@@ -1851,6 +1853,72 @@ void main() {
       expect(transcripts.single.text, '宿主识别结果');
       expect(flow.phase, VoiceUiPhase.idle);
       flow.dispose();
+    });
+  });
+
+  // fake 忠实性 & hub 不变量：证明 fake 真的能复现「原生单 sink」危害。
+  group('事件通道 fake 忠实性 / hub 不变量', () {
+    test('负面对照：绕过 hub 的两条原始订阅，取消任一条都会顶掉 sink', () async {
+      final platform = FakeVoicePlatform();
+      final got1 = <VoiceNativeEvent>[];
+      final got2 = <VoiceNativeEvent>[];
+      // 旧实现就是「每个 VoiceFlow 各自直接订阅平台缝」——这里在 fake 上复现它。
+      final sub1 = platform.events.listen(got1.add);
+      final sub2 = platform.events.listen(got2.add);
+      expect(platform.nativeListenCount, 2);
+
+      platform.emit(const VoiceNativeEvent('level', rms: 0.2));
+      await Future<void>.delayed(Duration.zero);
+      expect(got1, isEmpty); // 新 listen 覆盖了第一个 sink
+      expect(got2.single.rms, 0.2);
+
+      await sub1.cancel(); // 原生 onCancel 无条件置 null
+      platform.emit(const VoiceNativeEvent('level', rms: 0.3));
+      await Future<void>.delayed(Duration.zero);
+      expect(got1, isEmpty);
+      expect(got2.length, 1); // 第二个订阅也收不到 → 复现原生危害
+      await sub2.cancel();
+    });
+
+    test('hub 不变量：多 VoiceFlow 只 listen 1 次，dispose 不触发 onCancel，A 持续收事件', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final a = makeFlow(platform, FakeHostBackend());
+      final b = makeFlow(platform, FakeHostBackend());
+      final c = makeFlow(platform, FakeHostBackend());
+      await a.init();
+      await b.init();
+      await c.init();
+      expect(platform.nativeListenCount, 1);
+      expect(platform.nativeCancelCount, 0);
+
+      // 两个页面级 VoiceFlow 销毁（从未采音），不触发原生 onCancel。
+      b.dispose();
+      c.dispose();
+      expect(platform.nativeCancelCount, 0);
+
+      final transcripts = <VoiceTranscript>[];
+      a.onTranscript = transcripts.add;
+      // autoStopped 仍能送达 A。
+      expect(await a.start(), VoiceStartOutcome.started);
+      final firstSid = platform.recordingSessionId!;
+      platform.emit(VoiceNativeEvent('autoStopped', sessionId: firstSid));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(a.phase, VoiceUiPhase.idle);
+
+      // interrupted 也仍能送达 A。
+      expect(await a.start(), VoiceStartOutcome.started);
+      final secondSid = platform.recordingSessionId!;
+      platform.emit(VoiceNativeEvent(
+        'interrupted',
+        cause: 'audio-focus',
+        sessionId: secondSid,
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(a.phase, VoiceUiPhase.awaitingDecision);
+      expect(platform.nativeCancelCount, 0);
+      a.dispose();
     });
   });
 }
