@@ -184,7 +184,8 @@ void main() {
         reason: '手动展开的卡 result 后仍保持展开');
 
     // 手动收起组：后续新工具事件也不得自动展开。
-    final group = find.textContaining('1 次工具调用');
+    // issue #188（M4）：组抬头是类别标签（bash → 执行了命令），不再是计数。
+    final group = find.text('执行了命令');
     expect(group, findsOneWidget);
     await tester.tap(group);
     await tester.pump(const Duration(milliseconds: 150));
@@ -249,7 +250,7 @@ void main() {
       mode: WorkStepDisplayMode.standard,
     );
     expect(_toolCard('c1'), findsNothing);
-    expect(find.textContaining('1 次工具调用 · 进行中'), findsOneWidget);
+    expect(find.text('正在运行命令'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
 
     for (final mode in [

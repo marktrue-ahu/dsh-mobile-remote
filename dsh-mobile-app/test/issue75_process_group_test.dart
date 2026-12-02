@@ -310,9 +310,11 @@ Future<void> _expandTurn(WidgetTester tester) async {
   }
 }
 
-/// 展开组内「思维链 N 字」行（v4 思考行默认折叠；手动优先）。
+/// 展开组内思考行（v4 思考行默认折叠；手动优先）。
+///
+/// issue #188（M5）：思考行标题固定「思考」+ 摘要，不再用「思维链 N 字」。
 Future<void> _expandReasoningRow(WidgetTester tester) async {
-  final row = find.textContaining('思维链 ');
+  final row = find.text('思考');
   if (row.evaluate().isNotEmpty) {
     await tester.tap(row.last);
     await tester.pumpAndSettle();
@@ -320,21 +322,21 @@ Future<void> _expandReasoningRow(WidgetTester tester) async {
 }
 
 void main() {
-  testWidgets('reasoning-only 组：抬头是「思考 N 字」、有 chevron、可展开看思考', (tester) async {
+  testWidgets('reasoning-only 组：抬头是「已完成分析」、有 chevron、可展开看思考', (tester) async {
     await _pumpChat(tester, _Backend(events: reasoningOnlyTurn()));
     await _expandTurn(tester);
 
     // 工具有计数组；最后一个只有思考的组不得显示「0 次工具调用」。
-    expect(find.text('1 次工具调用'), findsNWidgets(2));
+    expect(find.text('执行了命令'), findsNWidgets(2));
     expect(find.text('0 次工具调用'), findsNothing);
     expect(
-      find.textContaining('思考 '),
-      findsWidgets,
-      reason: 'reasoning-only 组抬头应显示思考字数语义',
+      find.text('已完成分析'),
+      findsOneWidget,
+      reason: 'reasoning-only 组抬头是 DSH 的「已完成分析」类别标签',
     );
 
     // 找到 reasoning-only 组抬头并验证 chevron 存在（箭头缺失即本 issue 的核心症状）。
-    final reasoningHeader = find.textContaining('思考 ').last;
+    final reasoningHeader = find.text('已完成分析');
     final row = find
         .ancestor(of: reasoningHeader, matching: find.byType(Row))
         .first;
@@ -362,7 +364,7 @@ void main() {
     // 再点收起：思考正文消失（chevron 回落）。
     final headerRow = find
         .ancestor(
-          of: find.textContaining('思考 ').last,
+          of: find.text('已完成分析').last,
           matching: find.byType(Row),
         )
         .first;
@@ -383,12 +385,12 @@ void main() {
     expect(find.textContaining('显示更多'), findsNothing);
 
     // 末尾 reasoning-only 组的抬头现在就能看到（不再被分批隐藏）。
-    await tester.ensureVisible(find.textContaining('思考 14 字'));
+    await tester.ensureVisible(find.text('已完成分析').last);
     await tester.pumpAndSettle();
-    expect(find.textContaining('思考 14 字'), findsOneWidget);
+    expect(find.text('已完成分析'), findsOneWidget);
 
     // 展开该组后能读到思考正文。
-    await tester.tap(find.textContaining('思考 14 字'));
+    await tester.tap(find.text('已完成分析').last);
     await tester.pumpAndSettle();
     await _expandReasoningRow(tester);
     expect(find.textContaining('TAIL-REASONING'), findsOneWidget);
@@ -407,12 +409,12 @@ void main() {
 
     expect(find.text('0 次工具调用'), findsNothing);
     // 5 个工具组各 1 次调用 + 1 个纯思考组。
-    expect(find.text('1 次工具调用'), findsNWidgets(5));
-    expect(find.textContaining('思考 '), findsOneWidget);
+    expect(find.text('执行了命令'), findsNWidgets(5));
+    expect(find.text('已完成分析'), findsOneWidget);
     // 每个可见组抬头都有 chevron。
-    for (final label in ['1 次工具调用', ...List.filled(1, '思考 ')]) {
-      final finder = label == '思考 '
-          ? find.textContaining(label).last
+    for (final label in ['执行了命令', '已完成分析']) {
+      final finder = label == '已完成分析'
+          ? find.text(label).last
           : find.text(label).first;
       final row = find.ancestor(of: finder, matching: find.byType(Row)).first;
       expect(
@@ -429,7 +431,7 @@ void main() {
       );
     }
     // 纯思考组可展开看到思考全文（真机里正是它的「0 次工具调用」幽灵行）。
-    await tester.tap(find.textContaining('思考 ').last);
+    await tester.tap(find.text('已完成分析').last);
     await tester.pumpAndSettle();
     await _expandReasoningRow(tester);
     expect(find.textContaining('FINAL-REASONING'), findsOneWidget);
@@ -459,17 +461,18 @@ void main() {
     // ADR 0035 标准运行中：组抬头折叠，状态由组抬头承载（不再有活动条）。
     expect(find.textContaining('FINAL-REASONING'), findsNothing);
     expect(find.text('0 次工具调用'), findsNothing);
-    expect(find.textContaining('思考'), findsWidgets);
+    // 运行中的纯思考组抬头 = DSH 的「正在分析请求」。
+    expect(find.text('正在分析请求'), findsWidgets);
 
     // 手动展开组 → 思考行出现；若仍折叠再点行看全文。
-    final header = find.textContaining('思考').last;
+    final header = find.text('正在分析请求').last;
     expect(
       chevronCountInHeader(tester, (tester.widget<Text>(header)).data!),
       1,
     );
     await tester.tap(header);
     await tester.pump(const Duration(milliseconds: 150));
-    final reasoningRow = find.textContaining('思维链 ');
+    final reasoningRow = find.text('思考');
     if (reasoningRow.evaluate().isNotEmpty) {
       await tester.tap(reasoningRow.last);
       await tester.pump(const Duration(milliseconds: 150));
@@ -490,7 +493,7 @@ void main() {
       );
       await _expandTurn(tester);
       expect(find.text('0 次工具调用'), findsNothing, reason: mode.name);
-      final reasoningHeader = find.textContaining('思考 ').last;
+      final reasoningHeader = find.text('已完成分析').last;
       expect(reasoningHeader, findsOneWidget, reason: mode.name);
       // 抬头内必须有 chevron，且点击可展开思考正文。
       final row = find
@@ -513,7 +516,7 @@ void main() {
       await tester.tap(reasoningHeader);
       await tester.pumpAndSettle();
       if (find.textContaining('FINAL-REASONING').evaluate().isEmpty) {
-        final rowLabel = find.textContaining('思维链 ');
+        final rowLabel = find.text('思考');
         expect(rowLabel, findsWidgets, reason: '${mode.name}：展开组后应出现思考行');
         await tester.tap(rowLabel.last);
         await tester.pumpAndSettle();
@@ -547,7 +550,7 @@ void main() {
       await _expandTurn(tester);
       expect(find.text('0 次工具调用'), findsNothing);
       expect(
-        find.textContaining('思考 '),
+        find.text('已完成分析'),
         findsWidgets,
         reason: 'showReasoning=$showReasoning',
       );

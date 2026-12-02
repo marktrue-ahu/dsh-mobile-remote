@@ -357,7 +357,8 @@ void main() {
     expect(find.byType(ImageGalleryGrid), findsNothing, reason: 'chip 不应展开组');
 
     // 展开组（点抬头文字，而不是 chip）→ 工具卡出现且折叠，卡上仍有 chip。
-    await tester.tap(find.text('1 次工具调用'));
+    // issue #188（M4）：组抬头是类别标签（read_image → 已读取图片）。
+    await tester.tap(find.text('已读取图片'));
     await tester.pumpAndSettle();
     expect(_imageChip(1), findsOneWidget, reason: '工具卡折叠态应有图片入口');
     // chip 与行点击分离：点卡上 chip 直接开图库，不展开工具卡。

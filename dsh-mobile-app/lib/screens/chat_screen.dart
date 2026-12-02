@@ -1217,6 +1217,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   bool _contextStatsUnsupported = false;
   int _contextStatsRequest = 0;
   Timer? _draftTimer; // 流式草稿节流刷新（chunk 合并，避免每帧全量重建）
+  // issue #188（S4）：工具参数 delta 的节流刷新。
+  // 工具增量只更新模型（`_appendEvent`），此前没有任何重建路径——preparing 行
+  // （只有 name delta、尚无 tool/call）因此永远不可见，要等 tool/call 到达才出现。
+  // 这里按 80ms 与草稿同口径节流重建，避免每个 delta 全量 setState。
+  Timer? _toolDeltaTimer;
   int _lastLoggedCount = -1; // 排障：itemCount 变化时打日志
   // ADR 0035 真机排障：布局几何快照（只在布局/滚动结束时打，节流 400ms）。
   String _geoDiagReason = 'layout';
@@ -1404,6 +1409,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _pressCtrl.dispose(); // issue #187：迟到长按不得在页面卸载后触发动作
     _clearImageConsentState();
     _draftTimer?.cancel();
+    _toolDeltaTimer?.cancel();
     _highlightMessageTimer?.cancel();
     _queueRefreshTimer?.cancel();
     _queuePollTimer?.cancel();
@@ -2482,6 +2488,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _streaming = false;
     _draftTurn = null;
     _draftStep = null;
+  }
+
+  /// issue #188（S4）：工具参数增量的节流重建（与 [_scheduleDraftFlush] 同 80ms 口径）。
+  void _scheduleToolDeltaFlush() {
+    _toolDeltaTimer ??= Timer(const Duration(milliseconds: 80), () {
+      _toolDeltaTimer = null;
+      if (mounted) setState(() {});
+      _requestScrollFollow();
+    });
   }
 
   /// 流式草稿节流：chunk 到达只累加文本，定时（~80ms）合并刷新一次。
@@ -4215,6 +4230,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         // 参数 delta 可达数百上千条：只更新模型，交给 80ms 节流统一重建
         // （与正文草稿 _scheduleDraftFlush 同口径），避免每个 delta 触发一次全量 setState。
         _appendEvent(ev);
+        _scheduleToolDeltaFlush();
         layoutChanged = true;
       }
       return layoutChanged;
@@ -9920,6 +9936,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                 group,
                 running: groupRunning,
                 showDetail: plan.liveProcessDetail,
+                runningDetail: _liveDetailForGroup(
+                  group,
+                  historyView: plan.historyView,
+                ),
               ),
               running: groupRunning,
               failureCount: groupFailures,
@@ -10083,6 +10103,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         },
       );
     }
+    // issue #188（S4）：只有 name delta、尚无 tool/call 的预备行——不可展开（DSH 同语义）。
+    if (row.preparing) {
+      return _PreparingToolRow(
+        key: ValueKey<String>(
+          'preparing-tool-row:${process.turn}:${row.callId ?? row.seq}',
+        ),
+        toolName: row.toolName,
+      );
+    }
     final item = _currentToolItem(row.callId, historyView: historyView);
     Widget child;
     if (item == null) {
@@ -10137,7 +10166,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ),
           text: live.text,
           chars: live.chars,
-          preview: latestReasoningLinePreview(live.text),
+          // issue #188（M5）：运行中取「最近完成段落首行」（DSH `ReasoningRow` 同规则）。
+          preview: reasoningPreviewText(live.text, running: true),
           collapsedLabel: L10n.t('思考中…', 'Thinking…'),
           expandedLabel: L10n.t(
             '思考中…（${live.chars} 字）',
@@ -10204,6 +10234,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       if (item.toolError || item.toolStatus == 'failed') count++;
     }
     return count;
+  }
+
+  /// issue #188（S1）：运行中组抬头的实时细节（DSH `liveProcessDetail`）。
+  ///
+  /// 只从**受限工具摘要**取一行安全文本（`tool_cards.dart` 的 `liveToolDetailOf`）：
+  /// 不读原始参数、不读 rawData；旧宿主/未投影时返回 null，抬头只显示类别。
+  String? _liveDetailForGroup(
+    ProcessGroup group, {
+    required bool historyView,
+  }) {
+    for (final row in group.rows.reversed) {
+      if (!row.isTool || !row.running || row.preparing) continue;
+      final item = _currentToolItem(row.callId, historyView: historyView);
+      final detail = liveToolDetailOf(item?.callSummary);
+      if (detail != null) return detail;
+    }
+    return null;
   }
 
   /// issue #76：A 导轨 —— 展开组内容左 6dp 处 2dp 低对比 line、内容左移 14dp、
@@ -10988,10 +11035,36 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         )) {
           return const SizedBox.shrink();
         }
+        // issue #188（M3，零契约）：opaque developer/message 在普通模式不再出现裸类型名，
+        // 原位渲染为「上下文注入」折叠行（固定标题、**无正文**、默认不展开）。
+        // 调试模式仍走原始事件卡（事件保真 / `/event-detail` fail-closed 不变）。
+        if (timelineIsOpaqueDeveloperMessage(item.eventType, item.toolChanges) &&
+            !widget.store.timelineDebug) {
+          return Padding(
+            padding: EdgeInsets.only(bottom: lastInList ? 0 : 10),
+            child: _OpaqueContextInjectionRow(
+              key: ValueKey<String>('context-injection:${item.seq ?? item.text}'),
+            ),
+          );
+        }
         // issue #184：工具注入的受限变更投影独立折叠展示（默认收起）。
         // 它不进入工具过程块（headerSeq 不是 callId，无法可靠关联），
         // 只在原 developer/message 位置出现一次；展开态按 seq 持久化。
         if (item.toolChanges != null) {
+          // issue #188（S5）：单项工具变更按 DSH 语义降级为**不可展开**的一行
+          // （「已添加工具：X」/「已移除工具：X」），不生成独立卡片堆。
+          final singleTitle = singleToolChangeTitle(item.toolChanges);
+          if (singleTitle != null) {
+            return Padding(
+              padding: EdgeInsets.only(bottom: lastInList ? 0 : 10),
+              child: _SingleToolChangeRow(
+                key: ValueKey<String>(
+                  'tool-change-single:${item.seq ?? item.text}',
+                ),
+                title: singleTitle,
+              ),
+            );
+          }
           final changeKey = 'toolchange:${item.seq ?? item.text}';
           final changeExpanded =
               widget.store.reasoningOverrideOf(_mySessionId ?? '', changeKey) ??
@@ -11463,6 +11536,83 @@ class _MsgItem {
 }
 
 // ── 气泡组件 ──
+/// issue #188（M3）：opaque `developer/message` 的零契约呈现。
+///
+/// 固定标题「上下文注入」，**没有正文**（宿主只下发 `{seq,type}`，客户端不猜内容），
+/// 也没有展开手势；调试模式仍用原始事件卡审阅。
+class _OpaqueContextInjectionRow extends StatelessWidget {
+  const _OpaqueContextInjectionRow({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final ink3 = DshColors.ink3(context);
+    return Semantics(
+      container: true,
+      label: timelineContextInjectionTitle(),
+      child: SizedBox(
+        height: transcriptRowHeight(context),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 2),
+          child: Row(
+            children: [
+              Icon(Icons.input_outlined, size: 15, color: ink3),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  timelineContextInjectionTitle(),
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w600,
+                    color: ink3,
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// issue #188（S5）：单项工具变更的不可展开行（DSH `ContextInjectionRow` single 分支）。
+class _SingleToolChangeRow extends StatelessWidget {
+  final String title;
+
+  const _SingleToolChangeRow({super.key, required this.title});
+
+  @override
+  Widget build(BuildContext context) {
+    final ink3 = DshColors.ink3(context);
+    return Semantics(
+      container: true,
+      label: title,
+      child: SizedBox(
+        height: transcriptRowHeight(context),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 2),
+          child: Row(
+            children: [
+              Icon(Icons.tune_outlined, size: 15, color: ink3),
+              const SizedBox(width: 7),
+              Expanded(
+                child: Text(
+                  title,
+                  style: TextStyle(fontSize: 12.5, color: ink3),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// issue #184：tool-registry developer/message 的受限工具变更折叠行。
 /// 折叠态只显示 DSH 本体同款计数摘要（新增/移除数量），展开态列出工具名；
 /// 数据只来自服务端 `toolChanges` 严格投影，不读 rawData、不读原始 developer 载荷。
@@ -13453,10 +13603,14 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
     );
   }
 
-  /// 可折叠「思维链」块：标题行（图标 + 字数 + 箭头）点按切换展开/收起，内容为斜体浅灰小字。
+  /// 可折叠思考块：标题固定「思考」（issue #188 M5），折叠态附首行摘要。
+  ///
+  /// 只用于过程块未承载该思考行的旧形态（历史窗口缺 turn/锚点等情况）；
+  /// 标题与摘要规则与过程行 [`_ReasoningProcessRow`] 共用同一份纯函数。
   Widget _buildReasoningChain(BuildContext context) {
     final expanded = widget.expandedOverride ?? widget.defaultExpanded;
     final reasoning = widget.reasoning ?? '';
+    final preview = reasoningPreviewText(reasoning, running: false);
     final ink2 = DshColors.ink2(context);
     final ink3 = DshColors.ink3(context);
     final line = DshColors.line(context);
@@ -13482,20 +13636,31 @@ class _AssistantBubbleState extends State<_AssistantBubble> {
                 children: [
                   Icon(Icons.psychology_outlined, size: 15, color: brand),
                   const SizedBox(width: 6),
-                  Expanded(
-                    child: Text(
-                      L10n.t(
-                        '思维链 ${reasoning.length} 字',
-                        'Thinking chain · ${reasoning.length} chars',
-                      ),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: ink2,
-                      ),
-                      overflow: TextOverflow.ellipsis,
+                  Text(
+                    L10n.t('思考', 'Thinking'),
+                    style: TextStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                      color: ink2,
                     ),
                   ),
+                  if (!expanded) ...[
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        preview.isNotEmpty
+                            ? preview
+                            : L10n.t(
+                                '${reasoning.length} 字',
+                                '${reasoning.length} chars',
+                              ),
+                        style: TextStyle(fontSize: 12, color: ink3),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ] else
+                    const Spacer(),
                   Icon(
                     expanded
                         ? Icons.keyboard_arrow_up
@@ -14218,6 +14383,55 @@ class _CollapseProcessRow extends StatelessWidget {
   }
 }
 
+/// issue #188（S4）：工具预备行（只有 name delta、尚无 `tool/call`）。
+///
+/// DSH `ToolRow` 的 preparing 态：保留图标与工具名，**不可展开**、没有箭头，
+/// 无障碍文案「正在准备调用」。不生成可点卡片，也不伪造参数/结果。
+class _PreparingToolRow extends StatelessWidget {
+  final String? toolName;
+
+  const _PreparingToolRow({super.key, this.toolName});
+
+  String get _name {
+    final name = toolName?.trim() ?? '';
+    return name.isEmpty ? L10n.t('工具调用', 'Tool call') : name;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ink2 = DshColors.ink2(context);
+    final ink3 = DshColors.ink3(context);
+    return Semantics(
+      container: true,
+      label: L10n.t('正在准备调用 $_name', 'Preparing tool call $_name'),
+      child: SizedBox(
+        height: transcriptRowHeight(context),
+        child: Padding(
+          padding: const EdgeInsets.only(left: 24),
+          child: Row(
+            children: [
+              Icon(Icons.build_outlined, size: 16, color: ink3),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  _name,
+                  style: TextStyle(fontSize: 13, color: ink2),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              Text(
+                L10n.t('正在准备调用', 'Preparing tool call'),
+                style: TextStyle(fontSize: 11.5, color: ink3),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 /// 思维链过程行：折叠态保留一行预览，展开后显示全文（SelectableText，可复制）。
 ///
 /// issue #70 起同一外观承载两种语义：
@@ -14260,14 +14474,19 @@ class _ReasoningProcessRow extends StatelessWidget {
     final ink2 = DshColors.ink2(context);
     final brand = DshColors.brand(context);
     final provisional = collapsedLabel != null;
-    final settledLabel = L10n.t(
-      '思维链 $chars 字',
-      'Thinking chain · $chars chars',
-    );
-    final label = expanded
-        ? (expandedLabel ?? settledLabel)
-        : (collapsedLabel ?? (preview.isEmpty ? settledLabel : preview));
-    final showPreview = !expanded && provisional && preview.isNotEmpty;
+    // issue #188（M5）：落定思考行标题固定「思考」（对齐 DSH `message.think`），
+    // 不再把「思维链 N 字」或预览当标题；字数只作无预览时的次要信息。
+    final title = provisional
+        ? collapsedLabel!
+        : L10n.t('思考', 'Thinking');
+    final String? trailing = provisional
+        ? (preview.isEmpty ? null : preview)
+        : (preview.isNotEmpty
+              ? preview
+              : (chars > 0
+                    ? L10n.t('$chars 字', '$chars chars')
+                    : null));
+    final showPreview = !expanded && trailing != null;
     // issue #76：中文小字不用斜体；落定行正文与过程区统一 ink2。
     final bodyStyle = TextStyle(fontSize: 12, height: 1.6, color: ink2);
     final body = SelectableText(text, style: bodyStyle);
@@ -14290,10 +14509,12 @@ class _ReasoningProcessRow extends StatelessWidget {
                       ? Row(
                           children: [
                             Text(
-                              collapsedLabel!,
+                              title,
                               style: TextStyle(
                                 fontSize: 12,
-                                fontWeight: FontWeight.w600,
+                                fontWeight: provisional
+                                    ? FontWeight.w600
+                                    : FontWeight.w400,
                                 color: ink2,
                               ),
                               maxLines: 1,
@@ -14302,7 +14523,7 @@ class _ReasoningProcessRow extends StatelessWidget {
                             const SizedBox(width: 6),
                             Flexible(
                               child: Text(
-                                preview,
+                                trailing,
                                 style: TextStyle(fontSize: 12, color: ink2),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
@@ -14311,7 +14532,9 @@ class _ReasoningProcessRow extends StatelessWidget {
                           ],
                         )
                       : Text(
-                          label,
+                          expanded && expandedLabel != null
+                              ? expandedLabel!
+                              : title,
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: provisional

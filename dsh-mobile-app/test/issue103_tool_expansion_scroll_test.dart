@@ -183,8 +183,8 @@ void main() {
     await _expand(tester, summary);
     _expectPinned(tester, 'summary');
 
-    // 展开唯一组（16 个工具都在 step1）。
-    final group = find.textContaining('次工具调用').first;
+    // 展开唯一组（16 个 bash 工具都在 step1；issue #188 起组抬头是类别标签）。
+    final group = find.text('执行了命令');
     await _expand(tester, group);
     _expectPinned(tester, 'group');
 
@@ -221,7 +221,7 @@ void main() {
   testWidgets('issue #103 / ADR 0035：详情溢出走内层滚动，父列表仍可从组头拖动', (tester) async {
     await _pump(tester);
     await _expand(tester, find.textContaining('次工具调用').first);
-    await _expand(tester, find.textContaining('次工具调用').first);
+    await _expand(tester, find.text('执行了命令'));
     // 展开第一张工具卡（长结果 → 显示“查看全文”）。
     final card = find.byWidgetPredicate((w) {
       final key = w.key;
@@ -231,7 +231,7 @@ void main() {
     expect(find.text('查看全文'), findsWidgets, reason: '长代码块仍提供全文入口');
     // ADR 0035 C 方案：详情体溢出时只在内层滚动，不做边缘交接；
     // 父列表从组头（非详情体）起手仍必须可滚动。
-    final header = find.textContaining('次工具调用').first;
+    final header = find.text('执行了命令');
     await tester.ensureVisible(header);
     await tester.pumpAndSettle();
     final before = _pos(tester).pixels;
@@ -256,7 +256,7 @@ void main() {
     expect(tester.takeException(), isNull);
     await _expand(tester, find.textContaining('次工具调用').first);
     expect(tester.takeException(), isNull);
-    await _expand(tester, find.textContaining('次工具调用').first);
+    await _expand(tester, find.text('执行了命令'));
     expect(tester.takeException(), isNull);
     final card = find.byWidgetPredicate((w) {
       final key = w.key;

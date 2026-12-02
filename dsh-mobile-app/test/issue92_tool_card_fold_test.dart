@@ -129,7 +129,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 150));
     final groupHeader = find.descendant(
       of: find.ancestor(of: label, matching: find.byType(Column)).first,
-      matching: find.text('1 次工具调用'),
+      matching: find.text('执行了命令'),
     );
     expect(groupHeader, findsOneWidget);
     await tester.tap(groupHeader);

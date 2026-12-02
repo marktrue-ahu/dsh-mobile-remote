@@ -1,7 +1,10 @@
-// issue #70（ADR 0027 §2 实时态）：流式思考缓冲 / 最近行预览 / 落定排序键继承的纯逻辑单测。
+// issue #70（ADR 0027 §2 实时态）：流式思考缓冲 / 预览 / 落定排序键继承的纯逻辑单测。
 //
-// 这些用例不依赖 Flutter widget：LiveReasoningBuffer、latestReasoningLinePreview 与
+// 这些用例不依赖 Flutter widget：LiveReasoningBuffer、reasoningPreviewText 与
 // TurnProcessTracker 的「同 step 仅一条 / 继承首个 delta seq」都是可单测的纯投影。
+//
+// issue #188（M5）：运行中预览从「最近一个非空行」改为 DSH 的
+// 「最近完成段落首行」（ReasoningRow.tsx:31-36）；未完成的单行不产生预览。
 
 import 'package:dsh_mobile_app/models.dart';
 import 'package:dsh_mobile_app/turn_process.dart';
@@ -11,36 +14,54 @@ ChatEvent _event(int seq, String type, Map<String, dynamic> data) =>
     ChatEvent(seq: seq, type: type, data: data);
 
 void main() {
-  group('latestReasoningLinePreview：取最近一个非空行', () {
-    test('多行取最后一行（忽略行尾空白与空行）', () {
+  group('reasoningPreviewText：运行中取「最近完成段落首行」', () {
+    test('单段落多行：取段落首行（不是最后一行）', () {
       expect(
-        latestReasoningLinePreview('first line\nsecond line\n'),
-        'second line',
+        reasoningPreviewText('first line\nsecond line\n', running: true),
+        'first line',
       );
-      expect(latestReasoningLinePreview('a\n\n  b  \n\n'), 'b');
-      expect(latestReasoningLinePreview('  only  '), 'only');
+      // 空行分段：取最后一段的首行。
+      expect(reasoningPreviewText('a\n\n  b  \n\n', running: true), 'b');
+      // 未完成的单行（无换行）不产生预览（DSH 同规则）。
+      expect(reasoningPreviewText('  only  ', running: true), '');
     });
 
     test('空文本 / 全空白 → 空串', () {
-      expect(latestReasoningLinePreview(''), '');
-      expect(latestReasoningLinePreview('   \n\t\n'), '');
+      expect(reasoningPreviewText('', running: true), '');
+      expect(reasoningPreviewText('   \n\t\n', running: true), '');
     });
 
-    test('超过 120 字符截断后总长恰为 120（119 + 省略号）', () {
+    test('超过 120 字符截断后总长 ≤120（119 + 省略号）', () {
       final long = 'A' * 130;
-      final preview = latestReasoningLinePreview(long);
+      // 运行中需要段落首行已由换行结束。
+      final preview = reasoningPreviewText('$long\n', running: true);
       expect(preview, '${'A' * 119}…');
       expect(preview.length, 120);
-      // 恰好 120 不截断
-      expect(latestReasoningLinePreview('B' * 120), 'B' * 120);
-      // 121 也需要截断（总长仍 ≤120）
-      expect(latestReasoningLinePreview('D' * 121), '${'D' * 119}…');
-      expect(latestReasoningLinePreview('D' * 121).length, 120);
+      // 落定态取全文首行。
+      expect(
+        reasoningPreviewText('B' * 120, running: false),
+        'B' * 120,
+      );
+      expect(
+        reasoningPreviewText('D' * 121, running: false),
+        '${'D' * 119}…',
+      );
+      expect(reasoningPreviewText('D' * 121, running: false).length, 120);
     });
 
-    test('最近行才是长行时仍按最近行截断', () {
-      final text = 'short first\n${'C' * 130}';
-      expect(latestReasoningLinePreview(text), '${'C' * 119}…');
+    test('最近的已完成段落是长行时按该段首行截断', () {
+      final text = 'short first\n\n${'C' * 130}\n';
+      expect(
+        reasoningPreviewText(text, running: true),
+        '${'C' * 119}…',
+      );
+    });
+
+    test('去掉 Markdown 粗体标记 **', () {
+      expect(
+        reasoningPreviewText('**加粗**摘要\n', running: true),
+        '加粗摘要',
+      );
     });
   });
 

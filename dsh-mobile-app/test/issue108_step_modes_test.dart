@@ -205,8 +205,12 @@ Future<void> _inject(
 }
 
 Finder _summary() => find.textContaining('组 · ');
+/// issue #188（M4）：组抬头是类别标签（运行中 = 正在调用工具，完成 = 已调用工具），
+/// 不再是调用计数。
 Finder _groupHeader() => find.byWidgetPredicate(
-  (widget) => widget is Text && (widget.data?.startsWith('1 次工具调用') ?? false),
+  (widget) =>
+      widget is Text &&
+      (widget.data == '已调用工具' || widget.data == '正在调用工具'),
 );
 Finder _activityBar() => find.byKey(const ValueKey<String>('activity-bar'));
 
@@ -319,7 +323,7 @@ void main() {
       _Backend(_runningTurn()),
       mode: WorkStepDisplayMode.standard,
     );
-    expect(find.text('1 次工具调用 · 进行中'), findsOneWidget);
+    expect(find.text('正在调用工具'), findsOneWidget);
     expect(find.text('shell'), findsNothing, reason: '组折叠不得残留行');
     expect(find.textContaining('参数'), findsNothing);
     expect(_activityBar(), findsNothing, reason: 'ADR 0035：活动条已删除');
@@ -337,7 +341,7 @@ void main() {
       _Backend(_runningTurn()),
       mode: WorkStepDisplayMode.detailed,
     );
-    expect(find.textContaining('正在调用工具…（shell）'), findsOneWidget);
+    expect(find.text('正在调用工具'), findsOneWidget);
     expect(find.text('shell'), findsOneWidget);
     expect(find.text('参数'), findsNothing, reason: '详细详情默认收起');
     await tester.pumpWidget(const SizedBox.shrink());
@@ -478,7 +482,7 @@ void main() {
       mode: WorkStepDisplayMode.standard,
       legacyReasoningPrefs: true,
     );
-    expect(find.text('1 次工具调用 · 进行中'), findsOneWidget);
+    expect(find.text('正在调用工具'), findsOneWidget);
     expect(find.text('shell'), findsNothing);
     expect(tester.takeException(), isNull);
     await tester.pumpWidget(const SizedBox.shrink());
