@@ -88,6 +88,11 @@ class VoiceNativeEvent {
   final String? text;
   final String? code;
 
+  /// 事件发生那一刻的原生会话 id（`<instance>:<generation>`）。
+  ///
+  /// 旧原生不带该字段（null）→ 按原语义接受；带了就只认当前轮（#181 P1）。
+  final String? sessionId;
+
   const VoiceNativeEvent(
     this.type, {
     this.rms,
@@ -95,6 +100,7 @@ class VoiceNativeEvent {
     this.reason,
     this.text,
     this.code,
+    this.sessionId,
   });
 
   static VoiceNativeEvent? fromMap(Object? raw) {
@@ -109,6 +115,7 @@ class VoiceNativeEvent {
       reason: raw['reason']?.toString(),
       text: raw['text']?.toString(),
       code: raw['code']?.toString(),
+      sessionId: raw['sessionId']?.toString(),
     );
   }
 }
@@ -135,22 +142,29 @@ abstract class VoicePlatform {
   Future<bool> openAppSettings();
 
   /// 开始录音（`maxSeconds` 是原生侧的硬上限；Dart 侧另有计时器双保险）。
-  Future<void> startRecording({int maxSeconds = 120});
+  ///
+  /// [sessionId] 是本次录音的会话归属（`<VoiceFlow 实例>:<轮次>`）：旧原生忽略它；
+  /// 新原生据此拒绝别的实例/旧轮次的 abort，并给事件打上归属（#181 P1）。
+  Future<void> startRecording({int maxSeconds = 120, String? sessionId});
 
   /// 结束录音并取回裸 PCM16LE（只在 recording 有效）。
   Future<VoicePcmClip> stopRecording();
 
-  /// 放弃当前录音（丢弃字节，不返回）。
-  Future<void> abortRecording();
+  /// 放弃当前录音（丢弃字节，不返回）；只作用于 [sessionId] 指定的会话。
+  Future<void> abortRecording({String? sessionId});
 
   /// 开始系统识别（SpeechRecognizer 自己开麦；音频不出手机由系统处理）。
-  Future<void> startSystemRecognition({String? languageTag, int maxSeconds = 120});
+  Future<void> startSystemRecognition({
+    String? languageTag,
+    int maxSeconds = 120,
+    String? sessionId,
+  });
 
   /// 停止系统识别（等系统回调 onResults）。
   Future<void> stopSystemRecognition();
 
-  /// 取消系统识别（不等结果，立即 destroy）。
-  Future<void> cancelSystemRecognition();
+  /// 取消系统识别（不等结果，立即 destroy）；只作用于 [sessionId] 指定的会话。
+  Future<void> cancelSystemRecognition({String? sessionId});
 }
 
 /// 生产实现：`MethodChannel('dsh/voice')` + `EventChannel('dsh/voice_events')`。
@@ -210,11 +224,12 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> startRecording({int maxSeconds = 120}) async {
+  Future<void> startRecording({int maxSeconds = 120, String? sessionId}) async {
     await _invoke('startRecording', {
       'sampleRate': 16000,
       'channels': 1,
       'maxSeconds': maxSeconds,
+      if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
     });
   }
 
@@ -235,24 +250,31 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> abortRecording() => _invoke('abortRecording', null);
+  Future<void> abortRecording({String? sessionId}) => _invoke(
+        'abortRecording',
+        sessionId == null || sessionId.isEmpty ? null : {'sessionId': sessionId},
+      );
 
   @override
   Future<void> startSystemRecognition({
     String? languageTag,
     int maxSeconds = 120,
+    String? sessionId,
   }) =>
       _invoke('startSystemRecognition', {
         if (languageTag != null && languageTag.isNotEmpty) 'languageTag': languageTag,
         'maxSeconds': maxSeconds,
+        if (sessionId != null && sessionId.isNotEmpty) 'sessionId': sessionId,
       });
 
   @override
   Future<void> stopSystemRecognition() => _invoke('stopSystemRecognition', null);
 
   @override
-  Future<void> cancelSystemRecognition() =>
-      _invoke('cancelSystemRecognition', null);
+  Future<void> cancelSystemRecognition({String? sessionId}) => _invoke(
+        'cancelSystemRecognition',
+        sessionId == null || sessionId.isEmpty ? null : {'sessionId': sessionId},
+      );
 
   Future<void> _invoke(String method, Object? args) async {
     try {

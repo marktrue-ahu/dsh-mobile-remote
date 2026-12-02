@@ -48,6 +48,12 @@ enum VoiceStartOutcome {
 }
 
 class VoiceFlow extends ChangeNotifier {
+  /// 进程内实例序号：与轮次代次拼成原生会话 id（`<instance>:<generation>`）。
+  ///
+  /// 每个 ChatScreen 各建一个 VoiceFlow；会话 id 让原生侧能区分「谁的会话」，
+  /// 旧轮次/另一个实例的迟到事件与 abort 都不会误伤（#181 并发 P1）。
+  static int _instanceSeq = 0;
+
   final Api api;
   final VoicePlatform platform;
   final VoicePrefs prefs;
@@ -69,6 +75,8 @@ class VoiceFlow extends ChangeNotifier {
   }) {
     _recognizer = recognizerOverride ?? VoiceHostRecognizer(api);
   }
+
+  final String _instanceId = 'vf${++_instanceSeq}';
 
   late final VoiceRecognizer _recognizer;
   StreamSubscription<VoiceNativeEvent>? _sub;
@@ -95,6 +103,11 @@ class VoiceFlow extends ChangeNotifier {
   ///
   /// 只有归属代次自己的清理才允许 abort/cancel 原生：旧轮的迟到清理绝不停掉新一轮。
   int _nativeGeneration = 0;
+
+  /// 本实例当前应接受事件、可停止的原生会话 id；null = 本实例没有持有会话。
+  ///
+  /// 原生事件只有「带 id 且等于它」才接受；旧原生不带 id → 仍按原语义接受（兼容）。
+  String? _liveSessionId;
 
   /// 原生启动串行闸门：上一轮原生启动（含其 stale 清理）真正 settle 前，
   /// 下一轮不得占用原生，避免「旧轮取消掉新轮会话」的竞态（Dart 层序列化，
@@ -143,6 +156,9 @@ class VoiceFlow extends ChangeNotifier {
   int get maxDurationSeconds => _caps.maxDurationFor(_method);
 
   bool get hasRetainedClip => _controller?.hasRetainedClip ?? false;
+
+  /// 本轮的原生会话 id（实例内单调，跨实例不重复）。
+  String _sessionIdFor(int generation) => '$_instanceId:$generation';
 
   /// 读取记住的方式（未知/缺失 → system）并刷新能力。
   Future<void> init() async {
@@ -325,7 +341,9 @@ class VoiceFlow extends ChangeNotifier {
       if (stale()) {
         return _abortStart(generation, controller: controller);
       }
+      final sessionId = _sessionIdFor(generation);
       _nativeGeneration = generation;
+      _liveSessionId = sessionId;
       if (_method == VoiceMethod.system) {
         systemWait = Completer<VoiceTranscript>();
         // 中断/取消路径可能先完成这个 Future：先挂空监听，避免 unhandled error。
@@ -335,15 +353,17 @@ class VoiceFlow extends ChangeNotifier {
         await platform.startSystemRecognition(
           languageTag: languageTag,
           maxSeconds: limit,
+          sessionId: sessionId,
         );
       } else {
-        await platform.startRecording(maxSeconds: limit);
+        await platform.startRecording(maxSeconds: limit, sessionId: sessionId);
       }
       // 原生启动回调返回后必须再复核：await 期间可能已切后台/被取消。
       if (stale()) {
         // 本轮仍握着串行闸门：此刻不可能有新一轮占用原生，停掉本轮的会话即可。
-        await _cancelNative();
+        await _cancelNative(sessionId: sessionId);
         _nativeGeneration = 0;
+        if (_liveSessionId == sessionId) _liveSessionId = null;
         return _abortStart(
           generation,
           controller: controller,
@@ -353,7 +373,10 @@ class VoiceFlow extends ChangeNotifier {
     } on VoicePlatformException catch (e) {
       // 陈旧轮次的原生失败同样不得改新一轮的 phase/reason；只清本轮 controller。
       controller.cancel();
-      if (_nativeGeneration == generation) _nativeGeneration = 0;
+      if (_nativeGeneration == generation) {
+        _nativeGeneration = 0;
+        if (_liveSessionId == _sessionIdFor(generation)) _liveSessionId = null;
+      }
       if (stale()) {
         return _abortStart(
           generation,
@@ -518,6 +541,9 @@ class VoiceFlow extends ChangeNotifier {
       return;
     } finally {
       _stopping = false;
+      // 本轮原生会话到此结束：归属清空，dispose/后续 cancel 不再发陈旧 abort。
+      if (_nativeGeneration == generation) _nativeGeneration = 0;
+      if (_liveSessionId == _sessionIdFor(generation)) _liveSessionId = null;
     }
     _settle(result, generation);
   }
@@ -637,6 +663,7 @@ class VoiceFlow extends ChangeNotifier {
     try {
       final clip = await platform.stopRecording();
       if (_nativeGeneration == round) _nativeGeneration = 0;
+      if (_liveSessionId == _sessionIdFor(round)) _liveSessionId = null;
       // await 期间可能已有新一轮起步：本轮字节直接丢弃，不改新一轮状态。
       if (generation != _flowGeneration) return;
       if (clip.pcm16le.isEmpty) {
@@ -651,6 +678,7 @@ class VoiceFlow extends ChangeNotifier {
       }
     } on Object {
       if (_nativeGeneration == round) _nativeGeneration = 0;
+      if (_liveSessionId == _sessionIdFor(round)) _liveSessionId = null;
       if (generation != _flowGeneration) return;
       // 原生已停/无字节：仍进入等待决定（用户可重新录音），不静默丢流程。
       controller?.interruptForBackground();
@@ -751,8 +779,13 @@ class VoiceFlow extends ChangeNotifier {
       wait,
       const VoiceRecognizerFailure(VoiceReason.recordingCancelled),
     );
+    // 只有本实例确实持有原生会话才发 abort/cancel，并带上自己的会话 id：
+    // 别的 ChatScreen（另一个 VoiceFlow）正在录音时，这里绝不能把它停掉。
+    final sessionId =
+        _nativeGeneration == 0 ? null : _sessionIdFor(_nativeGeneration);
     _nativeGeneration = 0;
-    unawaited(_cancelNative());
+    _liveSessionId = null;
+    if (sessionId != null) unawaited(_cancelNative(sessionId: sessionId));
     _sub?.cancel();
     _sub = null;
     _controller = null;
@@ -819,15 +852,19 @@ class VoiceFlow extends ChangeNotifier {
   Future<void> _stopNativeThrough(int round) async {
     final owner = _nativeGeneration;
     if (owner == 0 || owner > round) return;
+    final sessionId = _sessionIdFor(owner);
     _nativeGeneration = 0;
-    await _cancelNative();
+    if (_liveSessionId == sessionId) _liveSessionId = null;
+    await _cancelNative(sessionId: sessionId);
   }
 
-  Future<void> _cancelNative() async {
+  Future<void> _cancelNative({String? sessionId}) async {
     // 两条消息必须先发出去再等结果：否则 await abort 期间新一轮的
     // startSystemRecognition 可能先到，随后这条 cancel 会误杀它的会话。
-    final abort = _quietly(platform.abortRecording);
-    final cancelSystem = _quietly(platform.cancelSystemRecognition);
+    // sessionId 让原生侧只停本实例的会话（旧轮/别的实例不匹配 → no-op）。
+    final abort = _quietly(() => platform.abortRecording(sessionId: sessionId));
+    final cancelSystem =
+        _quietly(() => platform.cancelSystemRecognition(sessionId: sessionId));
     await abort;
     await cancelSystem;
   }
@@ -853,6 +890,9 @@ class VoiceFlow extends ChangeNotifier {
 
   void _onNativeEvent(VoiceNativeEvent event) {
     if (_disposed) return;
+    // 迟到旧轮次 / 另一个 VoiceFlow 实例的事件：丢弃（旧原生不带 id → 按原语义接受）。
+    final sessionId = event.sessionId;
+    if (sessionId != null && sessionId != _liveSessionId) return;
     switch (event.type) {
       case 'level':
         if (_phase == VoiceUiPhase.recording) {

@@ -112,6 +112,28 @@ void main() {
       );
     });
 
+    test('sessionId 透传（附加式）；旧调用不带 id', () async {
+      final seen = <String, Object?>{};
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        seen[call.method] = call.arguments;
+        return true;
+      });
+      await platform.startRecording(maxSeconds: 60, sessionId: 'vf1:2');
+      expect((seen['startRecording'] as Map)['sessionId'], 'vf1:2');
+      await platform.startSystemRecognition(
+        languageTag: 'zh-CN',
+        sessionId: 'vf1:3',
+      );
+      expect((seen['startSystemRecognition'] as Map)['sessionId'], 'vf1:3');
+      await platform.abortRecording(sessionId: 'vf1:2');
+      expect((seen['abortRecording'] as Map)['sessionId'], 'vf1:2');
+      await platform.cancelSystemRecognition(sessionId: 'vf1:3');
+      expect((seen['cancelSystemRecognition'] as Map)['sessionId'], 'vf1:3');
+      // 旧调用（无 id）保持原报文，不引入 sessionId 字段。
+      await platform.abortRecording();
+      expect(seen['abortRecording'], isNull);
+    });
+
     test('系统识别命令：start/stop/cancel 都走同一通道', () async {
       final calls = <String>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -144,6 +166,12 @@ void main() {
         'cause': 'audio-focus',
       })!;
       expect(interrupted.cause, 'audio-focus');
+      final withSession = VoiceNativeEvent.fromMap({
+        'type': 'final',
+        'text': 'x',
+        'sessionId': 'vf1:2',
+      })!;
+      expect(withSession.sessionId, 'vf1:2');
       final error = VoiceNativeEvent.fromMap({
         'type': 'error',
         'code': 'no-match',

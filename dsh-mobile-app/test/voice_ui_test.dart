@@ -57,7 +57,7 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> startRecording({int maxSeconds = 120}) async {
+  Future<void> startRecording({int maxSeconds = 120, String? sessionId}) async {
     calls.add('startRecording:$maxSeconds');
   }
 
@@ -68,12 +68,14 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> abortRecording() async => calls.add('abortRecording');
+  Future<void> abortRecording({String? sessionId}) async =>
+      calls.add('abortRecording');
 
   @override
   Future<void> startSystemRecognition({
     String? languageTag,
     int maxSeconds = 120,
+    String? sessionId,
   }) async {
     calls.add('startSystemRecognition:$maxSeconds');
     final gate = systemStartGate;
@@ -84,7 +86,7 @@ class FakeVoicePlatform implements VoicePlatform {
   Future<void> stopSystemRecognition() async => calls.add('stopSystemRecognition');
 
   @override
-  Future<void> cancelSystemRecognition() async =>
+  Future<void> cancelSystemRecognition({String? sessionId}) async =>
       calls.add('cancelSystemRecognition');
 }
 
