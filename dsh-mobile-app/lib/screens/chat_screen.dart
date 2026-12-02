@@ -591,6 +591,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   final _inputCtrl = _SlashHighlightController();
   // ── GitLab #181：语音输入（flow 只在页面存活期间存在；音频只在其内存里） ──
   VoiceFlow? _voiceFlow;
+
+  /// init 尚未完成的 flow（#190：页面在能力探测完成前销毁时也要能 dispose，
+  /// 否则原生能力探测的有界定时器会悬挂）。
+  VoiceFlow? _voiceFlowPending;
   String? _voiceSessionAtStart;
   int _voiceEpochAtStart = 0;
   // issue #97：菜单在输入框上方/composer 外；用 composer 位置计算可用最大高度。
@@ -1411,8 +1415,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _slashScroll.dispose();
     _inputCtrl.removeListener(_onDraftChanged);
     WidgetsBinding.instance.removeObserver(this);
-    _voiceFlow?.dispose();
+    final activeVoice = _voiceFlow;
+    final pendingVoice = _voiceFlowPending;
     _voiceFlow = null;
+    _voiceFlowPending = null;
+    activeVoice?.dispose();
+    if (pendingVoice != null && !identical(pendingVoice, activeVoice)) {
+      pendingVoice.dispose();
+    }
     _scrollCtrl.removeListener(_onScrollTick);
     widget.store.removeChatListener(_handleEvent); // v2.7.2 review(M1)
     widget.store.removeListener(_onStoreChanged);
@@ -7738,19 +7748,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
       prefs: widget.voicePrefs ?? const VoicePrefs(),
     );
+    _voiceFlowPending = flow;
     flow.onTranscript = _onVoiceTranscript;
     flow.onFailure = _onVoiceFailure;
     try {
       await flow.init();
     } catch (_) {
       // 能力/偏好读取失败：入口不显示，文字输入不受影响。
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
       flow.dispose();
       return;
     }
     if (!mounted) {
+      if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
       flow.dispose();
       return;
     }
+    if (identical(_voiceFlowPending, flow)) _voiceFlowPending = null;
     setState(() => _voiceFlow = flow);
   }
 

@@ -149,6 +149,13 @@ Future<void> pumpSettings(
   await tester.pumpAndSettle();
   await selectSettingsTab(tester, '对话');
   await tester.pumpAndSettle();
+  // 语音识别方式卡在「对话」Tab 末尾（不打断既有卡片顺序），先滚到它。
+  await tester.scrollUntilVisible(
+    find.text('语音识别方式'),
+    240,
+    scrollable: find.byType(Scrollable).first,
+  );
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -198,6 +205,12 @@ void main() {
     await pumpSettings(tester, store: store, platform: platform);
 
     expect(backend.paths.contains('/m/api/voice/prepare'), false);
+    await tester.scrollUntilVisible(
+      find.text('准备模型'),
+      200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.text('准备模型'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));

@@ -127,6 +127,10 @@ class VoiceFlow extends ChangeNotifier {
   /// 方式偏好跨页变更监听（设置页写入 → 本实例在 idle 时立即跟上）。
   VoidCallback? _methodRevisionListener;
 
+  /// 原生能力探测的有界等待（通道缺失/挂起时 fail-closed，且可在 dispose 时取消）。
+  Timer? _capabilityTimer;
+  Completer<VoiceNativeCapability?>? _capabilityWait;
+
   /// 转写成功（UI 负责插入光标/选区；**不发送**）。
   void Function(VoiceTranscript transcript)? onTranscript;
 
@@ -239,7 +243,32 @@ class VoiceFlow extends ChangeNotifier {
   }
 
   Future<void> refreshSystemCapability() async {
-    _system = (await platform.capability()).toSystemCapability();
+    // 原生能力探测必须有界：通道缺失/挂起时不能卡住设置页或开录流程（fail-closed）。
+    // 用可取消的 Timer 而不是 Future.timeout：dispose 时能清掉悬挂定时器
+    // （widget 测试对「树销毁后仍有 pending timer」是硬失败）。
+    _capabilityTimer?.cancel();
+    final previous = _capabilityWait;
+    if (previous != null && !previous.isCompleted) previous.complete(null);
+    final completer = Completer<VoiceNativeCapability?>();
+    _capabilityWait = completer;
+    _capabilityTimer = Timer(const Duration(seconds: 3), () {
+      if (!completer.isCompleted) completer.complete(null);
+    });
+    unawaited(
+      platform.capability().then((value) {
+        if (!completer.isCompleted) completer.complete(value);
+      }).catchError((Object _) {
+        if (!completer.isCompleted) completer.complete(null);
+      }),
+    );
+    final native = await completer.future;
+    if (identical(_capabilityWait, completer)) {
+      _capabilityWait = null;
+      _capabilityTimer?.cancel();
+      _capabilityTimer = null;
+    }
+    if (_disposed) return;
+    _system = (native ?? const VoiceNativeCapability()).toSystemCapability();
     _notify();
   }
 
@@ -836,11 +865,19 @@ class VoiceFlow extends ChangeNotifier {
   /// 页面销毁：丢弃一切、解绑事件。
   @override
   void dispose() {
+    if (_disposed) return;
     _disposed = true;
     final revisionListener = _methodRevisionListener;
     if (revisionListener != null) {
       VoicePrefs.methodRevision.removeListener(revisionListener);
       _methodRevisionListener = null;
+    }
+    _capabilityTimer?.cancel();
+    _capabilityTimer = null;
+    final capabilityWait = _capabilityWait;
+    _capabilityWait = null;
+    if (capabilityWait != null && !capabilityWait.isCompleted) {
+      capabilityWait.complete(null);
     }
     _prepareToken++;
     _flowGeneration++;

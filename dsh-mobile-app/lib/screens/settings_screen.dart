@@ -713,6 +713,8 @@ class _SettingsScreenState extends State<SettingsScreen>
       platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
       prefs: widget.voicePrefs ?? const VoicePrefs(),
     );
+    // 立即持有引用：init 尚未完成时页面被销毁，dispose 也能取消能力探测定时器。
+    _voiceFlow = flow;
     try {
       await flow.init();
       _voiceCloudConsentGiven = await flow.cloudConsentGiven();
@@ -720,13 +722,11 @@ class _SettingsScreenState extends State<SettingsScreen>
       // 能力/偏好读取失败：保留卡片但显示 fail-closed 状态，文字输入不受影响。
     }
     if (!mounted) {
+      if (identical(_voiceFlow, flow)) _voiceFlow = null;
       flow.dispose();
       return;
     }
-    setState(() {
-      _voiceFlow = flow;
-      _voiceSettingsLoading = false;
-    });
+    setState(() => _voiceSettingsLoading = false);
   }
 
   Future<void> _refreshVoiceSettings() async {
@@ -2419,41 +2419,6 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ]),
               if (_tabIndex == 1) _appearanceCard(),
               if (_tabIndex == 0)
-                _card(L10n.t('语音识别方式', 'Voice input method'), [
-                  if (_voiceSettingsLoading)
-                    const Padding(
-                      padding: EdgeInsets.symmetric(vertical: 12),
-                      child: Center(
-                        child: SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        ),
-                      ),
-                    )
-                  else if (_voiceFlow case final flow?)
-                    VoiceMethodSettingsSection(
-                      flow: flow,
-                      onRefresh: _refreshVoiceSettings,
-                      onSelect: _selectVoiceMethod,
-                      cloudConsentGiven: _voiceCloudConsentGiven,
-                    )
-                  else
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 10),
-                      child: Text(
-                        L10n.t(
-                          '语音能力暂不可用；文字输入不受影响。',
-                          'Voice capability is unavailable; typing still works.',
-                        ),
-                        style: TextStyle(
-                          fontSize: 11,
-                          color: DshColors.ink3(context),
-                        ),
-                      ),
-                    ),
-                ]),
-              if (_tabIndex == 0)
                 _card(L10n.t('对话行为', 'Conversation'), [
                   if (store.api.turnTailCapabilities.available) ...[
                     _row(
@@ -2530,6 +2495,41 @@ class _SettingsScreenState extends State<SettingsScreen>
                       onChanged: (v) => widget.store.setShowHiddenFiles(v),
                     ),
                   ),
+                ]),
+              if (_tabIndex == 0)
+                _card(L10n.t('语音识别方式', 'Voice input method'), [
+                  if (_voiceSettingsLoading)
+                    const Padding(
+                      padding: EdgeInsets.symmetric(vertical: 12),
+                      child: Center(
+                        child: SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                      ),
+                    )
+                  else if (_voiceFlow case final flow?)
+                    VoiceMethodSettingsSection(
+                      flow: flow,
+                      onRefresh: _refreshVoiceSettings,
+                      onSelect: _selectVoiceMethod,
+                      cloudConsentGiven: _voiceCloudConsentGiven,
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      child: Text(
+                        L10n.t(
+                          '语音能力暂不可用；文字输入不受影响。',
+                          'Voice capability is unavailable; typing still works.',
+                        ),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: DshColors.ink3(context),
+                        ),
+                      ),
+                    ),
                 ]),
               if (_tabIndex == 1)
                 _card(L10n.t('外观与交互', 'Appearance & interaction'), [

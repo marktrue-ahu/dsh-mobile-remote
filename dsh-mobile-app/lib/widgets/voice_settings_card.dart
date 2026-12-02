@@ -137,18 +137,29 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                 ),
                 const SizedBox(width: 10),
                 Expanded(
-                  child: Text(
-                    voiceMethodTitle(method),
-                    style: const TextStyle(fontSize: 14),
-                  ),
-                ),
-                Text(
-                  voice_widgets.voiceAvailabilityLabel(method, availability),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: availability == VoiceAvailability.available
-                        ? DshColors.ok(context)
-                        : DshColors.ink3(context),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        voiceMethodTitle(method),
+                        style: const TextStyle(fontSize: 14),
+                      ),
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Text(
+                          voice_widgets.voiceAvailabilityLabel(
+                            method,
+                            availability,
+                          ),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: availability == VoiceAvailability.available
+                                ? DshColors.ok(context)
+                                : DshColors.ink3(context),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ],
