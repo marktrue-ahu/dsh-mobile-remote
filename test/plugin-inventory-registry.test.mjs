@@ -10,7 +10,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -56,10 +56,12 @@ class FakeRequest extends EventEmitter {
 	pause() {}
 }
 
-function createHarness({ pluginManager, pluginInventory } = {}) {
+async function createHarness({ pluginManager, pluginInventory } = {}) {
 	const routes = [];
 	const handlers = [];
-	const provided = new Map([["sessions", { get: () => undefined, list: () => [] }]]);
+	const profileDir = await mkdtemp(join(testHome, "profile-"));
+	await writeFile(join(profileDir, "package.json"), "{}");
+	const provided = new Map([["sessions", { get: () => undefined, list: () => [] }], ["profileContext", { dir: profileDir, name: "fixture" }]]);
 	if (pluginManager !== undefined) provided.set("pluginManager", pluginManager);
 	if (pluginInventory !== undefined) provided.set("pluginInventory", pluginInventory);
 	const ctx = {
@@ -115,7 +117,7 @@ async function waitOp(route, opId) {
 // ── GET /plugin-inventory/registries ────────────────────────────
 
 test("registries：宿主给出首选/回退/pnpm 源 → 只读、不可写、带 display", async () => {
-	const h = registryHarness({
+	const h = await registryHarness({
 		registry: "https://registry.npmjs.org",
 		fallbackRegistries: ["https://registry.npmmirror.com/"],
 		resolved: "https://registry.npmjs.org/",
@@ -140,7 +142,7 @@ test("registries：宿主给出首选/回退/pnpm 源 → 只读、不可写、�
 });
 
 test("registries：老宿主无 registries()/抛错 → HTTP 200 + supported:false（不是 404/500）", async () => {
-	const legacy = registryHarness(undefined);
+	const legacy = await registryHarness(undefined);
 	try {
 		const { status, body } = await call(legacy.route, "/m/api/plugin-inventory/registries");
 		assert.equal(status, 200);
@@ -154,7 +156,7 @@ test("registries：老宿主无 registries()/抛错 → HTTP 200 + supported:fal
 		["抛错", async () => { throw new Error("boom /home/secret"); }],
 		["返回非对象", async () => "nope"],
 	]) {
-		const h = registryHarness(fn);
+		const h = await registryHarness(fn);
 		try {
 			const { status, body } = await call(h.route, "/m/api/plugin-inventory/registries");
 			assert.equal(status, 200, name);
@@ -165,7 +167,7 @@ test("registries：老宿主无 registries()/抛错 → HTTP 200 + supported:fal
 });
 
 test("registries：带凭据/query/fragment 的条目整条丢弃（不是脱敏回显）；支持 localhost/私网", async () => {
-	const h = registryHarness({
+	const h = await registryHarness({
 		registry: "https://user:pass@npm.internal.test/",
 		fallbackRegistries: [
 			"http://127.0.0.1:4873/",
@@ -194,7 +196,7 @@ test("registries：带凭据/query/fragment 的条目整条丢弃（不是脱敏
 });
 
 test("registries：registry 为 null（只由 pnpm 配置决定）→ 用 resolved 作信息性 source，不冒充首选", async () => {
-	const h = registryHarness({ registry: null, fallbackRegistries: [], resolved: "https://npm.corp.test/" });
+	const h = await registryHarness({ registry: null, fallbackRegistries: [], resolved: "https://npm.corp.test/" });
 	try {
 		const { body } = await call(h.route, "/m/api/plugin-inventory/registries");
 		assert.equal(body.supported, true);
@@ -206,7 +208,7 @@ test("registries：registry 为 null（只由 pnpm 配置决定）→ 用 resolv
 });
 
 test("registries：方法约束（POST → 405；HEAD → 200 无 body）", async () => {
-	const h = registryHarness({ registry: "https://registry.npmjs.org/", fallbackRegistries: [] });
+	const h = await registryHarness({ registry: "https://registry.npmjs.org/", fallbackRegistries: [] });
 	try {
 		assert.equal((await call(h.route, "/m/api/plugin-inventory/registries", { method: "POST" })).status, 405);
 		const head = await call(h.route, "/m/api/plugin-inventory/registries", { method: "HEAD" });
@@ -218,7 +220,7 @@ test("registries：方法约束（POST → 405；HEAD → 200 无 body）", asyn
 // ── validateRegistryUrl 契约（经端点观察，detail 只给类别）────────
 
 test("registry 校验：非法输入一律 400 registry-invalid，detail 只给类别、不回显原文", async () => {
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: { async listBundles() { return [catalog("dsh-new")]; } },
 		pluginInventory: { async list() { return { entries: [] }; } },
 	});
@@ -256,7 +258,7 @@ test("registry 校验：非法输入一律 400 registry-invalid，detail 只给�
 
 test("registry 规范化：末尾补斜杠后透传（与宿主 normalizeRegistry 幂等）", async () => {
 	let received;
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [catalog("dsh-new", "2.0.0")]; },
 			async installBundle(spec, options) {
@@ -280,7 +282,7 @@ test("registry 规范化：末尾补斜杠后透传（与宿主 normalizeRegistr
 
 test("install 未传 registry：不向宿主塞 registry 选项（沿用宿主自己的解析顺序）", async () => {
 	let options;
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [catalog("dsh-new")]; },
 			async installBundle(spec, opts) { options = opts; return { application: "applied", changed: true, version: "1.0.0", stage: "install", target: spec }; },
@@ -297,7 +299,7 @@ test("install 未传 registry：不向宿主塞 registry 选项（沿用宿主�
 
 test("versions：registry 透传 + requestedRegistry/answeredRegistry/attempts 归因", async () => {
 	const asked = [];
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 			async listVersions(name, options) {
@@ -331,7 +333,7 @@ test("versions：registry 透传 + requestedRegistry/answeredRegistry/attempts �
 
 	// 不传 registry：requestedRegistry 为 null（不伪装成“用了默认源”）。
 	let noOptions;
-	const h2 = createHarness({
+	const h2 = await createHarness({
 		pluginManager: {
 			async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 			async listVersions(name, options) {
@@ -352,7 +354,7 @@ test("versions：registry 透传 + requestedRegistry/answeredRegistry/attempts �
 
 test("versions：refused 也带归因；非法 registry 在询问宿主前就 400", async () => {
 	let called = 0;
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 			async listVersions() {
@@ -377,7 +379,7 @@ test("versions：refused 也带归因；非法 registry 在询问宿主前就 40
 
 test("update：registry 透传（否则“检查到的版本装不上”）；非法 registry 400", async () => {
 	let received;
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [bundle("dsh-up", { update: "registry" })]; },
 			async updateBundle(name, version, options) {
@@ -410,7 +412,7 @@ test("update：registry 透传（否则“检查到的版本装不上”）；�
 });
 
 test("install 操作快照：registries/attempt/answeredRegistry 逐项归因；失败不声称“是它答的”", async () => {
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [catalog("dsh-new", "2.0.0")]; },
 			async installBundle(spec, options) {
@@ -433,7 +435,7 @@ test("install 操作快照：registries/attempt/answeredRegistry 逐项归因；
 	} finally { h.clean(); }
 
 	// 失败：registries 记录问过的源，但 answeredRegistry 必须留空（不能说“它答了”）。
-	const failing = createHarness({
+	const failing = await createHarness({
 		pluginManager: {
 			async listBundles() { return [catalog("dsh-bad")]; },
 			async installBundle(spec) {
@@ -452,7 +454,7 @@ test("install 操作快照：registries/attempt/answeredRegistry 逐项归因；
 });
 
 test("卸载/启停：源归因字段恒为空（不借用安装的源信息）", async () => {
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [bundle("dsh-remove", { removable: true }), bundle("dsh-toggle", { update: "registry" })]; },
 			async removeBundle(name) { return { application: "applied", changed: true, stage: "remove", target: name, registries: ["https://a.test/"] }; },
@@ -474,7 +476,7 @@ test("卸载/启停：源归因字段恒为空（不借用安装的源信息）"
 });
 
 test("带凭据的宿主 registry 不会通过 ops/versions 泄露", async () => {
-	const h = createHarness({
+	const h = await createHarness({
 		pluginManager: {
 			async listBundles() { return [catalog("dsh-new")]; },
 			async installBundle(spec) {

@@ -115,7 +115,7 @@
 - **不回显原始 spec（P0）**：spec 可能含访问 token、内网主机名或家目录路径。因此：错误响应/`detail`/日志/操作快照的 `name` 都不得出现 spec 原文；预校验成功时 op 用**包名**，失败占位用固定串 `install-spec`。宿主 `inspect()` 的 `reason` 对 `path` 会拼入文件系统错误（含绝对路径）、对 registry 会回传原源错误，**必须经白名单收敛**后才可透出（只保留宿主固定短句，其余置空，由 App 按 `problem` 出人话）。
 - **`name` 与 `spec` 互斥**：同传 → `400 bad-request`。不替用户二选一——那会在“以为按配置渠道装”时实际装了任意包。
 - **`name` 路径不变**：`{name}` 仍只从宿主 `installable` 清单取 `installTarget.spec`（#153 三分类 UI 依赖它）。op 快照带 `source: "name" | "spec"` 以便区分。
-- **并发**：同一时刻只允许一个 `spec` 安装，第二个 → `409 plugin-install-in-progress`；不排队（排队只会让手机端长时间无反馈）。`name` 路径不受此限，仍按 `name` 去重。
+- **并发（#183 起为跨手机全局互斥）**：同一 profile 上同一时刻只允许一个安装/升级/卸载/手机自更新写事务；第二个（不论 `name`、`spec`、插件名或操作种类）→ `409 plugin-mutation-busy` 并透出持有操作的 `opId`，不排队。原子性由 profile 目录内的独占文件 `package.json.mobile-mutation.lock`（`open(..., 'wx')`）保证，**不是** App 本地按钮禁用。宿主重启后的遗留锁 fail-closed：只有自更新事务已写入终态才自动结算，其余须电脑端人工核对后删除锁文件（`GET /m/api/plugin-inventory/mutation` 给出 `recovery.steps` 与确切命令）；未知结果不得表述为成功或已回滚。详见 `docs/03-api.md` §6.28。
 
 **安装脚本授权（明确的「不做」）**：pnpm 可能拦截 build scripts（脚本可执行任意代码），宿主有 `approvedBuilds` 授权机制。**手机端不提供该授权通道**：遇到拦截只回报 `errorCode: "build-blocked"` + `pendingBuilds`（**只有包名**），App 显示「需要在电脑端完成安装脚本授权」+ 指引，**不渲染任何批准按钮**。理由：批准安装脚本等于允许任意代码在电脑上执行，该决定必须发生在能看到完整脚本与上下文的电脑端。`pendingBuilds` 在插件侧再做一次**包名形状**校验（排除 `/` 开头的路径、空白与控制字符），避免把路径透到手机屏幕上。
 

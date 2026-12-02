@@ -867,6 +867,23 @@ class AppStore extends ChangeNotifier {
         if (auth != null) {
           // F21：口令未配置/错误不是通用网络错误——明确让用户用电脑连接页二维码重扫一次。
           pluginUpdateNotice = auth;
+        } else if (e.code == 'plugin-mutation-busy' || e.code == 'plugin-mutation-result-unknown' || e.code == 'plugin-mutation-lock-unavailable') {
+          // #183：手机自身升级也纳入跨手机互斥。busy 不是“可重试的失败”，未知态更不能
+          // 说成成功/已回滚——两者都按服务端事实直说。
+          final lock = e.body?['lock'];
+          final action = lock is Map && lock['action'] is String ? lock['action'] as String : '';
+          final name = lock is Map && lock['name'] is String ? lock['name'] as String : '';
+          if (e.code == 'plugin-mutation-result-unknown') {
+            pluginUpdateNotice =
+                '上次插件操作结果未知：手机端不能自动恢复，也不会判定为成功或已回滚；请在电脑端核对并移除遗留锁后再试';
+          } else if (e.code == 'plugin-mutation-lock-unavailable') {
+            pluginUpdateNotice = '电脑端插件锁暂时不可用，本次没有开始任何操作；请稍后重试，仍失败请检查电脑端插件目录权限';
+          } else {
+            final actionText = action == 'install' ? '安装' : action == 'uninstall' ? '卸载' : '升级';
+            pluginUpdateNotice = name.isEmpty
+                ? '已有插件$actionText正在进行，请等待完成后再更新插件'
+                : '已有插件「$name」$actionText正在进行，请等待完成后再更新插件';
+          }
         } else if (e.code == 'update-busy') {
           final body = e.body;
           if (body?['transaction'] is Map) {
