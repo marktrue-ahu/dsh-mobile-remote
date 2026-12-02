@@ -62,9 +62,9 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<VoicePcmClip> stopRecording() async {
+  Future<VoicePcmClip> stopRecording({String? sessionId}) async {
     calls.add('stopRecording');
-    return VoicePcmClip(pcm16le: pcm);
+    return VoicePcmClip(pcm16le: pcm, sessionId: sessionId);
   }
 
   @override
@@ -83,7 +83,8 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> stopSystemRecognition() async => calls.add('stopSystemRecognition');
+  Future<void> stopSystemRecognition({String? sessionId}) async =>
+      calls.add('stopSystemRecognition');
 
   @override
   Future<void> cancelSystemRecognition({String? sessionId}) async =>

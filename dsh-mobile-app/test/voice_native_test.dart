@@ -2,6 +2,8 @@
 //
 // 只验证 Dart 侧封装与稳定码，不代表真机行为（权限弹窗、AudioRecord、SpeechRecognizer
 // 均需真机验收，见契约 §10.3）。
+import 'dart:async';
+
 import 'package:dsh_mobile_app/voice_native.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -134,6 +136,45 @@ void main() {
       expect(seen['abortRecording'], isNull);
     });
 
+    test('stopRecording/stopSystemRecognition 的 stale 标记 → 稳定异常', () async {
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'stopRecording' || call.method == 'stopSystemRecognition') {
+          return {'stale': true};
+        }
+        return true;
+      });
+      await expectLater(
+        platform.stopRecording(sessionId: 'vf1:1'),
+        throwsA(isA<VoicePlatformException>()
+            .having((e) => e.code, 'code', 'voice-stale-session')),
+      );
+      await expectLater(
+        platform.stopSystemRecognition(sessionId: 'vf1:1'),
+        throwsA(isA<VoicePlatformException>()
+            .having((e) => e.code, 'code', 'voice-stale-session')),
+      );
+    });
+
+    test('stopRecording 透传 sessionId 并带回缓冲归属', () async {
+      final seen = <String, Object?>{};
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        seen[call.method] = call.arguments;
+        return {
+          'pcm16le': Uint8List.fromList(List<int>.filled(32, 1)),
+          'sampleRate': 16000,
+          'channels': 1,
+          'frames': 16,
+          'durationMs': 1,
+          'sessionId': 'vf1:1',
+        };
+      });
+      final clip = await platform.stopRecording(sessionId: 'vf1:1');
+      expect((seen['stopRecording'] as Map)['sessionId'], 'vf1:1');
+      expect(clip.sessionId, 'vf1:1');
+      await platform.stopRecording();
+      expect(seen['stopRecording'], isNull); // 旧调用报文不变
+    });
+
     test('系统识别命令：start/stop/cancel 都走同一通道', () async {
       final calls = <String>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
@@ -199,6 +240,38 @@ void main() {
       expect(events.map((e) => e.type), contains('final'));
       expect(events.firstWhere((e) => e.type == 'final').text, '你好');
       await sub.cancel();
+    });
+  });
+
+  group('应用级事件中枢（原生单 sink）', () {
+    test('多个订阅者只建立一次上游订阅；订阅者取消不关闭上游', () async {
+      var listens = 0;
+      final upstream = StreamController<VoiceNativeEvent>.broadcast(
+        onListen: () => listens++,
+      );
+      final hub = VoiceNativeEventHub(source: upstream.stream);
+      final gotA = <VoiceNativeEvent>[];
+      final gotB = <VoiceNativeEvent>[];
+      final subA = hub.events.listen(gotA.add);
+      final subB = hub.events.listen(gotB.add);
+      expect(listens, 1); // 两个订阅者共享一次原生订阅
+
+      upstream.add(const VoiceNativeEvent('level', rms: 0.3));
+      await Future<void>.delayed(Duration.zero);
+      expect(gotA.single.rms, 0.3);
+      expect(gotB.single.rms, 0.3);
+
+      await subB.cancel(); // 一个订阅者离开不影响另一个
+      upstream.add(const VoiceNativeEvent('final', text: 'x'));
+      await Future<void>.delayed(Duration.zero);
+      expect(gotA.length, 2);
+      expect(gotB.length, 1);
+      expect(upstream.hasListener, true); // hub 常驻，不触发原生 onCancel
+
+      await subA.cancel();
+      expect(upstream.hasListener, true);
+      await hub.close();
+      await upstream.close();
     });
   });
 }

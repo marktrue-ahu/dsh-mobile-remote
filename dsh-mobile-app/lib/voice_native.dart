@@ -69,12 +69,18 @@ class VoicePcmClip {
   final int frames;
   final int durationMs;
 
+  /// 这段字节的原生会话归属（新原生返回；旧原生不带 → null，按原语义接受）。
+  ///
+  /// Dart 收到后必须核对：和本轮会话 id 不同就丢弃（迟到/别人的缓冲绝不转写）。
+  final String? sessionId;
+
   const VoicePcmClip({
     required this.pcm16le,
     this.sampleRate = 16000,
     this.channels = 1,
     this.frames = 0,
     this.durationMs = 0,
+    this.sessionId,
   });
 }
 
@@ -148,7 +154,10 @@ abstract class VoicePlatform {
   Future<void> startRecording({int maxSeconds = 120, String? sessionId});
 
   /// 结束录音并取回裸 PCM16LE（只在 recording 有效）。
-  Future<VoicePcmClip> stopRecording();
+  ///
+  /// [sessionId] 不匹配时原生必须 no-op（不停别人的采集、不交出别人的缓冲），
+  /// 并回 `stale` 标记 → 这里抛 [VoicePlatformException]（code `voice-stale-session`）。
+  Future<VoicePcmClip> stopRecording({String? sessionId});
 
   /// 放弃当前录音（丢弃字节，不返回）；只作用于 [sessionId] 指定的会话。
   Future<void> abortRecording({String? sessionId});
@@ -160,8 +169,8 @@ abstract class VoicePlatform {
     String? sessionId,
   });
 
-  /// 停止系统识别（等系统回调 onResults）。
-  Future<void> stopSystemRecognition();
+  /// 停止系统识别（等系统回调 onResults）；[sessionId] 不匹配时 no-op + stale 标记。
+  Future<void> stopSystemRecognition({String? sessionId});
 
   /// 取消系统识别（不等结果，立即 destroy）；只作用于 [sessionId] 指定的会话。
   Future<void> cancelSystemRecognition({String? sessionId});
@@ -234,9 +243,17 @@ class MethodChannelVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<VoicePcmClip> stopRecording() async {
-    final map = await _channel.invokeMapMethod<Object?, Object?>('stopRecording');
-    if (map == null) throw const VoicePlatformException('voice-no-audio');
+  Future<VoicePcmClip> stopRecording({String? sessionId}) async {
+    final raw = await _invokeRaw(
+      'stopRecording',
+      sessionId == null || sessionId.isEmpty ? null : {'sessionId': sessionId},
+    );
+    if (raw is! Map) throw const VoicePlatformException('voice-no-audio');
+    final map = Map<Object?, Object?>.from(raw);
+    if (map['stale'] == true) {
+      // 不属于本会话：原生没停别人的采集、也没交出任何字节。
+      throw const VoicePlatformException('voice-stale-session');
+    }
     final bytes = map['pcm16le'];
     if (bytes is! Uint8List) throw const VoicePlatformException('voice-no-audio');
     int asInt(Object? v, int fallback) => v is int ? v : fallback;
@@ -246,6 +263,7 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       channels: asInt(map['channels'], 1),
       frames: asInt(map['frames'], bytes.length ~/ 2),
       durationMs: asInt(map['durationMs'], 0),
+      sessionId: map['sessionId']?.toString(),
     );
   }
 
@@ -268,7 +286,15 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       });
 
   @override
-  Future<void> stopSystemRecognition() => _invoke('stopSystemRecognition', null);
+  Future<void> stopSystemRecognition({String? sessionId}) async {
+    final raw = await _invokeRaw(
+      'stopSystemRecognition',
+      sessionId == null || sessionId.isEmpty ? null : {'sessionId': sessionId},
+    );
+    if (raw is Map && raw['stale'] == true) {
+      throw const VoicePlatformException('voice-stale-session');
+    }
+  }
 
   @override
   Future<void> cancelSystemRecognition({String? sessionId}) => _invoke(
@@ -277,12 +303,89 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       );
 
   Future<void> _invoke(String method, Object? args) async {
+    await _invokeRaw(method, args);
+  }
+
+  Future<Object?> _invokeRaw(String method, Object? args) async {
     try {
-      await _channel.invokeMethod<Object?>(method, args);
+      return await _channel.invokeMethod<Object?>(method, args);
     } on PlatformException catch (e) {
       throw VoicePlatformException(e.code);
     } on MissingPluginException {
       throw const VoicePlatformException('voice-unavailable');
     }
   }
+}
+
+/// 应用级原生事件中枢：进程内**只**建立一次原生 EventChannel 订阅，再 fan-out。
+///
+/// 为什么需要（#181 并发 P1）：`EventChannel.receiveBroadcastStream()` 的每个订阅者
+/// 都会向原生发 `listen`；Kotlin `VoiceBridge` 只有单个 `eventSink`——新订阅会覆盖
+/// 旧 sink，任一订阅取消又会 `onCancel` 把它置 null。双页面（fork 出第二个 ChatScreen）
+/// 时，B 页哪怕从未录音，它的订阅/销毁也会让 A 之后的 `autoStopped/interrupted/final`
+/// 全部丢失，A 的 UI 状态与转写随之失步。
+///
+/// 约定：
+/// - 第一个使用者触发唯一一次原生订阅；后续复用；订阅者各自取消只影响自己。
+/// - 中枢常驻（即使暂时没有订阅者也保持原生订阅），因此原生 `onListen` 只发生一次、
+///   `onCancel` 只在通道销毁/进程退出时发生——不会出现「谁的取消把 sink 置空」。
+/// - 内存：中枢本身无状态、不缓存事件（无订阅者时事件直接丢弃）；订阅者由各自
+///   `StreamSubscription.cancel()` 释放，不存在订阅者泄漏。
+class VoiceNativeEventHub {
+  VoiceNativeEventHub({Stream<VoiceNativeEvent>? source})
+      : _source = source ?? const MethodChannelVoicePlatform().events;
+
+  /// 全进程共用的原生通道中枢（`MethodChannelVoicePlatform` 的多个实例共用同一通道）。
+  static final VoiceNativeEventHub methodChannelHub = VoiceNativeEventHub();
+
+  final Stream<VoiceNativeEvent>? _source;
+  final StreamController<VoiceNativeEvent> _broadcast =
+      StreamController<VoiceNativeEvent>.broadcast();
+  StreamSubscription<VoiceNativeEvent>? _upstream;
+  bool _listening = false;
+  bool _closed = false;
+
+  /// 应用级事件流（VoiceFlow 等订阅这里，而不是直接订阅平台缝）。
+  Stream<VoiceNativeEvent> get events {
+    _ensureUpstream();
+    return _broadcast.stream;
+  }
+
+  /// 幂等：只有第一次调用会真正订阅原生通道。
+  void _ensureUpstream() {
+    if (_listening || _closed) return;
+    _listening = true;
+    final source = _source;
+    if (source == null) return;
+    _upstream = source.listen(
+      _broadcast.add,
+      // 旧包/非 Android/单测环境没有原生实现：静默，能力位已负责 fail-closed。
+      onError: (Object _) {},
+    );
+  }
+
+  /// 测试/进程销毁用：取消唯一的上游订阅并关闭 re-broadcast。
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _upstream?.cancel();
+    _upstream = null;
+    await _broadcast.close();
+  }
+}
+
+/// 取该平台缝对应的应用级事件中枢。
+///
+/// - 生产：`MethodChannelVoicePlatform` 的多个实例共用同一个原生通道，必须是**同一**
+///   中枢（否则每个 ChatScreen 各 listen 一次，又会覆盖原生单 sink）；
+/// - 测试：每个 fake 实例一个中枢（同一 fake 上的多个 VoiceFlow 共享一个订阅，
+///   正好用来验证「B 的订阅/销毁不再吞掉 A 的事件」）。
+final Expando<VoiceNativeEventHub> _voiceEventHubs =
+    Expando<VoiceNativeEventHub>('voice-event-hubs');
+
+VoiceNativeEventHub voiceEventHubFor(VoicePlatform platform) {
+  if (platform is MethodChannelVoicePlatform) {
+    return VoiceNativeEventHub.methodChannelHub;
+  }
+  return _voiceEventHubs[platform] ??= VoiceNativeEventHub(source: platform.events);
 }

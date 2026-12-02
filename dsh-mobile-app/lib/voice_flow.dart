@@ -176,7 +176,12 @@ class VoiceFlow extends ChangeNotifier {
   /// 而这属于可预期的「没有原生语音通道」，不该污染错误上报。
   void _ensureEventSubscription() {
     if (_sub != null || !_system.platformAvailable) return;
-    _sub = platform.events.listen(_onNativeEvent, onError: (_) {});
+    // 订阅应用级中枢而不是平台缝：原生 EventChannel 只有单个 sink，
+    // 每个 VoiceFlow 各自 listen/cancel 会覆盖/清空它（跨页面丢事件）。
+    _sub = voiceEventHubFor(platform).events.listen(
+      _onNativeEvent,
+      onError: (_) {},
+    );
   }
 
   /// 刷新 catalog（每次现取；失败 → fail-closed，不缓存旧 true）。
@@ -490,7 +495,9 @@ class VoiceFlow extends ChangeNotifier {
         _systemResult = wait;
         wait.future.ignore();
         try {
-          await platform.stopSystemRecognition();
+          await platform.stopSystemRecognition(
+            sessionId: _sessionIdFor(generation),
+          );
         } on VoicePlatformException {
           _completeSystem(
             wait,
@@ -508,7 +515,17 @@ class VoiceFlow extends ChangeNotifier {
           );
         }
       } else {
-        final clip = await platform.stopRecording();
+        final sessionId = _sessionIdFor(generation);
+        final clip = await platform.stopRecording(sessionId: sessionId);
+        if (clip.sessionId != null && clip.sessionId != sessionId) {
+          // 迟到的、属于别的会话的缓冲：绝不转写/保留/上传（跨实例串音 P1）。
+          controller?.cancel();
+          _settle(
+            VoiceAttemptResult.failure(VoiceReason.audioInvalid),
+            generation,
+          );
+          return;
+        }
         if (clip.pcm16le.isEmpty) {
           controller?.cancel();
           _settle(
@@ -660,8 +677,13 @@ class VoiceFlow extends ChangeNotifier {
       return;
     }
     final generation = _flowGeneration;
+    final sessionId = _sessionIdFor(round);
     try {
-      final clip = await platform.stopRecording();
+      final clip = await platform.stopRecording(sessionId: sessionId);
+      if (clip.sessionId != null && clip.sessionId != sessionId) {
+        // 拿到别的会话的缓冲：等价于 stale，按无有效音频处理（不保留、不识别）。
+        throw const VoicePlatformException('voice-stale-session');
+      }
       if (_nativeGeneration == round) _nativeGeneration = 0;
       if (_liveSessionId == _sessionIdFor(round)) _liveSessionId = null;
       // await 期间可能已有新一轮起步：本轮字节直接丢弃，不改新一轮状态。

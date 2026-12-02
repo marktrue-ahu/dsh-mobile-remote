@@ -18,9 +18,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 /// 假原生通道：可编程录音字节、权限、能力、系统识别结果。
 class FakeVoicePlatform implements VoicePlatform {
-  final StreamController<VoiceNativeEvent> controller =
-      StreamController<VoiceNativeEvent>.broadcast();
   final List<String> calls = [];
+
+  /// 模拟 Kotlin VoiceBridge 的 EventChannel：**全局只有一个 sink**。
+  /// 新 listen 覆盖旧 sink，cancel 把它置空——直接订阅平台缝的旧实现因此会丢事件。
+  final List<StreamController<VoiceNativeEvent>> _nativeSinks = [];
+  int nativeListenCount = 0;
+  int nativeCancelCount = 0;
+  final List<VoiceNativeEvent> _queuedEvents = [];
   VoicePermission permission = VoicePermission.granted;
   VoiceNativeCapability? capabilityResult;
   List<int> pcm = List<int>.filled(3200, 1);
@@ -39,10 +44,18 @@ class FakeVoicePlatform implements VoicePlatform {
   /// 不匹配是 no-op，且绝不清掉别人的 active 会话（跨实例/旧轮次）。
   String? recordingSessionId;
   String? systemSessionId;
+
+  /// 内存缓冲的归属（模拟 Kotlin `recordBufferSessionId`：停采后仍保留）。
+  String? recordBufferSessionId;
   final List<String?> recordingSessionIds = [];
   final List<String?> systemSessionIds = [];
   final List<String?> abortSessionIds = [];
   final List<String?> cancelSystemSessionIds = [];
+  final List<String?> stopSessionIds = [];
+  final List<String?> stopSystemSessionIds = [];
+
+  /// 让 stopRecording 返回**别的会话**的字节（验证 Dart 侧第二层归属校验）。
+  String? clipSessionIdOverride;
 
   /// 可控阻塞点（复审 P1：验证 start 在 catalog/权限/原生启动 await 期间被后台打断）。
   Completer<VoicePermission>? permissionGate;
@@ -67,9 +80,53 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Stream<VoiceNativeEvent> get events => controller.stream;
+  Stream<VoiceNativeEvent> get events {
+    late StreamController<VoiceNativeEvent> sink;
+    sink = StreamController<VoiceNativeEvent>(
+      onListen: () {
+        nativeListenCount++;
+        // 原生只有单个 eventSink：新订阅覆盖旧订阅。
+        _nativeSinks
+          ..clear()
+          ..add(sink);
+      },
+      onCancel: () {
+        nativeCancelCount++;
+        _nativeSinks.remove(sink);
+      },
+    );
+    return sink.stream;
+  }
 
-  void emit(VoiceNativeEvent event) => controller.add(event);
+  /// 投递给「原生当前 sink」（没有 sink 就丢弃，与 Kotlin 一致）。
+  void emit(VoiceNativeEvent event) {
+    for (final sink in List<StreamController<VoiceNativeEvent>>.of(_nativeSinks)) {
+      if (!sink.isClosed) sink.add(event);
+    }
+  }
+
+  /// 事件先排队、后投递（模拟 mainHandler.post 的延迟送达）。
+  void enqueue(VoiceNativeEvent event) => _queuedEvents.add(event);
+
+  void flushQueuedEvents() {
+    final pending = List<VoiceNativeEvent>.of(_queuedEvents);
+    _queuedEvents.clear();
+    for (final event in pending) {
+      emit(event);
+    }
+  }
+
+  /// 模拟 readLoop 触顶：先排队 autoStopped，再在原生侧停采（缓冲仍保留、归属不变）。
+  void nativeAutoStop() {
+    enqueue(VoiceNativeEvent(
+      'autoStopped',
+      reason: 'maxDuration',
+      sessionId: recordingSessionId,
+    ));
+    recordingActive = false;
+    recordingSessionId = null;
+    recordBufferSessionId = recordingSessionIds.last;
+  }
 
   @override
   Future<VoiceNativeCapability> capability() async {
@@ -116,18 +173,32 @@ class FakeVoicePlatform implements VoicePlatform {
     }
     recordingActive = true;
     recordingSessionId = sessionId;
+    recordBufferSessionId = sessionId;
     _mark(recordingReplyEntered);
     final replyGate = recordingReplyGate;
     if (replyGate != null) await replyGate.future;
   }
 
   @override
-  Future<VoicePcmClip> stopRecording() async {
+  Future<VoicePcmClip> stopRecording({String? sessionId}) async {
     calls.add('stopRecording');
+    if (sessionId != null &&
+        sessionId != recordingSessionId &&
+        sessionId != recordBufferSessionId) {
+      // 不属于本会话：不停别人的采集、不交出别人的缓冲。
+      throw const VoicePlatformException('voice-stale-session');
+    }
+    stopSessionIds.add(sessionId);
+    final owner = clipSessionIdOverride ?? sessionId;
     recordingActive = false;
     recordingSessionId = null;
+    recordBufferSessionId = null;
     if (stopRecordingThrows) throw const VoicePlatformException('voice-no-audio');
-    return VoicePcmClip(pcm16le: pcm, frames: pcm.length ~/ 2);
+    return VoicePcmClip(
+      pcm16le: pcm,
+      frames: pcm.length ~/ 2,
+      sessionId: owner,
+    );
   }
 
   @override
@@ -171,8 +242,12 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<void> stopSystemRecognition() async {
+  Future<void> stopSystemRecognition({String? sessionId}) async {
     calls.add('stopSystemRecognition');
+    if (sessionId != null && sessionId != systemSessionId) {
+      throw const VoicePlatformException('voice-stale-session');
+    }
+    stopSystemSessionIds.add(sessionId);
   }
 
   @override
@@ -1513,6 +1588,269 @@ void main() {
       expect(transcripts.single.text, '宿主识别结果');
       expect(b.phase, VoiceUiPhase.idle);
       b.dispose();
+    });
+  });
+
+  // 并发 P1-3：stop/系统 stop 的会话归属 —— 迟到 stop 不得取走/停掉别人的音频。
+  group('并发 P1-3：stop 的会话归属（跨实例串音）', () {
+    test('a) A 触顶事件迟到 + B 起录：A 的 stop 不取 B 缓冲、不转写', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final hostA = FakeHostBackend();
+      final hostB = FakeHostBackend();
+      final a = makeFlow(platform, hostA);
+      final b = makeFlow(platform, hostB);
+      await a.init();
+      await b.init();
+      final aTranscripts = <VoiceTranscript>[];
+      final bTranscripts = <VoiceTranscript>[];
+      a.onTranscript = aTranscripts.add;
+      b.onTranscript = bTranscripts.add;
+
+      expect(await a.start(), VoiceStartOutcome.started);
+      final aSessionId = platform.recordingSessionId;
+      // A 触顶：原生先 emit（mainHandler 排队），再停采、清 active 会话。
+      platform.nativeAutoStop();
+      expect(platform.recordingActive, false);
+
+      // B 占用音频（原生只拒 recording=true，此时已停）。
+      expect(await b.start(), VoiceStartOutcome.started);
+      final bSessionId = platform.recordingSessionId;
+
+      platform.flushQueuedEvents(); // A 的 autoStopped 这才送达
+      // 等一次原生事件投递：EventChannel 回调异步投递，0 延迟走不完 stop 链路。
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // A 拿不到任何音频：不转写、不上传、不发送。
+      expect(aTranscripts, isEmpty);
+      expect(
+        hostA.paths.where(
+          (p) => p.contains('/voice/transcribe') || p.contains('/api/send'),
+        ),
+        isEmpty,
+      );
+      // B 完全不受影响：仍在录、缓冲没被 A 取走。
+      expect(platform.recordingActive, true);
+      expect(b.phase, VoiceUiPhase.recording);
+      expect(platform.recordingSessionId, bSessionId);
+      // 会话 id 透传（新实现）：A/B 各自不同。
+      expect(aSessionId, isNotNull);
+      expect(bSessionId, isNotNull);
+      expect(bSessionId, isNot(aSessionId));
+
+      await b.stop();
+      expect(bTranscripts.single.text, '宿主识别结果');
+      expect(b.phase, VoiceUiPhase.idle);
+      a.dispose();
+      b.dispose();
+    });
+
+    test('b) 系统方式：A 的 stop 带旧 id 不停 B 识别器、不拿 B 的 final', () async {
+      final platform = FakeVoicePlatform();
+      final hostA = FakeHostBackend();
+      final hostB = FakeHostBackend();
+      final a = makeFlow(platform, hostA);
+      final b = makeFlow(platform, hostB);
+      // 旧实现是「每个 VoiceFlow 直接订阅原生单 sink」：让 A 最后订阅，
+      // 才能真实复现「A 用 B 的 final 收尾」。
+      await b.init();
+      await a.init();
+      final aTranscripts = <VoiceTranscript>[];
+      final bTranscripts = <VoiceTranscript>[];
+      a.onTranscript = aTranscripts.add;
+      b.onTranscript = bTranscripts.add;
+
+      expect(await a.start(), VoiceStartOutcome.started);
+      final aSessionId = platform.systemSessionId;
+      // A 的识别器已在原生侧结束（例如系统 error 已排队），B 才能起系统识别。
+      platform.systemActive = false;
+      platform.systemSessionId = null;
+      expect(await b.start(), VoiceStartOutcome.started);
+      final bSessionId = platform.systemSessionId;
+
+      // A 带 A 的 id 停；B 同时停（新实现：A 立即 stale 失败，B 正常等结果）。
+      final aStopping = a.stop();
+      final bStopping = b.stop();
+      await Future<void>.delayed(Duration.zero);
+      platform.emit(VoiceNativeEvent('final', text: 'B 结果', sessionId: bSessionId));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      // 行为断言优先：B 的识别器没被 A 停掉、A 没拿到任何结果。
+      // 旧实现会把 B 的 final 当成 A 的结果（aTranscripts 非空）→ 红点。
+      expect(platform.systemActive, true);
+      expect(platform.systemSessionId, bSessionId);
+      expect(aTranscripts, isEmpty);
+      expect(platform.cancelSystemSessionIds, isEmpty);
+      expect(aSessionId, isNotNull);
+      expect(bSessionId, isNotNull);
+      expect(bSessionId, isNot(aSessionId));
+
+      await bStopping.timeout(const Duration(seconds: 2));
+      expect(bTranscripts.single.text, 'B 结果');
+      unawaited(aStopping);
+      a.dispose();
+      b.dispose();
+    });
+
+    test('c) 对照：本轮 id 的 stop 正常取回音频并识别', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      await flow.stop();
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      flow.dispose();
+    });
+
+    test('stop 携带本轮 id（原生据此校验缓冲归属）', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      expect(await flow.start(), VoiceStartOutcome.started);
+      await flow.stop();
+      expect(platform.stopSessionIds.single, platform.recordingSessionIds.single);
+      expect(platform.stopSessionIds.single, isNotNull);
+      flow.dispose();
+    });
+
+    test('d) 迟到 clip（旧 sessionId）→ 丢弃：不转写、不保留', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      platform.clipSessionIdOverride = 'other-instance:99';
+      await flow.stop();
+      expect(transcripts, isEmpty);
+      expect(host.paths.where((p) => p.contains('/voice/transcribe')), isEmpty);
+      expect(flow.hasRetainedClip, false);
+      expect(flow.phase, VoiceUiPhase.idle);
+      flow.dispose();
+    });
+
+    test('d2) 迟到 clip 经 interrupt 也不保留', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      platform.clipSessionIdOverride = 'other-instance:99';
+      await flow.interrupt();
+      expect(flow.hasRetainedClip, false);
+      expect(flow.phase, VoiceUiPhase.awaitingDecision);
+      expect(host.paths, isNot(contains('/m/api/voice/transcribe')));
+      expect(transcripts, isEmpty);
+      flow.dispose();
+    });
+  });
+
+  // 并发 P1-4：应用级事件中枢 —— 原生 EventChannel 只有单个 sink，不能被实例争抢。
+  group('并发 P1-4：应用级事件中枢（原生单 sink）', () {
+    test('a) 两个 VoiceFlow：原生只 listen 一次，事件 fan-out 给两边', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final a = makeFlow(platform, FakeHostBackend());
+      final b = makeFlow(platform, FakeHostBackend());
+      await a.init();
+      await b.init();
+      expect(platform.nativeListenCount, 1);
+      expect(platform.nativeCancelCount, 0);
+
+      final hub = voiceEventHubFor(platform);
+      final gotA = <VoiceNativeEvent>[];
+      final gotB = <VoiceNativeEvent>[];
+      final subA = hub.events.listen(gotA.add);
+      final subB = hub.events.listen(gotB.add);
+      platform.emit(const VoiceNativeEvent('level', rms: 0.4));
+      await Future<void>.delayed(Duration.zero);
+      expect(gotA.single.rms, 0.4);
+      expect(gotB.single.rms, 0.4);
+      await subA.cancel();
+      await subB.cancel();
+      a.dispose();
+      b.dispose();
+    });
+
+    test('b) B 从未录音就 dispose：A 仍收到 interrupted（旧实现会丢）', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final a = makeFlow(platform, FakeHostBackend());
+      final b = makeFlow(platform, FakeHostBackend());
+      await a.init();
+      await b.init();
+      expect(platform.nativeListenCount, 1);
+
+      expect(await a.start(), VoiceStartOutcome.started);
+      final aSessionId = platform.recordingSessionId!;
+      // fork 出的 B 页从未采音就返回并 dispose。
+      b.dispose();
+      expect(platform.nativeCancelCount, 0); // 不触发原生 onCancel
+      expect(platform.recordingSessionId, aSessionId);
+
+      platform.emit(VoiceNativeEvent(
+        'interrupted',
+        cause: 'audio-focus',
+        sessionId: aSessionId,
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(a.phase, VoiceUiPhase.awaitingDecision);
+      expect(platform.recordingActive, false);
+      a.dispose();
+    });
+
+    test('c) 竞争：A/B 依次 init，原生 onListen 只发生 1 次', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final a = makeFlow(platform, FakeHostBackend());
+      final b = makeFlow(platform, FakeHostBackend());
+      final c = makeFlow(platform, FakeHostBackend());
+      await a.init();
+      expect(platform.nativeListenCount, 1);
+      await b.init();
+      expect(platform.nativeListenCount, 1);
+      b.dispose();
+      await c.init();
+      expect(platform.nativeListenCount, 1);
+      expect(platform.nativeCancelCount, 0);
+      a.dispose();
+      c.dispose();
+    });
+
+    test('d) 对照：单实例仍能收到本轮的 autoStopped 并识别', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      final transcripts = <VoiceTranscript>[];
+      flow.onTranscript = transcripts.add;
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      // 对照用例不依赖新实现的 id 透传：旧原生不带 id 也必须能收到事件。
+      platform.emit(VoiceNativeEvent(
+        'autoStopped',
+        sessionId: platform.recordingSessionId,
+      ));
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(transcripts.single.text, '宿主识别结果');
+      expect(flow.phase, VoiceUiPhase.idle);
+      flow.dispose();
     });
   });
 }

@@ -74,10 +74,17 @@ class VoiceBridge(
     private var recordThread: Thread? = null
     @Volatile private var recording = false
     private var recordBuffer: ByteArrayOutputStream? = null
-    private var recordMaxBytes = 0
 
     /** 本轮录音的会话 id（Dart 侧 `instance:generation`）；null = 旧版客户端。 */
     @Volatile private var recordingSessionId: String? = null
+
+    /**
+     * 内存缓冲区的会话归属：录音结束（触顶/中断/后台）后仍保留，直到字节被取走或丢弃。
+     *
+     * 没有它，`stopRecording` 在「原生已停采、Dart 还没拿到事件」的窗口里无法判断
+     * 缓冲到底属于谁，会把别人的音频交出去（跨实例串音 P1）。
+     */
+    @Volatile private var recordBufferSessionId: String? = null
 
     // ── 系统识别（SpeechRecognizer） ───────────────────────────────
     private var recognizer: SpeechRecognizer? = null
@@ -91,9 +98,10 @@ class VoiceBridge(
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { change ->
         if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
             if (recording) {
-                // 来电/其它 App 抢焦点：停止采集但保留已采字节，交 Dart 决定识别或丢弃。
-                emit(mapOf("type" to "interrupted", "cause" to "audio-focus"))
-                stopCapture(keepBuffer = true)
+                // 来电/其它 App 抢焦点：先捕获归属，停止采集但保留已采字节，交 Dart 决定。
+                val sessionId = recordingSessionId
+                emit(mapOf("type" to "interrupted", "cause" to "audio-focus"), sessionId)
+                stopCapture(keepBuffer = true, sessionId = sessionId)
             }
             abandonAudioFocus()
         }
@@ -136,6 +144,15 @@ class VoiceBridge(
     /** 事件发生那一刻的会话归属：录音/系统识别互斥，至多一个活跃。 */
     private fun currentSessionId(): String? = recognizerSessionId ?: recordingSessionId
 
+    /**
+     * [sessionId] 是否属于本桥当前的录音会话或仍在内存里的缓冲。
+     *
+     * null（旧版客户端不带 id）按原语义接受；带了就必须精确匹配，
+     * 否则视为旧轮次/另一个 VoiceFlow 实例，调用方必须 no-op。
+     */
+    private fun ownsRecordingSession(sessionId: String?): Boolean =
+        VoiceSessionOwnership.matches(sessionId, recordingSessionId, recordBufferSessionId)
+
     // ── MethodChannel ─────────────────────────────────────────────
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
@@ -144,31 +161,19 @@ class VoiceBridge(
             "requestPermission" -> requestPermission(result)
             "openAppSettings" -> result.success(openAppSettings())
             "startRecording" -> startRecording(call, result)
-            "stopRecording" -> stopRecording(result)
+            "stopRecording" -> stopRecording(call, result)
             "abortRecording" -> {
                 val sessionId = call.argument<String>("sessionId")
-                if (sessionId != null && sessionId != recordingSessionId) {
+                if (!ownsRecordingSession(sessionId)) {
                     // 不属于本会话（旧轮/另一个 VoiceFlow 实例）：no-op，且不动别人的会话。
                     result.success(true)
                 } else {
-                    stopCapture(keepBuffer = false)
+                    stopCapture(keepBuffer = false, sessionId = sessionId)
                     result.success(true)
                 }
             }
             "startSystemRecognition" -> startSystemRecognition(call, result)
-            "stopSystemRecognition" -> {
-                val sr = recognizer
-                if (sr == null) {
-                    result.success(true)
-                } else {
-                    try {
-                        sr.stopListening()
-                    } catch (e: Exception) {
-                        // 已销毁/未就绪：交给 Dart 侧超时兜底。
-                    }
-                    result.success(true)
-                }
-            }
+            "stopSystemRecognition" -> stopSystemRecognition(call, result)
             "cancelSystemRecognition" -> {
                 val sessionId = call.argument<String>("sessionId")
                 if (sessionId != null && sessionId != recognizerSessionId) {
@@ -331,16 +336,25 @@ class VoiceBridge(
             result.error("voice-recorder-failed", "audio record start failed", null)
             return
         }
+        val buffer = ByteArrayOutputStream()
+        val maxBytes = SAMPLE_RATE * BYTES_PER_SAMPLE * maxSeconds
         audioRecord = record
-        recordBuffer = ByteArrayOutputStream()
-        recordMaxBytes = SAMPLE_RATE * BYTES_PER_SAMPLE * maxSeconds
+        recordBuffer = buffer
+        recordBufferSessionId = sessionId
         recording = true
         recordingSessionId = sessionId
         val bufferSize = minBuffer * 2
+        // 线程启动处捕获 owner 三元组 + 上限，读循环内不再读全局会话状态。
         recordFuture = recordExecutor.submit {
             recordThread = Thread.currentThread()
             try {
-                readLoop(record, bufferSize)
+                readLoop(
+                    sessionId = sessionId,
+                    record = record,
+                    buffer = buffer,
+                    maxBytes = maxBytes,
+                    bufferSize = bufferSize,
+                )
             } finally {
                 recordThread = null
             }
@@ -348,44 +362,84 @@ class VoiceBridge(
         result.success(mapOf("started" to true))
     }
 
-    /** 单线程循环 read()：累积到内存，触顶即 autoStopped，不写任何文件。 */
-    private fun readLoop(record: AudioRecord, bufferSize: Int) {
-        val buffer = ByteArray(bufferSize)
+    /**
+     * 单线程循环 read()：累积到内存，触顶即 autoStopped，不写任何文件。
+     *
+     * **线程归属（#181 并发 P1）**：只使用启动时捕获的 [sessionId] / [record] /
+     * [buffer] / [maxBytes]——不读全局 `recording` 以外的会话状态、不写别人的缓冲。
+     * 事件一律显式带自己的 sessionId（旧线程的迟到事件永远带旧 id）；
+     * 退出时 `finishCapture` 只有在自己的 record 仍是全局当前时才清全局引用，
+     * 因此旧线程迟到/超时也不可能停掉新会话或动新会话的字节。
+     */
+    private fun readLoop(
+        sessionId: String?,
+        record: AudioRecord,
+        buffer: ByteArrayOutputStream,
+        maxBytes: Int,
+        bufferSize: Int,
+    ) {
+        val chunk = ByteArray(bufferSize)
         var lastLevelAt = 0L
         try {
-            while (recording) {
-                val read = record.read(buffer, 0, buffer.size)
+            while (recording && isOwnSession(sessionId)) {
+                val read = record.read(chunk, 0, chunk.size)
                 if (read < 0) {
-                    emit(mapOf("type" to "error", "code" to "audio"))
-                    stopCapture(keepBuffer = true)
+                    emit(mapOf("type" to "error", "code" to "audio"), sessionId)
                     return
                 }
                 if (read == 0) continue
-                val sink = recordBuffer ?: return
-                val remaining = recordMaxBytes - sink.size()
+                val remaining = maxBytes - buffer.size()
                 if (remaining > 0) {
-                    sink.write(buffer, 0, if (read <= remaining) read else remaining)
+                    buffer.write(chunk, 0, if (read <= remaining) read else remaining)
                 }
                 val now = SystemClock.uptimeMillis()
                 if (now - lastLevelAt >= 120) {
                     lastLevelAt = now
-                    emit(mapOf("type" to "level", "rms" to rmsOf(buffer, read)))
+                    emit(mapOf("type" to "level", "rms" to rmsOf(chunk, read)), sessionId)
                 }
-                if (sink.size() >= recordMaxBytes) {
+                if (buffer.size() >= maxBytes) {
                     // 触顶：自动结束，已录内容交给 Dart 识别（契约 §3.8）。
                     emit(
                         mapOf(
                             "type" to "autoStopped",
                             "reason" to "maxDuration",
                         ),
+                        sessionId,
                     )
-                    stopCapture(keepBuffer = true)
                     return
                 }
             }
         } catch (e: Exception) {
-            emit(mapOf("type" to "error", "code" to "audio"))
-            stopCapture(keepBuffer = true)
+            emit(mapOf("type" to "error", "code" to "audio"), sessionId)
+        } finally {
+            finishCapture(sessionId, record)
+        }
+    }
+
+    /** 读循环退出：释放自己的 record；仍是全局当前会话时才清全局引用与焦点。 */
+    private fun finishCapture(sessionId: String?, record: AudioRecord) {
+        val isCurrent = audioRecord === record &&
+            (sessionId == null || sessionId == recordingSessionId)
+        if (isCurrent) {
+            recording = false
+            audioRecord = null
+            recordingSessionId = null
+            abandonAudioFocus()
+        }
+        releaseRecord(record)
+    }
+
+    private fun isOwnSession(sessionId: String?): Boolean =
+        sessionId == null || sessionId == recordingSessionId
+
+    private fun releaseRecord(record: AudioRecord) {
+        try {
+            record.stop()
+        } catch (e: Exception) {
+        }
+        try {
+            record.release()
+        } catch (e: Exception) {
         }
     }
 
@@ -404,11 +458,18 @@ class VoiceBridge(
         return (sqrt(sum / count) / 32768.0).coerceIn(0.0, 1.0)
     }
 
-    private fun stopRecording(result: MethodChannel.Result) {
+    private fun stopRecording(call: MethodCall, result: MethodChannel.Result) {
+        val sessionId = call.argument<String>("sessionId")
+        if (!ownsRecordingSession(sessionId)) {
+            // 不属于本会话：**不**停别人的采集、**不**读取/交出别人的缓冲。
+            result.success(mapOf("stale" to true))
+            return
+        }
+        val ownerSessionId = recordingSessionId ?: recordBufferSessionId
         // 录音可能已被「切后台/来电」路径停止（字节仍在内存）：这时也要把已采字节交回，
         // 否则用户回前台就失去「识别已录内容」的机会。
         if (audioRecord != null) {
-            stopCapture(keepBuffer = true)
+            stopCapture(keepBuffer = true, sessionId = sessionId)
         }
         val bytes = recordBuffer?.toByteArray()
         if (bytes == null) {
@@ -416,6 +477,7 @@ class VoiceBridge(
             return
         }
         recordBuffer = null
+        recordBufferSessionId = null
         result.success(
             mapOf(
                 "pcm16le" to bytes,
@@ -423,40 +485,48 @@ class VoiceBridge(
                 "channels" to CHANNELS,
                 "frames" to bytes.size / BYTES_PER_SAMPLE,
                 "durationMs" to bytes.size * 1000 / (SAMPLE_RATE * BYTES_PER_SAMPLE),
+                // 字节的会话归属：Dart 侧据此丢弃迟到/别人的缓冲（防御第二层）。
+                "sessionId" to ownerSessionId,
             ),
         )
     }
 
-    /** 停止采集；[keepBuffer] 为 false 时丢弃已采字节（取消/放弃）。 */
-    private fun stopCapture(keepBuffer: Boolean) {
-        recording = false
-        recordingSessionId = null
-        val future = recordFuture
-        recordFuture = null
-        // 从读循环自身调用时不能 join 自己（autoStopped/异常路径），否则白等一个超时。
-        if (Thread.currentThread() !== recordThread) {
-            try {
-                future?.get(800, TimeUnit.MILLISECONDS)
-            } catch (e: Exception) {
-                // 读循环仍在收尾：AudioRecord.release() 会打断 read()，不阻塞主线程。
-            }
-        }
+    /**
+     * 命令路径停采：只作用于 [sessionId] 所属的会话（null = 旧客户端，按原语义）。
+     *
+     * 归属不匹配（旧轮次/另一个 VoiceFlow 实例）直接 no-op——绝不用全局引用去停
+     * 别人的采集、也绝不丢弃别人的缓冲。清理前先把 record/归属捕获下来。
+     */
+    private fun stopCapture(keepBuffer: Boolean, sessionId: String? = null) {
+        if (!ownsRecordingSession(sessionId)) return
         val record = audioRecord
-        audioRecord = null
+        val bufferOwner = recordBufferSessionId
+        val owner = sessionId ?: recordingSessionId ?: bufferOwner
         if (record != null) {
-            try {
-                record.stop()
-            } catch (e: Exception) {
+            recording = false
+            audioRecord = null
+            recordingSessionId = null
+            val future = recordFuture
+            recordFuture = null
+            // 从读循环自身调用时不能 join 自己；超时不代表线程已死——owner 校验兜底。
+            if (Thread.currentThread() !== recordThread) {
+                try {
+                    future?.get(800, TimeUnit.MILLISECONDS)
+                } catch (e: Exception) {
+                    // 读循环仍在收尾：release() 会打断 read()，且它只能操作自己捕获的
+                    // record/buffer（finishCapture 的 owner 校验），不会误伤新会话。
+                }
             }
-            try {
-                record.release()
-            } catch (e: Exception) {
-            }
+            releaseRecord(record)
+            abandonAudioFocus()
         }
         if (!keepBuffer) {
-            recordBuffer = null
+            val canDiscard = owner == null || bufferOwner == null || bufferOwner == owner
+            if (canDiscard) {
+                recordBuffer = null
+                recordBufferSessionId = null
+            }
         }
-        abandonAudioFocus()
     }
 
     // ── 系统识别 ─────────────────────────────────────────────────
@@ -495,6 +565,9 @@ class VoiceBridge(
         }
         recognizer = sr
         recognizerSessionId = sessionId
+        // 回调与会话绑定：使用启动时捕获的 id，而不是回调时的全局字段
+        //（后者可能已被新会话替换，会把旧结果误当成新一轮的）。
+        val listenerSessionId = sessionId
         // 官方要求：先 setRecognitionListener，再 startListening。
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
@@ -505,12 +578,18 @@ class VoiceBridge(
             }
 
             override fun onEndOfSpeech() {}
-            override fun onError(error: Int) { onRecognizerError(session, error) }
-            override fun onResults(results: Bundle?) { onRecognizerResults(session, results) }
+            override fun onError(error: Int) {
+                onRecognizerError(session, error, listenerSessionId)
+            }
+
+            override fun onResults(results: Bundle?) {
+                onRecognizerResults(session, results, listenerSessionId)
+            }
+
             override fun onPartialResults(partialResults: Bundle?) {
                 if (session != recognizerSession) return
                 val text = firstResult(partialResults) ?: return
-                emit(mapOf("type" to "partial", "text" to text))
+                emit(mapOf("type" to "partial", "text" to text), listenerSessionId)
             }
 
             override fun onEvent(eventType: Int, params: Bundle?) {}
@@ -543,16 +622,36 @@ class VoiceBridge(
         result.success(mapOf("started" to true))
     }
 
-    private fun onRecognizerResults(session: Int, results: Bundle?) {
+    private fun stopSystemRecognition(call: MethodCall, result: MethodChannel.Result) {
+        val sessionId = call.argument<String>("sessionId")
+        if (sessionId != null && sessionId != recognizerSessionId) {
+            // 不属于本会话：不停别人的识别器、不返回别人的 final。
+            result.success(mapOf("stale" to true))
+            return
+        }
+        val sr = recognizer
+        if (sr == null) {
+            result.success(true)
+            return
+        }
+        try {
+            sr.stopListening()
+        } catch (e: Exception) {
+            // 已销毁/未就绪：交给 Dart 侧超时兜底。
+        }
+        result.success(true)
+    }
+
+    private fun onRecognizerResults(session: Int, results: Bundle?, sessionId: String?) {
         if (session != recognizerSession) return
         val text = firstResult(results) ?: ""
-        emit(mapOf("type" to "final", "text" to text))
+        emit(mapOf("type" to "final", "text" to text), sessionId)
         destroyRecognizer()
     }
 
-    private fun onRecognizerError(session: Int, error: Int) {
+    private fun onRecognizerError(session: Int, error: Int, sessionId: String?) {
         if (session != recognizerSession) return
-        emit(mapOf("type" to "error", "code" to systemErrorCode(error)))
+        emit(mapOf("type" to "error", "code" to systemErrorCode(error)), sessionId)
         destroyRecognizer()
     }
 
@@ -653,7 +752,7 @@ class VoiceBridge(
         if (recording) {
             // 先捕获归属再停：stopCapture 会清 recordingSessionId，事件仍须带旧 id。
             val sessionId = recordingSessionId
-            stopCapture(keepBuffer = true)
+            stopCapture(keepBuffer = true, sessionId = sessionId)
             emit(mapOf("type" to "interrupted", "cause" to "background"), sessionId)
         }
         if (recognizer != null) {
