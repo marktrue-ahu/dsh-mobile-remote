@@ -12,6 +12,7 @@ import 'package:flutter/rendering.dart'
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../toast.dart';
 import '../api.dart';
@@ -59,6 +60,8 @@ import '../widgets/git_file_viewer.dart';
 import '../widgets/git_logo.dart';
 import '../widgets/turn_navigator_rail.dart';
 import '../widgets/turn_tail_cards.dart';
+import '../widgets/composer_config_icon.dart';
+import 'model_permission_drawer.dart';
 import 'sheets.dart';
 import 'download_resume_picker.dart';
 import 'session_files_screen.dart';
@@ -1208,6 +1211,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // late final：initState 里注入可选测试时钟（半程进度断言），生产回退 DateTime.now。
   late final ComposerPressController _pressCtrl;
   double _pressProgress = 0;
+  // GitLab #189：输入栏上方一次性提示条（首次出现 4s 淡出、可关闭、持久化）。
+  // 只展示一次：显示时即写入 prefs，避免每次运行都打扰。
+  static const String _hintStopPrefsKey = 'dsh_hint_stop_v1';
+  static const String _hintSteerPrefsKey = 'dsh_hint_steer_v1';
+  bool _hintPrefsLoaded = false;
+  bool _hintStopSeen = false;
+  bool _hintSteerSeen = false;
+  String? _activeHint; // 'stop' | 'steer'
+  Timer? _hintTimer;
+  String _hintSignature = '';
   // 仅由「长按插话」手势置位：服务端降级为排队时保留草稿并提示未发送。
   bool _strictSteerInFlight = false;
   String? _title;
@@ -1330,6 +1343,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     WidgetsBinding.instance.addObserver(this);
     unawaited(_initVoiceFlow());
     _syncSlashHighlightCatalog();
+    unawaited(_loadComposerHintPrefs());
     if (widget.initialSend != null && widget.initialSend!.isNotEmpty) {
       WidgetsBinding.instance.addPostFrameCallback(
         (_) => _send(widget.initialSend!),
@@ -1414,6 +1428,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     _clearImageConsentState();
     _draftTimer?.cancel();
     _toolDeltaTimer?.cancel();
+    _hintTimer?.cancel();
     _highlightMessageTimer?.cancel();
     _queueRefreshTimer?.cancel();
     _queuePollTimer?.cancel();
@@ -6446,6 +6461,17 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
           ),
         );
       },
+      // GitLab #189：空草稿短按不再静默——明确告知必须长按 1 秒才能停止。
+      onStopShortPress: () {
+        if (!mounted) return;
+        showToast(
+          context,
+          L10n.t(
+            '短按不会停止 · 请长按 1 秒终止任务',
+            "A tap won't stop it — hold for 1 second",
+          ),
+        );
+      },
     );
   }
 
@@ -6502,6 +6528,255 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   }
 
   void _onComposerDown() => _pressCtrl.down(_pressDelegate());
+
+  // ── GitLab #189：输入栏图标语义 / 一次性提示条 ──────────────────────
+
+  CatalogModel? get _currentCatalogModel {
+    final cfg = widget.store.sessionConfig;
+    final models = widget.store.catalog?.models ?? const <CatalogModel>[];
+    for (final m in models) {
+      if (m.id == cfg.model &&
+          (cfg.provider == null || m.provider == cfg.provider)) {
+        return m;
+      }
+    }
+    return null;
+  }
+
+  String _providerNameFor(String? providerId) {
+    if (providerId == null || providerId.isEmpty) {
+      return L10n.t('未配置', 'not configured');
+    }
+    for (final p in widget.store.catalog?.providers ?? const <ProviderInfo>[]) {
+      if (p.id == providerId) return p.name;
+    }
+    return providerId;
+  }
+
+  String _effortLabelFor(String? effort) {
+    final model = _currentCatalogModel;
+    if (effort == null) {
+      final fallback = model?.reasoning?.defaultEffort;
+      if (fallback == null) return L10n.t('默认', 'Default');
+      return _effortNameOf(model, fallback);
+    }
+    return _effortNameOf(model, effort);
+  }
+
+  String _effortNameOf(CatalogModel? model, String id) {
+    for (final e in model?.reasoning?.efforts ?? const <ReasoningEffort>[]) {
+      if (e.id == id) return e.name;
+    }
+    return id;
+  }
+
+  String _permissionLabel(String? id) => switch (id) {
+    'read-only' => L10n.t('只读', 'Read only'),
+    'workspace-write' => L10n.t('工作区读写', 'Workspace write'),
+    'danger-full-access' => L10n.t('完全访问', 'Full access'),
+    _ => permNameOf(id) ?? L10n.t('默认（工作区写入）', 'Default (Workspace Write)'),
+  };
+
+  /// 模型图标 label：模型 + 供应商 + 推理强度（完整名，不省略）。
+  String _modelButtonSemanticsLabel() {
+    final cfg = widget.store.sessionConfig;
+    final model = cfg.model ?? L10n.t('未配置', 'not configured');
+    final provider = _providerNameFor(cfg.provider);
+    final effort = _effortLabelFor(cfg.reasoningEffort);
+    if (widget.store.catalog == null) {
+      return L10n.t(
+        '模型 $model，供应商 $provider，推理强度 $effort。模型目录未就绪，点按可重试',
+        'Model $model, provider $provider, effort $effort. Model catalog not ready. Tap to retry.',
+      );
+    }
+    return L10n.t(
+      '模型 $model，供应商 $provider，推理强度 $effort。点按更改',
+      'Model $model, provider $provider, effort $effort. Tap to change.',
+    );
+  }
+
+  /// 权限图标 label：权限名 + 是否危险档（非危险档省略）。
+  String _permissionButtonSemanticsLabel() {
+    final id = widget.store.sessionConfig.permissionPreset;
+    final name = _permissionLabel(id);
+    final notReady = widget.store.catalog == null;
+    if (id == 'danger-full-access') {
+      return notReady
+          ? L10n.t(
+              '权限 $name，危险档。模型目录未就绪，点按可重试',
+              'Permission $name, dangerous. Model catalog not ready. Tap to retry.',
+            )
+          : L10n.t(
+              '权限 $name，危险档。点按更改',
+              'Permission $name, dangerous. Tap to change.',
+            );
+    }
+    return notReady
+        ? L10n.t(
+            '权限 $name。模型目录未就绪，点按可重试',
+            'Permission $name. Model catalog not ready. Tap to retry.',
+          )
+        : L10n.t('权限 $name。点按更改', 'Permission $name. Tap to change.');
+  }
+
+  ComposerPermissionTier _permissionTier() {
+    final id = widget.store.sessionConfig.permissionPreset;
+    return switch (id) {
+      'danger-full-access' => ComposerPermissionTier.dangerFullAccess,
+      'read-only' => ComposerPermissionTier.readOnly,
+      _ => ComposerPermissionTier.workspaceWrite,
+    };
+  }
+
+  Future<void> _loadComposerHintPrefs() async {
+    var stopSeen = false;
+    var steerSeen = false;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      stopSeen = prefs.getBool(_hintStopPrefsKey) ?? false;
+      steerSeen = prefs.getBool(_hintSteerPrefsKey) ?? false;
+    } catch (_) {
+      // 偏好读取失败：按「已看过」处理，绝不因存储问题反复弹提示。
+      stopSeen = true;
+      steerSeen = true;
+    }
+    if (!mounted) return;
+    setState(() {
+      _hintStopSeen = stopSeen;
+      _hintSteerSeen = steerSeen;
+      _hintPrefsLoaded = true;
+    });
+  }
+
+  /// 状态（运行态 + 草稿是否为空）变化时，在帧后评估是否需要展示提示条。
+  /// build 中只做签名比较与调度，setState 永远发生在帧后回调里。
+  void _scheduleComposerHintSync() {
+    final signature =
+        '${_pageAgentStatus}|${_composerHasContent}|$_hintPrefsLoaded';
+    if (signature == _hintSignature) return;
+    _hintSignature = signature;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _syncComposerHint();
+    });
+  }
+
+  void _syncComposerHint() {
+    if (!mounted || !_hintPrefsLoaded) return;
+    final running = _pageAgentStatus == 'running';
+    final kind = !running ? null : (_composerHasContent ? 'steer' : 'stop');
+    if (kind == null) {
+      if (_activeHint != null) {
+        _hintTimer?.cancel();
+        _hintTimer = null;
+        setState(() => _activeHint = null);
+      }
+      return;
+    }
+    if (_activeHint == kind) return; // 已在展示，保持 4s 计时不重置
+    final seen = kind == 'stop' ? _hintStopSeen : _hintSteerSeen;
+    if (seen) {
+      // 状态切换到另一类提示：旧提示立即隐藏（「状态结束立即隐藏」）。
+      if (_activeHint != null) {
+        _hintTimer?.cancel();
+        _hintTimer = null;
+        setState(() => _activeHint = null);
+      }
+      return;
+    }
+    if (kind == 'stop') {
+      _hintStopSeen = true;
+      unawaited(_persistComposerHintSeen(_hintStopPrefsKey));
+    } else {
+      _hintSteerSeen = true;
+      unawaited(_persistComposerHintSeen(_hintSteerPrefsKey));
+    }
+    setState(() => _activeHint = kind);
+    _hintTimer?.cancel();
+    _hintTimer = Timer(const Duration(seconds: 4), () {
+      if (!mounted) return;
+      setState(() => _activeHint = null);
+    });
+  }
+
+  Future<void> _persistComposerHintSeen(String key) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool(key, true);
+    } catch (_) {
+      // 持久化失败不影响本次提示；下次最多再提示一次。
+    }
+  }
+
+  void _dismissComposerHint() {
+    _hintTimer?.cancel();
+    _hintTimer = null;
+    if (_activeHint == null) return;
+    setState(() => _activeHint = null);
+  }
+
+  Widget _buildComposerHintBar() {
+    final kind = _activeHint;
+    if (kind == null) return const SizedBox.shrink();
+    final stop = kind == 'stop';
+    final ink2 = DshColors.ink2(context);
+    final text = stop
+        ? L10n.t(
+            '长按约 1 秒终止任务，短按不会停止',
+            'Hold about 1 second to stop; a tap does nothing',
+          )
+        : L10n.t(
+            '短按排队 · 长按 1 秒插话（立即发送）',
+            'Tap to queue · hold 1 second to steer (send now)',
+          );
+    // composer 上方 6dp；高 32、radius 10、surface + line。
+    // 取舍（lead #189 裁决）：× 的命中区为 44 宽 × 32 高——条高只有 32，
+    // 竖向外扩会盖住 composer 输入区；语义 label 固定为「关闭提示」。
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+      child: Container(
+        key: const ValueKey<String>('composer-hint-bar'),
+        height: 32,
+        decoration: BoxDecoration(
+          color: DshColors.surface(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: DshColors.line(context)),
+        ),
+        child: Row(
+          children: [
+            const SizedBox(width: 12),
+            Icon(stop ? Icons.schedule : Icons.queue, size: 13, color: ink2),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                text,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w500,
+                  color: ink2,
+                ),
+              ),
+            ),
+            Semantics(
+              button: true,
+              label: L10n.t('关闭提示', 'Dismiss hint'),
+              child: InkWell(
+                key: const ValueKey<String>('composer-hint-close'),
+                onTap: _dismissComposerHint,
+                child: SizedBox(
+                  width: 44,
+                  height: 32,
+                  child: Icon(Icons.close, size: 12, color: ink2),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   /// v3.0.0 图像链路：发送文本+图片（原始字节不压缩——与 PC 端一致；限额/模型能力前置校验）。
   Future<void> _sendImages(String id, String text, String mode) async {
@@ -7108,6 +7383,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
   // ── UI ──
   @override
   Widget build(BuildContext context) {
+    _scheduleComposerHintSync(); // GitLab #189：状态变化后评估一次性提示条
     LiveProcessCounters.pageBuilds++; // issue #70：性能用例的页面重建计数钩子
     final store = widget.store;
     final ink3 = DshColors.ink3(context);
@@ -7398,10 +7674,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   if (!_inHistory) _buildTodoPanel(),
                   // v2.7.2：队列停靠区（独立于输入框的轻量条，空队列不渲染）
                   _buildQueueDock(),
+                  // GitLab #189：队列停靠区之下、composer 之上的一次性提示条
+                  // （停止 / 排队插话；状态结束立即隐藏）。
+                  _buildComposerHintBar(),
                 ],
               ),
               // composer（v2.8.0 重构为两层，对齐 PC 端 InputBar）：
-              // 第一层 = [/命令] + 输入框（独占最宽）；第二层 = 模型/权限/排队胶囊 + 上下文圆环 + 发送
+              // 第一层 = [/命令] + 输入框（独占最宽）；第二层（#189）= 模型/权限图标 +
+              // 上下文圆环 + 麦克风 + 发送（排队胶囊已删除，短按发送承担排队）。
               SafeArea(
                 top: false,
                 child: Padding(
@@ -7475,7 +7755,8 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                     ],
                                   ),
                                   const SizedBox(height: 8),
-                                  // 第二层：⊕命令入口 + 模型/权限胶囊（省略显示）+ 排队发送 + 上下文圆环 + 发送
+                                  // 第二层（GitLab #189）：⊕ / 模型图标 / 权限图标 / 弹性 /
+                                  // 上下文环形 / 麦克风 / 发送。输入栏不再显示模型名/权限名文字。
                                   Row(
                                     children: [
                                       // v2.8.0：命令入口——浅灰圆 +（对齐 PC 端 command）
@@ -7498,64 +7779,23 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                           ),
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
-                                      // 左侧弹性组：⊕ + 模型/权限（可收缩省略）+ 排队（固定）——
-                                      // 整体包 Expanded，剩余空间在组内消化；右侧圆环/发送在组外固定，永不挤出
-                                      Expanded(
-                                        child: Row(
-                                          children: [
-                                            // 模型胶囊：名称省略；Flexible 空间不足时收缩（省略号），充足时自然宽
-                                            Flexible(
-                                              child: _Pill(
-                                                label: _shortModel(
-                                                  store.sessionConfig.model,
-                                                ),
-                                                onTap: () => showModelSheet(
-                                                  context,
-                                                  store,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 6),
-                                            // 权限胶囊：同上
-                                            Flexible(
-                                              child: _Pill(
-                                                label: _shortPerm(
-                                                  _permName(
-                                                    store
-                                                        .sessionConfig
-                                                        .permissionPreset,
-                                                  ),
-                                                ),
-                                                onTap: () => showPermSheet(
-                                                  context,
-                                                  store,
-                                                ),
-                                              ),
-                                            ),
-                                            // 运行中且输入非空 → 「排队发送」胶囊（点击=普通发送，运行中自动排队）；
-                                            // 固定宽度（不参与收缩，始终完整显示）
-                                            if (_pageAgentStatus == 'running' &&
-                                                _composerHasContent) ...[
-                                              const SizedBox(width: 6),
-                                              // issue #187：运行中且有内容时，排队胶囊也是
-                                              // 长按插话入口（与右侧主按钮同一状态机），
-                                              // 短按排队、长按 1s 插话、取消不发、失败保留草稿。
-                                              _buildQueueSendPill(context),
-                                            ],
-                                          ],
-                                        ),
-                                      ),
-                                      const SizedBox(width: 4),
-                                      // GitLab #181：语音输入入口（视觉 32dp / 命中区 44dp；
-                                      // 录音中同位置变「停止」，长按选方式）
-                                      _voiceMicButton(),
-                                      // issue #158：44dp 命中区 → 上下文统计三 Tab 抽屉。
-                                      // pressure 缺失也保留「上下文 --」可发现入口；绝不拿累计量冒充占用。
+                                      const SizedBox(width: 10),
+                                      // 模型/权限入口的 88dp 占位（视觉与命中区由下方
+                                      // Stack 覆盖层提供，避免把 32dp 行撑到 44dp 改变
+                                      // 消息视口高度；#189）。
+                                      const SizedBox(width: 88),
+                                      // 左组固定宽 124dp（18–150），中间弹性留白；
+                                      // 窄屏压缩留白而不是压缩任何入口，始终单行。
+                                      const Spacer(),
+                                      // issue #158 / #189：上下文环形在麦克风左侧
+                                      // （与 #187 之前的顺序互换完成）；命中覆盖层同步移动。
                                       _buildContextStatsVisual(),
+                                      // GitLab #181：语音输入入口（视觉 32dp / 命中区 44dp；
+                                      // 录音中同位置变「停止」，长按选方式）。
+                                      _voiceMicButton(),
                                       const SizedBox(width: 4),
-                                      // v2.7.2：发送按钮恢复原设计——运行中=停止（对齐 PC 端），空闲=发送；
-                                      // 长按=插队发送；运行中普通发送走「排队发送」胶囊——组外固定
+                                      // v2.7.2 / #189：发送按钮——运行中=停止，空闲=发送；
+                                      // 长按=插队；运行中普通发送（短按）自动排队（排队胶囊已删除）。
                                       Semantics(
                                         key: const ValueKey<String>(
                                           'composer-send-stop-button',
@@ -7712,8 +7952,57 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   ),
                                 ],
                               ),
+                              // GitLab #189：两个图标入口沿用覆盖层提供 44dp 命中，
+                              // 不参与行高（无语音能力时行高保持基线 32dp）。
+                              // 左组锚定：x62–150（390dp 基准）→ Stack 内 left 38。
                               Positioned(
-                                right: 36,
+                                left: 38,
+                                bottom: 0,
+                                width: 88,
+                                height: 44,
+                                child: Row(
+                                  children: [
+                                    ComposerModelButton(
+                                      key: const ValueKey<String>(
+                                        'composer-model-button',
+                                      ),
+                                      semanticsLabel:
+                                          _modelButtonSemanticsLabel(),
+                                      ready: store.catalog != null,
+                                      tileAlignment: _voiceFlow == null
+                                          ? Alignment.bottomCenter
+                                          : Alignment.center,
+                                      onTap: () => showModelPermissionDrawer(
+                                        context,
+                                        store,
+                                        initialTab: 0,
+                                      ),
+                                    ),
+                                    ComposerPermissionButton(
+                                      key: const ValueKey<String>(
+                                        'composer-permission-button',
+                                      ),
+                                      semanticsLabel:
+                                          _permissionButtonSemanticsLabel(),
+                                      ready: store.catalog != null,
+                                      tier: _permissionTier(),
+                                      tileAlignment: _voiceFlow == null
+                                          ? Alignment.bottomCenter
+                                          : Alignment.center,
+                                      onTap: () => showModelPermissionDrawer(
+                                        context,
+                                        store,
+                                        initialTab: 1,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              Positioned(
+                                // GitLab #189：环形与麦克风左右互换后，命中覆盖层
+                                // 同步移动：有麦克风 = 发送 32 + 间距 4 + 麦克风 44 = 80；
+                                // 语音能力未就绪时麦克风不占位 → right = 32 + 4 = 36。
+                                right: _voiceFlow == null ? 36 : 80,
                                 bottom: 0,
                                 width: 44,
                                 height: 44,
@@ -7743,18 +8032,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final hit = billed > 0 ? ((read / billed) * 100).round() : 0;
     return '${L10n.t('本会话：输入 ', 'This session: in ')}${fmtTokens(input)}${L10n.t(' · 缓存 ', ' · cache ')}${fmtTokens(read)}${L10n.t(' · 输出 ', ' · out ')}${fmtTokens(out)}${L10n.t(' · 命中率 ', ' · hit rate ')}$hit%';
   }
-
-  String _permName(String? id) => permNameOf(id) ?? L10n.t('权限', 'Permission');
-
-  /// v2.8.0：模型名省略显示（胶囊空间有限，截断到 ~10 字符 + …）。
-  String _shortModel(String? model) {
-    final m = model ?? L10n.t('选择模型', 'Select model');
-    return m.length > 10 ? '${m.substring(0, 9)}…' : m;
-  }
-
-  /// v2.8.0：权限名省略显示（"Danger Full Access" → "Danger Full…"）。
-  String _shortPerm(String perm) =>
-      perm.length > 14 ? '${perm.substring(0, 13)}…' : perm;
 
   // ── GitLab #181：语音输入接线（Audio/转写只在内存；不发送、不落盘） ──
 
@@ -8704,62 +8981,6 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               '已填入输入框：补参数后点发送才会执行（用法 $usage）',
               'Inserted — add arguments, then send to run (usage: $usage)',
             ),
-    );
-  }
-
-  /// issue #187：运行中有内容时的「排队发送」胶囊。短按排队；长按 1s 插话，
-  /// 与右侧主按钮共用同一 [ComposerPressController]；按住期间进度由主按钮进度环
-  /// 统一呈现（同一状态机，两入口不会各自计时）。
-  Widget _buildQueueSendPill(BuildContext context) {
-    final running = _pageAgentStatus == 'running';
-    final label = running && _composerHasContent
-        ? L10n.t('排队发送', 'Queue send')
-        : L10n.t('发送', 'Send');
-    return Semantics(
-      key: const ValueKey<String>('queue-send-pill'),
-      button: true,
-      onTap: _sending
-          ? null
-          : () {
-              _onComposerDown();
-              unawaited(_pressCtrl.up());
-            },
-      onLongPress: _sending
-          ? null
-          : () {
-              _onComposerDown();
-              unawaited(_pressCtrl.semanticsLongPress());
-            },
-      label: running
-          ? L10n.t(
-              '$label，短按排队，长按一秒插话',
-              '$label, tap to queue, hold one second to steer',
-            )
-          : label,
-      child: GestureDetector(
-        // 与主按钮同一状态机：不挂 onLongPress，避免 500ms 系统长按抢走 tap；
-        // 1s 长按由计时器唯一触发，取消手势不发送。
-        onTapDown: _sending ? null : (_) => _onComposerDown(),
-        onTap: _sending ? null : () => unawaited(_pressCtrl.up()),
-        onTapCancel: _pressCtrl.cancel,
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-          decoration: BoxDecoration(
-            color: DshColors.line(context),
-            borderRadius: BorderRadius.circular(999),
-          ),
-          child: Text(
-            label,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 11,
-              fontWeight: FontWeight.w600,
-              color: DshColors.ink2(context),
-            ),
-          ),
-        ),
-      ),
     );
   }
 
@@ -15165,39 +15386,6 @@ class _ContextRing extends StatelessWidget {
           ),
         ),
       ],
-    );
-  }
-}
-
-class _Pill extends StatelessWidget {
-  final String label;
-  final VoidCallback onTap;
-  const _Pill({required this.label, required this.onTap});
-
-  @override
-  Widget build(BuildContext context) {
-    final ink2 = DshColors.ink2(context);
-    final line = DshColors.line(context);
-    return GestureDetector(
-      onTap: onTap,
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 5),
-        decoration: BoxDecoration(
-          color: line,
-          borderRadius: BorderRadius.circular(999),
-        ),
-        // v2.8.0 review(P1-2)：单行 + 省略号，避免长模型名撑爆胶囊行（旧 ListView 可滚、Row 不可）
-        child: Text(
-          label,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: TextStyle(
-            fontSize: 11,
-            fontWeight: FontWeight.w600,
-            color: ink2,
-          ),
-        ),
-      ),
     );
   }
 }

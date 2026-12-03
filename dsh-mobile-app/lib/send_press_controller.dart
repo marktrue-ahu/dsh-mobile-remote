@@ -36,6 +36,7 @@ class ComposerPressDelegate {
     required this.onSteer,
     required this.onSend,
     required this.onLongPressUnavailable,
+    this.onStopShortPress,
     this.canActivate,
   });
 
@@ -56,6 +57,10 @@ class ComposerPressDelegate {
   /// 长按已激活但此手势在当前状态下没有可执行动作（例如停止/插话能力不可用）。
   /// 宿主据此提示「未发送并保留草稿」，绝不降级为排队或停止。
   final void Function() onLongPressUnavailable;
+
+  /// GitLab #189：空草稿短按不会停止；宿主据此提示「短按不会停止 · 请长按 1 秒」。
+  /// 仅在短按真正落到 [ComposerPressAction.stopOnLongPress] 时调用。
+  final void Function()? onStopShortPress;
 }
 
 /// 一次按压的最小计时接口；生产用 [Timer]，测试可注入假时钟避免真实 sleep。
@@ -199,7 +204,8 @@ class ComposerPressController {
   Future<void> _runShortAction(ComposerPressDelegate delegate) async {
     switch (delegate.action) {
       case ComposerPressAction.stopOnLongPress:
-        // 空草稿短按不得停止，也不得发送空内容。
+        // 空草稿短按不得停止，也不得发送空内容；给出「长按才能停止」的提示。
+        delegate.onStopShortPress?.call();
         return;
       case ComposerPressAction.queueThenSteer:
         await delegate.onQueue();

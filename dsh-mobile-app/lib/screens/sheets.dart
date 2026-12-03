@@ -586,7 +586,8 @@ void showPermSheet(BuildContext context, AppStore store) {
 }
 
 /// issue #6：风险确认弹层（可复用，返回结果承载确认意图）——确认 true / 取消 false。
-Future<bool?> _askDangerConfirm(BuildContext context) {
+/// GitLab #189：模型/权限全屏抽屉复用同一确认流程，公开供抽屉调用。
+Future<bool?> askDangerConfirm(BuildContext context) {
   return showModalBottomSheet<bool>(
     context: context,
     isScrollControlled: true,
@@ -646,7 +647,7 @@ Future<bool?> _askDangerConfirm(BuildContext context) {
 
 void _showDangerConfirm(BuildContext context, AppStore store) {
   final msgr = ScaffoldMessenger.of(context);
-  _askDangerConfirm(context).then((ok) {
+  askDangerConfirm(context).then((ok) {
     if (ok != true) {
       // 取消 / 关闭：回到权限预设列表（与旧行为一致）
       if (context.mounted) showPermSheet(context, store);
@@ -676,7 +677,7 @@ void _pickPermForSession(
           onTap: () {
             Navigator.of(context).pop();
             if (p.id == 'danger-full-access') {
-              _askDangerConfirm(context).then((ok) {
+              askDangerConfirm(context).then((ok) {
                 if (ok == true) onPick('danger-full-access', true);
               });
               return;
@@ -746,7 +747,7 @@ Future<void> showNewSessionSheet(
       // 默认预设即完全访问（设置页已确认）也不再默认放行——本会话仍须显式确认。
       final perm = pendingPerm ?? 'workspace-write';
       if (perm == 'danger-full-access' && !permConfirmed) {
-        final ok = await _askDangerConfirm(context);
+        final ok = await askDangerConfirm(context);
         if (ok != true) return; // finally 会复位 creating
         permConfirmed = true;
       }

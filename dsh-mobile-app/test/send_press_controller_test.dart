@@ -81,11 +81,13 @@ class _Recorder {
         calls.add('send');
       },
       onLongPressUnavailable: () => calls.add('unavailable'),
+      onStopShortPress: () => shortPresses.add('stop-short'),
     );
   }
 
   final ComposerPressAction action;
   final List<String> calls = [];
+  final List<String> shortPresses = [];
   final List<double> progress = [];
   late final ComposerPressDelegate delegate;
 }
@@ -102,6 +104,7 @@ void main() {
 
     await ctrl.up();
     expect(rec.calls, isEmpty, reason: '空草稿短按不得停止');
+    expect(rec.shortPresses, ['stop-short'], reason: '短按只触发「长按才能停止」提示');
     expect(ticker.scheduled, hasLength(1));
     ticker.fireNext(); // 短按后的迟到计时不得触发
     await Future<void>.delayed(Duration.zero);
@@ -111,6 +114,7 @@ void main() {
     ticker.fireNext();
     await Future<void>.delayed(Duration.zero);
     expect(rec.calls, ['stop']);
+    expect(rec.shortPresses, hasLength(1), reason: '长按激活后不得再走短按提示');
     expect(rec.progress.last, 1.0, reason: '长按激活时进度到 1，界面呈现完成');
     await ctrl.up(); // 长按激活后松手不再短按
     expect(rec.calls, ['stop'], reason: '重复 up 不得二次停止');
