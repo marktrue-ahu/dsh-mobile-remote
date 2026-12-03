@@ -290,8 +290,9 @@ void main() {
       expect(_card(), findsNothing, reason: '没有受限投影就不得显示工具变更卡');
       expect(find.textContaining('工具变更'), findsNothing, reason: 'opaque 消息不得谎称是工具注入');
       expect(find.textContaining('LEGACY-RAW-NAME'), findsNothing, reason: '旧宿主原始块不得被猜出来展示');
-      // issue #188（M3）：opaque developer/message 在原位渲染为固定「上下文注入」行，
+      // issue #191（#188 Q3）：opaque developer/message 在原位渲染为「上下文注入」行，
       // 不再出现裸类型名；两处 opaque（服务端兜底形状 + 旧宿主无投影）各一行。
+      // 本夹具没有 sourceLabel（旧宿主），标题回退为固定角色名。
       expect(find.text('上下文注入'), findsNWidgets(2));
       expect(find.textContaining('developer/message'), findsNothing,
           reason: '普通模式不得出现裸类型名');

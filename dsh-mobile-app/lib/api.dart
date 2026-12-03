@@ -364,6 +364,11 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// `tools` 是电脑端实际投影的工具名集合，App 逐工具判定是否启用专用卡。
   ToolCardsCapabilities toolCardsCapabilities = const ToolCardsCapabilities();
 
+  /// issue #191（C2）：上下文注入标签能力位（`capabilities.contextInjection`）。
+  /// 旧插件不下发 / 字段异常 → 不支持，App 回退 `sourceKind` 粗标签。
+  ContextInjectionCapabilities contextInjectionCapabilities =
+      const ContextInjectionCapabilities();
+
   /// issue #187：服务端是否支持 `mode=strictSteer` 协议（副作用前原子判定，
   /// 能力不可用/agent 空闲一律 4xx 且不入队、不降级）。旧插件不下发 → false，
   /// App 长按插话直接失败保留草稿，绝不走会入队的旧 steer 通路。
@@ -661,6 +666,12 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     toolCardsCapabilities = ToolCardsCapabilities.fromJson(
       c['toolCards'] is Map
           ? Map<String, dynamic>.from(c['toolCards'] as Map)
+          : null,
+    );
+    // issue #191（C2）：上下文注入标签能力位（旧插件缺失 → 粗标签回退）。
+    contextInjectionCapabilities = ContextInjectionCapabilities.fromJson(
+      c['contextInjection'] is Map
+          ? Map<String, dynamic>.from(c['contextInjection'] as Map)
           : null,
     );
     strictSteerSupported =
