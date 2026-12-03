@@ -246,7 +246,7 @@ Android 录音/权限/`SpeechRecognizer`、输入框 UI、宿主转写端点、�
 
 | 方法 / 路径 | 请求体 | 成功（200） | 主要错误 | 幂等 |
 |---|---|---|---|---|
-| `GET /m/api/voice/catalog` | — | 见 §4.2 | 503 `speech-service-missing` | 是 |
+| `GET /m/api/voice/catalog` | — | 见 §4.2（v3.3.2 #192 起无语音服务也返回可用子集，不再 503） | 503 `speech-service-missing`（仅无静态 provider 时） | 是 |
 | `POST /m/api/voice/prepare` | `{providerId}` | `{ok:true, provider:{...}}`（调用后立即回读该 provider 状态） | 400 `unknown-provider` / `provider-not-preparable` / 503 | 是（join-or-start） |
 | `POST /m/api/voice/prepare/cancel` | `{providerId}` | `{ok:true, provider:{...}}`（已 settle） | 400 `unknown-provider` / 504 `cancel-timeout` | 是 |
 | `POST /m/api/voice/transcribe` | `{providerId, language?, audioBase64}` | `{ok:true, text, audioSeconds, inferenceSeconds}` | 400 `invalid-audio` / `audio-too-long` / `unknown-provider` / 409 `busy` / `provider-unprepared` / 413 `audio-too-large` / 502 `credentials-missing`/`credentials-invalid`/`transcription-failed` / 503 `upstream-busy` / 504 `upstream-timeout` / 503 `speech-service-missing` | 否（一次=一次调用） |
@@ -294,6 +294,18 @@ Android 录音/权限/`SpeechRecognizer`、输入框 UI、宿主转写端点、�
 - `configured`：**只有云端 provider 有意义**；由宿主用 `credentials.resolve(credentialRef('DEEPSEEK_API_KEY'))`（或 `process.env.DEEPSEEK_API_KEY`，与 `/balance` 同源）**只探存在性**得出布尔值，**绝不返回 Key**。本地 provider 恒 `true`。
 - **为何不进 bootstrap/hello**：`speechCapabilityOf(ctx)` 是**同步**函数，而凭据解析是**异步**。能力位继续只做「宿主是否有语音服务 + roster 形状」的粗判（fail-closed），权威细节只在 catalog（异步）。这条约束是为了不让 `/bootstrap` 变慢或变得不稳定，必须遵守。
 
+#### 4.2.1 GitLab #192：云端 ASR 与 `speechToText` 解耦
+
+**理由**：`deepseek-cloud` 走 DeepSeek HTTP ASR，只依赖电脑端解析的 Key 与宿主录音上限，**不需要宿主本地语音栈**。把它绑在 `speechToText` 上既非安全需要，也让「填了 Key 就能用云端」不成立：没有该服务的宿主会整体 503，Key 的存在性检查根本不会执行，App 把所有电脑端方式误判为不可用并周期性重试刷 WARN。
+
+**改法（契约不变部分）**：
+1. 云端 provider **无条件构造**；有 `speechToText` 时仍按原逻辑 `register()` 进宿主注册表（行为与 #181 一致），没有服务时由 adapter **直连**调用 `provider.transcribe()`（只对 `location:"cloud"` 生效；host-local 缺 controller 仍 fail-closed）。
+2. catalog 在无 `speechToText`/`speechController` 时返回 `200 ok:true` 的可用子集：云端 provider + host-local 占位（`available:false`、`reason:"speech-service-missing"`、不带 `configured`）。**不得**伪造 host-local 可用，也**不得**因此隐藏云端。
+3. `available`/`reason` 为纯增量字段，只出现在显式不可用的 provider 上；其余 provider 形状与语义完全不变。
+4. 安全边界不变：Key 仍只在电脑端解析、只进上游 `Authorization` 头；不写日志/响应；云端仍需用户同意后才发起。
+
+**App 侧配套**：catalog 失败退避（窗口内复用失败态，不周期性重试；进入设置/面板或手动刷新才 force），同一失败只在状态变化时记一条 WARN；`available:false` 不再被降级成「需准备」。详见 `docs/03-api.md` §6.31。
+
 ### 4.3 `POST /m/api/voice/transcribe` 细节
 
 ```text
@@ -313,7 +325,7 @@ Android 录音/权限/`SpeechRecognizer`、输入框 UI、宿主转写端点、�
 
 | 码 | HTTP | 触发 | App `VoiceReason` |
 |---|---|---|---|
-| `speech-service-missing` | 503 | 无 `speechController`（宿主未启用实验语音 Bundle） | `methodUnavailable` |
+| `speech-service-missing` | 503 | 无 `speechController`（宿主未启用实验语音 Bundle）；**catalog 例外**：无服务时返回可用子集，仅 host-local 以 `reason:speech-service-missing` 标记（#192） | `methodUnavailable` |
 | `snapshot-unavailable` / `projection-failed` | 503 | 读 roster 失败 | `methodUnavailable` |
 | `unknown-provider` | 400 | providerId 不在 roster | `methodUnavailable` |
 | `provider-not-preparable` | 400 | `prepare` 目标无 preparation | `methodUnavailable` |

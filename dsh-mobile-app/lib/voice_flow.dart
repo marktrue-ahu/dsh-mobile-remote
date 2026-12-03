@@ -65,6 +65,15 @@ class VoiceFlow extends ChangeNotifier {
   /// 准备轮询最长时长（生产 30 min，契约 §4.6）。
   final Duration prepareTimeout;
 
+  /// catalog 连续失败后的退避窗口（GitLab #192）。
+  ///
+  /// 失败后在窗口内不再自动重试（不按 3 秒轮询刷宿主日志）；用户进入设置/语音面板
+  /// 或手动点「刷新状态」时走 `refreshCatalog(force: true)` 立即重试。
+  final Duration catalogRetryInterval;
+
+  /// 可注入时钟（测试用假时钟断言退避；生产用 [DateTime.now]）。
+  final DateTime Function() clock;
+
   VoiceFlow({
     required this.api,
     required this.platform,
@@ -72,7 +81,9 @@ class VoiceFlow extends ChangeNotifier {
     this.recognizerOverride,
     this.pollInterval = const Duration(seconds: 1),
     this.prepareTimeout = const Duration(minutes: 30),
-  }) {
+    this.catalogRetryInterval = const Duration(seconds: 30),
+    DateTime Function()? clock,
+  }) : clock = clock ?? DateTime.now {
     _recognizer = recognizerOverride ?? VoiceHostRecognizer(api);
   }
 
@@ -123,6 +134,10 @@ class VoiceFlow extends ChangeNotifier {
 
   /// 最近一次系统识别失败的诊断快照（GitLab #190；成功后/新录音时清空）。
   VoiceFailureDetails? _failureDetails;
+
+  /// catalog 失败退避状态（GitLab #192）：失败时间 + 当前是否不可用 + 稳定原因。
+  bool _catalogUnavailable = false;
+  DateTime? _catalogFailedAt;
 
   /// 方式偏好跨页变更监听（设置页写入 → 本实例在 idle 时立即跟上）。
   VoidCallback? _methodRevisionListener;
@@ -186,7 +201,8 @@ class VoiceFlow extends ChangeNotifier {
     }
     await refreshSystemCapability();
     _ensureEventSubscription();
-    await refreshCatalog();
+    // 进入会话/设置（init）拉一次：首次总是现取，不受退避影响。
+    await refreshCatalog(force: true);
   }
 
   void _onMethodPreferenceChanged() {
@@ -220,23 +236,40 @@ class VoiceFlow extends ChangeNotifier {
     );
   }
 
-  /// 刷新 catalog（每次现取；失败 → fail-closed，不缓存旧 true）。
-  Future<void> refreshCatalog() async {
-    _caps = await _fetchCatalog();
+  /// catalog 是否处于失败退避窗口内（窗口内不发请求，直接复用缓存状态）。
+  bool get catalogBackoffActive {
+    final at = _catalogFailedAt;
+    return _catalogUnavailable &&
+        at != null &&
+        clock().difference(at) < catalogRetryInterval;
+  }
+
+  /// 刷新 catalog（失败 → fail-closed，不缓存旧 true）。
+  ///
+  /// [force] 为 false 时若刚失败且仍在退避窗口内，直接复用缓存的失败态，不重复请求
+  // 宿主（GitLab #192：消除不可用时的周期性重试/WARN 刷屏）。
+  Future<void> refreshCatalog({bool force = false}) async {
+    _caps = await _fetchCatalog(force: force);
     _notify();
   }
 
-  Future<VoiceCapabilities> _fetchCatalog() async {
+  Future<VoiceCapabilities> _fetchCatalog({bool force = false}) async {
+    if (!force && catalogBackoffActive) return _caps;
     try {
-      return await api.voiceCatalog();
+      final caps = await api.voiceCatalog();
+      _catalogUnavailable = !caps.supported;
+      _catalogFailedAt = _catalogUnavailable ? clock() : null;
+      return caps;
     } catch (_) {
+      _catalogUnavailable = true;
+      _catalogFailedAt = clock();
       return const VoiceCapabilities(reason: 'voice-unavailable');
     }
   }
 
   /// start 里的 catalog 刷新：陈旧轮次的迟到结果（含失败）不得覆盖新一轮的能力快照。
   Future<void> _refreshCatalogFor(int generation) async {
-    final caps = await _fetchCatalog();
+    final caps = await _fetchCatalog(force: false);
     if (_disposed || generation != _flowGeneration) return;
     _caps = caps;
     _notify();
@@ -815,7 +848,8 @@ class VoiceFlow extends ChangeNotifier {
         DateTime.now().isBefore(deadline)) {
       await _pollDelay(pollInterval);
       if (_disposed || token != _prepareToken) return;
-      await refreshCatalog();
+      // 准备轮询是用户主动发起、有 30 min 上限：每次都现取，不被退避挡住进度。
+      await refreshCatalog(force: true);
       if (_disposed || token != _prepareToken) return;
       final local = _caps.providerOf(VoiceMethod.hostLocal);
       if (local == null) {
@@ -859,7 +893,7 @@ class VoiceFlow extends ChangeNotifier {
     }
     _phase = VoiceUiPhase.idle;
     _notify();
-    await refreshCatalog();
+    await refreshCatalog(force: true);
   }
 
   /// 页面销毁：丢弃一切、解绑事件。

@@ -382,6 +382,20 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 旧插件不下发 → false，App 只保留本地诊断卡与复制，不上报、不重试。
   bool voiceDiagnosticsSupported = false;
 
+  /// GitLab #192：`/voice/catalog` 最近一次失败码（成功/首次为空）。
+  ///
+  /// 同一失败只在**状态变化**时记一条 WARN；重复失败降为 debug，避免日志刷屏。
+  String _voiceCatalogFailure = '';
+
+  /// 测试断言用：catalog 失败 WARN 的累计条数（状态未变化不加）。
+  int voiceCatalogWarnCount = 0;
+
+  /// 测试断言用：catalog 重复失败的 debug 条数（状态未变化时 +1）。
+  int voiceCatalogRepeatDebugCount = 0;
+
+  /// 当前 catalog 失败码（空 = 上次请求成功或尚未请求）；供测试/诊断使用。
+  String get voiceCatalogFailure => _voiceCatalogFailure;
+
   /// 电脑的全部候选地址（局域网 IP / Tailscale IP / 127.0.0.1）。
   /// 连接失败时按顺序轮换（外出自动切 Tailscale，回家自动切回局域网）。
   List<String> baseUrls = [];
@@ -879,6 +893,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   Future<Map<String, dynamic>> getJson(
     String path, {
     Duration timeout = const Duration(seconds: 15),
+    bool logFailure = true,
   }) async {
     try {
       final res = await _client
@@ -886,7 +901,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
           .timeout(timeout);
       return _decode(res);
     } catch (e) {
-      AppLog.instance.warn('GET $path 失败: $e');
+      // GitLab #192：语音 catalog 自带「状态变化才记一条」的降噪策略，
+      // 不走这里每次请求都 warn 的通用路径。
+      if (logFailure) AppLog.instance.warn('GET $path 失败: $e');
       rethrow;
     }
   }
@@ -1427,15 +1444,45 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// [VoiceCapabilities]（`supported:false`），调用方据此诚实降级，不静默换方式。
   Future<VoiceCapabilities> voiceCatalog() async {
     try {
-      final d = await getJson('/api/voice/catalog');
-      return VoiceCapabilities.fromJson(d);
+      // #192：失败日志由 _noteVoiceCatalogFailure 按状态变化去重，不再每次请求都 WARN。
+      final d = await getJson('/api/voice/catalog', logFailure: false);
+      final caps = VoiceCapabilities.fromJson(d);
+      if (caps.supported) {
+        _clearVoiceCatalogFailure();
+      } else {
+        _noteVoiceCatalogFailure(caps.reason);
+      }
+      return caps;
     } on ApiException catch (e) {
       // 鉴权失败必须冒泡（否则会被误当成"宿主没语音服务"）；其余按 fail-closed 处理。
       if (e.status == 401) rethrow;
-      return VoiceCapabilities(reason: e.code ?? 'voice-unavailable');
+      final code = e.code ?? 'voice-unavailable';
+      _noteVoiceCatalogFailure(code);
+      return VoiceCapabilities(reason: code);
     } catch (_) {
+      _noteVoiceCatalogFailure('voice-unavailable');
       return const VoiceCapabilities(reason: 'voice-unavailable');
     }
+  }
+
+  /// 同一 catalog 失败只在**状态变化**时记一条 WARN；重复失败降为 debug（GitLab #192）。
+  void _noteVoiceCatalogFailure(String code) {
+    if (_voiceCatalogFailure == code) {
+      voiceCatalogRepeatDebugCount += 1;
+      AppLog.instance.debug('GET /api/voice/catalog 仍不可用: $code');
+      return;
+    }
+    _voiceCatalogFailure = code;
+    voiceCatalogWarnCount += 1;
+    AppLog.instance.warn('GET /api/voice/catalog 失败: $code');
+  }
+
+  /// 恢复可用：只在确实从失败态切换时记一条 info。
+  void _clearVoiceCatalogFailure() {
+    if (_voiceCatalogFailure.isEmpty) return;
+    final previous = _voiceCatalogFailure;
+    _voiceCatalogFailure = '';
+    AppLog.instance.info('GET /api/voice/catalog 已恢复（之前: $previous）');
   }
 
   /// `POST /api/voice/prepare`：**用户确认后**才调用（join-or-start，宿主拥有准备）。

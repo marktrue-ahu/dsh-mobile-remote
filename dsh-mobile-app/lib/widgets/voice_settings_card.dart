@@ -150,6 +150,11 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                           voice_widgets.voiceAvailabilityLabel(
                             method,
                             availability,
+                            reason: flow
+                                    .capabilities
+                                    .providerOf(method)
+                                    ?.reason ??
+                                '',
                           ),
                           style: TextStyle(
                             fontSize: 11,
@@ -255,6 +260,12 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                   '电脑端语音服务：已启用（$detail）',
                   'Host speech service: enabled ($detail)',
                 );
+        }
+        if (detail == 'speech-service-missing') {
+          return L10n.t(
+            '电脑端语音服务：电脑端未启用语音服务',
+            'Host speech service: speech service is not enabled on the computer',
+          );
         }
         return L10n.t(
           '电脑端语音服务：不可用（电脑端未连接或未启用语音服务）',

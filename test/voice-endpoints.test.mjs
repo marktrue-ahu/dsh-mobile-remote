@@ -138,7 +138,7 @@ function createHarness(services = {}, options = {}) {
 		inject: options.inject ?? (() => {}),
 		waterfall: async () => "unavailable",
 	};
-	const dispose = apply(ctx, CONFIG);
+	const dispose = apply(ctx, CONFIG, options.runtime ?? {});
 	return {
 		route: routes.find((route) => route.path === "/m/api").handler,
 		logs,
@@ -203,11 +203,26 @@ test('语音 4 端点：GET catalog / POST prepare / POST prepare-cancel / POST 
 	} finally { h.clean(); }
 });
 
-test('缺语音服务：catalog/prepare/transcribe 全部 503 speech-service-missing（fail-closed）', async () => {
+test('无语音服务：catalog 返回 200 可用子集（含云端），prepare/本地转写仍 503（#192）', async () => {
+	const savedKey = process.env.DEEPSEEK_API_KEY;
+	delete process.env.DEEPSEEK_API_KEY;
 	const h = createHarness({});
 	try {
+		const catalog = await call(h.route, { url: '/m/api/voice/catalog' });
+		assert.equal(catalog.status, 200);
+		assert.equal(catalog.body.ok, true);
+		assert.equal(catalog.body.supported, true);
+		const cloud = catalog.body.providers.find((p) => p.id === 'deepseek-cloud');
+		assert.ok(cloud, '无语音服务时 catalog 必须仍含 deepseek-cloud');
+		assert.equal(cloud.location, 'cloud');
+		assert.equal(cloud.configured, false, '未配置 Key → configured:false');
+		const local = catalog.body.providers.find((p) => p.id === 'sensevoice-local');
+		assert.ok(local, 'host-local 必须显式可见（不静默隐藏）');
+		assert.equal(local.available, false, '不得伪造 host-local 可用');
+		assert.equal(local.reason, 'speech-service-missing');
+		assert.equal(catalog.body.providers.filter((p) => p.location === 'host-local' && p.available !== false).length, 0);
+
 		for (const [url, method, body] of [
-			['/m/api/voice/catalog', 'GET', undefined],
 			['/m/api/voice/prepare', 'POST', { providerId: 'sensevoice-local' }],
 			['/m/api/voice/prepare/cancel', 'POST', { providerId: 'sensevoice-local' }],
 			['/m/api/voice/transcribe', 'POST', { providerId: 'sensevoice-local', audioBase64: WAV_B64 }],
@@ -217,7 +232,20 @@ test('缺语音服务：catalog/prepare/transcribe 全部 503 speech-service-mis
 			assert.equal(res.body.error, 'speech-service-missing', url);
 			assert.equal('text' in res.body, false);
 		}
-	} finally { h.clean(); }
+
+		// 云端未配置 Key → 502 credentials-missing（在发上游请求前拒绝）。
+		const cloudTx = await call(h.route, {
+			url: '/m/api/voice/transcribe',
+			method: 'POST',
+			body: { providerId: 'deepseek-cloud', audioBase64: WAV_B64 },
+		});
+		assert.equal(cloudTx.status, 502);
+		assert.equal(cloudTx.body.error, 'credentials-missing');
+	} finally {
+		if (savedKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+		else process.env.DEEPSEEK_API_KEY = savedKey;
+		h.clean();
+	}
 });
 
 test('全部走全局鉴权门：无口令 → 401 auth-required（不执行任何语音动作）', async () => {
@@ -381,4 +409,53 @@ test('云端 provider：只在宿主有 speechToText 时可选注入注册（无
 	try {
 		assert.ok(missing.route, '没有 speechToText 时插件仍必须启动（可选依赖）');
 	} finally { missing.clean(); }
+});
+
+test('#192：无 speechToText 时云端可直连转写（假 fetch；Key 只在 Authorization，不进响应/日志）', async () => {
+	const KEY = 'sk-ENDPOINT-SECRET';
+	const calls = [];
+	let resolved = 0;
+	const credentials = {
+		resolve: async () => { resolved += 1; return { value: KEY }; },
+	};
+	const runtime = {
+		voiceFetch: async (url, init) => {
+			calls.push({ url, init });
+			return {
+				ok: true,
+				status: 200,
+				json: async () => ({ request_id: 'r1', text: '云端转写结果', duration_ms: 200 }),
+			};
+		},
+	};
+	const h = createHarness({ credentials }, { runtime });
+	try {
+		// catalog：云端 configured:true（Key 只探存在性）。
+		const catalog = await call(h.route, { url: '/m/api/voice/catalog' });
+		assert.equal(catalog.status, 200);
+		const cloud = catalog.body.providers.find((p) => p.id === 'deepseek-cloud');
+		assert.equal(cloud.configured, true);
+		assert.ok(resolved >= 1);
+
+		const res = await call(h.route, {
+			url: '/m/api/voice/transcribe',
+			method: 'POST',
+			body: { providerId: 'deepseek-cloud', audioBase64: WAV_B64 },
+		});
+		assert.equal(res.status, 200);
+		assert.equal(res.body.ok, true);
+		assert.equal(res.body.text, '云端转写结果');
+		assert.equal(res.body.audioSeconds, 0.2);
+
+		assert.equal(calls.length, 1, '一次请求 = 一次上游调用');
+		assert.equal(calls[0].url, 'https://api.deepseek.com/v1/tools/asr');
+		assert.equal(calls[0].init.method, 'POST');
+		assert.equal(calls[0].init.headers.authorization, `Bearer ${KEY}`);
+		const wire = JSON.stringify(res.body);
+		const logs = h.logs.join('\n');
+		for (const leak of [KEY, WAV_B64.slice(0, 40)]) {
+			assert.ok(!wire.includes(leak), `响应泄露了 ${leak}`);
+			assert.ok(!logs.includes(leak), `日志泄露了 ${leak}`);
+		}
+	} finally { h.clean(); }
 });

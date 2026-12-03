@@ -286,4 +286,65 @@ void main() {
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
   });
+  testWidgets('#192：宿主无语音服务时只有云端可选，host-local 说明未启用', (tester) async {
+    final platform = FakeVoicePlatform();
+    final backend = FakeBackend()
+      ..catalog = {
+        'ok': true,
+        'supported': true,
+        'maxAudioBytes': 4 * 1024 * 1024,
+        'maxDurationSeconds': 120,
+        'providers': [
+          {
+            'id': 'deepseek-cloud',
+            'name': 'DeepSeek ASR (cloud)',
+            'location': 'cloud',
+            'preparation': 'ready',
+            'configured': true,
+          },
+          {
+            'id': 'sensevoice-local',
+            'name': 'SenseVoice (host-local)',
+            'location': 'host-local',
+            'preparation': '',
+            'available': false,
+            'reason': 'speech-service-missing',
+          },
+        ],
+      };
+    addTearDown(platform.controller.close);
+    final store = await makeStore(backend);
+    await pumpSettings(tester, store: store, platform: platform);
+
+    // 不可用也可见，并说明「电脑端未启用语音服务」（状态行 + 前置条件行同源）。
+    expect(find.text('电脑端本地识别（SenseVoice）'), findsOneWidget);
+    expect(find.textContaining('电脑端未启用语音服务'), findsWidgets);
+    expect(find.text('电脑端语音服务：电脑端未启用语音服务'), findsOneWidget);
+    // 明确不可用 ≠ 需准备：不得提供「准备模型」。
+    expect(find.text('准备模型'), findsNothing);
+
+    // 点 host-local 不可用项不得切换（无副作用）。
+    await tester.tap(find.byKey(const Key('voice-method-host-local')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString(VoicePrefs.methodKey), isNull);
+
+    // 云端 configured:true → 可选中并持久化。
+    final cloudTile = find.byKey(const Key('voice-method-deepseek-cloud'));
+    await tester.scrollUntilVisible(
+      cloudTile,
+      240,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(cloudTile);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(prefs.getString(VoicePrefs.methodKey), 'deepseek-cloud');
+    expect(find.textContaining('已切换为'), findsWidgets);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pump();
+  });
 }
