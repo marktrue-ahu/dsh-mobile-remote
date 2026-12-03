@@ -418,6 +418,34 @@ String? toolFoldText(ToolCallSummary summary) {
   return (path: path, suffix: text.substring(path.length));
 }
 
+/// issue #188（S1 / DSH `liveProcessDetail`）：运行中组抬头可附的**一行实时细节**。
+///
+/// 语义对齐 DSH `process-activity.ts` 的 `liveToolDetail`：按固定的字段优先级取
+/// **第一个非空**的安全摘要（描述/问题/命令/查询/模式/URL/路径/skill 名），不拼接
+/// 原始参数 JSON、不读 `rawData`。返回原文由调用方归一（压空白 + 160 字截断）。
+///
+/// 只接受服务端已投影的 `summary` 字段：旧宿主没有 summary → null（抬头只显示类别）。
+String? liveToolDetailOf(ToolCallSummary? summary) {
+  if (summary == null) return null;
+  final questions = summary.questions;
+  final candidates = <String?>[
+    summary.description,
+    questions != null && questions.isNotEmpty ? questions.first.question : null,
+    summary.command,
+    summary.query,
+    summary.pattern,
+    summary.url,
+    summary.filePath,
+    summary.path,
+    summary.skillName,
+  ];
+  for (final candidate in candidates) {
+    final text = candidate?.trim();
+    if (text != null && text.isNotEmpty) return text;
+  }
+  return null;
+}
+
 /// 折叠行文件统计（`NKB` / `+x −y`）；无该信息返回 null。
 String? toolFileStats(ToolCallSummary summary) {
   if (summary.kind != ToolCardKind.file) return null;

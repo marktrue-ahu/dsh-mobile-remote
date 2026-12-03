@@ -169,7 +169,7 @@ void main() {
       await _pumpChat(tester, _Backend(events: _oneTurn()));
 
       expect(find.textContaining('1 组 · 1 次工具调用'), findsOneWidget);
-      expect(find.text('1 次工具调用'), findsNothing);
+      expect(find.text('已调用工具'), findsNothing);
       expect(find.text('收起过程'), findsNothing);
     });
 
@@ -181,11 +181,11 @@ void main() {
 
       expect(find.textContaining('1 组 · 1 次工具调用'), findsNothing,
           reason: '展开后不得再显示整轮摘要行（层级重复）');
-      expect(find.text('1 次工具调用'), findsOneWidget);
+      expect(find.text('已调用工具'), findsOneWidget);
       expect(find.text('收起过程'), findsOneWidget);
 
       // 组抬头可展开 → 过程行（工具卡）出现。
-      await tester.tap(find.text('1 次工具调用'));
+      await tester.tap(find.text('已调用工具'));
       await tester.pumpAndSettle();
       expect(find.text('shell'), findsOneWidget);
 
@@ -194,7 +194,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('1 组 · 1 次工具调用'), findsOneWidget);
       expect(find.text('收起过程'), findsNothing);
-      expect(find.text('1 次工具调用'), findsNothing);
+      expect(find.text('已调用工具'), findsNothing);
     });
 
     testWidgets('强制展开（运行中）：无摘要行/收起控件；标准组抬头折叠不铺行', (tester) async {
@@ -203,7 +203,7 @@ void main() {
 
       expect(find.textContaining('组 · 1 次工具调用'), findsNothing);
       expect(find.text('收起过程'), findsNothing, reason: '强制展开不提供收起语义');
-      expect(find.text('1 次工具调用'), findsOneWidget,
+      expect(find.text('已调用工具'), findsOneWidget,
           reason: 'v4 标准运行中组抬头折叠');
       expect(find.text('shell'), findsNothing, reason: '组折叠不铺行');
     });
@@ -213,7 +213,7 @@ void main() {
 
       expect(find.textContaining('组 · 1 次工具调用'), findsNothing);
       expect(find.text('收起过程'), findsNothing);
-      expect(find.text('1 次工具调用'), findsOneWidget);
+      expect(find.text('已调用工具'), findsOneWidget);
     });
   });
 
@@ -448,8 +448,8 @@ void main() {
       final events = _oneTurn()..removeWhere((e) => e['type'] == 'turn/end');
       await _pumpChat(tester, _Backend(events: events));
 
-      expect(find.text('1 次工具调用'), findsOneWidget);
-      expect(find.textContaining('正在调用工具…'), findsNothing,
+      expect(find.text('已调用工具'), findsOneWidget);
+      expect(find.textContaining('正在调用工具'), findsNothing,
           reason: '工具已 settled，不得再显示「正在调用工具…」');
     });
 
@@ -500,8 +500,8 @@ void main() {
       ];
       await _pumpChat(tester, _Backend(events: events));
 
-      expect(find.text('1 次工具调用 · 进行中'), findsOneWidget);
-      expect(find.text('1 次工具调用'), findsOneWidget,
+      expect(find.text('正在调用工具'), findsOneWidget);
+      expect(find.text('已调用工具'), findsOneWidget,
           reason: '已完成组仍显示计数');
       expect(find.text('shell'), findsNothing);
       expect(find.text('read_file'), findsNothing);
@@ -542,8 +542,8 @@ void main() {
       ];
       await _pumpChat(tester, _Backend(events: events));
 
-      expect(find.textContaining('正在调用工具…'), findsNothing);
-      expect(find.text('1 次工具调用'), findsOneWidget);
+      expect(find.textContaining('正在调用工具'), findsNothing);
+      expect(find.text('已调用工具'), findsOneWidget);
     });
 
     testWidgets('turn/end 后（含工具无结果）：任何组都不再 running', (tester) async {
@@ -579,8 +579,8 @@ void main() {
       await _pumpChat(tester, _Backend(events: events));
 
       // aborted 轮强制展开：组抬头直接可见，且必须为计数态。
-      expect(find.text('1 次工具调用'), findsOneWidget);
-      expect(find.textContaining('正在调用工具…'), findsNothing,
+      expect(find.text('已调用工具'), findsOneWidget);
+      expect(find.textContaining('正在调用工具'), findsNothing,
           reason: '轮次结束后不得再显示 running 抬头');
     });
   });

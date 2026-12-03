@@ -302,7 +302,7 @@ void main() {
       _Backend(events: running),
       mode: WorkStepDisplayMode.detailed,
     );
-    expect(find.text('1 次工具调用'), findsOneWidget, reason: 'v4 详细运行中组抬头展开');
+    expect(find.text('已调用工具'), findsOneWidget, reason: 'v4 详细运行中组抬头展开');
     expect(find.text('shell'), findsOneWidget, reason: '过程行摘要可见');
     expect(find.text('参数'), findsNothing, reason: '详情默认收起');
 
@@ -312,9 +312,9 @@ void main() {
       _Backend(events: oneTurn()),
       mode: WorkStepDisplayMode.detailed,
     );
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
     expect(find.text('shell'), findsNothing);
-    await tester.tap(find.text('1 次工具调用'));
+    await tester.tap(find.text('已调用工具'));
     await tester.pumpAndSettle();
     expect(find.text('shell'), findsOneWidget);
     expect(find.text('参数'), findsNothing);
@@ -386,11 +386,11 @@ void main() {
 
     await tester.tap(find.textContaining('1 组 · 1 次工具调用'));
     await tester.pumpAndSettle();
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
     // 标准档组默认折叠：抬头可见，工具卡仍不渲染。
     expect(find.text('shell'), findsNothing);
 
-    await tester.tap(find.text('1 次工具调用'));
+    await tester.tap(find.text('已调用工具'));
     await tester.pumpAndSettle();
     expect(find.text('shell'), findsOneWidget);
   });
@@ -399,7 +399,7 @@ void main() {
     await _pumpChat(tester, _Backend(events: oneTurn(endKind: 'error')));
 
     // 未手动操作也应直接看到过程组抬头（强制展开）。
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
     expect(find.textContaining('出错'), findsOneWidget);
     expect(find.textContaining('用时'), findsNothing);
   });
@@ -419,7 +419,7 @@ void main() {
       timing: TurnFoldTiming.onNewMessage,
     );
     // 标准档完成轮在「下次新消息」前保持段展开，组抬头折叠。
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
   });
 
   testWidgets('收起时机「下次有新消息」：下一轮用户消息出现后上一轮收起', (tester) async {
@@ -453,9 +453,9 @@ void main() {
       mode: WorkStepDisplayMode.detailed,
     );
     expect(find.textContaining('1 组 · 1 次工具调用'), findsNothing);
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
     expect(find.text('shell'), findsNothing);
-    await tester.tap(find.text('1 次工具调用'));
+    await tester.tap(find.text('已调用工具'));
     await tester.pumpAndSettle();
     expect(find.text('shell'), findsOneWidget);
     expect(find.text('参数'), findsNothing);
@@ -468,7 +468,7 @@ void main() {
       mode: WorkStepDisplayMode.expanded,
     );
     // 不折叠、不分组的档位（stepGrouping=none）：整轮直接铺开过程行。
-    expect(find.text('1 次工具调用'), findsNothing); // 没有过程组抬头
+    expect(find.text('已调用工具'), findsNothing); // 没有过程组抬头
     expect(find.text('shell'), findsOneWidget); // 工具卡行在
     expect(find.text('参数'), findsNothing); // 单卡仍默认收起
 
@@ -485,8 +485,8 @@ void main() {
       mode: WorkStepDisplayMode.expanded,
     );
     // stepGrouping=none：运行中也没有过程组抬头，过程行直接平铺。
-    expect(find.text('正在调用工具…'), findsNothing);
-    expect(find.text('1 次工具调用'), findsNothing);
+    expect(find.text('正在调用工具'), findsNothing);
+    expect(find.text('已调用工具'), findsNothing);
     expect(find.text('shell'), findsOneWidget);
   });
 
@@ -499,7 +499,7 @@ void main() {
             e['type'] == 'assistant/message',
       );
     await _pumpChat(tester, _Backend(events: events));
-    expect(find.text('1 次工具调用 · 进行中'), findsOneWidget);
+    expect(find.text('正在调用工具'), findsOneWidget);
     expect(find.text('shell'), findsNothing, reason: '标准运行中不铺组内行');
     expect(
       find.textContaining('正在调用 shell'),
@@ -527,17 +527,17 @@ void main() {
     final store = await _pumpChat(tester, _Backend(events: oneTurn()));
     await tester.tap(find.textContaining('1 组 · 1 次工具调用'));
     await tester.pumpAndSettle();
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
 
     // 设置变化触发整页重建（等价于切页返回后重绘）：手动展开仍在内存中。
     unawaited(store.setShowReasoning(true));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
 
     // 离开并重新进入会话（新页面状态）：按策略恢复默认折叠。
     await _pumpChat(tester, _Backend(events: oneTurn()));
-    expect(find.text('1 次工具调用'), findsNothing);
+    expect(find.text('已调用工具'), findsNothing);
     expect(find.textContaining('1 组 · 1 次工具调用'), findsOneWidget);
   });
 
@@ -624,10 +624,10 @@ void main() {
     // 轮内有插话 → 默认展开（issue #79 起不再强制；可手动折叠）：issue #61 起展开态
     // 不再显示整轮摘要行，改为两段各自的组抬头（标准档已完成轮的组默认折叠）。
     expect(find.textContaining('组 · 1 次工具调用'), findsNothing);
-    expect(find.text('1 次工具调用'), findsNWidgets(2));
+    expect(find.text('已调用工具'), findsNWidgets(2));
     // 过程段出现在插话之后。
     final steerY = tester.getTopLeft(find.text('插话')).dy;
-    final secondY = tester.getTopLeft(find.text('1 次工具调用').last).dy;
+    final secondY = tester.getTopLeft(find.text('已调用工具').last).dy;
     expect(steerY, lessThan(secondY));
   });
 
@@ -711,7 +711,7 @@ void main() {
     expect(backend.beforePages, greaterThan(0), reason: '上翻应触发 before 分页');
     expect(found, isTrue, reason: '旧页第 5 轮必须真的进入列表（内容按分页重建）');
     // 旧页轮次的过程块同样重建（夹具无 turn/end → 强制展开 → 每轮一个组抬头）。
-    expect(find.text('1 次工具调用'), findsWidgets);
+    expect(find.text('已调用工具'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 

@@ -125,7 +125,7 @@ void main() {
       expect(doubled.single.toolCount, 2);
     });
 
-    test('工具调用进行中 → 组抬头显示「正在调用工具…」，完成 → 「N 次工具调用」', () {
+    test('工具调用进行中 → 组抬头显示类别标签，完成 → 已完成类别（不含计数）', () {
       final running = trackerOf([
         ev(1, 'turn/start', {'turn': 1}),
         ev(2, 'tool/call', {
@@ -136,13 +136,14 @@ void main() {
         }),
       ]).build().single;
       expect(running.groups.single.running, isTrue);
+      // shell 不在 DSH 的 14 类精确名表 → tools 兜底（「正在调用工具」）。
       expect(
         processGroupHeader(running.groups.single, running: true),
-        '1 次工具调用 · 进行中',
+        '正在调用工具',
       );
       final done = trackerOf(oneTurn()).build().single;
       expect(done.groups.first.running, isFalse);
-      expect(processGroupHeader(done.groups.first, running: false), '1 次工具调用');
+      expect(processGroupHeader(done.groups.first, running: false), '已调用工具');
     });
   });
 
@@ -626,10 +627,11 @@ void main() {
         reasoning: 'x' * 300,
         reasoningChars: 300,
       );
-      expect(long.reasoningPreview(max: 20), '${'x' * 20}…');
+      // issue #188（M5）：摘要总长 ≤ max（max-1 + 省略号），与 DSH 截断口径一致。
+      expect(long.reasoningPreview(max: 20), '${'x' * 19}…');
     });
 
-    test('liveProcessDetail：详细档运行中抬头附当前工具名；标准折叠抬头给计数/状态', () {
+    test('liveProcessDetail：showDetail 时运行中抬头附实时细节；完成态只给类别', () {
       final group = ProcessGroup(
         step: 1,
         rows: [
@@ -642,10 +644,15 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: true), '1 次工具调用 · 进行中');
+      expect(processGroupHeader(group, running: true), '正在调用工具');
       expect(
-        processGroupHeader(group, running: true, showDetail: true),
-        '正在调用工具…（shell）',
+        processGroupHeader(
+          group,
+          running: true,
+          showDetail: true,
+          runningDetail: 'ls -la',
+        ),
+        '正在调用工具 · ls -la',
       );
       // 完成态不显示用时（有意简化）。
       final doneGroup = ProcessGroup(
@@ -660,10 +667,10 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(doneGroup, running: false), '1 次工具调用');
+      expect(processGroupHeader(doneGroup, running: false), '已调用工具');
     });
 
-    test('reasoning-only 组抬头：显示「思考 N 字」，不得是「0 次工具调用」', () {
+    test('reasoning-only 组抬头：显示已完成分析，不得是「0 次工具调用」', () {
       final group = ProcessGroup(
         step: 2,
         rows: [
@@ -675,7 +682,7 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: false), '思考 14 字');
+      expect(processGroupHeader(group, running: false), '已完成分析');
       expect(
         processGroupHeader(group, running: false),
         isNot(contains('0 次工具调用')),
@@ -698,10 +705,10 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: false), '思考 2 字');
+      expect(processGroupHeader(group, running: false), '已完成分析');
     });
 
-    test('旧内核缺 reasoningChars 的 reasoning-only 组：抬头退化为「思考」', () {
+    test('旧内核缺 reasoningChars 的 reasoning-only 组：抬头仍是已完成分析', () {
       final group = ProcessGroup(
         step: 3,
         rows: [
@@ -713,7 +720,7 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: false), '思考');
+      expect(processGroupHeader(group, running: false), '已完成分析');
     });
 
     test('过程组抬头不显示用时（有意简化）', () {
@@ -729,7 +736,7 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: false), '1 次工具调用');
+      expect(processGroupHeader(group, running: false), '已调用工具');
       expect(processGroupHeader(group, running: false), isNot(contains('用时')));
     });
   });
@@ -829,10 +836,29 @@ void main() {
           ),
         ],
       );
-      expect(processGroupHeader(group, running: false), '1 tool calls');
+      // issue #188（M4）：英文类别标签，不含调用计数；运行中且无 running 行时
+      // 用 DSH 的分析标签（live activity 为空）。
+      expect(processGroupHeader(group, running: false), 'Ran commands');
       expect(
         processGroupHeader(group, running: true),
-        '1 tool calls · running',
+        'Analyzing the request',
+      );
+      expect(
+        processGroupHeader(
+          ProcessGroup(
+            step: 1,
+            rows: [
+              ProcessRow.tool(
+                seq: 1,
+                callId: 'c1',
+                toolName: 'bash',
+                status: 'running',
+              ),
+            ],
+          ),
+          running: true,
+        ),
+        'Running commands',
       );
       final segment = ProcessSegment(
         rows: [

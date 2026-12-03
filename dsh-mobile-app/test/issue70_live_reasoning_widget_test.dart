@@ -364,9 +364,11 @@ void main() {
       reason: '块内已有 reasoning 行 → 活动条整条不渲染（三处不重复）',
     );
 
-    // seq7：第二个 delta 只增长文本，最近行预览更新。
+    // seq7：第二个 delta 只增长文本；第二段尚无换行（未完成），预览仍是
+    // 最近**完成**段落的首行（issue #188 M5 / DSH `latestCompletedParagraphFirstLine`）。
     await _inject(tester, store, _f70Live()[1]);
-    expect(find.text('run tests first'), findsOneWidget);
+    expect(find.text('three modules'), findsOneWidget);
+    expect(find.text('run tests first'), findsNothing);
 
     // seq8：运行中工具到达 → 过程块已展示工具行，活动条不再重复。
     await _inject(tester, store, _f70Live()[2]);
@@ -412,7 +414,8 @@ void main() {
 
     // seq13 turn/end：v4 详细档完成轮段展开、组抬头折叠（不再整轮一行）。
     await _inject(tester, store, _f70Live()[7]);
-    expect(find.text('1 次工具调用'), findsWidgets);
+    // issue #188（M4）：组抬头是类别标签（shell → tools 兜底），不是计数。
+    expect(find.text('已调用工具'), findsWidgets);
     expect(find.textContaining('思考 41 字 · 2 组 · 2 次工具调用'), findsNothing);
     expect(find.textContaining('已完成 · 用时 4.0 秒'), findsOneWidget);
     expect(find.text('思考中…'), findsNothing);
@@ -771,7 +774,8 @@ void main() {
         reason: '${mode.name}: provisional 可见性按档位',
       );
       expect(
-        find.text('run tests first'),
+        // 无空行分段时，DSH 的预览是最后（唯一）段落的首行 'three modules'。
+        find.text('three modules'),
         mode == WorkStepDisplayMode.detailed ||
                 mode == WorkStepDisplayMode.expanded
             ? findsOneWidget
@@ -805,17 +809,17 @@ void main() {
             reason: 'ADR 0035：活动条已删除，状态由组抬头承载',
           );
           expect(
-            find.textContaining('次工具调用 · 进行中'),
+            find.text('正在调用工具'),
             findsWidgets,
-            reason: '标准组抬头显示组数/状态',
+            reason: '标准组抬头显示类别/状态（issue #188 M4）',
           );
           expect(find.text('shell'), findsNothing, reason: '标准运行中不铺组内行');
         case WorkStepDisplayMode.detailed:
-          expect(find.textContaining('正在调用工具…（shell）'), findsOneWidget);
+          expect(find.text('正在调用工具'), findsOneWidget);
           expect(find.text('shell'), findsNWidgets(2));
         case WorkStepDisplayMode.expanded:
           expect(
-            find.textContaining('正在调用工具…'),
+            find.text('正在调用工具'),
             findsNothing,
             reason: '完全展开不分组',
           );
@@ -933,9 +937,9 @@ void main() {
     expect(find.byKey(_activityBarKey), findsNothing);
     expect(find.textContaining('思考中'), findsNothing);
     expect(
-      find.textContaining('次工具调用'),
+      find.text('已调用工具'),
       findsWidgets,
-      reason: '历史回放外观按 v4 详细档：段展开、组抬头',
+      reason: '历史回放外观按 v4 详细档：段展开、类别组抬头（issue #188 M4）',
     );
     expect(find.text('check layout'), findsNothing);
 
@@ -1061,7 +1065,8 @@ void main() {
     });
     expect(find.byKey(_provisionalRowKey(1, 2)), findsOneWidget);
     expect(find.text('思考中…'), findsOneWidget);
-    expect(find.text('step two thinking'), findsOneWidget);
+    // 单行尚未换行 → 段落未完成 → 无预览（DSH 同规则）。
+    expect(find.text('step two thinking'), findsNothing);
     expect(tester.takeException(), isNull);
     await _flushAppTimers(tester);
   });
@@ -1161,7 +1166,7 @@ void main() {
         .getTopLeft(find.byKey(_provisionalRowKey(1, 3)))
         .dy;
     expect(provisionalY, lessThan(toolY), reason: '思考先到 → 新工具行在其后');
-    expect(find.text('正在调用工具…（read_file）'), findsOneWidget);
+    expect(find.text('正在调用工具'), findsOneWidget);
     await _flushAppTimers(tester);
   });
 
@@ -1289,7 +1294,8 @@ void main() {
     });
     expect(find.byKey(_provisionalRowKey(1, 2)), findsOneWidget);
     expect(find.text('思考中…'), findsOneWidget);
-    expect(find.text('run tests first'), findsOneWidget);
+    // 第二段未完成 → 预览仍是上一段首行（'live thought'）。
+    expect(find.text('live thought'), findsOneWidget);
 
     // 用户上翻 → 加载更早历史页（durable 回放，不得对 live 缓冲有副作用）。
     for (var i = 0; i < 30 && backend.beforeRequests == 0; i++) {
@@ -1313,7 +1319,8 @@ void main() {
       reason: '历史回放不得关闭流式 provisional',
     );
     expect(find.text('思考中…'), findsOneWidget);
-    expect(find.text('run tests first'), findsOneWidget);
+    // issue #188（M5）：DSH 预览取最近完成段落首行；无空行分段时为唯一段落首行。
+    expect(find.text('live thought'), findsOneWidget);
 
     // 后续同 (turn, step) chunk 必须继续增长（未被 tombstone 丢弃）。
     await _inject(tester, store, {
@@ -1323,12 +1330,15 @@ void main() {
       'time': 3200,
     });
     expect(find.byKey(_provisionalRowKey(1, 2)), findsOneWidget);
-    expect(
-      find.text('run tests first + done'),
-      findsOneWidget,
-      reason: '回放后同 step chunk 仍应继续增长',
-    );
     expect(find.text('思考中…'), findsOneWidget);
+    // 增长发生在正文：滚到该行、展开后读到完整文本。
+    final rowFinder = find.byKey(_provisionalRowKey(1, 2));
+    await tester.ensureVisible(rowFinder);
+    await tester.pump(const Duration(milliseconds: 120));
+    await tester.tap(rowFinder);
+    await tester.pump();
+    expect(find.textContaining('run tests first + done'), findsOneWidget,
+        reason: '回放后同 step chunk 仍应继续增长');
     expect(tester.takeException(), isNull);
     await _flushAppTimers(tester);
   });
@@ -1403,7 +1413,7 @@ void main() {
     expect(find.byKey(_activityBarKey), findsNothing);
     expect(find.byKey(_provisionalRowKey(1, 1)), findsNothing);
     expect(find.text('check layout'), findsOneWidget);
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
 
     // 已完成轮：折叠摘要与页脚沿用既有规则（issue52 回归口径）。
     await _pumpChat(
@@ -1413,12 +1423,12 @@ void main() {
     );
     // v4 详细档完成轮：段展开、组抬头折叠（不再整轮一行摘要）。
     expect(find.textContaining('思考 12 字 · 1 组 · 1 次工具调用'), findsNothing);
-    expect(find.text('1 次工具调用'), findsOneWidget);
+    expect(find.text('已调用工具'), findsOneWidget);
     expect(find.textContaining('已完成 · 用时 4.0 秒'), findsOneWidget);
     expect(find.text('思考中…'), findsNothing);
     expect(find.byKey(_activityBarKey), findsNothing);
     expect(find.text('check layout'), findsNothing);
-    await tester.tap(find.text('1 次工具调用'));
+    await tester.tap(find.text('已调用工具'));
     await tester.pumpAndSettle();
     expect(find.text('check layout'), findsOneWidget);
     await _flushAppTimers(tester);
@@ -1443,7 +1453,10 @@ void main() {
       },
       'time': 1700,
     });
-    expect(find.text('${'A' * 119}…'), findsOneWidget);
+    // 追加的空行 + 长行仍属同一（唯一）段落：DSH 取该段落首行 'three modules'。
+    expect(find.text('three modules'), findsOneWidget);
+    expect(find.text('run tests first'), findsNothing);
+    expect(find.text('${'A' * 119}…'), findsNothing);
     expect(
       tester.getSize(find.byKey(_provisionalRowKey(1, 2))).height,
       collapsedHeight,
@@ -1546,7 +1559,9 @@ void main() {
     var frames = 0;
     for (var i = 0; i < 200; i += batchSize) {
       for (var j = 0; j < batchSize && i + j < 200; j++) {
-        final delta = 'd${i + j} ';
+        // issue #188（M5）：运行中预览取「最近完成段落首行」，因此让最后一个 delta
+        // 以换行结束，段落才算是「已完成」并产生预览（DSH 同规则）。
+        final delta = i + j == 199 ? 'd${i + j} \n' : 'd${i + j} ';
         deltas.add(delta);
         _injectRaw(store, {
           'seq': 10 + i + j,
@@ -1588,8 +1603,8 @@ void main() {
       reason: '行级 ValueNotifier 每帧最多重建一次（与帧数同阶，而非 200 次）',
     );
 
-    // 收起态：预览 = 最近一行（无换行 → 全文）且截断后总长 ≤120。
-    final preview = latestReasoningLinePreview(fullText);
+    // 收起态：预览 = 最近完成段落首行（单段落 → 段落首行即全文起点），截断后总长 ≤120。
+    final preview = reasoningPreviewText(fullText, running: true);
     expect(preview.length, lessThanOrEqualTo(120));
     expect(preview, '${fullText.substring(0, 119)}…');
     expect(find.text(preview), findsOneWidget);

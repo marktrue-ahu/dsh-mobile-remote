@@ -247,25 +247,63 @@ class LiveReasoningBuffer {
   }
 }
 
-/// 运行中思考行的折叠预览：取**最近一个非空行**（不是首行），**截断后总长 ≤ [max]**。
+/// issue #188（M5）：思考行折叠摘要的**唯一**规则，对齐 DSH 本体
+/// `chat/ReasoningRow.tsx:31-36,64-69`（`firstLine` / `latestCompletedParagraphFirstLine`
+/// + `replaceAll('**','')`）。
 ///
-/// 与落定行的 [ProcessRow.reasoningPreview]（首行）刻意分开：运行中用户关心
-/// 「现在想到哪」，落定后回到既有规则（issue #70 预审补充）。
-///
-/// 截断口径以 issue 预审的「截断（≤120 字符）」为准：超长时取 `max - 1` 个字符 +
-/// 一个省略号（U+2026），即总长恰为 [max]；`/tmp/issue70-ui-spec.md` 的「120+…」
-/// 写法会得到 121 字符，与 issue 冲突，按 issue 执行（审查 P2-1）。
-String latestReasoningLinePreview(String text, {int max = 120}) {
+/// - 运行中（`running: true`）取「**最近完成段落首行**」：段落以空行分隔，只有首行
+///   已由换行结束的段落才算完成；未完成的单行不产生预览（DSH 同规则）。
+/// - 落定后取**全文首行**。
+/// - 摘要去掉 Markdown 粗体标记 `**` 并去首尾空白；超长按总长 ≤ [max] 截断
+///   （`max-1` + 省略号 U+2026，沿用 issue #70 的截断口径）。
+String reasoningPreviewText(
+  String text, {
+  required bool running,
+  int max = 120,
+}) {
   if (text.isEmpty) return '';
-  final lines = text.split('\n');
-  for (var i = lines.length - 1; i >= 0; i--) {
-    final line = lines[i].trim();
-    if (line.isEmpty) continue;
-    if (line.length <= max) return line;
-    if (max <= 0) return '';
-    return '${line.substring(0, max - 1)}…';
+  final raw = (running
+          ? _latestCompletedParagraphFirstLine(text)
+          : _firstLineOf(text))
+      .replaceAll('**', '')
+      .trim();
+  if (raw.isEmpty) return '';
+  if (raw.length <= max) return raw;
+  if (max <= 0) return '';
+  return '${raw.substring(0, max - 1)}…';
+}
+
+String _firstLineOf(String text) {
+  final newline = text.indexOf('\n');
+  return newline == -1 ? text : text.substring(0, newline);
+}
+
+/// DSH `latestCompletedParagraphFirstLine` 的逐行等价实现（含空行/缩进空行分隔）。
+String _latestCompletedParagraphFirstLine(String text) {
+  var summary = '';
+  var paragraphStart = 0;
+  final separator = RegExp(r'\r?\n(?:[\t ]*\r?\n)+');
+  while (true) {
+    final nextParagraph = separator.firstMatch(
+      text.substring(paragraphStart),
+    );
+    final match = nextParagraph == null
+        ? null
+        : (
+            index: paragraphStart + nextParagraph.start,
+            length: nextParagraph.end - nextParagraph.start,
+          );
+    final paragraphEnd = match == null
+        ? text.length
+        : match.index + text.substring(match.index, match.index + match.length).indexOf('\n');
+    final newline = text.indexOf('\n', paragraphStart);
+    if (newline != -1 && newline <= paragraphEnd) {
+      final candidate = text.substring(paragraphStart, newline).trim();
+      if (candidate.isNotEmpty) summary = candidate;
+    }
+    if (match == null) return summary;
+    paragraphStart = match.index + match.length;
   }
-  return '';
 }
 
 /// issue #70：仅测试/诊断用的计数钩子（**不参与业务判断**，生产路径只自增）。
@@ -326,6 +364,13 @@ class ProcessRow {
   final String status;
   final bool isError;
 
+  /// issue #188（S4）：只有工具名增量（name delta）、尚无 `tool/call` 的**预备态**。
+  ///
+  /// DSH 语义（`tool-call-model.ts:20,394-396`、`ToolRow.tsx:204`）：preparing 行
+  /// 仍然计一次调用、参与类别抬头，但**不可展开**，也不显示“运行中”。
+  /// 落定（`tool/call`/`tool/result` 到达）后由 tracker 重建为非预备行。
+  final bool preparing;
+
   /// 思维链正文（reasoning 行；空串表示旧内核只给了字数）。
   final String reasoning;
   final int reasoningChars;
@@ -345,7 +390,8 @@ class ProcessRow {
        callId = null,
        toolName = null,
        status = 'complete',
-       isError = false;
+       isError = false,
+       preparing = false;
 
   const ProcessRow.tool({
     required this.seq,
@@ -354,6 +400,7 @@ class ProcessRow {
     this.toolName,
     this.status = 'running',
     this.isError = false,
+    this.preparing = false,
     this.detailSeq,
     this.detailAvailable = false,
   }) : kind = ProcessRowKind.tool,
@@ -364,15 +411,9 @@ class ProcessRow {
   bool get isReasoning => kind == ProcessRowKind.reasoning;
   bool get running => isTool && status == 'running';
 
-  /// 折叠态首行预览：思维链取首个非空行并按 [max] 截断。
-  String reasoningPreview({int max = 120}) {
-    for (final raw in reasoning.split('\n')) {
-      final line = raw.trim();
-      if (line.isEmpty) continue;
-      return line.length <= max ? line : '${line.substring(0, max)}…';
-    }
-    return '';
-  }
+  /// 落定思考行的折叠摘要：全文首行（issue #188 M5，DSH `ReasoningRow` 同规则）。
+  String reasoningPreview({int max = 120}) =>
+      reasoningPreviewText(reasoning, running: false, max: max);
 }
 
 /// 过程组：按宿主步骤边界聚合的一组过程行；折叠时由过程组抬头代表。
@@ -555,13 +596,20 @@ class TurnFoldPolicy {
     WorkStepDisplayMode.expanded => CompletedGroupMode.flat,
   };
 
-  /// 详细/完全展开的思考行折叠预览；简洁/标准不显示预览。
+  /// issue #188（S1）：已落定思考行是否显示首行预览。
+  ///
+  /// 对齐 DSH `presentation-policy.ts:25-50`：标准/详细/完全展开=false/true/true/true，
+  /// 简洁档不显示。`foldCompletedTurns`（详细档自动折叠）**本次保持关闭**：Q5 未裁决，
+  /// 打开会改变真机习惯（App 现有的详细档不折叠语义保持不变）。
   bool get settledReasoningPreview =>
-      mode == WorkStepDisplayMode.detailed ||
-      mode == WorkStepDisplayMode.expanded;
+      mode != WorkStepDisplayMode.concise;
 
-  /// 运行中组抬头是否附当前工具名（标准不要，避免和活动条重复；详细保留）。
-  bool get liveProcessDetail => mode == WorkStepDisplayMode.detailed;
+  /// issue #188（S1）：运行中组抬头是否附实时细节（命令 / 路径 / 查询…）。
+  ///
+  /// 对齐 DSH 四档：简洁 false、标准 true、详细 true、完全展开 false。
+  bool get liveProcessDetail =>
+      mode == WorkStepDisplayMode.standard ||
+      mode == WorkStepDisplayMode.detailed;
 
   /// 兼容旧判定：已完成是否按组（详细 collapsed；其余 none/flat）。
   StepGrouping get stepGrouping => switch (mode) {
@@ -995,64 +1043,255 @@ class SegmentFoldState {
   }
 }
 
-/// 过程组抬头文案：运行中「正在调用工具…」，完成态「N 次工具调用」。
-/// **不显示用时**（ADR 0027 §2 的有意简化）。
+// ── issue #188（M4）：工具类别与过程组抬头 ─────────────────────────────────
+//
+// 语义**唯一来源**是 DSH 本体：
+// - 分类规则：`dsh-client-ui-chat/src/client/conversation-nodes/process-activity.ts:10-24`
+//   （`activity(name)`：按**记录的工具名精确匹配**，未知名称兜底 `tools`）；
+// - 抬头规则：`src/client/chat/step-process.ts:11-28`（取计数排行前三，**不显示计数**；
+//   两类别用「并」（中文仅在两者都以「已」开头时去掉第二个的「已」）、三类别逗号、
+//   >3 加「等」）；
+// - 文案：`src/client/locale.ts:8-52`（running / prepare / done 三套标签）。
+//
+// 注意：App 的分组仍按宿主 `step`（#52/#108/#122 的稳定契约），本段只改**抬头文案**，
+// 不改组边界。
+
+/// DSH 过程组类别（`ProcessActivity`）。`context` 只在“整组成员都是注入上下文”时出现；
+/// App 的注入行仍按 #188 裁决 Q2 原位独立呈现，不并入过程组，因此当前只用于映射完整性。
+enum ProcessActivity {
+  read,
+  readImage,
+  search,
+  write,
+  edit,
+  commands,
+  code,
+  webSearch,
+  webFetch,
+  subagents,
+  plan,
+  questions,
+  tools,
+  context,
+}
+
+/// 工具名 → DSH 类别（`process-activity.ts` 的 `activity()` 逐行等价）。
 ///
-/// 运行态**只由调用方给定的 [running] 决定**（issue #61：= 组内仍有未 settled 的工具
-/// 且轮次未结束）。这里不再叠加 `group.running` 二次判定：轮次已结束（aborted/
-/// interrupted/error）或工具结果迟到缺失时，组内仍可能残留一条未 settled 的过程行，
-/// 但界面不得继续显示「正在调用工具…」。
+/// 顺序即优先级：`*_inspect` 后缀先于 `terminal_` / `subagent_` 前缀（DSH 同规则，
+/// 所以 `subagent_inspect` 是 `search`、`terminal_inspect` 也是 `search`）；
+/// 大小写与前缀命名空间不做归一（`Read` / `functions.read` / `mcp.read` → `tools`）。
+ProcessActivity processActivityOf(String? toolName) {
+  final name = toolName ?? '';
+  if (name == 'read') return ProcessActivity.read;
+  if (name == 'read_image') return ProcessActivity.readImage;
+  if (name == 'grep' || name == 'glob' || name.endsWith('_inspect')) {
+    return ProcessActivity.search;
+  }
+  if (name == 'write') return ProcessActivity.write;
+  if (name == 'edit' || name == 'apply_patch') return ProcessActivity.edit;
+  if (name == 'bash' ||
+      name == 'pwsh' ||
+      name == 'exec_command' ||
+      name == 'write_stdin' ||
+      name.startsWith('terminal_')) {
+    return ProcessActivity.commands;
+  }
+  if (name == 'run_code') return ProcessActivity.code;
+  if (name == 'web_search') return ProcessActivity.webSearch;
+  if (name == 'web_fetch') return ProcessActivity.webFetch;
+  if (name == 'subagent' || name.startsWith('subagent_')) {
+    return ProcessActivity.subagents;
+  }
+  if (name == 'todo_write' ||
+      name == 'create_goal' ||
+      name == 'update_goal' ||
+      name == 'get_goal') {
+    return ProcessActivity.plan;
+  }
+  if (name == 'ask_user_question' || name == 'request_user_input') {
+    return ProcessActivity.questions;
+  }
+  return ProcessActivity.tools;
+}
+
+/// 运行中抬头标签（DSH `message.stepProcess.<kind>`）。
+String processActivityRunningLabel(ProcessActivity activity) =>
+    switch (activity) {
+      ProcessActivity.read => L10n.t('正在读取文件', 'Reading files'),
+      ProcessActivity.readImage => L10n.t('正在读取图片', 'Reading images'),
+      ProcessActivity.search => L10n.t('正在搜索代码', 'Searching code'),
+      ProcessActivity.write => L10n.t('正在写入文件', 'Writing files'),
+      ProcessActivity.edit => L10n.t('正在编辑文件', 'Editing files'),
+      ProcessActivity.commands => L10n.t('正在运行命令', 'Running commands'),
+      ProcessActivity.code => L10n.t('正在运行代码', 'Running code'),
+      ProcessActivity.webSearch => L10n.t('正在搜索网页', 'Searching the web'),
+      ProcessActivity.webFetch => L10n.t('正在访问网页', 'Visiting web pages'),
+      ProcessActivity.subagents =>
+        L10n.t('正在协调子智能体', 'Coordinating subagents'),
+      ProcessActivity.plan => L10n.t('正在更新计划', 'Updating the plan'),
+      ProcessActivity.questions => L10n.t('等待你的操作', 'Waiting for your action'),
+      ProcessActivity.tools => L10n.t('正在调用工具', 'Calling tools'),
+      ProcessActivity.context => L10n.t('正在分析请求', 'Analyzing the request'),
+    };
+
+/// 预备态抬头标签（DSH `message.stepProcess.prepare.<kind>`，S4）。
+String processActivityPreparingLabel(ProcessActivity activity) =>
+    switch (activity) {
+      ProcessActivity.read => L10n.t('准备读取文件', 'Preparing to read files'),
+      ProcessActivity.readImage => L10n.t('准备读取图片', 'Preparing to read images'),
+      ProcessActivity.search => L10n.t('准备搜索代码', 'Preparing to search code'),
+      ProcessActivity.write => L10n.t('准备写入文件', 'Preparing to write files'),
+      ProcessActivity.edit => L10n.t('准备编辑文件', 'Preparing to edit files'),
+      ProcessActivity.commands =>
+        L10n.t('准备运行命令', 'Preparing to run commands'),
+      ProcessActivity.code => L10n.t('准备运行代码', 'Preparing to run code'),
+      ProcessActivity.webSearch =>
+        L10n.t('准备搜索网页', 'Preparing to search the web'),
+      ProcessActivity.webFetch =>
+        L10n.t('准备访问网页', 'Preparing to visit web pages'),
+      ProcessActivity.subagents =>
+        L10n.t('准备协调子智能体', 'Preparing to coordinate subagents'),
+      ProcessActivity.plan => L10n.t('准备更新计划', 'Preparing to update the plan'),
+      ProcessActivity.questions => L10n.t('准备提问', 'Preparing questions'),
+      ProcessActivity.tools => L10n.t('准备调用工具', 'Preparing tool calls'),
+      ProcessActivity.context => L10n.t('正在分析请求', 'Analyzing the request'),
+    };
+
+/// 已完成抬头标签（DSH `message.stepProcess.done.<kind>`）。
+String processActivityDoneLabel(ProcessActivity activity) =>
+    switch (activity) {
+      ProcessActivity.read => L10n.t('已读取文件', 'Read files'),
+      ProcessActivity.readImage => L10n.t('已读取图片', 'Read images'),
+      ProcessActivity.search => L10n.t('已搜索代码', 'Searched code'),
+      ProcessActivity.write => L10n.t('已写入文件', 'Wrote files'),
+      ProcessActivity.edit => L10n.t('修改了文件', 'Edited files'),
+      ProcessActivity.commands => L10n.t('执行了命令', 'Ran commands'),
+      ProcessActivity.code => L10n.t('运行了代码', 'Ran code'),
+      ProcessActivity.webSearch => L10n.t('已搜索网页', 'Searched the web'),
+      ProcessActivity.webFetch => L10n.t('已访问网页', 'Visited web pages'),
+      ProcessActivity.subagents => L10n.t('已协调子智能体', 'Coordinated subagents'),
+      ProcessActivity.plan => L10n.t('更新了计划', 'Updated the plan'),
+      ProcessActivity.questions => L10n.t('向用户提出了问题', 'Asked questions'),
+      ProcessActivity.tools => L10n.t('已调用工具', 'Called tools'),
+      ProcessActivity.context => L10n.t('已注入上下文', 'Injected context'),
+    };
+
+/// 无类别 / 无工具时的思考标签（DSH `done.thinking` / `stepProcess.thinking`）。
+String processThinkingRunningLabel() =>
+    L10n.t('正在分析请求', 'Analyzing the request');
+String processThinkingDoneLabel() => L10n.t('已完成分析', 'Analysis completed');
+
+/// 组内一次工具调用的类别（同一 callId 由 tracker 去重，这里只按行计数）。
+class ProcessCategoryCount {
+  const ProcessCategoryCount(this.activity, this.count);
+  final ProcessActivity activity;
+  final int count;
+}
+
+/// DSH 的计数排行：按次数降序，**同次数保持首次出现顺序**（稳定排序）。
+List<ProcessCategoryCount> processCategoryCounts(ProcessGroup group) {
+  final counts = <ProcessActivity, int>{};
+  for (final row in group.rows) {
+    if (!row.isTool) continue;
+    final activity = processActivityOf(row.toolName);
+    counts[activity] = (counts[activity] ?? 0) + 1;
+  }
+  final entries = counts.entries.toList();
+  // Dart 的 List.sort 不稳定；显式带首次出现索引，保证同次数顺序与 DSH 一致。
+  final firstIndex = <ProcessActivity, int>{};
+  for (var i = 0; i < group.rows.length; i++) {
+    final row = group.rows[i];
+    if (!row.isTool) continue;
+    firstIndex.putIfAbsent(processActivityOf(row.toolName), () => i);
+  }
+  entries.sort((a, b) {
+    final byCount = b.value.compareTo(a.value);
+    if (byCount != 0) return byCount;
+    return (firstIndex[a.key] ?? 0).compareTo(firstIndex[b.key] ?? 0);
+  });
+  return [
+    for (final entry in entries) ProcessCategoryCount(entry.key, entry.value),
+  ];
+}
+
+/// 已完成组抬头：取排行前三的类别标签组合（DSH `step-process.ts` 的 `processTitle`）。
 ///
-/// [showDetail]（`liveProcessDetail`，标准/详细档）为真时，运行中抬头附带当前工具名；
-/// 简洁/完全展开档只显示「正在调用工具…」。该字段只影响抬头文案，**不隐藏过程行**。
+/// - 1 个类别：原样返回；
+/// - 2 个类别：`{first}并{second}`，中文里两者都以「已」开头时去掉第二个的「已」；
+/// - 3 个类别：逗号连接（中文不删字；英文第二个起小写首字母）；
+/// - >3 个类别：前三个 + 「等」/`, etc.`。
+/// **绝不出现计数**（DSH 规则；issue #188 M4）。
+String processCategoryTitle(List<ProcessCategoryCount> counts) {
+  if (counts.isEmpty) return processThinkingDoneLabel();
+  final labels = [for (final c in counts.take(3)) processActivityDoneLabel(c.activity)];
+  if (labels.length == 1) return labels.first;
+  final english = L10n.lang == 'en';
+  String lowerFirst(String label) =>
+      label.isEmpty ? label : label[0].toLowerCase() + label.substring(1);
+
+  if (labels.length == 2) {
+    final first = labels.first;
+    var second = labels[1];
+    if (!english) {
+      // DSH：只有两个标签**都以「已」开头**时才去掉第二个的前导「已」。
+      if (first.startsWith('已') && second.startsWith('已')) {
+        second = second.substring('已'.length);
+      }
+      return '$first并$second';
+    }
+    return '$first and ${lowerFirst(second)}';
+  }
+  // 三个类别：逗号连接（中文不再去「已」；英文第二个起小写首字母）。
+  final title = [labels.first, ...labels.skip(1).map(english ? lowerFirst : (l) => l)]
+      .join(L10n.t('，', ', '));
+  return counts.length > 3 ? L10n.t('$title等', '$title, etc.') : title;
+}
+
+/// 组内**当前**运行中的工具类别（DSH 取最新一条 running/preparing 调用；无则 null）。
+ProcessRow? _liveRowOf(ProcessGroup group) {
+  for (final row in group.rows.reversed) {
+    if (row.isTool && row.running) return row;
+  }
+  return null;
+}
+
+/// 过程组抬头文案（issue #188 M4）。
+///
+/// - 运行中：实时类别标签（preparing → 该类别预备标签），否则「正在分析请求」；
+///   [showDetail] 为真且给了 [runningDetail] 时附 ` · 细节`（DSH `liveProcessDetail`）；
+/// - 已结束：类别标签组合，无工具时「已完成分析」。
+///
+/// **不显示用时、不显示调用计数**（DSH 同语义）。
+/// 运行态只由调用方给定的 [running] 决定（issue #61：轮次结束后不得继续显示运行态）。
+///
+/// [runningDetail] 由界面层从受限工具摘要派生（见 `tool_cards.dart` 的
+/// `liveToolDetailOf`）；这里只做纯文案拼接，不读原始参数。
 String processGroupHeader(
   ProcessGroup group, {
   required bool running,
   bool showDetail = false,
+  String? runningDetail,
 }) {
   if (running) {
-    if (showDetail) {
-      // 详细档：优先当前仍在跑的工具名下细节。
-      String? name;
-      for (final row in group.rows) {
-        if (row.isTool && row.running) {
-          name = row.toolName;
-          break;
-        }
-      }
-      if (name == null || name.isEmpty) {
-        for (final row in group.rows) {
-          if (row.isTool && row.toolName != null && row.toolName!.isNotEmpty) {
-            name = row.toolName;
-          }
-        }
-      }
-      if (name != null && name.isNotEmpty) {
-        return L10n.t('正在调用工具…（$name）', 'Calling tool… ($name)');
-      }
-    }
-    // issue #108：标准档组抬头折叠，必须仍表达该 step 的组数/状态。
-    // ADR 0035：活动条删除后，没有工具运行的组由这里承载“思考中…”。
-    if (group.toolCount > 0) {
-      return L10n.t(
-        '${group.toolCount} 次工具调用 · 进行中',
-        '${group.toolCount} tool calls · running',
-      );
-    }
-    return L10n.t('思考中…', 'Thinking…');
+    final live = _liveRowOf(group);
+    if (live == null) return processThinkingRunningLabel();
+    final activity = processActivityOf(live.toolName);
+    final label = live.preparing
+        ? processActivityPreparingLabel(activity)
+        : processActivityRunningLabel(activity);
+    final detail = showDetail ? normalizeProcessLiveDetail(runningDetail) : null;
+    return detail == null ? label : '$label · $detail';
   }
-  // issue #75：只有思考、没有工具调用的组不能显示「0 次工具调用」——
-  // 那是没有信息量的幽灵抬头，也不符合「组抬头说明该组做了什么」的语义。
-  if (group.toolCount == 0) {
-    if (group.reasoningChars > 0) {
-      return L10n.t(
-        '思考 ${group.reasoningChars} 字',
-        '${group.reasoningChars} chars of thinking',
-      );
-    }
-    return L10n.t('思考', 'Thinking');
-  }
-  return L10n.t('${group.toolCount} 次工具调用', '${group.toolCount} tool calls');
+  return processCategoryTitle(processCategoryCounts(group));
+}
+
+/// 运行中抬头的细节归一：压空白、去空、≤160 字符（DSH `LIVE_TOOL_DETAIL_MAX_CHARS`）。
+String? normalizeProcessLiveDetail(String? detail, {int max = 160}) {
+  if (detail == null) return null;
+  final normalized = detail.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (normalized.isEmpty) return null;
+  if (normalized.length <= max) return normalized;
+  return '${normalized.substring(0, max - 1).trimRight()}…';
 }
 
 /// 轮次页脚文案：已完成（可用时带用时）/ 中止 / 中断 / 出错。
@@ -1284,6 +1523,8 @@ class TurnProcessTracker {
         if (step != null) tool.step = step;
         if (replace && !existed) tool.surfaceReplay = true;
         if (!replace) tool.surfaceReplay = false;
+        // issue #188（S4）：权威调用事件到达 → 不再是预备态。
+        tool.dispatched = true;
         if (layoutSeq != null) {
           tool.reportedSeq = layoutSeq;
           _toolOrder(tool);
@@ -1298,6 +1539,8 @@ class TurnProcessTracker {
         if (turn != null) tool.turn = turn;
         if (step != null) tool.step = step;
         tool.settled = true;
+        // 结果先到（历史倒序/分页）也算“已派发”：有结果就不可能还在准备参数。
+        tool.dispatched = true;
         tool.isError = data['isError'] == true;
         if (replace && !existed) tool.surfaceReplay = true;
         if (!replace) tool.surfaceReplay = false;
@@ -1483,6 +1726,10 @@ class TurnProcessTracker {
                 ? (tool.isError ? 'failed' : 'success')
                 : 'running',
             isError: tool.isError,
+            // issue #188（S4）：只有命名的 name delta、尚无 tool/call/result → 预备态。
+            preparing: !tool.settled &&
+                !tool.dispatched &&
+                (tool.name?.isNotEmpty ?? false),
           ),
         );
       }
@@ -1555,6 +1802,10 @@ class TurnProcessTracker {
                 ? (tool.isError ? 'failed' : 'success')
                 : 'running',
             isError: tool.isError,
+            // issue #188（S4）：只有命名的 name delta、尚无 tool/call/result → 预备态。
+            preparing: !tool.settled &&
+                !tool.dispatched &&
+                (tool.name?.isNotEmpty ?? false),
           ),
         );
       }
@@ -1676,6 +1927,10 @@ class _MutableToolRow {
   int order = 0;
   bool settled = false;
   bool isError = false;
+
+  /// issue #188（S4）：是否已收到权威的 `tool/call`（或 `tool/result`）。
+  /// 只有 name delta 时为 false → 过程行呈现为不可展开的预备行。
+  bool dispatched = false;
 
   /// issue #99：本行**仅由 surface replace replay 创建**（原始工具事件不在窗口内）。
   /// 这种行不生成历史工具结果/过程组；原始事件随后到达会清除标记。

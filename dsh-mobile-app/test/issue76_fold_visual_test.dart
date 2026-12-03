@@ -278,7 +278,7 @@ void main() {
     final ctx = tester.element(header);
     final title = find.descendant(
       of: header,
-      matching: find.textContaining('工具调用'),
+      matching: find.textContaining('调用工具'),
     );
     expect(title, findsOneWidget);
     final style = tester.widget<Text>(title).style!;
@@ -536,7 +536,7 @@ void main() {
     expect(_groupHeaders, findsOneWidget);
     final ctx = tester.element(_groupHeaders);
     final titleRect = tester.getRect(
-      find.descendant(of: _groupHeaders, matching: find.textContaining('工具调用')),
+      find.descendant(of: _groupHeaders, matching: find.textContaining('调用工具')),
     );
     final chipRect = tester.getRect(
       find.descendant(of: _groupHeaders, matching: find.text('失败 2')),
@@ -558,7 +558,7 @@ void main() {
     tester.platformDispatcher.textScaleFactorTestValue = 1.0;
     await tester.pump(const Duration(milliseconds: 200));
     final wideTitle = tester.getRect(
-      find.descendant(of: _groupHeaders, matching: find.textContaining('工具调用')),
+      find.descendant(of: _groupHeaders, matching: find.textContaining('调用工具')),
     );
     final wideChip = tester.getRect(
       find.descendant(of: _groupHeaders, matching: find.text('失败 2')),
@@ -681,7 +681,8 @@ void main() {
       await tester.tap(_summaryRows);
       await tester.pump(const Duration(milliseconds: 200));
     }
-    expect(find.textContaining('思考 5 字'), findsOneWidget);
+    // issue #188（M4）：纯思考组抬头是 DSH 的「已完成分析」类别标签。
+    expect(find.text('已完成分析'), findsOneWidget);
     expect(
       find.descendant(
         of: _groupHeaders,

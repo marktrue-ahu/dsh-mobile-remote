@@ -206,8 +206,9 @@ String timelineTitleFor(String type) {
       return L10n.t('轮次结束', 'Turn ended');
     // issue #184：developer/message **不给通用标题**。它可能承载系统提示、上下文快照、
     // request/header 等其它开发者消息；只有服务端严格投影出的 toolChanges 才是"工具变更"，
-    // 标题由 `_ToolRegistryChangeCard` 自带。opaque 开发者消息沿用原有降级表现（裸类型名），
-    // 不能在这里被谎称成工具注入（review P2）。
+    // 标题由 `_ToolRegistryChangeCard` 自带。opaque 开发者消息在普通模式按 issue #188（M3）
+    // 渲染为固定「上下文注入」行（见 `timelineIsOpaqueDeveloperMessage`），不能在这里被
+    // 谎称成工具注入（review P2）；调试模式仍保留裸类型名以审阅原始事件。
     default:
       return type;
   }
@@ -272,6 +273,40 @@ ToolRegistryChange? timelineToolRegistryChangeOf(Map<String, dynamic>? data) {
     added: List.unmodifiable(added),
     removed: List.unmodifiable(removed),
   );
+}
+
+/// issue #188（M3，零契约）：opaque `developer/message` 在**普通模式**的呈现门控。
+///
+/// 裁决（issue #188 note 4327 Q3）：opaque 开发者消息渲染为**无正文的注入行**
+/// （固定标题、无内容、默认折叠），不再出现裸类型名；调试模式仍保留原始事件卡
+/// （事件保真 + `/event-detail` fail-closed 不变）。
+///
+/// 只有「developer/message 且没有受限 `toolChanges` 投影」才走注入行；
+/// tool-registry 受限投影走 #184 的工具变更行，其它事件类型一律不受影响。
+bool timelineIsOpaqueDeveloperMessage(
+  String? type,
+  ToolRegistryChange? changes,
+) => type == 'developer/message' && changes == null;
+
+/// issue #188（M3）：opaque 开发者消息的固定标题（DSH `message.contextInjection`）。
+String timelineContextInjectionTitle() =>
+    L10n.t('上下文注入', 'Injected context');
+
+/// issue #188（S5，DSH `ContextInjectionRow` 的 `single` 分支）：
+/// 只有**一项**工具变更时降级为不可展开的一行，标题直接是动作本身。
+///
+/// DSH 文案：`message.toolAdded` =「已添加工具：{name}」/ `message.toolRemoved`
+/// =「已移除工具：{name}」。多项仍走 #184 的计数折叠卡（本函数返回 null）。
+String? singleToolChangeTitle(ToolRegistryChange? changes) {
+  if (changes == null) return null;
+  final total = changes.added.length + changes.removed.length;
+  if (total != 1) return null;
+  if (changes.added.isNotEmpty) {
+    final name = changes.added.single;
+    return L10n.t('已添加工具：$name', 'Tool added: $name');
+  }
+  final name = changes.removed.single;
+  return L10n.t('已移除工具：$name', 'Tool removed: $name');
 }
 
 /// 详情正文：**只认服务端给出的规范化 `text`**（与事件摘要同一个 `blocksToText` 口径，

@@ -166,7 +166,7 @@ void main() {
 
   testWidgets('插话后过程块宿主顺序：插话前 → 插话1后 → 插话2后（无丢失）', (tester) async {
     await pumpWithTallView(tester);
-    final summaries = find.text('1 次工具调用');
+    final summaries = find.text('已调用工具');
     expect(summaries, findsNWidgets(3), reason: '三段各一次工具调用，不得丢失');
     final ys = [
       for (var i = 0; i < 3; i++) tester.getTopLeft(summaries.at(i)).dy,
@@ -194,7 +194,7 @@ void main() {
     expect(userB, lessThan(after), reason: '插话2后的工具块不得前移到 B 之前');
 
     // 折叠第一段组抬头：只影响该段内容，不改变宿主顺序/其他段位置。
-    final headers = find.text('1 次工具调用');
+    final headers = find.text('已调用工具');
     if (headers.evaluate().isNotEmpty) {
       await tester.tap(headers.first);
       await tester.pump(const Duration(milliseconds: 150));
@@ -211,8 +211,9 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     final userA = tester.getTopLeft(find.text('插话 A')).dy;
     final userB = tester.getTopLeft(find.text('插话 B')).dy;
-    final thinking = find.textContaining('思考');
-    expect(thinking, findsOneWidget, reason: '纯思考段必须仍渲染过程块');
+    // issue #188（M5）：思考行标题固定「思考」，段摘要也可能含「思考」，两者都算过程内容。
+    final thinking = find.textContaining('思考').first;
+    expect(find.textContaining('思考'), findsWidgets, reason: '纯思考段必须仍渲染过程块');
     final thinkingY = tester.getTopLeft(thinking).dy;
     expect(thinkingY, greaterThan(userA), reason: '思考段在插话 A 之后');
     expect(thinkingY, lessThan(userB), reason: '思考段不得落到插话 B 之后（不跨用户消息）');
