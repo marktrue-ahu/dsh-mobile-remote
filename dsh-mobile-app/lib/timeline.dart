@@ -275,6 +275,24 @@ ToolRegistryChange? timelineToolRegistryChangeOf(Map<String, dynamic>? data) {
   );
 }
 
+/// issue #191（C1）：上下文注入 `sourceLabel` 的客户端校验（与宿主同口径）。
+///
+/// 宿主只下发白名单 producer 的**短显示名**（≤120 字符、无控制字符）；客户端仍再验一次是
+/// **纵深防御**：旧宿主/异常服务端塞进非字符串、空串、超长或含控制字符的标签时整字段忽略，
+/// 回退 `sourceKind` 粗标签（绝不截断后展示——截断会伪造另一个来源）。
+const timelineContextInjectionLabelMax = 120;
+final RegExp _contextInjectionLabelControl = RegExp(r'[\u0000-\u001f\u007f]');
+
+/// 从事件摘要 data 读取受限注入标签；任何形状异常返回 null（旧宿主回退）。
+String? timelineContextInjectionLabelOf(Map<String, dynamic>? data) {
+  final raw = data?['sourceLabel'];
+  if (raw is! String) return null;
+  if (raw.isEmpty || raw.trim().isEmpty) return null;
+  if (raw.length > timelineContextInjectionLabelMax) return null;
+  if (_contextInjectionLabelControl.hasMatch(raw)) return null;
+  return raw;
+}
+
 /// issue #188（M3，零契约）：opaque `developer/message` 在**普通模式**的呈现门控。
 ///
 /// 裁决（issue #188 note 4327 Q3）：opaque 开发者消息渲染为**无正文的注入行**
@@ -288,9 +306,42 @@ bool timelineIsOpaqueDeveloperMessage(
   ToolRegistryChange? changes,
 ) => type == 'developer/message' && changes == null;
 
-/// issue #188（M3）：opaque 开发者消息的固定标题（DSH `message.contextInjection`）。
-String timelineContextInjectionTitle() =>
-    L10n.t('上下文注入', 'Injected context');
+/// issue #191（#188 Q1）：普通模式允许的**非 trigger 上下文注入**来源白名单。
+///
+/// 与宿主 C1/C2 的 producer 清单同源：只有这三个 kind 能表达「谁注入的」；
+/// plugin/tool/runtime-context 等仍按 issue #101 整条隐藏（本次裁决只放开白名单）。
+/// 注意：这是**语义变更**——issue #101 曾决定普通模式整条隐藏所有非 trigger 注入，
+/// 现由 #188 note 4327 Q1「可见但默认折叠」取代（不扩大受限载荷的可见面）。
+const timelineContextInjectionProducerKinds = <String>{
+  'agent-instructions',
+  'skill-invocation',
+  'session-reference',
+};
+
+/// 普通模式是否把该来源渲染为「上下文注入」折叠行（可见、默认折叠、无正文）。
+///
+/// 旧宿主同样按 `sourceKind` 判定可见（可见性是客户端产品决定，不依赖 C1/C2）；
+/// 标签是否可用由能力位单独决定。
+bool timelineShowsContextInjectionInOrdinary(String? sourceKind) =>
+    sourceKind != null &&
+    timelineContextInjectionProducerKinds.contains(sourceKind);
+
+/// issue #191：注入行角色标题（与 DSH locale 同词）。
+///
+/// `session-reference` 是跨会话召回，其余生产者都是「上下文注入」。
+String timelineContextInjectionRoleTitle({String? sourceKind}) =>
+    sourceKind == 'session-reference'
+    ? L10n.t('跨会话召回', 'Cross-session recall')
+    : L10n.t('上下文注入', 'Injected context');
+
+/// issue #191（C1/C2）：注入行标题 = 角色 + 生产者短名（#188 裁决 Q1/Q3）。
+///
+/// [sourceLabel] 必须已经过 [timelineContextInjectionLabelOf] 校验，且调用方已确认能力位
+/// 支持（否则传 null）；缺失/不支持时只显示角色标题，绝不显示占位符。
+String timelineContextInjectionTitle({String? sourceKind, String? sourceLabel}) {
+  final role = timelineContextInjectionRoleTitle(sourceKind: sourceKind);
+  return sourceLabel == null || sourceLabel.isEmpty ? role : '$role · $sourceLabel';
+}
 
 /// issue #188（S5，DSH `ContextInjectionRow` 的 `single` 分支）：
 /// 只有**一项**工具变更时降级为不可展开的一行，标题直接是动作本身。

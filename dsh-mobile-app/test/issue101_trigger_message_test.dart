@@ -179,7 +179,7 @@ Future<void> _pump(
 }
 
 void main() {
-  testWidgets('普通模式：agent/team 触发卡显示，其他注入隐藏，且在过程块之前', (tester) async {
+  testWidgets('普通模式：trigger 卡显示，白名单注入可见且无正文，其余隐藏，且在过程块之前', (tester) async {
     await _pump(
       tester,
       _Backend(events: _fixture()),
@@ -187,15 +187,18 @@ void main() {
     );
     expect(find.text('收到任务消息'), findsOneWidget);
     expect(find.text('收到团队消息'), findsOneWidget);
-    for (final noise in [
-      '系统指令注入',
-      '插件注入',
-      '工具注入',
-      '系统注入',
-    ]) {
+    // issue #101 → issue #191（#188 note 4327 Q1，本条取代 #101 的隐藏决定）：
+    // 白名单上下文注入（agent-instructions / skill-invocation / session-reference）
+    // 普通模式可见，形态为无正文的标题行；本夹具旧宿主无 C1 标签 → 固定「上下文注入」。
+    expect(find.text('上下文注入'), findsOneWidget);
+    expect(find.text('内部注入 agent-instructions'), findsNothing,
+        reason: '普通模式注入行不展示正文');
+    // 白名单外（plugin/tool/runtime-context/subagent-settled…）仍按 #101 整条隐藏。
+    for (final noise in ['系统指令注入', '插件注入', '工具注入', '系统注入']) {
       expect(find.textContaining(noise), findsNothing, reason: '$noise 普通模式应隐藏');
     }
     expect(find.text('内部注入 tool'), findsNothing);
+    expect(find.text('内部注入 plugin'), findsNothing);
 
     final agentY = tester.getTopLeft(find.text('收到任务消息')).dy;
     final teamY = tester.getTopLeft(find.text('收到团队消息')).dy;

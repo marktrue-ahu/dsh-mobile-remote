@@ -875,6 +875,42 @@ class ToolCardsCapabilities {
   }
 }
 
+/// issue #191（C2）：上下文注入标签能力位
+/// （`/bootstrap` 与 SSE `hello` 的 `capabilities.contextInjection`）。
+///
+/// 只有宿主**确实会派生** `sourceLabel` 时才声明；App 仅在 [supported] 成立
+/// 且来源 kind 在 [producers] 内时使用 C1 标签，否则回退 `sourceKind` 粗标签。
+/// 失败关闭：版本缺失/<1、`producers` 非字符串数组 → 整项视为不支持（旧宿主回退）。
+class ContextInjectionCapabilities {
+  final int version;
+  final Set<String> producers;
+
+  const ContextInjectionCapabilities({
+    this.version = 0,
+    this.producers = const <String>{},
+  });
+
+  bool get supported => version >= 1;
+
+  bool supports(String? kind) => kind != null && producers.contains(kind);
+
+  factory ContextInjectionCapabilities.fromJson(Map<String, dynamic>? j) {
+    final m = j ?? const <String, dynamic>{};
+    final raw = m['producers'];
+    if (raw is! List) {
+      return const ContextInjectionCapabilities();
+    }
+    final producers = raw.whereType<String>().where((k) => k.isNotEmpty).toSet();
+    if (producers.isEmpty) {
+      return const ContextInjectionCapabilities();
+    }
+    return ContextInjectionCapabilities(
+      version: (m['version'] as num?)?.toInt() ?? 0,
+      producers: producers,
+    );
+  }
+}
+
 // ── 内核问询/审批弹窗（question/requested · approval/requested，与 PC 端同一通道） ──
 
 class AskOption {

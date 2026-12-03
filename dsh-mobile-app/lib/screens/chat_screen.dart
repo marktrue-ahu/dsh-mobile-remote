@@ -5071,6 +5071,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       seq: ev.seq,
       rawData: ev.detailAvailable ? d : null,
       detailAvailable: ev.detailAvailable,
+      // issue #191（C1）：opaque developer/message 的唯一受限字段（白名单派生的短显示名）。
+      // 其它事件没有该字段 → null，不影响既有渲染。
+      sourceLabel: timelineContextInjectionLabelOf(d),
       toolError:
           d['isError'] == true || d['error'] == true || d['status'] == 'failed',
     );
@@ -5223,6 +5226,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               images: _imagesOf(d),
               files: _filesOf(d),
               sourceKind: sourceKind,
+              sourceLabel: timelineContextInjectionLabelOf(d),
               detailAvailable: ev.detailAvailable,
               detailTextChars: ev.detailTextChars,
             ),
@@ -5237,6 +5241,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
               images: _imagesOf(d),
               files: _filesOf(d),
               sourceKind: sourceKind,
+              sourceLabel: timelineContextInjectionLabelOf(d),
               detailAvailable: ev.detailAvailable,
               detailTextChars: ev.detailTextChars,
             ),
@@ -10983,13 +10988,38 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         // 改为可折叠块——默认收起、点按展开，展开状态按 messageId 持久化（同思维链机制）。
         if (_isNoiseText(item.text)) return const SizedBox.shrink();
         if (item.injected && !widget.store.timelineDebug) {
-          // issue #101：只显示会触发轮次的 agent-message/team-message；
-          // subagent-settled 与系统 context 注入仍隐藏（debug 全可见）。
-          if (!_isTriggerSourceKind(item.sourceKind)) {
+          // issue #101 → issue #191（#188 note 4327 Q1，本条取代 #101 的隐藏决定）：
+          // 普通模式除 trigger（agent/team 消息）外，**白名单上下文注入**也可见；
+          // 形态是原位独立折叠行、默认折叠、无正文（标题只表达角色 + 生产者短名）。
+          // 白名单外（plugin/tool/runtime-context…）仍整条隐藏；debug 模式全可见。
+          if (!_isTriggerSourceKind(item.sourceKind) &&
+              !timelineShowsContextInjectionInOrdinary(item.sourceKind)) {
             return const SizedBox.shrink();
           }
         }
         if (item.injected) {
+          final ordinary = !widget.store.timelineDebug;
+          if (ordinary && !_isTriggerSourceKind(item.sourceKind)) {
+            // issue #191（Q1）：白名单上下文注入在普通模式只呈现标题行——不展开正文、
+            // 不加载详情、不显示图片/文件，避免扩大受限载荷的可见面。
+            final label = _api.contextInjectionCapabilities.supports(
+              item.sourceKind,
+            )
+                ? item.sourceLabel
+                : null;
+            return Padding(
+              padding: EdgeInsets.only(bottom: lastInList ? 0 : 12),
+              child: _ContextInjectionRow(
+                key: ValueKey<String>(
+                  'context-injection:u:${item.messageId ?? item.seq}',
+                ),
+                title: timelineContextInjectionTitle(
+                  sourceKind: item.sourceKind,
+                  sourceLabel: label,
+                ),
+              ),
+            );
+          }
           final ikey = item.messageId ?? 's${item.seq}';
           final expanded =
               widget.store.reasoningOverrideOf(
@@ -11008,6 +11038,12 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   key: Key('injected-${item.messageId ?? item.seq ?? 'x'}'),
                   text: item.text,
                   sourceKind: item.sourceKind,
+                  // issue #191（C1/C2）：仅能力位声明该 producer 时使用宿主下发的短名；
+                  // 旧宿主/无能力位 → null，注入行回退 sourceKind 粗标签（行为不变）。
+                  sourceLabel: item.sourceLabel,
+                  labelSupported: _api.contextInjectionCapabilities.supports(
+                    item.sourceKind,
+                  ),
                   expanded: expanded,
                   // setReasoningOverride 是 async（内部同步更新内存映射、再异步落盘）：
                   // 必须放在 setState 之外，否则 setState 的闭包返回 Future → debug/profile
@@ -11307,15 +11343,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         )) {
           return const SizedBox.shrink();
         }
-        // issue #188（M3，零契约）：opaque developer/message 在普通模式不再出现裸类型名，
-        // 原位渲染为「上下文注入」折叠行（固定标题、**无正文**、默认不展开）。
-        // 调试模式仍走原始事件卡（事件保真 / `/event-detail` fail-closed 不变）。
+        // issue #191（#188 Q3 + C1/C2）：opaque developer/message 在普通模式不再出现裸
+        // 类型名，原位渲染为**无正文、不可展开**的注入行；能力位支持时标题带生产者短名。
+        // 调试模式仍走下方原始事件卡（事件保真 / `/event-detail` fail-closed 不变）。
         if (timelineIsOpaqueDeveloperMessage(item.eventType, item.toolChanges) &&
             !widget.store.timelineDebug) {
+          final injectionLabel = _api.contextInjectionCapabilities.supported
+              ? item.sourceLabel
+              : null;
           return Padding(
             padding: EdgeInsets.only(bottom: lastInList ? 0 : 10),
-            child: _OpaqueContextInjectionRow(
-              key: ValueKey<String>('context-injection:${item.seq ?? item.text}'),
+            child: _ContextInjectionRow(
+              key: ValueKey<String>(
+                'context-injection:${item.seq ?? item.text}',
+              ),
+              title: timelineContextInjectionTitle(sourceLabel: injectionLabel),
             ),
           );
         }
@@ -11451,6 +11493,11 @@ class _MsgItem {
   /// "user" = 真人发言；"plugin" / "agent-instructions" / "tool" 等 = 系统注入；
   /// null = 旧内核未下发（客户端退回启发式判断）。
   final String? sourceKind;
+
+  /// issue #191（C1）：上下文注入的生产者短显示名（宿主白名单派生、≤120 字符）。
+  /// 只在能力位 `contextInjection` 支持时展示；null = 旧宿主/非白名单/异常形状 →
+  /// 回退 `sourceKind` 粗标签（user 注入）或固定「上下文注入」标题（opaque developer）。
+  final String? sourceLabel;
   // 对话时间线 Tool activity / 未知 Visible event 字段。
   final String? toolCallId;
   final String? toolName;
@@ -11493,6 +11540,7 @@ class _MsgItem {
     this.images = const [],
     this.files = const [],
     this.sourceKind,
+    this.sourceLabel,
     this.detailAvailable = false,
     this.rawData,
     this.detailLoading = false,
@@ -11551,6 +11599,7 @@ class _MsgItem {
        subCalls = const <ToolSubCall>[],
        subCallsTruncated = false,
        detailLoaded = false,
+       sourceLabel = null,
        toolChanges = null;
   _MsgItem.divider(this.text, {this.seq})
     : kind = _MsgKind.divider,
@@ -11564,6 +11613,7 @@ class _MsgItem {
       files = const [],
       reasoning = null,
       sourceKind = null,
+      sourceLabel = null,
       toolCallId = null,
       toolName = null,
       toolArguments = '',
@@ -11613,6 +11663,7 @@ class _MsgItem {
        rating = null,
        reasoning = null,
        sourceKind = null,
+       sourceLabel = null,
        eventType = 'tool/activity',
        detailLoaded = false,
        toolChanges = null;
@@ -11632,6 +11683,7 @@ class _MsgItem {
     this.toolError = false,
     this.detailTextChars,
     this.toolChanges,
+    this.sourceLabel,
   }) : kind = _MsgKind.event,
        latestSeq = latestSeq ?? seq,
        detailSeq = detailSeq ?? seq,
@@ -11665,6 +11717,7 @@ class _MsgItem {
       images: images,
       files: files,
       sourceKind: sourceKind,
+      sourceLabel: sourceLabel,
       detailTextChars: detailTextChars,
       detailLoaded: detailLoaded,
     );
@@ -11688,6 +11741,7 @@ class _MsgItem {
     images: images,
     files: files,
     sourceKind: sourceKind,
+    sourceLabel: sourceLabel,
     detailAvailable: detailAvailable ?? this.detailAvailable,
     rawData: rawData ?? this.rawData,
     detailLoading: detailLoading ?? this.detailLoading,
@@ -11808,19 +11862,24 @@ class _MsgItem {
 }
 
 // ── 气泡组件 ──
-/// issue #188（M3）：opaque `developer/message` 的零契约呈现。
+/// issue #191（#188 裁决 Q1/Q3）：上下文注入行（普通模式专用；在 #188 M3 骨架上加生产者短名）。
 ///
-/// 固定标题「上下文注入」，**没有正文**（宿主只下发 `{seq,type}`，客户端不猜内容），
-/// 也没有展开手势；调试模式仍用原始事件卡审阅。
-class _OpaqueContextInjectionRow extends StatelessWidget {
-  const _OpaqueContextInjectionRow({super.key});
+/// `developer/message` 只下发 `{seq,type}`（可选 `sourceLabel`），白名单 `user/message`
+/// 注入在普通模式也只呈现标题：行内**没有正文**、也没有展开手势，不扩大受限载荷可见面。
+/// 标题表达「上下文注入 / 跨会话召回」+（能力位支持时的）生产者短名；
+/// 调试模式仍用 `_InjectedBubble` / 原始事件卡审阅。
+class _ContextInjectionRow extends StatelessWidget {
+  final String title;
+
+  const _ContextInjectionRow({super.key, required this.title});
 
   @override
   Widget build(BuildContext context) {
     final ink3 = DshColors.ink3(context);
     return Semantics(
+      key: const Key('context-injection-row'),
       container: true,
-      label: timelineContextInjectionTitle(),
+      label: title,
       child: SizedBox(
         height: transcriptRowHeight(context),
         child: Padding(
@@ -11831,7 +11890,7 @@ class _OpaqueContextInjectionRow extends StatelessWidget {
               const SizedBox(width: 7),
               Expanded(
                 child: Text(
-                  timelineContextInjectionTitle(),
+                  title,
                   style: TextStyle(
                     fontSize: 12.5,
                     fontWeight: FontWeight.w600,
@@ -12009,17 +12068,37 @@ class _ToolRegistryChangeCard extends StatelessWidget {
 class _InjectedBubble extends StatelessWidget {
   final String text;
   final String? sourceKind;
+
+  /// issue #191（C1）：宿主白名单派生的生产者短名（已由客户端校验）；null = 旧宿主。
+  final String? sourceLabel;
+
+  /// issue #191（C2）：能力位是否声明该来源可用 C1 标签；false → 回退粗标签。
+  final bool labelSupported;
   final bool expanded;
   final ValueChanged<bool> onToggle;
   const _InjectedBubble({
     super.key,
     required this.text,
     required this.sourceKind,
+    this.sourceLabel,
+    this.labelSupported = false,
     required this.expanded,
     required this.onToggle,
   });
 
   bool get _trigger => _isTriggerSourceKind(sourceKind);
+
+  /// issue #191：注入行标题。能力位支持且标签有效 → 「上下文注入 / 跨会话召回 · <生产者>」；
+  /// 否则保持既有 `sourceKind` 粗标签（旧宿主/旧 App 行为不变）。
+  String get _title {
+    if (labelSupported && sourceLabel != null && sourceLabel!.isNotEmpty) {
+      return timelineContextInjectionTitle(
+        sourceKind: sourceKind,
+        sourceLabel: sourceLabel,
+      );
+    }
+    return _label;
+  }
 
   String get _label {
     if (sourceKind == 'agent-message') {
@@ -12076,7 +12155,7 @@ class _InjectedBubble extends StatelessWidget {
                     const SizedBox(width: 7),
                     Expanded(
                       child: Text(
-                        _label,
+                        _title,
                         style: TextStyle(
                           fontSize: 12.5,
                           color: ink3,
@@ -12141,7 +12220,7 @@ class _InjectedBubble extends StatelessWidget {
                   const SizedBox(width: 6),
                   Expanded(
                     child: Text(
-                      '$_label · ${text.length} ${L10n.t('字', 'chars')}',
+                      '$_title · ${text.length} ${L10n.t('字', 'chars')}',
                       style: TextStyle(
                         fontSize: 11.5,
                         color: ink3,

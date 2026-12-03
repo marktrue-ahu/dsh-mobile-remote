@@ -131,6 +131,7 @@
 - `capabilities.turnTail`：轮末页脚能力位（v3.3，issue #52/#53）：宿主注册了 `workspaceChanges` 服务时返回 `{ "version": 1, "presented": true, "changed": true, "changesDiff": true }`，否则 `presented` 仍可为真而 `changed`/`changesDiff` 为假；旧插件不下发该字段，App 据此不渲染轮末卡片与展示模式设置。判据与字段详见 §6.20，SSE hello 同名字段与之同判据、同形状。
 - `capabilities.toolCards`：工具卡结构化能力位（v3.3，issue #54）：`{ "version": 1, "tools": [本插件实际投影的工具名…] }`；bootstrap 与 SSE hello 同判据，App 逐工具决定专用卡或通用卡，缺失时全部通用卡（见 §6.24）。v3.4（issue #68）追加 `ptc: { "version": 1 }`：新 App 据此把 PTC 子调用合入根工具卡；旧 App 忽略该键，`version`/`tools` 语义不变（见 §6.24.1）。
 - `capabilities.voiceDiagnostics`：语音系统识别失败诊断上报能力位（v3.3.2，issue #190）：`{ "version": 1, "supported": true }`；bootstrap 与 SSE hello 同形状。旧宿主不声明 → App 只保留本地诊断卡与复制，不上报、不重试（见 §6.29）。
+- `capabilities.contextInjection`：上下文注入标签能力位（v3.3.2，issue #191）：`{ "version": 1, "producers": ["agent-instructions", "skill-invocation", "session-reference"] }`；bootstrap 与 SSE hello 同判据、同形状。它声明宿主**确实会派生** `sourceLabel` 的 producer 清单。App 只在 `version >= 1` 且来源 kind 在 `producers` 内时使用 C1 标签；旧宿主不声明该键（或字段异常）→ App 回退 `sourceKind` 粗标签，原文与布局不变（见 §3.6、§6.30）。
 - `plugin.hostId`：宿主**稳定身份**（随机 UUID，持久化于插件状态目录；与访问口令、`instanceId` 无关，issue #60 R15）。手机用它隔离通知账本（同口令的不同宿主不得互相撤销）；旧插件缺失该字段时 App 回退既有 scope。
 
 - 未认证：`401`（见通用约定）。
@@ -302,14 +303,14 @@
 
 | event.type | event.data 内容 |
 |---|---|
-| `user/message` | `{ text: string }`（text blocks 拼接，≤2000 字符）；v3.0.0 起附图 `images: [{ attachmentId, mediaType, width?, height?, name? }]`；文件块可带 `files: [{ attachmentId?, path?, name?, mediaType?, size? }]`（**用户自己的附件，保留**；App 只显示文件名/类型/大小，不提供下载——issue #1 需求变更） |
+| `user/message` | `{ text: string }`（text blocks 拼接，≤2000 字符）；v3.0.0 起附图 `images: [{ attachmentId, mediaType, width?, height?, name? }]`；文件块可带 `files: [{ attachmentId?, path?, name?, mediaType?, size? }]`（**用户自己的附件，保留**；App 只显示文件名/类型/大小，不提供下载——issue #1 需求变更）；v3.3.2（issue #191）起，白名单上下文注入可带 `sourceLabel?: string`（≤120 字符的**生产者短显示名**，见 §6.30），异常/超长/非白名单时整字段缺省 |
 | `assistant/message` | `{ text: string, reasoningChars: number, reasoning?: string }`（`reasoning` 为思维链正文，仅当非空时下发，供移动端折叠块；≤20000 字符）；v3.0.0 起附图 `images: [...]`（同上）；**v3.0.0 版本二**：`images` 含嵌套收集——`tool-result.content` 内的图片块（read_image 等工具结果）与顶层图一并带出（对齐 PC 端 contentParts 语义）；**文件块不再下发 `files`**（issue #1 需求变更：时间线不提供产出文件的下载入口） |
 | `assistant/chunk` / `assistant/live-chunk` | `{ text: string }` 文本/reasoning delta；工具参数 delta 的 canonical `chunk.id` 归一为摘要 `callId`（仅实时过程，历史过滤） |
 | `tool/call` | `{ turn, step, callId, name, arguments }`；长参数可通过详情端点获取 |
 | `tool/result` | `{ callId, name, isError, text, images? }`；长结果可通过详情端点获取；**不再下发 `files`**（issue #1 需求变更：工具产出文件不上时间线；图片仍带 `images`） |
 | `tool/ptc-dispatch-start` | PTC 子调用开始（v3.4，issue #68）：`{ turn?, step?, rootCallId?, parentCallId, callId, name?, status: "running", summary? }`；`callId` 即内核对 `subCallId`，**不下发** `arguments` 原文 / `meta`；仍属 debug-only（见 §6.24.1） |
 | `tool/ptc-dispatch` | PTC 子调用落定（v3.4，issue #68）：同上 + `{ status: "success" \| "failed", isError, text?, error? }`；`text` 仅失败时下发且只含**合法安全码**（`^[A-Za-z][A-Za-z0-9_.-]{0,63}$`：合法 `error.code` 优先、否则合法 `error.name`，≤500），`error` 仅 `{ name, code }` 且两者都合法才下发；超 50 子调用时下发最小 `truncated: true` 通知（见 §6.24.1） |
-| `developer/message` | 仅当 `message.source.kind === "tool-registry"` 且 content 每块严格为 `{ type: "tool-addition" \| "tool-removal", toolName }`（≤64 块、单个名称 ≤300 字符、无控制字符/额外字段）时下发 `{ toolChanges: { added: string[], removed: string[] } }`（issue #184，字段级 allow-list）。**不下发** `headerSeq`（request/header 事件序号，不是 callId，不能作为工具调用关联凭据）、`turn`/`step`、原始 `message`/`source`/`content`；其余开发者消息（系统提示、上下文快照、request/header 等）与任何未知形状一律只保留 `type`/`seq`，`/event-detail` 对 `developer/message` fail-closed |
+| `developer/message` | 仅当 `message.source.kind === "tool-registry"` 且 content 每块严格为 `{ type: "tool-addition" \| "tool-removal", toolName }`（≤64 块、单个名称 ≤300 字符、无控制字符/额外字段）时下发 `{ toolChanges: { added: string[], removed: string[] } }`（issue #184，字段级 allow-list）。**不下发** `headerSeq`（request/header 事件序号，不是 callId，不能作为工具调用关联凭据）、`turn`/`step`、原始 `message`/`source`/`content`；其余开发者消息（系统提示、上下文快照、request/header 等）与任何未知形状只保留 `type`/`seq`——**唯一例外**（v3.3.2，issue #191）：白名单 producer 的短显示名可下发为 `{ sourceLabel: string }`（≤120 字符、无控制字符；派生失败同样只保留 `type`/`seq`），用于把 opaque 开发者消息标成「上下文注入 · <生产者>」而不出现裸类型名（Q3 裁决）。`/event-detail` 对 `developer/message` fail-closed 不变（无详情指针） |
 | `turn/start` | `{ turn: number }` |
 | `turn/end` | `{ turn: number, reason: object }` |
 | 其他可见事件 | 保留 `type`、`seq`，未知类型使用通用卡保留顺序；不提供详情指针，也不允许通过 3.5b 读取原始载荷 |
@@ -1799,3 +1800,30 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - **旧宿主回退**：bootstrap 与 SSE `hello` 的 `capabilities.voiceDiagnostics` 为 `{version:1, supported:true}`；旧宿主不声明该键 → App 只显示本地诊断卡与复制入口，**不上报、不重试**。
 - **隐私**：本端点不接收也不记录音频、转写文本、用户名、token、绝对路径或自由文本；`recognizerService` 只允许包名样式，`languageTag`/`deviceLocale` 只允许 BCP47 样式。
 - **未验证**：真机系统识别失败的真实分布、真实宿主日志落盘、真实旧宿主回退（单测只覆盖路由/白名单/限流/日志格式）。
+
+### 6.30 上下文注入标签 `sourceLabel` 与能力位（v3.3.2，issue #191）
+
+**用途**：手机端普通模式把系统注入（skill 内容、指令文件变更、跨会话召回）呈现为**原位独立折叠行**，并在标题上说明「这是上下文注入 / 跨会话召回」与**生产者短名**；不再只剩 `sourceKind` 粗分类或裸类型名（#188 调研 M1/M2，裁决 note 4327 Q1–Q4）。DSH 侧同语义：标题按角色选「上下文注入 / 跨会话召回」，右侧是生产者标签。
+
+- **唯一新增字段（C1）**：`user/message.data.sourceLabel?: string` 与 `developer/message.data.sourceLabel?: string`。
+  - **派生来源**（宿主从 `message.source` 白名单派生，客户端不解析原始 source）：
+
+    | `source.kind` | 标签来源 | 示例 |
+    |---|---|---|
+    | `agent-instructions` | `changes[].path`（同一文件多 scope 去重，按出现顺序用 `、` 连接） | `AGENTS.md、.dsh/AGENTS.md` |
+    | `skill-invocation` | `name` | `gitlab-api` |
+    | `session-reference` | `references[].label`（多个用 `、` 连接） | `上一轮排障` |
+    | `tool-registry` | **不发**（工具变更走既有 `toolChanges`，见 §3.6 / §6.24） | — |
+    | 其它 kind（`plugin` / `tool` / `model` / `system-prompt` / `runtime-context` / …） | **不发** | — |
+
+  - **长度/形状**：非空且 ≤120 字符、无 C0/DEL 控制字符；**超长或含控制字符 → 整个字段省略**（不截断、不猜测）。派生所需字段缺失/类型异常/空段同样整字段省略。
+  - **不下发**：`form` 原文、`references`/`changes` 数组、`source` 对象、消息正文增量；`user/message.text` 的 2000 字符 clamp 与 `developer/message` 的 opaque fail-closed（无原始载荷、无详情指针）全部不变。
+- **能力位（C2）**：bootstrap 与 SSE `hello` 的 `capabilities.contextInjection = { "version": 1, "producers": ["agent-instructions", "skill-invocation", "session-reference"] }`，两处同判据、同形状。App 仅在 `version >= 1` 且来源 kind 在 `producers` 内时使用 `sourceLabel`；版本缺失/<1、`producers` 非字符串数组或字段异常 → 视为不支持（整项忽略）。
+- **App 呈现（#188 切片 1/2 形态）**：注入行保持**原位独立折叠行**、默认折叠、**无正文**；标题 = `上下文注入 · <sourceLabel>`（`session-reference` 为 `跨会话召回 · <sourceLabel>`）。opaque `developer/message` 在普通模式走该行（不出现裸类型名），调试模式仍渲染原始事件卡；`toolChanges` 工具变更行不变。
+- **可见面变更（#188 note 4327 Q1，取代 issue #101 的隐藏决定）**：普通模式下 `agent-instructions` / `skill-invocation` / `session-reference` 三类**非 trigger 注入**由「整条隐藏」改为「可见、默认折叠、无正文」（标题行只表达角色 + 生产者短名；不展开正文、不加载详情、不显示图片/文件）。`plugin` / `tool` / `runtime-context` 等白名单外注入仍整条隐藏；`agent-message` / `team-message` 触发卡不变。**这不是载荷可见面的扩大**：#184 的 64 项 / 300 字符 / 控制字符降级、`/event-detail` fail-closed、正文 2000 字符 clamp 全部原样；调试模式仍可审阅正文与原始事件。
+- **双向降级**：
+  - 旧宿主（无能力位、无 `sourceLabel`）→ App 回退 `sourceKind` 粗标签（如「系统指令注入」）/ 固定「上下文注入」标题，不崩、不出现空行；
+  - 旧 App（不认识该字段）→ 忽略 `sourceLabel` 与能力位，行为与今天完全一致；
+  - 新增字段/能力位**本身**不扩大可见面（它们只影响标题上的生产者短名）；普通模式可见面的唯一变更来自上面 Q1 的裁定。#184 的 64 项 / 300 字符 / 控制字符降级与 `/event-detail` fail-closed 原样保留。
+- **契约自检**：`tools/timeline-contract-check.mjs` 覆盖白名单派生、120 字符边界、控制字符、形状异常整字段省略、opaque 只增 `sourceLabel`、能力位同形与 SSE hello；宿主 `node --test` 另有等价用例。
+- **未验证**：真机视觉、DSH Web 截图基准（#188 Q6 待用户提供）。

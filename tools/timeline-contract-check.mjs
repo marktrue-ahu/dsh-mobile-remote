@@ -110,6 +110,135 @@ check("非 tool-registry / 非法块形状的开发者消息保持 opaque", [
   { type: "developer/message", data: {} },
 ].every((event) => mod.summarizeEvent(event).data === undefined));
 
+// issue #191（#188 切片 3，C1）：上下文注入生产者短标签。
+// 白名单派生、≤120 字符、无控制字符；异常/超长/非白名单 → **整字段省略**（不截断、不猜测）。
+// 只下发显示名：仍不得出现 form 原文 / references/changes 数组 / source 对象 / 正文。
+const userInject = (source, seq = 46) => mod.summarizeEvent({
+  seq,
+  type: "user/message",
+  data: { id: `um-${seq}`, content: [{ type: "text", text: "注入正文 SECRET-BODY" }], source },
+});
+const developerInject = (source, seq = 47) => mod.summarizeEvent({
+  seq,
+  type: "developer/message",
+  data: { turn: 1, step: 1, headerSeq: 12, message: { id: `dm-${seq}`, role: "developer", source, content: [{ type: "text", text: "SECRET-DEVELOPER" }] } },
+});
+const instructionLabel = userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: "AGENTS.md" }] });
+check("C1 agent-instructions 标签派生自 changes[].path", instructionLabel.data?.sourceLabel === "AGENTS.md", JSON.stringify(instructionLabel.data));
+check(
+  "C1 同文件多 scope 去重、多文件按出现顺序用「、」连接",
+  userInject({ kind: "agent-instructions", form: "instructions", changes: [
+    { action: "set", scope: "project", path: "AGENTS.md" },
+    { action: "set", scope: "local", path: "AGENTS.md" },
+    { action: "set", scope: "user", path: "~/.dsh/AGENTS.md" },
+  ] }).data?.sourceLabel === "AGENTS.md、~/.dsh/AGENTS.md",
+  JSON.stringify(userInject({ kind: "agent-instructions", form: "instructions", changes: [
+    { action: "set", scope: "project", path: "AGENTS.md" },
+    { action: "set", scope: "local", path: "AGENTS.md" },
+    { action: "set", scope: "user", path: "~/.dsh/AGENTS.md" },
+  ] }).data),
+);
+check("C1 skill-invocation 标签 = skill 名", userInject({ kind: "skill-invocation", form: "instructions", name: "gitlab-api" }).data?.sourceLabel === "gitlab-api");
+check(
+  "C1 session-reference 标签 = references[].label（多个用「、」）",
+  userInject({ kind: "session-reference", form: "recall", version: 1, references: [
+    { sessionId: "s-1", label: "上一轮排障", capturedThroughSeq: 9 },
+    { sessionId: "s-2", label: "契约讨论", capturedThroughSeq: 12 },
+  ] }).data?.sourceLabel === "上一轮排障、契约讨论",
+);
+check(
+  "C1 标签只含显示名：不带正文 / form / 数组 / source 对象",
+  (() => {
+    const wire = JSON.stringify(instructionLabel);
+    return wire.includes('"sourceLabel":"AGENTS.md"')
+      // 正文只走既有 `text` 字段（2000 字 clamp），标签不得额外携带/复制正文。
+      && (wire.split("SECRET-BODY").length - 1) === 1
+      && !wire.includes('"form"') && !wire.includes('"changes"')
+      && !wire.includes('"scope"') && !wire.includes('"source"');
+  })(),
+  JSON.stringify(instructionLabel.data),
+);
+check(
+  "C1 白名单外来源（user / plugin / tool / tool-registry）不下发标签",
+  [
+    { kind: "user" },
+    { kind: "plugin", plugin: "x", form: "notice", summary: "s" },
+    { kind: "tool", callId: "c" },
+    { kind: "tool-registry" },
+    { kind: "system-prompt" },
+    { kind: "runtime-context" },
+  ].every((source) => userInject(source).data?.sourceLabel === undefined),
+);
+check(
+  "C1 超长（>120 字符）整字段省略，不截断",
+  (() => {
+    const longPath = "a/".repeat(61) + "AGENTS.md"; // 123 字符
+    const longSummary = userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: longPath }] });
+    const exact = userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: "x".repeat(120) }] });
+    const over = userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: "x".repeat(121) }] });
+    return longSummary.data?.sourceLabel === undefined
+      && exact.data?.sourceLabel === "x".repeat(120)
+      && over.data?.sourceLabel === undefined
+      && over.data?.text !== undefined;
+  })(),
+);
+check(
+  "C1 含控制字符整字段省略",
+  userInject({ kind: "skill-invocation", form: "instructions", name: "evil\n上下文注入 · 伪造" }).data?.sourceLabel === undefined
+    && userInject({ kind: "skill-invocation", form: "instructions", name: "evil\u007f" }).data?.sourceLabel === undefined,
+);
+check(
+  "C1 形状异常（缺字段 / 空段 / 非数组 / 非对象 source）整字段省略",
+  [
+    userInject({ kind: "agent-instructions", form: "instructions" }).data?.sourceLabel,
+    userInject({ kind: "agent-instructions", form: "instructions", changes: [] }).data?.sourceLabel,
+    userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project" }] }).data?.sourceLabel,
+    userInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: "" }] }).data?.sourceLabel,
+    userInject({ kind: "agent-instructions", form: "instructions", changes: "AGENTS.md" }).data?.sourceLabel,
+    userInject({ kind: "skill-invocation", form: "instructions" }).data?.sourceLabel,
+    userInject({ kind: "skill-invocation", form: "instructions", name: 42 }).data?.sourceLabel,
+    userInject({ kind: "session-reference", form: "recall", references: [{ sessionId: "s-1" }] }).data?.sourceLabel,
+    userInject({ kind: "session-reference", form: "recall", references: "s-1" }).data?.sourceLabel,
+    mod.summarizeEvent({ seq: 48, type: "user/message", data: { id: "um-48", content: [], source: "agent-instructions" } }).data?.sourceLabel,
+  ].every((label) => label === undefined),
+);
+const opaqueDeveloperLabel = developerInject({ kind: "agent-instructions", form: "instructions", changes: [{ action: "set", scope: "project", path: ".github/AGENTS.md" }] });
+check(
+  "C1 developer/message 只增 sourceLabel，仍不含 message/content/source/headerSeq/turn/step",
+  JSON.stringify(opaqueDeveloperLabel.data) === JSON.stringify({ sourceLabel: ".github/AGENTS.md" }),
+  JSON.stringify(opaqueDeveloperLabel.data),
+);
+check(
+  "C1 developer/message 无标签时仍只保留 {seq,type}（不补 data/详情指针）",
+  developerInject({ kind: "plugin", plugin: "x" }).data === undefined
+    && mod.summarizeEvent({ seq: 49, type: "developer/message", data: {} }).data === undefined
+    && opaqueDeveloperLabel.detail === undefined,
+);
+check(
+  "C1 旧宿主/旧事件形状（无 source）行为不变：user 摘要无 sourceLabel 且有 text",
+  (() => {
+    const legacy = mod.summarizeEvent({ seq: 50, type: "user/message", data: { id: "um-50", content: [{ type: "text", text: "hi" }] } });
+    return legacy.data?.sourceLabel === undefined && legacy.data?.text === "hi";
+  })(),
+);
+
+// issue #191（C2）：上下文注入能力位（只在确实派生 sourceLabel 的 producer 上声明）。
+const contextInjectionCaps = mod.contextInjectionCapabilityOf();
+check(
+  "C2 contextInjection 能力位 = {version:1, producers:[白名单]}",
+  JSON.stringify(contextInjectionCaps) === JSON.stringify({
+    version: 1,
+    producers: ["agent-instructions", "skill-invocation", "session-reference"],
+  }),
+  JSON.stringify(contextInjectionCaps),
+);
+check(
+  "C2 能力位清单与 C1 白名单同源：tool-registry / plugin / tool 永远不在 producers 内",
+  contextInjectionCaps.producers.every((kind) => mod.contextInjectionLabelOf({ kind, name: "x", changes: [{ path: "x" }], references: [{ label: "x" }] }) !== undefined)
+    && ["tool-registry", "plugin", "tool", "user", "system-prompt"].every((kind) => contextInjectionCaps.producers.includes(kind) === false),
+  JSON.stringify(contextInjectionCaps),
+);
+
 const toolDelta = mod.summarizeEvent({
   seq: 9,
   type: "assistant/chunk",
@@ -914,6 +1043,12 @@ if (typeof mod.apply === "function" && typeof mod.Config === "function") {
         && bootstrap.json?.capabilities?.toolCards?.ptc?.version === 1,
       JSON.stringify(bootstrap.json?.capabilities?.toolCards),
     );
+    // issue #191（C2）：上下文注入能力位与纯函数同形；旧宿主不声明该键 → App 走粗标签回退。
+    check(
+      "bootstrap 声明 contextInjection 能力位（与纯函数同形）",
+      JSON.stringify(bootstrap.json?.capabilities?.contextInjection) === JSON.stringify(contextInjectionCaps),
+      JSON.stringify(bootstrap.json?.capabilities?.contextInjection),
+    );
     const tailHistory = await call("/m/api/history?sessionId=session-tail&limit=100");
     check(
       "history turnTails 只含有产出物的轮次且 workspace/changes 不进时间线",
@@ -1565,6 +1700,11 @@ if (typeof mod.apply === "function" && typeof mod.Config === "function") {
     route?.handler(request("/m/api/events"), sse);
     await new Promise((resolve) => setTimeout(resolve, 15));
     check("SSE hello 宣布 eventTimeline / turnTail / toolCards capability", sse.text.includes('"eventTimeline"') && sse.text.includes('"detail":true') && sse.text.includes('"turnTail":{"version":1,"presented":true,"changed":true,"changesDiff":true}') && sse.text.includes('"toolCards":{"version":1,"tools":') && sse.text.includes('"ptc":{"version":1}'), sse.text.slice(0, 500));
+    check(
+      "SSE hello 声明 contextInjection 能力位（与 bootstrap 同判据、同形状）",
+      sse.text.includes(`"contextInjection":${JSON.stringify(contextInjectionCaps)}`),
+      sse.text.slice(0, 800),
+    );
     const sessionEvent = hooks.get("session/event");
     sessionEvent?.(active, { seq: 30, type: "future/live", data: { visible: true } });
     sessionEvent?.(active, { seq: 31, type: "request/header", data: { systemPrompt: "SECRET" } });
