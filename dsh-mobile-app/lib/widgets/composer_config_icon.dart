@@ -31,12 +31,16 @@ class ComposerModelButton extends StatelessWidget {
   final bool ready;
   final VoidCallback onTap;
 
+  /// 32dp 视觉块在 44dp 命中区内的对齐方式（输入栏无麦克风时行高 32，需贴底对齐）。
+  final Alignment tileAlignment;
+
   const ComposerModelButton({
     super.key,
     required this.semanticsLabel,
     required this.onTap,
     this.enabled = true,
     this.ready = true,
+    this.tileAlignment = Alignment.center,
   });
 
   @override
@@ -45,6 +49,7 @@ class ComposerModelButton extends StatelessWidget {
       semanticsLabel: semanticsLabel,
       enabled: enabled,
       ready: ready,
+      tileAlignment: tileAlignment,
       onTap: onTap,
       glyphBuilder: (color) => CustomPaint(
         size: const Size.square(composerConfigTileSize),
@@ -64,6 +69,9 @@ class ComposerPermissionButton extends StatelessWidget {
   final VoidCallback onTap;
   final ComposerPermissionTier tier;
 
+  /// 32dp 视觉块在 44dp 命中区内的对齐方式（输入栏无麦克风时行高 32，需贴底对齐）。
+  final Alignment tileAlignment;
+
   const ComposerPermissionButton({
     super.key,
     required this.semanticsLabel,
@@ -71,6 +79,7 @@ class ComposerPermissionButton extends StatelessWidget {
     this.enabled = true,
     this.ready = true,
     this.tier = ComposerPermissionTier.workspaceWrite,
+    this.tileAlignment = Alignment.center,
   });
 
   @override
@@ -79,6 +88,7 @@ class ComposerPermissionButton extends StatelessWidget {
       semanticsLabel: semanticsLabel,
       enabled: enabled,
       ready: ready,
+      tileAlignment: tileAlignment,
       onTap: onTap,
       glyphBuilder: (color) => CustomPaint(
         size: const Size.square(composerConfigTileSize),
@@ -98,6 +108,7 @@ class _ConfigTile extends StatefulWidget {
   final String semanticsLabel;
   final bool enabled;
   final bool ready;
+  final Alignment tileAlignment;
   final VoidCallback onTap;
   final Widget Function(Color color) glyphBuilder;
 
@@ -105,6 +116,7 @@ class _ConfigTile extends StatefulWidget {
     required this.semanticsLabel,
     required this.enabled,
     this.ready = true,
+    this.tileAlignment = Alignment.center,
     required this.onTap,
     required this.glyphBuilder,
   });
@@ -144,7 +156,8 @@ class _ConfigTileState extends State<_ConfigTile> {
         child: SizedBox(
           width: composerConfigHitSize,
           height: composerConfigHitSize,
-          child: Center(
+          child: Align(
+            alignment: widget.tileAlignment,
             child: AnimatedScale(
               scale: _pressed ? 0.92 : 1,
               duration: _duration,

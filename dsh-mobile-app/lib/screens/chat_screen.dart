@@ -7780,37 +7780,10 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                         ),
                                       ),
                                       const SizedBox(width: 10),
-                                      // 模型入口（视觉 32 / 命中 44）：打开抽屉 Tab1。
-                                      // 只响应短按，不参与 #187 的 1s 长按状态机。
-                                      ComposerModelButton(
-                                        key: const ValueKey<String>(
-                                          'composer-model-button',
-                                        ),
-                                        semanticsLabel:
-                                            _modelButtonSemanticsLabel(),
-                                        ready: store.catalog != null,
-                                        onTap: () => showModelPermissionDrawer(
-                                          context,
-                                          store,
-                                          initialTab: 0,
-                                        ),
-                                      ),
-                                      // 权限入口（视觉 32 / 命中 44）：打开抽屉 Tab2；
-                                      // 形状表达档位（闭合锁 / 铅笔 / 开锁+叹号）。
-                                      ComposerPermissionButton(
-                                        key: const ValueKey<String>(
-                                          'composer-permission-button',
-                                        ),
-                                        semanticsLabel:
-                                            _permissionButtonSemanticsLabel(),
-                                        ready: store.catalog != null,
-                                        tier: _permissionTier(),
-                                        onTap: () => showModelPermissionDrawer(
-                                          context,
-                                          store,
-                                          initialTab: 1,
-                                        ),
-                                      ),
+                                      // 模型/权限入口的 88dp 占位（视觉与命中区由下方
+                                      // Stack 覆盖层提供，避免把 32dp 行撑到 44dp 改变
+                                      // 消息视口高度；#189）。
+                                      const SizedBox(width: 88),
                                       // 左组固定宽 124dp（18–150），中间弹性留白；
                                       // 窄屏压缩留白而不是压缩任何入口，始终单行。
                                       const Spacer(),
@@ -7819,15 +7792,7 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                       _buildContextStatsVisual(),
                                       // GitLab #181：语音输入入口（视觉 32dp / 命中区 44dp；
                                       // 录音中同位置变「停止」，长按选方式）。
-                                      // #189：即使语音能力未就绪也保留 44dp 槽位，
-                                      // 保证环形命中覆盖层（right:80）恒对齐、不压住麦克风。
-                                      SizedBox(
-                                        width: 44,
-                                        height: 44,
-                                        child: Center(
-                                          child: _voiceMicButton(),
-                                        ),
-                                      ),
+                                      _voiceMicButton(),
                                       const SizedBox(width: 4),
                                       // v2.7.2 / #189：发送按钮——运行中=停止，空闲=发送；
                                       // 长按=插队；运行中普通发送（短按）自动排队（排队胶囊已删除）。
@@ -7987,10 +7952,57 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                                   ),
                                 ],
                               ),
+                              // GitLab #189：两个图标入口沿用覆盖层提供 44dp 命中，
+                              // 不参与行高（无语音能力时行高保持基线 32dp）。
+                              // 左组锚定：x62–150（390dp 基准）→ Stack 内 left 38。
+                              Positioned(
+                                left: 38,
+                                bottom: 0,
+                                width: 88,
+                                height: 44,
+                                child: Row(
+                                  children: [
+                                    ComposerModelButton(
+                                      key: const ValueKey<String>(
+                                        'composer-model-button',
+                                      ),
+                                      semanticsLabel:
+                                          _modelButtonSemanticsLabel(),
+                                      ready: store.catalog != null,
+                                      tileAlignment: _voiceFlow == null
+                                          ? Alignment.bottomCenter
+                                          : Alignment.center,
+                                      onTap: () => showModelPermissionDrawer(
+                                        context,
+                                        store,
+                                        initialTab: 0,
+                                      ),
+                                    ),
+                                    ComposerPermissionButton(
+                                      key: const ValueKey<String>(
+                                        'composer-permission-button',
+                                      ),
+                                      semanticsLabel:
+                                          _permissionButtonSemanticsLabel(),
+                                      ready: store.catalog != null,
+                                      tier: _permissionTier(),
+                                      tileAlignment: _voiceFlow == null
+                                          ? Alignment.bottomCenter
+                                          : Alignment.center,
+                                      onTap: () => showModelPermissionDrawer(
+                                        context,
+                                        store,
+                                        initialTab: 1,
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                               Positioned(
                                 // GitLab #189：环形与麦克风左右互换后，命中覆盖层
-                                // 同步移动：right = 发送 32 + 间距 4 + 麦克风 44 = 80。
-                                right: 80,
+                                // 同步移动：有麦克风 = 发送 32 + 间距 4 + 麦克风 44 = 80；
+                                // 语音能力未就绪时麦克风不占位 → right = 32 + 4 = 36。
+                                right: _voiceFlow == null ? 36 : 80,
                                 bottom: 0,
                                 width: 44,
                                 height: 44,
