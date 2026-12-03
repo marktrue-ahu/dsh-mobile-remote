@@ -139,7 +139,6 @@ AppStore _store({String status = 'running'}) => AppStore()
 
 Finder _composer() => find.byType(TextField);
 Finder _mainButton() => find.byKey(const ValueKey('composer-send-stop-button'));
-Finder _queuePill() => find.byKey(const ValueKey('queue-send-pill'));
 
 String _draft(WidgetTester tester) =>
     tester.widget<TextField>(_composer()).controller!.text;
@@ -217,14 +216,18 @@ void main() {
     await tester.enterText(_composer(), '补充消息');
     await tester.pump();
 
-    expect(_queuePill(), findsOneWidget, reason: '运行中有文字显示排队发送胶囊');
+    expect(
+      find.byKey(const ValueKey('queue-send-pill')),
+      findsNothing,
+      reason: 'GitLab #189：独立排队胶囊已删除，排队由主按钮短按承担',
+    );
     expect(
       find.bySemanticsLabel(RegExp('长按一秒立即插话')),
       findsWidgets,
       reason: '无障碍标签随内容切换',
     );
 
-    await tester.tap(_queuePill());
+    await tester.tap(_mainButton());
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(backend.sends, hasLength(1));
@@ -428,7 +431,11 @@ void main() {
     await tester.pump();
 
     expect(find.textContaining('发送'), findsWidgets);
-    expect(find.textContaining('排队发送'), findsNothing);
+    expect(
+      find.byKey(const ValueKey('queue-send-pill')),
+      findsNothing,
+      reason: '排队入口只有主按钮，独立胶囊已删除',
+    );
     await tester.tap(_mainButton());
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
@@ -597,47 +604,6 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 400));
     expect(backend.stops, hasLength(1), reason: '屏幕阅读器 longPress 必须能停止');
-    semantics.dispose();
-  });
-
-  testWidgets('无障碍：排队胶囊 tap 排队、longPress 插话', (tester) async {
-    final backend = _Backend();
-    await _pumpChat(tester, _store(), backend);
-    await tester.enterText(_composer(), '胶囊无障碍');
-    await tester.pump();
-
-    final semantics = tester.ensureSemantics();
-    final node = tester.getSemantics(_queuePill());
-    expect(node.getSemanticsData().hasAction(SemanticsAction.tap), isTrue);
-    expect(
-      node.getSemanticsData().hasAction(SemanticsAction.longPress),
-      isTrue,
-    );
-
-    tester.binding.pipelineOwner.semanticsOwner!.performAction(
-      node.id,
-      SemanticsAction.tap,
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(backend.sends, hasLength(1), reason: '胶囊 tap 必须排队发送');
-    expect(backend.sends.first['mode'], isNull);
-
-    await tester.enterText(_composer(), '胶囊插话');
-    await tester.pump();
-    final node2 = tester.getSemantics(_queuePill());
-    tester.binding.pipelineOwner.semanticsOwner!.performAction(
-      node2.id,
-      SemanticsAction.longPress,
-    );
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 400));
-    expect(backend.sends, hasLength(2));
-    expect(
-      backend.sends[1]['mode'],
-      'strictSteer',
-      reason: '胶囊 longPress 必须走严格插话',
-    );
     semantics.dispose();
   });
 
