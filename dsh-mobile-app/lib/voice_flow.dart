@@ -94,7 +94,7 @@ class VoiceFlow extends ChangeNotifier {
 
   VoiceCapabilities _caps = const VoiceCapabilities();
   VoiceSystemCapability _system = const VoiceSystemCapability();
-  VoiceMethod _method = VoiceMethod.system;
+  VoiceMethod _method = VoicePreference.defaultMethod;
   VoiceController? _controller;
 
   /// `_controller` 的归属代次（0 = 无）；旧轮清理不得动别人的 controller。
@@ -188,10 +188,9 @@ class VoiceFlow extends ChangeNotifier {
   /// 本轮的原生会话 id（实例内单调，跨实例不重复）。
   String _sessionIdFor(int generation) => '$_instanceId:$generation';
 
-  /// 读取记住的方式（未知/缺失 → system）并刷新能力。
+  /// 读取记住的方式（未知/缺失 → 云端默认，GitLab #194）并刷新能力。
   Future<void> init() async {
-    final stored = await prefs.loadMethod();
-    _method = stored ?? VoiceMethod.system;
+    _method = await prefs.loadMethod();
     // GitLab #190：设置页写入方式后，本实例（会话页）在 idle 时立刻跟上，
     // 避免「设置说电脑端、语音面板还在系统」的双真相。
     if (_methodRevisionListener == null) {
@@ -212,8 +211,7 @@ class VoiceFlow extends ChangeNotifier {
   }
 
   Future<void> _reloadMethodFromPrefs() async {
-    final stored = await prefs.loadMethod();
-    final next = stored ?? VoiceMethod.system;
+    final next = await prefs.loadMethod();
     if (_disposed || _phase != VoiceUiPhase.idle || next == _method) return;
     _method = next;
     _reason = VoiceReason.none;
@@ -358,7 +356,7 @@ class VoiceFlow extends ChangeNotifier {
       final stored = await prefs.loadMethod();
       if (_disposed) return VoiceStartOutcome.abortedByBackground;
       if (_phase != VoiceUiPhase.idle) return VoiceStartOutcome.busy;
-      _method = stored ?? VoiceMethod.system;
+      _method = stored;
     } catch (_) {
       // 偏好读取失败：沿用当前方式（fail-open 只影响方式选择，不影响隐私边界）。
     }

@@ -806,9 +806,18 @@ class CanonicalWav {
 
 /// 识别持久化偏好（只存选中的方式 key，不存凭据/音频）。
 class VoicePreference {
-  static const String defaultKey = 'system';
+  /// GitLab #194（2026-12-03 用户裁决）：默认方式由「系统识别」改为 DeepSeek 云端 ASR。
+  ///
+  /// 理由：国行 ROM/部分机型的系统识别服务不可用（实机小米 14 上识别服务被指向 TTS，
+  /// 调用即 `ERROR_INSUFFICIENT_PERMISSIONS(9)`），而 #192 后云端 ASR 不再依赖宿主
+  /// `speechToText`；用户只需在电脑端配置 `DEEPSEEK_API_KEY`。系统识别降为可选方式。
+  /// 契约变更记录见 `docs/history/181-voice-contract-20261201.md` §15。
+  static const String defaultKey = 'deepseek-cloud';
 
-  /// 解析未知值为 null，调用方据此保持默认，不猜测。
+  /// 默认方式的强类型常量（缺失/未知偏好都回落到它，不再回落系统识别）。
+  static const VoiceMethod defaultMethod = VoiceMethod.deepSeekCloud;
+
+  /// 解析未知值为 null；调用方用 [defaultMethod] 兜底，不猜测。
   static VoiceMethod? parseStored(String? raw) => VoiceMethod.fromStorageKey(raw);
 
   static String serialize(VoiceMethod method) => method.storageKey;

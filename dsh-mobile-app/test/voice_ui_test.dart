@@ -206,7 +206,85 @@ void main() {
     return store;
   }
 
-  group('输入框语音入口（默认系统方式）', () {
+  group('默认方式为云端（#194）', () {
+    testWidgets('无偏好：点麦克风先弹云端告知，未同意不录音/不上传', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      await tapMic(tester);
+      // 云端告知（发送对象 + 计费）必须先出现；未同意前不启动原生录音。
+      expect(find.textContaining('DeepSeek'), findsWidgets);
+      expect(find.textContaining('按音频时长计费'), findsWidgets);
+      expect(platform.calls.contains('startRecording:120'), false);
+      expect(platform.calls.contains('startSystemRecognition:120'), false);
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+
+      // 同意后才开始录音，并记住同意（流程与 #181 一致）。
+      await tester.tap(find.text('同意并继续'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(platform.calls, contains('startRecording:120'));
+      final prefs = await SharedPreferences.getInstance();
+      expect(prefs.getBool(VoicePrefs.cloudConsentKey), true);
+      await tester.tap(find.byIcon(Icons.stop_rounded).first);
+      await tester.pump(const Duration(milliseconds: 200));
+    });
+
+    testWidgets('Key 未配置：面板常驻给出原因与配置指引，不自动回退系统识别', (tester) async {
+      final platform = FakeVoicePlatform();
+      final backend = FakeBackend();
+      backend.catalog = {
+        ...backend.catalog,
+        'providers': [
+          {
+            'id': 'sensevoice-local',
+            'name': 'SenseVoice',
+            'location': 'host-local',
+            'preparation': 'ready',
+          },
+          {
+            'id': 'deepseek-cloud',
+            'name': 'DeepSeek ASR',
+            'location': 'cloud',
+            'preparation': 'ready',
+            'configured': false,
+          },
+        ],
+      };
+      addTearDown(platform.controller.close);
+      await pumpChat(
+        tester,
+        store: storeWithSession(),
+        backend: backend,
+        platform: platform,
+      );
+
+      // 默认云端 + Key 缺失：语音面板直接显示「电脑端未配置 DEEPSEEK_API_KEY」
+      // 与在哪配、配完重启宿主的指引（不需要先点麦克风才看到）。
+      expect(find.textContaining('电脑端未配置 DEEPSEEK_API_KEY'), findsWidgets);
+      expect(find.textContaining('设置 → 模型'), findsWidgets);
+      expect(find.textContaining('重启宿主'), findsWidgets);
+
+      await tapMic(tester);
+      // 停用并引导：不启动任何原生录音/系统识别，也不上送音频。
+      expect(platform.calls.contains('startRecording:120'), false);
+      expect(platform.calls.contains('startSystemRecognition:120'), false);
+      expect(backend.paths.any((p) => p.contains('/voice/transcribe')), false);
+      expect(find.textContaining('电脑端未配置 DEEPSEEK_API_KEY'), findsWidgets);
+    });
+  });
+
+  group('输入框语音入口（系统方式）', () {
+    // GitLab #194：默认方式已改为云端；本组验证系统识别路径，显式钉住方式。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     testWidgets('识别文字插入当前光标，保留其余草稿，不自动发送', (tester) async {
       final platform = FakeVoicePlatform();
       final backend = FakeBackend();
@@ -320,6 +398,7 @@ void main() {
 
 
     testWidgets('启动途中切后台：不开麦、不改草稿、不上传（复审 P1）', (tester) async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'system'});
       final platform = FakeVoicePlatform()
         ..systemStartGate = Completer<void>();
       final backend = FakeBackend();
@@ -360,6 +439,9 @@ void main() {
     });
 
   group('方式入口收口与失败诊断（#190）', () {
+    // #194 后默认云端；本组除云端告知用例外都验证系统识别失败/切换路径。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     testWidgets('长按麦克风与 + 菜单都不再提供方式选择', (tester) async {
       final platform = FakeVoicePlatform();
       final backend = FakeBackend();
