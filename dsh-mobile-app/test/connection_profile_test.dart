@@ -105,9 +105,10 @@ class _CountingStoreApi extends _StoreApi {
   Future<Map<String, dynamic>> getJson(
     String path, {
     Duration timeout = const Duration(seconds: 15),
+    bool logFailure = true,
   }) {
     requests++;
-    return super.getJson(path, timeout: timeout);
+    return super.getJson(path, timeout: timeout, logFailure: logFailure);
   }
 }
 

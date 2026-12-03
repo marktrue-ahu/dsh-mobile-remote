@@ -136,6 +136,15 @@ class VoiceProviderInfo {
   /// 下载进度（0..1），仅 `downloading` 阶段由宿主给出。
   final double? preparationProgress;
 
+  /// GitLab #192：宿主显式标记的可用性。
+  ///
+  /// - `false`：明确不可用（如电脑端未启用语音服务），UI 必须按不可用处理；
+  /// - `null`：旧宿主没有该字段 → 沿用原有推导（不把缺失当不可用）。
+  final bool? available;
+
+  /// 不可用的稳定原因码（仅 `available == false` 时出现；绝不含路径/凭据）。
+  final String reason;
+
   const VoiceProviderInfo({
     required this.id,
     required this.name,
@@ -145,6 +154,8 @@ class VoiceProviderInfo {
     this.configured,
     this.setupEstimate,
     this.preparationProgress,
+    this.available,
+    this.reason = '',
   });
 
   factory VoiceProviderInfo.fromJson(Map<String, dynamic> json) {
@@ -173,6 +184,9 @@ class VoiceProviderInfo {
       configured: json['configured'] is bool ? json['configured'] as bool : null,
       setupEstimate: VoiceSetupEstimate.fromJson(json['setupEstimate']),
       preparationProgress: progressFraction,
+      // #192：只接受显式布尔；旧宿主缺字段 → null（保持原有可用性推导）。
+      available: json['available'] is bool ? json['available'] as bool : null,
+      reason: json['reason']?.toString() ?? '',
     );
   }
 
@@ -394,6 +408,8 @@ class VoiceCapabilities {
         if (!supported) return VoiceAvailability.unavailable;
         final local = providerOf(method);
         if (local == null) return VoiceAvailability.unavailable;
+        // #192：宿主显式标记不可用（如电脑端未启用语音服务）→ 不得降级成「需准备」。
+        if (local.available == false) return VoiceAvailability.unavailable;
         // provider 存在但未 ready/standby（含 unknown）→ 需准备，不是「可用」。
         return local.isPrepared
             ? VoiceAvailability.available
@@ -402,6 +418,7 @@ class VoiceCapabilities {
         if (!supported) return VoiceAvailability.unavailable;
         final cloud = providerOf(method);
         if (cloud == null) return VoiceAvailability.unavailable;
+        if (cloud.available == false) return VoiceAvailability.unavailable;
         // 云端只看凭据配置三态：true 可用 / false 明确不可用 / 缺失（旧宿主）未验证。
         switch (cloud.configured) {
           case true:

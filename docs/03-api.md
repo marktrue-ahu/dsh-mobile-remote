@@ -387,6 +387,7 @@
 | GET | `/m/api/balance` | DeepSeek 官方余额（服务端代查，v2.1） |
 | GET | `/m/api/account-usage` | 用量与额度（服务端代查，v3.1.5） |
 | POST | `/m/api/voice/diagnostics` | 系统识别失败诊断摘要（只写宿主日志；v3.3.2，issue #190） |
+| GET | `/m/api/voice/catalog` | 语音识别方式能力/上限/凭据三态（只读；无宿主语音服务时仍返回云端可用子集；v3.3.2，issue #192） |
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
 | POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
@@ -1827,3 +1828,51 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   - 新增字段/能力位**本身**不扩大可见面（它们只影响标题上的生产者短名）；普通模式可见面的唯一变更来自上面 Q1 的裁定。#184 的 64 项 / 300 字符 / 控制字符降级与 `/event-detail` fail-closed 原样保留。
 - **契约自检**：`tools/timeline-contract-check.mjs` 覆盖白名单派生、120 字符边界、控制字符、形状异常整字段省略、opaque 只增 `sourceLabel`、能力位同形与 SSE hello；宿主 `node --test` 另有等价用例。
 - **未验证**：真机视觉、DSH Web 截图基准（#188 Q6 待用户提供）。
+
+### 6.31 GET /m/api/voice/catalog（语音识别方式能力投影，v3.3.2 契约补记，issue #192）
+
+**用途**：手机端「语音识别方式」（系统 / 电脑端本地 / DeepSeek 云端）的权威能力投影：录音上限、音频格式、每个 provider 的准备状态、云端凭据是否存在。只读，不 prepare、不下载、不转写、不写 profile。
+
+- **方法/鉴权**：仅 `GET`；走全局 `/m/api` 鉴权门（`x-mobile-token`/cookie）。非 GET → 405。
+- **正常形状（宿主启用了 `speechToText`）**：与 issue #181 契约 `docs/history/181-voice-contract-20261201.md` §4.2 完全一致：
+
+  ```json
+  {
+    "ok": true,
+    "supported": true,
+    "maxAudioBytes": 4194304,
+    "maxDurationSeconds": 120,
+    "audioFormat": {"container":"wav","codec":"pcm16","sampleRate":16000,"channels":1,"bitsPerSample":16},
+    "providers": [
+      {"id":"sensevoice-local","name":"SenseVoiceSmall (INT8)","location":"host-local","languages":["auto","zh","en"],"preparation":"ready","configured":true},
+      {"id":"deepseek-cloud","name":"DeepSeek ASR (cloud)","location":"cloud","languages":["auto","zh"],"preparation":"","configured":true}
+    ]
+  }
+  ```
+
+- **无 `speechToText` 的宿主（issue #192：不再返回 503）**：仍返回 `200` + `ok:true` 的**可用子集**。云端 provider 与宿主本地语音栈无关（它只走电脑端解析的 Key → DeepSeek HTTP ASR），因此必须继续可见；host-local 以 `available:false` + 稳定 `reason` 显式标记不可用（**绝不伪造为可用或「需准备」**）：
+
+  ```json
+  {
+    "ok": true,
+    "supported": true,
+    "maxAudioBytes": 4194304,
+    "maxDurationSeconds": 120,
+    "audioFormat": {"container":"wav","codec":"pcm16","sampleRate":16000,"channels":1,"bitsPerSample":16},
+    "providers": [
+      {"id":"deepseek-cloud","name":"DeepSeek ASR (cloud)","location":"cloud","languages":["auto","zh","en","yue","ja","ko"],"preparation":"ready","configured":true},
+      {"id":"sensevoice-local","name":"SenseVoice (host-local)","location":"host-local","languages":[],"preparation":"","available":false,"reason":"speech-service-missing"}
+    ]
+  }
+  ```
+
+  字段纪律：
+  - `available`/`reason` 是**纯增量**字段：只在宿主明确标记不可用时出现；旧 App 忽略即可（仍按 provider 是否存在 + `preparation` 推导，不会崩）。
+  - `reason` 只允许 `voice-capabilities.js` 的稳定原因码（当前只有 `speech-service-missing`），不含路径、凭据或底层错误原文。
+  - `configured` 仍只对**可用**的云端 provider 有意义（只探 Key 存在性，绝不返回 Key）；不可用 provider 不带 `configured`。
+  - `supported:true` 表示「宿主成功投影了可用子集」，**不代表** host-local 可用；App 必须以每个 provider 的 `available`/`preparation` 为准。
+- **转写（无 `speechToText` 时）**：`POST /m/api/voice/transcribe` 仍要求显式 `providerId`；`deepseek-cloud` 由 adapter **直连** provider（不经过 `speechController`），校验顺序、体限、canonical WAV、并发闸门与错误码完全不变。host-local 在缺 controller 时仍 `503 speech-service-missing`（fail-closed）。
+- **`prepare` / `prepare/cancel`**：仍要求宿主 `speechController`；缺服务 → `503 speech-service-missing`（云端本就不可准备，返回 400 `provider-not-preparable` 的前提是有 controller）。
+- **不再周期性重试**：App 侧对 catalog 失败做退避（失败后在窗口内复用缓存失败态；进入设置/语音面板或用户手动「刷新状态」才 `force` 现取），同一失败只在状态变化时记一条 WARN，重复失败降为 debug。旧宿主（无该端点 / 旧形状）仍 fail-closed 降级，不崩。
+- **安全边界不变**：Key 只在电脑端解析并只出现在上游 `Authorization` 头；音频不落盘、不写会话事件；云端仍必须用户显式同意后才发起（计费提示保留）。catalog 响应与日志均不含 Key、音频、转写文本、路径或上游原文。
+- **未验证**：真机完整链路（真实的「无 speechToText 宿主 + 已配置 Key + 手机录音 → 云端转写」）与真实 DeepSeek 计费调用；本契约由宿主/App 单测覆盖。

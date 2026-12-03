@@ -733,7 +733,8 @@ class _SettingsScreenState extends State<SettingsScreen>
     final flow = _voiceFlow;
     if (flow == null) return;
     await flow.refreshSystemCapability();
-    await flow.refreshCatalog();
+    // GitLab #192：手动刷新/进入设置时必须现取（忽略失败退避窗口）。
+    await flow.refreshCatalog(force: true);
     final consent = await flow.cloudConsentGiven();
     if (!mounted) return;
     setState(() => _voiceCloudConsentGiven = consent);

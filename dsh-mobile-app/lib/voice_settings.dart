@@ -72,7 +72,10 @@ List<VoiceCondition> voiceConditionsFor(
       ];
     case VoiceMethod.hostLocal:
       final provider = capabilities.providerOf(VoiceMethod.hostLocal);
-      final speechOk = capabilities.supported && provider != null;
+      // #192：宿主显式 available:false（电脑端未启用语音服务）时不得画成「已启用」。
+      final speechOk = capabilities.supported &&
+          provider != null &&
+          provider.available != false;
       final phase = provider?.preparationPhase ?? 'unknown';
       VoiceConditionState modelState;
       if (provider == null) {
@@ -97,7 +100,8 @@ List<VoiceCondition> voiceConditionsFor(
           speechOk
               ? VoiceConditionState.satisfied
               : VoiceConditionState.unsatisfied,
-          detail: provider?.name ?? '',
+          // 可用时是友好名；不可用时是稳定原因码（如 speech-service-missing）。
+          detail: speechOk ? provider.name : (provider?.reason ?? ''),
         ),
         VoiceCondition('host.model', modelState, detail: phase),
       ];

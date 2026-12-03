@@ -92,6 +92,8 @@ function harness(options = {}) {
 	const adapter = createVoiceAdapter({
 		getService: () => service,
 		getController: () => (options.controllerMissing ? undefined : controller),
+		getStaticProviders: options.getStaticProviders,
+		getDirectProvider: options.getDirectProvider,
 		resolveKey: options.resolveKey,
 		logger: { warn: (message) => logs.push(message), info() {}, debug() {} },
 		limits: options.limits,
@@ -119,8 +121,8 @@ test('voiceBodyLimit 是契约纯函数：8 MiB 下限、16 MiB 上限、按 max
 	assert.equal(voiceBodyLimit(VOICE_HARD_BODY_LIMIT), VOICE_HARD_BODY_LIMIT, '不得越过 16 MiB 硬上限');
 });
 
-test('catalog：缺服务 → speech-service-missing（fail-closed，不伪造空 roster）', async () => {
-	const { adapter, logs } = harness({ service: null });
+test('catalog：缺服务且缺 controller → speech-service-missing（fail-closed，不伪造空 roster）', async () => {
+	const { adapter, logs } = harness({ service: null, controllerMissing: true });
 	await rejectsWithCode(adapter.catalog(), VOICE_REASONS.SERVICE_MISSING);
 	assert.deepEqual(logs, [], 'catalog 失败不写含内容的日志');
 });
@@ -449,4 +451,95 @@ test('buildVoiceCatalog：snapshot 抛错 → ok:false + snapshot-unavailable（
 	assert.equal(body.ok, false);
 	assert.equal(body.reason, VOICE_REASONS.SNAPSHOT_UNAVAILABLE);
 	assert.deepEqual(body.providers, []);
+});
+
+// ── GitLab #192：云端 provider 与 speechToText/controller 解耦 ────────────────
+
+const CLOUD_INFO = {
+	id: 'deepseek-cloud',
+	name: 'DeepSeek ASR (cloud)',
+	location: 'cloud',
+	languages: ['auto', 'zh'],
+	// 云端无 preparation（即时可用）；与 index.js 的静态投影一致。
+	preparation: { phase: 'ready' },
+};
+
+/** 直连云端 provider 的假实现：记录调用、校验收到的 audio 是 Buffer。 */
+function fakeDirectProvider() {
+	const calls = [];
+	return {
+		calls,
+		async transcribe(input, signal) {
+			calls.push({ input, signal });
+			return { text: '云端结果', audioSeconds: 0.2, inferenceSeconds: 0.05 };
+		},
+	};
+}
+
+test('#192：catalog 无服务但有静态云端 → 200 可用子集；host-local 标不可用+原因', async () => {
+	const { adapter } = harness({
+		service: null,
+		controllerMissing: true,
+		getStaticProviders: () => [CLOUD_INFO],
+		resolveKey: async () => 'sk-LIVE-SECRET',
+	});
+	const body = await adapter.catalog();
+	assert.equal(body.ok, true);
+	assert.equal(body.supported, true);
+	const [cloud, local] = body.providers;
+	assert.equal(cloud.id, 'deepseek-cloud');
+	assert.equal(cloud.configured, true);
+	assert.equal(local.id, 'sensevoice-local');
+	assert.equal(local.available, false);
+	assert.equal(local.reason, VOICE_REASONS.SERVICE_MISSING);
+	assert.ok(!JSON.stringify(body).includes('sk-LIVE-SECRET'));
+});
+
+test('#192：无 controller 时云端走直连（规范 WAV Buffer），不调宿主 controller', async () => {
+	const direct = fakeDirectProvider();
+	const { adapter, controller } = harness({
+		service: null,
+		controllerMissing: true,
+		getStaticProviders: () => [CLOUD_INFO],
+		getDirectProvider: (id) => (id === 'deepseek-cloud' ? direct : undefined),
+		resolveKey: async () => 'sk-LIVE',
+	});
+	const result = await adapter.transcribe({ providerId: 'deepseek-cloud', audioBase64: WAV_B64 });
+	assert.deepEqual(result, { ok: true, text: '云端结果', audioSeconds: 0.2, inferenceSeconds: 0.05 });
+	assert.equal(controller.calls.transcribe.length, 0, '不得调用宿主 controller');
+	assert.equal(direct.calls.length, 1);
+	assert.ok(Buffer.isBuffer(direct.calls[0].input.audio), '直连传规范 WAV Buffer');
+	assert.equal(direct.calls[0].input.audio.toString('base64'), WAV_B64);
+	assert.equal('language' in direct.calls[0].input, false, '未传 language 时不补默认值');
+});
+
+test('#192：无 controller 时本地 provider 仍 fail-closed；非法音频绝不直连', async () => {
+	const direct = fakeDirectProvider();
+	const { adapter } = harness({
+		service: null,
+		controllerMissing: true,
+		getStaticProviders: () => [CLOUD_INFO],
+		getDirectProvider: () => direct,
+	});
+	await rejectsWithCode(
+		adapter.transcribe({ providerId: 'sensevoice-local', audioBase64: WAV_B64 }),
+		VOICE_REASONS.SERVICE_MISSING,
+	);
+	await rejectsWithCode(
+		adapter.transcribe({ providerId: 'deepseek-cloud', audioBase64: '!!!!' }),
+		VOICE_REASONS.INVALID_AUDIO,
+	);
+	assert.equal(direct.calls.length, 0, '校验失败不得直连云端');
+});
+
+test('#192：无 controller 且云端直连不可用 → 503（不伪造可用）', async () => {
+	const { adapter } = harness({
+		service: null,
+		controllerMissing: true,
+		getStaticProviders: () => [CLOUD_INFO],
+	});
+	await rejectsWithCode(
+		adapter.transcribe({ providerId: 'deepseek-cloud', audioBase64: WAV_B64 }),
+		VOICE_REASONS.SERVICE_MISSING,
+	);
 });

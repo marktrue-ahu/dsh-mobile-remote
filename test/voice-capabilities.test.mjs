@@ -4,10 +4,13 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
 	DEFAULT_VOICE_LIMITS,
+	HOST_LOCAL_PROVIDER_ID,
 	VOICE_CAPABILITY_KEY,
 	VOICE_REASONS,
 	buildVoiceCapabilities,
+	buildVoiceCatalog,
 	projectTranscript,
+	readVoiceSnapshot,
 	validateCanonicalWave,
 	validateTranscriptionRequest,
 } from '../lib/voice-capabilities.js';
@@ -248,4 +251,90 @@ test('原因码与能力键稳定（供 UI 与端点登记引用）', () => {
 	assert.equal(VOICE_CAPABILITY_KEY, 'speech');
 	assert.equal(VOICE_REASONS.SERVICE_MISSING, 'speech-service-missing');
 	assert.equal(VOICE_REASONS.INVALID_AUDIO, 'invalid-audio');
+});
+
+// ── GitLab #192：无 speechToText 时 catalog 返回 ok:true 的可用子集 ─────────────
+
+/** 云端 provider 的 info（与 voice-cloud-provider.js 的冻结 info 同形）。 */
+const cloudInfo = {
+	id: 'deepseek-cloud',
+	name: 'DeepSeek ASR (cloud)',
+	location: 'cloud',
+	languages: ['auto', 'zh'],
+};
+
+test('#192：无语音服务 → catalog ok:true，含云端 + host-local 明确不可用（不伪造可用）', async () => {
+	const view = await buildVoiceCatalog({
+		getService: () => undefined,
+		getController: () => undefined,
+		staticProviders: [cloudInfo],
+		resolveKey: async () => true,
+	});
+	assert.equal(view.ok, true);
+	assert.equal(view.supported, true);
+	assert.equal(view.maxAudioBytes, DEFAULT_VOICE_LIMITS.maxAudioBytes);
+	assert.equal(view.maxDurationSeconds, DEFAULT_VOICE_LIMITS.maxDurationSeconds);
+	assert.deepEqual(view.providers.map((p) => p.id), ['deepseek-cloud', HOST_LOCAL_PROVIDER_ID]);
+	const [cloud, local] = view.providers;
+	assert.equal(cloud.location, 'cloud');
+	assert.equal(cloud.configured, true);
+	assert.equal(local.location, 'host-local');
+	assert.equal(local.available, false);
+	assert.equal(local.reason, VOICE_REASONS.SERVICE_MISSING);
+	assert.equal('preparationProgress' in local, false);
+	// 不是「可用但未准备」：不得给 prepare 留幻想。
+	assert.notEqual(local.preparation, 'ready');
+});
+
+test('#192：Key 缺失或解析异常 → configured:false；Key 本身不进入响应', async () => {
+	for (const resolveKey of [async () => undefined, async () => { throw new Error('sk-LEAK'); }]) {
+		const view = await buildVoiceCatalog({
+			getService: () => undefined,
+			staticProviders: [cloudInfo],
+			resolveKey,
+		});
+		const cloud = view.providers.find((p) => p.id === 'deepseek-cloud');
+		assert.equal(cloud.configured, false);
+		assert.ok(!JSON.stringify(view).includes('sk-LEAK'));
+	}
+});
+
+test('#192：无静态 provider → 仍 fail-closed（不伪造空 roster）', async () => {
+	const view = await buildVoiceCatalog({
+		getService: () => undefined,
+		getController: () => undefined,
+		resolveKey: async () => true,
+	});
+	assert.equal(view.ok, false);
+	assert.equal(view.supported, false);
+	assert.equal(view.reason, VOICE_REASONS.SERVICE_MISSING);
+	assert.deepEqual(view.providers, []);
+});
+
+test('#192：controller 独立存在（无 speechToText）→ 以 controller 的权威 roster 为准', async () => {
+	const roster = {
+		providers: [localProvider],
+		maxAudioBytes: 123456,
+		maxDurationSeconds: 30,
+	};
+	const view = await buildVoiceCatalog({
+		getService: () => undefined,
+		getController: () => ({ catalog: () => roster }),
+		staticProviders: [cloudInfo],
+	});
+	assert.equal(view.ok, true);
+	assert.deepEqual(view.providers.map((p) => p.id), ['sensevoice-local']);
+	assert.equal(view.maxDurationSeconds, 30);
+});
+
+test('#192：readVoiceSnapshot 无服务时带 host-local 占位；有服务时形状不变', () => {
+	const degraded = readVoiceSnapshot({ getService: () => undefined, staticProviders: [cloudInfo] });
+	assert.deepEqual(degraded.snapshot.providers.map((p) => p.id), ['deepseek-cloud', HOST_LOCAL_PROVIDER_ID]);
+	assert.equal(degraded.limits.maxDurationSeconds, DEFAULT_VOICE_LIMITS.maxDurationSeconds);
+
+	const normal = readVoiceSnapshot({
+		getService: () => ({ snapshot: () => ({ providers: [localProvider] }) }),
+		staticProviders: [cloudInfo],
+	});
+	assert.deepEqual(normal.snapshot.providers.map((p) => p.id), ['sensevoice-local']);
 });

@@ -11,7 +11,11 @@ import '../voice_flow.dart';
 import '../voice_input.dart';
 
 /// 方式可用性的诚实标签（面板逐项展示用）。
-String voiceAvailabilityLabel(VoiceMethod method, VoiceAvailability availability) {
+String voiceAvailabilityLabel(
+  VoiceMethod method,
+  VoiceAvailability availability, {
+  String reason = '',
+}) {
   switch (availability) {
     case VoiceAvailability.available:
       return L10n.t('可用', 'Available');
@@ -22,6 +26,10 @@ String voiceAvailabilityLabel(VoiceMethod method, VoiceAvailability availability
     case VoiceAvailability.needsPreparation:
       return L10n.t('需先准备模型', 'Needs model preparation');
     case VoiceAvailability.unavailable:
+      // GitLab #192：宿主明确说「电脑端未启用语音服务」时照实说，不笼统报「不可用」。
+      if (method == VoiceMethod.hostLocal && reason == 'speech-service-missing') {
+        return L10n.t('电脑端未启用语音服务', 'Speech service not enabled on the computer');
+      }
       return method == VoiceMethod.deepSeekCloud
           ? L10n.t('不可用（电脑端未配置凭据）', 'Unavailable (no host credentials)')
           : L10n.t('不可用', 'Unavailable');

@@ -2020,4 +2020,136 @@ void main() {
       a.dispose();
     });
   });
+
+  group('catalog 失败退避（#192）', () {
+    int catalogCalls(FakeHostBackend host) =>
+        host.paths.where((p) => p.endsWith('/voice/catalog')).length;
+
+    test('不可用时窗口内不重复请求；到点/手动 force 才重试', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend()..catalogError = true;
+      var now = DateTime(2026, 12, 3, 12, 0, 0);
+      final flow = VoiceFlow(
+        api: host.api(),
+        platform: platform,
+        pollInterval: const Duration(milliseconds: 5),
+        catalogRetryInterval: const Duration(seconds: 30),
+        clock: () => now,
+      );
+      await flow.init();
+      expect(catalogCalls(host), 1, reason: '进入会话/设置拉一次');
+      expect(flow.capabilities.supported, isFalse);
+
+      // 自动刷新（如每次点麦克风前的 catalog 刷新）在退避窗口内不得重复请求。
+      await flow.refreshCatalog();
+      await flow.refreshCatalog();
+      expect(catalogCalls(host), 1);
+      expect(flow.catalogBackoffActive, isTrue);
+
+      now = now.add(const Duration(seconds: 29));
+      await flow.refreshCatalog();
+      expect(catalogCalls(host), 1, reason: '窗口未到不重试');
+
+      now = now.add(const Duration(seconds: 1));
+      await flow.refreshCatalog();
+      expect(catalogCalls(host), 2, reason: '窗口到期自动重试一次');
+
+      // 手动刷新（设置页「刷新状态」/进入设置）无视退避窗口，立即现取。
+      now = now.add(const Duration(seconds: 1));
+      await flow.refreshCatalog(force: true);
+      expect(catalogCalls(host), 3);
+      flow.dispose();
+    });
+
+    test('恢复后清除退避；再次失败立即重试（不残留旧窗口）', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend()..catalogError = true;
+      var now = DateTime(2026, 12, 3, 12, 0, 0);
+      final flow = VoiceFlow(
+        api: host.api(),
+        platform: platform,
+        catalogRetryInterval: const Duration(seconds: 30),
+        clock: () => now,
+      );
+      await flow.init();
+      expect(flow.capabilities.supported, isFalse);
+
+      host.catalogError = false;
+      now = now.add(const Duration(seconds: 31));
+      await flow.refreshCatalog();
+      expect(flow.capabilities.supported, isTrue);
+      expect(flow.catalogBackoffActive, isFalse);
+
+      host.catalogError = true;
+      await flow.refreshCatalog();
+      expect(catalogCalls(host), 3, reason: '恢复后再次失败要立即现取');
+      expect(flow.capabilities.supported, isFalse);
+      flow.dispose();
+    });
+
+    test('退避窗口内点麦克风不再发 catalog 请求，直接如实报不可用', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend()..catalogError = true;
+      var now = DateTime(2026, 12, 3, 12, 0, 0);
+      final flow = VoiceFlow(
+        api: host.api(),
+        platform: platform,
+        catalogRetryInterval: const Duration(seconds: 30),
+        clock: () => now,
+      );
+      await flow.init();
+      expect(catalogCalls(host), 1);
+
+      final outcome = await flow.start();
+      expect(outcome, VoiceStartOutcome.unavailable);
+      expect(catalogCalls(host), 1, reason: '退避窗口内不得再次请求 catalog');
+      expect(platform.calls, isNot(contains('startRecording:120')));
+      flow.dispose();
+    });
+
+    test('只有云端可用（host-local 显式不可用）→ 云端可开录、本地如实不可用', () async {
+      SharedPreferences.setMockInitialValues({
+        'voice_method': 'deepseek-cloud',
+        'voice_cloud_consent_v1': true,
+      });
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend()
+        ..catalog = {
+          'ok': true,
+          'supported': true,
+          'maxAudioBytes': 4 * 1024 * 1024,
+          'maxDurationSeconds': 120,
+          'providers': [
+            {
+              'id': 'deepseek-cloud',
+              'name': 'DeepSeek ASR (cloud)',
+              'location': 'cloud',
+              'preparation': 'ready',
+              'configured': true,
+            },
+            {
+              'id': 'sensevoice-local',
+              'name': 'SenseVoice',
+              'location': 'host-local',
+              'preparation': '',
+              'available': false,
+              'reason': 'speech-service-missing',
+            },
+          ],
+        };
+      final flow = VoiceFlow(
+        api: host.api(),
+        platform: platform,
+        pollInterval: const Duration(milliseconds: 5),
+      );
+      await flow.init();
+      expect(flow.capsFor(VoiceMethod.hostLocal), VoiceAvailability.unavailable);
+      expect(flow.capsFor(VoiceMethod.deepSeekCloud), VoiceAvailability.available);
+
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(platform.calls, contains('startRecording:120'));
+      flow.dispose();
+    });
+  });
 }
