@@ -291,7 +291,9 @@ void main() {
         system: systemOk,
       );
       expect(missing[0].state, VoiceConditionState.unsatisfied);
-      expect(missing[1].state, VoiceConditionState.unsatisfied);
+      // GitLab #196：语音服务未加载时模型状态不可知（不画成「未准备」诱导下载）。
+      expect(missing[1].state, VoiceConditionState.unknown);
+      expect(missing[1].detail, 'speech-not-loaded');
 
       VoiceCapabilities caps(String preparation) => VoiceCapabilities.fromJson({
             'supported': true,

@@ -36,6 +36,7 @@ import '../turn_process.dart';
 import '../inline_path.dart';
 import '../voice_flow.dart';
 import '../voice_input.dart';
+import '../voice_settings.dart';
 import '../voice_native.dart';
 import '../voice_prefs.dart';
 import '../widgets/voice_input.dart';
@@ -8186,7 +8187,15 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
                   '手机没有可用的系统语音识别服务，请改用电脑端识别。',
                   'No usable system speech recognition service; use computer recognition instead.',
                 )
-              : voiceReasonText(VoiceReason.methodUnavailable),
+              : flow.method == VoiceMethod.hostLocal
+                  // GitLab #196：区分「未启用 / 待重启 / 服务缺失」，给下一步动作。
+                  ? voiceHostLocalStateText(voiceHostLocalStateForReason(
+                      flow.capabilities
+                              .providerOf(VoiceMethod.hostLocal)
+                              ?.reason ??
+                          '',
+                    ))
+                  : voiceReasonText(VoiceReason.methodUnavailable),
         );
         break;
       case VoiceStartOutcome.abortedByBackground:

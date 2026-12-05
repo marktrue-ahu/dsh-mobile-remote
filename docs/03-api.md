@@ -1829,7 +1829,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - **契约自检**：`tools/timeline-contract-check.mjs` 覆盖白名单派生、120 字符边界、控制字符、形状异常整字段省略、opaque 只增 `sourceLabel`、能力位同形与 SSE hello；宿主 `node --test` 另有等价用例。
 - **未验证**：真机视觉、DSH Web 截图基准（#188 Q6 待用户提供）。
 
-### 6.31 GET /m/api/voice/catalog（语音识别方式能力投影，v3.3.2 契约补记，issue #192）
+### 6.31 GET /m/api/voice/catalog（语音识别方式能力投影，v3.3.2 契约补记，issue #192；#196 原因细分）
 
 **用途**：手机端「语音识别方式」（系统 / 电脑端本地 / DeepSeek 云端）的权威能力投影：录音上限、音频格式、每个 provider 的准备状态、云端凭据是否存在。只读，不 prepare、不下载、不转写、不写 profile。
 
@@ -1850,7 +1850,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   }
   ```
 
-- **无 `speechToText` 的宿主（issue #192：不再返回 503）**：仍返回 `200` + `ok:true` 的**可用子集**。云端 provider 与宿主本地语音栈无关（它只走电脑端解析的 Key → DeepSeek HTTP ASR），因此必须继续可见；host-local 以 `available:false` + 稳定 `reason` 显式标记不可用（**绝不伪造为可用或「需准备」**）：
+- **无 `speechToText` 的宿主（issue #192：不再返回 503；#196：原因细分）**：仍返回 `200` + `ok:true` 的**可用子集**。云端 provider 与宿主本地语音栈无关（它只走电脑端解析的 Key → DeepSeek HTTP ASR），因此必须继续可见；host-local 以 `available:false` + 稳定 `reason` 显式标记不可用（**绝不伪造为可用或「需准备」**）。`reason` 取值由 profile 的 `dsh.profile.bundles` 声明判定（见下方字段纪律）：
 
   ```json
   {
@@ -1861,18 +1861,28 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
     "audioFormat": {"container":"wav","codec":"pcm16","sampleRate":16000,"channels":1,"bitsPerSample":16},
     "providers": [
       {"id":"deepseek-cloud","name":"DeepSeek ASR (cloud)","location":"cloud","languages":["auto","zh","en","yue","ja","ko"],"preparation":"ready","configured":true},
-      {"id":"sensevoice-local","name":"SenseVoice (host-local)","location":"host-local","languages":[],"preparation":"","available":false,"reason":"speech-service-missing"}
+      {"id":"sensevoice-local","name":"SenseVoice (host-local)","location":"host-local","languages":[],"preparation":"","available":false,"reason":"voice-input-bundle-pending-restart"}
     ]
   }
   ```
 
   字段纪律：
-  - `available`/`reason` 是**纯增量**字段：只在宿主明确标记不可用时出现；旧 App 忽略即可（仍按 provider 是否存在 + `preparation` 推导，不会崩）。
-  - `reason` 只允许 `voice-capabilities.js` 的稳定原因码（当前只有 `speech-service-missing`），不含路径、凭据或底层错误原文。
+  - `available`/`reason` 是**纯增量**字段：只在宿主明确标记不可用时出现；旧 App 忽略即可（仍按 provider 是否存在 + `preparation` 推导，不会崩）。形状不变（不新增字段名）。
+  - `reason` 只允许 `voice-capabilities.js` 的稳定原因码，不含路径、凭据或底层错误原文：
+
+    | `reason` | 含义 | 用户可操作项 |
+    |---|---|---|
+    | `voice-input-bundle-disabled` | 当前 profile 的 `dsh.profile.bundles` **未声明** `@deepseek-ai/dsh-experimental-voice-input-bundle` | 到电脑端插件管理启用该实验性 bundle |
+    | `voice-input-bundle-pending-restart` | bundle **已声明**，但 `speechToText` 服务不存在（进程启动时尚未加载） | 重启电脑端 DSH 后生效 |
+    | `speech-service-missing` | 无法判定 bundle 状态（profile `package.json` 读取/解析失败、`bundles` 形状异常、无 `profileContext`），或旧宿主 | 保持 #192 语义的通用「未启用语音服务」提示 |
+    | `provider-unprepared` / 既有 `preparation` | 服务已加载，host-local provider 存在但未 ready/standby | 复用既有 prepare/进度/失败重试引导（本端点不新增字段） |
+
+  - 判定**只读**当前活跃 profile 的 `package.json`（`profileContext.dir`）里的 `dsh.profile.bundles`：不写 profile、不 import/加载/探测该 bundle、不读凭据；任何异常一律 fail-closed 回 `speech-service-missing`。bundle 声明变更后需重启宿主才可能改变 `speechToText` 是否存在，因此「待重启」是稳态而非短暂抖动。
   - `configured` 仍只对**可用**的云端 provider 有意义（只探 Key 存在性，绝不返回 Key）；不可用 provider 不带 `configured`。
   - `supported:true` 表示「宿主成功投影了可用子集」，**不代表** host-local 可用；App 必须以每个 provider 的 `available`/`preparation` 为准。
+  - App 呈现（#196）：设置页「语音识别方式」与语音面板把上述状态映射成可操作文案——未启用 →「在电脑端插件管理启用 `@deepseek-ai/dsh-experimental-voice-input-bundle`」；待重启 →「已启用但未生效：重启电脑端 DSH 后可用」；模型未准备 → 既有 prepare 引导；就绪 → 正常可选。**不自动切换方式**，云端仍是默认（#194）。
 - **转写（无 `speechToText` 时）**：`POST /m/api/voice/transcribe` 仍要求显式 `providerId`；`deepseek-cloud` 由 adapter **直连** provider（不经过 `speechController`），校验顺序、体限、canonical WAV、并发闸门与错误码完全不变。host-local 在缺 controller 时仍 `503 speech-service-missing`（fail-closed）。
 - **`prepare` / `prepare/cancel`**：仍要求宿主 `speechController`；缺服务 → `503 speech-service-missing`（云端本就不可准备，返回 400 `provider-not-preparable` 的前提是有 controller）。
 - **不再周期性重试**：App 侧对 catalog 失败做退避（失败后在窗口内复用缓存失败态；进入设置/语音面板或用户手动「刷新状态」才 `force` 现取），同一失败只在状态变化时记一条 WARN，重复失败降为 debug。旧宿主（无该端点 / 旧形状）仍 fail-closed 降级，不崩。
-- **安全边界不变**：Key 只在电脑端解析并只出现在上游 `Authorization` 头；音频不落盘、不写会话事件；云端仍必须用户显式同意后才发起（计费提示保留）。catalog 响应与日志均不含 Key、音频、转写文本、路径或上游原文。
-- **未验证**：真机完整链路（真实的「无 speechToText 宿主 + 已配置 Key + 手机录音 → 云端转写」）与真实 DeepSeek 计费调用；本契约由宿主/App 单测覆盖。
+- **安全边界不变**：Key 只在电脑端解析并只出现在上游 `Authorization` 头；音频不落盘、不写会话事件；云端仍必须用户显式同意后才发起（计费提示保留）。catalog 响应与日志均不含 Key、音频、转写文本、路径或上游原文；#196 的 bundle 判定只多读一个 profile `package.json`，不新增写操作。
+- **未验证**：#196 四态中的「启用 bundle 后真实重启宿主 → `speechToText` 加载 → host-local 转为可用」链路、SenseVoice 模型真实下载/识别，以及真机文案呈现；真实「无 speechToText 宿主 + 已配置 Key + 手机录音 → 云端转写」与真实 DeepSeek 计费调用亦未验证。本契约由宿主/App 单测覆盖（假 profile 目录/假 ctx 与假宿主投影）。

@@ -20,6 +20,77 @@ String voiceMethodTitle(VoiceMethod method) => switch (method) {
         L10n.t('DeepSeek 云端 ASR', 'DeepSeek cloud ASR'),
     };
 
+/// 电脑端本地识别依赖的 DSH 实验性语音输入 bundle（GitLab #196；稳定包名，只用于文案）。
+const String voiceInputBundlePackage =
+    '@deepseek-ai/dsh-experimental-voice-input-bundle';
+
+/// 电脑端本地识别的细分状态（GitLab #196；由宿主 catalog 的稳定 reason 码映射）。
+///
+/// 与 [VoiceAvailability] 的分工：可用性仍是唯一判定入口（决定能否选中/开录），
+/// 本枚举只回答「为什么不可用 / 下一步做什么」，供设置页与语音面板给可操作文案。
+enum VoiceHostLocalState {
+  /// 宿主 provider 已 ready/standby，可直接录音。
+  ready,
+
+  /// 宿主语音服务已启用，但 SenseVoice 模型未准备（复用既有 prepare 引导）。
+  needsPreparation,
+
+  /// profile 的 `dsh.profile.bundles` 未声明语音输入 bundle（明确未启用）。
+  bundleDisabled,
+
+  /// bundle 已声明但 `speechToText` 服务未加载（启用后尚未重启电脑端 DSH）。
+  bundlePendingRestart,
+
+  /// 无法判定（旧宿主/读取失败/无 profile 事实）→ 保持 #192 的笼统提示。
+  serviceMissing,
+
+  /// 其它不可用（provider 缺失、投影失败、未知原因码）。
+  unavailable,
+}
+
+/// 宿主稳定 reason 码 → 细分状态（未知码不猜，回退 [VoiceHostLocalState.unavailable]）。
+VoiceHostLocalState voiceHostLocalStateForReason(String reason) => switch (reason) {
+      'voice-input-bundle-disabled' => VoiceHostLocalState.bundleDisabled,
+      'voice-input-bundle-pending-restart' =>
+        VoiceHostLocalState.bundlePendingRestart,
+      'speech-service-missing' => VoiceHostLocalState.serviceMissing,
+      _ => VoiceHostLocalState.unavailable,
+    };
+
+/// 从一次能力投影判定 host-local 细分状态（不额外发请求、不自动切换方式）。
+VoiceHostLocalState voiceHostLocalStateOf(VoiceCapabilities capabilities) {
+  final provider = capabilities.providerOf(VoiceMethod.hostLocal);
+  if (!capabilities.supported || provider == null) {
+    return VoiceHostLocalState.unavailable;
+  }
+  if (provider.available == false) {
+    return voiceHostLocalStateForReason(provider.reason);
+  }
+  return provider.isPrepared
+      ? VoiceHostLocalState.ready
+      : VoiceHostLocalState.needsPreparation;
+}
+
+/// 状态 → 可操作文案（设置页状态行、语音面板、点击提示共用同一份措辞）。
+String voiceHostLocalStateText(VoiceHostLocalState state) => switch (state) {
+      VoiceHostLocalState.ready => L10n.t('可用', 'Available'),
+      VoiceHostLocalState.needsPreparation =>
+        L10n.t('需先准备模型', 'Needs model preparation'),
+      VoiceHostLocalState.bundleDisabled => L10n.t(
+          '未启用：请在电脑端插件管理启用 $voiceInputBundlePackage',
+          'Not enabled: enable $voiceInputBundlePackage in the computer plugin manager',
+        ),
+      VoiceHostLocalState.bundlePendingRestart => L10n.t(
+          '已启用但未生效：重启电脑端 DSH 后可用',
+          'Enabled but not active yet: restart DSH on the computer',
+        ),
+      VoiceHostLocalState.serviceMissing => L10n.t(
+          '电脑端未启用语音服务',
+          'Speech service not enabled on the computer',
+        ),
+      VoiceHostLocalState.unavailable => L10n.t('不可用', 'Unavailable'),
+    };
+
 /// 单条前置条件的当前状态。
 enum VoiceConditionState {
   /// 已满足（可验证）。
@@ -78,8 +149,10 @@ List<VoiceCondition> voiceConditionsFor(
           provider.available != false;
       final phase = provider?.preparationPhase ?? 'unknown';
       VoiceConditionState modelState;
-      if (provider == null) {
-        modelState = VoiceConditionState.unsatisfied;
+      if (!speechOk) {
+        // #196：语音服务本身未加载时，模型状态不可知——不能画成「未准备」诱导下载，
+        // 也不能画成「准备中」；等用户按提示启用/重启后再检查。
+        modelState = VoiceConditionState.unknown;
       } else if (provider.isPrepared) {
         modelState = VoiceConditionState.satisfied;
       } else if (const {
@@ -100,10 +173,15 @@ List<VoiceCondition> voiceConditionsFor(
           speechOk
               ? VoiceConditionState.satisfied
               : VoiceConditionState.unsatisfied,
-          // 可用时是友好名；不可用时是稳定原因码（如 speech-service-missing）。
+          // 可用时是友好名；不可用时是稳定原因码（#192/#196 的细分值）。
           detail: speechOk ? provider.name : (provider?.reason ?? ''),
         ),
-        VoiceCondition('host.model', modelState, detail: phase),
+        VoiceCondition(
+          'host.model',
+          modelState,
+          // 服务未加载时给出稳定细节，UI 据此解释「为什么暂时看不到模型状态」。
+          detail: !speechOk ? 'speech-not-loaded' : phase,
+        ),
       ];
     case VoiceMethod.deepSeekCloud:
       final provider = capabilities.providerOf(VoiceMethod.deepSeekCloud);
