@@ -261,22 +261,42 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                   'Host speech service: enabled ($detail)',
                 );
         }
-        if (detail == 'speech-service-missing') {
-          return L10n.t(
-            '电脑端语音服务：电脑端未启用语音服务',
-            'Host speech service: speech service is not enabled on the computer',
-          );
+        // GitLab #196：按 bundle 启用/加载状态给可操作文案（未知/旧宿主保持笼统说法）。
+        switch (voiceHostLocalStateForReason(detail)) {
+          case VoiceHostLocalState.bundleDisabled:
+            return L10n.t(
+              '电脑端语音服务：未启用（请在电脑端插件管理启用 $voiceInputBundlePackage）',
+              'Host speech service: not enabled (enable $voiceInputBundlePackage in the computer plugin manager)',
+            );
+          case VoiceHostLocalState.bundlePendingRestart:
+            return L10n.t(
+              '电脑端语音服务：已启用但未生效（重启电脑端 DSH 后可用）',
+              'Host speech service: enabled but not active yet (restart DSH on the computer)',
+            );
+          case VoiceHostLocalState.serviceMissing:
+            return L10n.t(
+              '电脑端语音服务：电脑端未启用语音服务',
+              'Host speech service: speech service is not enabled on the computer',
+            );
+          case VoiceHostLocalState.ready:
+          case VoiceHostLocalState.needsPreparation:
+          case VoiceHostLocalState.unavailable:
+            return L10n.t(
+              '电脑端语音服务：不可用（电脑端未连接或未启用语音服务）',
+              'Host speech service: unavailable (host not connected or speech service disabled)',
+            );
         }
-        return L10n.t(
-          '电脑端语音服务：不可用（电脑端未连接或未启用语音服务）',
-          'Host speech service: unavailable (host not connected or speech service disabled)',
-        );
       case 'host.model':
         return switch (condition.state) {
           VoiceConditionState.satisfied =>
             L10n.t('本地模型：已准备好', 'Local model: ready'),
-          VoiceConditionState.unknown =>
-            L10n.t('本地模型：准备中…', 'Local model: preparing…'),
+          VoiceConditionState.unknown => detail == 'speech-not-loaded'
+              // GitLab #196：语音服务未加载时模型状态不可知，不诱导用户下载。
+              ? L10n.t(
+                  '本地模型：待电脑端语音服务启用后检查',
+                  'Local model: checked once the host speech service is enabled',
+                )
+              : L10n.t('本地模型：准备中…', 'Local model: preparing…'),
           VoiceConditionState.unsatisfied => detail == 'failed' ||
                   detail == 'cancelled'
               ? L10n.t(

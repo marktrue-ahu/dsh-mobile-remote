@@ -9,6 +9,7 @@ import '../l10n.dart';
 import '../theme.dart';
 import '../voice_flow.dart';
 import '../voice_input.dart';
+import '../voice_settings.dart';
 
 /// 方式可用性的诚实标签（面板逐项展示用）。
 String voiceAvailabilityLabel(
@@ -26,9 +27,9 @@ String voiceAvailabilityLabel(
     case VoiceAvailability.needsPreparation:
       return L10n.t('需先准备模型', 'Needs model preparation');
     case VoiceAvailability.unavailable:
-      // GitLab #192：宿主明确说「电脑端未启用语音服务」时照实说，不笼统报「不可用」。
-      if (method == VoiceMethod.hostLocal && reason == 'speech-service-missing') {
-        return L10n.t('电脑端未启用语音服务', 'Speech service not enabled on the computer');
+      // GitLab #192/#196：宿主明确给出的 host-local 不可用原因照实说，并给下一步动作。
+      if (method == VoiceMethod.hostLocal) {
+        return voiceHostLocalStateText(voiceHostLocalStateForReason(reason));
       }
       return method == VoiceMethod.deepSeekCloud
           ? L10n.t('不可用（电脑端未配置凭据）', 'Unavailable (no host credentials)')
@@ -454,6 +455,21 @@ class VoiceStatusCard extends StatelessWidget {
                 child: Text(
                   voiceReasonText(flow.reason),
                   style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                ),
+              ),
+            // GitLab #196：电脑端本地识别不可用时，面板也给出与设置页同源的可操作原因
+            // （未启用 / 已启用待重启 / 服务缺失），不只停在笼统「不可用」。
+            if (!interrupted &&
+                flow.reason == VoiceReason.methodUnavailable &&
+                flow.method == VoiceMethod.hostLocal)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  voiceHostLocalStateText(voiceHostLocalStateForReason(
+                    flow.capabilities.providerOf(VoiceMethod.hostLocal)?.reason ??
+                        '',
+                  )),
+                  style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
                 ),
               ),
             // GitLab #190：失败时显示稳定原因 + numeric code + 环境摘要 + 可操作提示，
