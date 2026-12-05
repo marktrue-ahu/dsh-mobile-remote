@@ -494,6 +494,15 @@
       "createdAt": "2026-12-03T03:29:54.196Z",
       "note": "dist-tags verified",
       "updatedAt": "2026-12-03T03:36:18.363Z"
+    },
+    {
+      "tag": "v3.3.2-rc.1",
+      "pluginVersion": "3.3.2-rc.1",
+      "carrierVersion": "3.3.2-rc.1-app",
+      "build": 73,
+      "integrity": "sha512-6APMR4xgyvn/R5tQCfkv+L/hy7OpgR43WE1R5D00vE4rFYMrRrTfgcY2lKDwqPvlgwCa9RuSochD0iWlGd1OzA==",
+      "status": "submitted",
+      "createdAt": "2026-12-05T15:43:54.303Z"
     }
   ]
 }
