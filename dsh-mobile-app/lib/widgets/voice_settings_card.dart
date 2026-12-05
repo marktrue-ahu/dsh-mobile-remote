@@ -50,7 +50,8 @@ class VoiceMethodSettingsSection extends StatelessWidget {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            for (final method in VoiceMethod.values)
+            // GitLab #194：云端置顶（推荐/默认），系统识别与电脑端本地识别随后。
+            for (final method in voiceMethodDisplayOrder)
               _methodTile(
                 context,
                 method: method,
@@ -144,6 +145,17 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                         voiceMethodTitle(method),
                         style: const TextStyle(fontSize: 14),
                       ),
+                      // GitLab #194：每种方式的固定说明（推荐理由/前置条件/机型风险）。
+                      Padding(
+                        padding: const EdgeInsets.only(top: 1),
+                        child: Text(
+                          voiceMethodNote(method),
+                          style: TextStyle(
+                            fontSize: 11,
+                            color: DshColors.ink3(context),
+                          ),
+                        ),
+                      ),
                       Padding(
                         padding: const EdgeInsets.only(top: 1),
                         child: Text(
@@ -155,6 +167,12 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                                     .providerOf(method)
                                     ?.reason ??
                                 '',
+                            // #194：Key 未配置时状态行直接说「电脑端未配置
+                            // DEEPSEEK_API_KEY」，不笼统报「不可用」。
+                            configuredMissing: flow.capabilities
+                                    .providerOf(method)
+                                    ?.configured ==
+                                false,
                           ),
                           style: TextStyle(
                             fontSize: 11,
@@ -167,6 +185,27 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                     ],
                   ),
                 ),
+                // GitLab #194：默认方式标记（云端「推荐 · 默认」）。
+                if (voiceMethodDefaultBadge(method).isNotEmpty)
+                  Container(
+                    margin: const EdgeInsets.only(left: 6),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: DshColors.brandSoft(context),
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      voiceMethodDefaultBadge(method),
+                      style: TextStyle(
+                        fontSize: 10,
+                        fontWeight: FontWeight.w600,
+                        color: DshColors.brand(context),
+                      ),
+                    ),
+                  ),
               ],
             ),
             const SizedBox(height: 2),
@@ -314,9 +353,11 @@ class VoiceMethodSettingsSection extends StatelessWidget {
               '电脑端凭据：已配置 DEEPSEEK_API_KEY（密钥不下发手机）',
               'Host credentials: DEEPSEEK_API_KEY configured (the key never leaves the computer)',
             ),
+          // GitLab #194：Key 缺失时明确「停用并引导」，给出在哪配、配完重启宿主；
+          // 不自动回退系统识别（保持 #181「不自动换服务」语义）。
           VoiceConditionState.unsatisfied => L10n.t(
-              '电脑端凭据：未配置 DEEPSEEK_API_KEY（密钥不下发手机；请到电脑端 设置 → 模型 填写）',
-              'Host credentials: DEEPSEEK_API_KEY not configured (the key never leaves the computer; set it in Settings → Models)',
+              '电脑端未配置 DEEPSEEK_API_KEY（密钥不下发手机；请在电脑端 设置 → 模型 填写，保存后重启宿主；不会自动切换到系统识别）',
+              'DEEPSEEK_API_KEY is not configured on the computer (the key never leaves the computer; set it in Settings → Models, save, then restart the host; the app will not fall back to system recognition)',
             ),
           VoiceConditionState.unknown => L10n.t(
               '电脑端凭据：旧宿主未报告配置状态（允许尝试，可能失败）',

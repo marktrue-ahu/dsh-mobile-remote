@@ -206,3 +206,40 @@ List<VoiceCondition> voiceConditionsFor(
       ];
   }
 }
+
+/// GitLab #194：设置页展示顺序——云端置顶（推荐/默认），系统识别与电脑端本地识别随后。
+///
+/// 只影响展示顺序，不改变 [VoiceMethod] 枚举值或持久化 key（历史偏好仍能解析）。
+const List<VoiceMethod> voiceMethodDisplayOrder = [
+  VoiceMethod.deepSeekCloud,
+  VoiceMethod.system,
+  VoiceMethod.hostLocal,
+];
+
+/// 是否为当前默认方式（GitLab #194：云端）。设置页据此显示「推荐 · 默认」标记。
+bool isDefaultVoiceMethod(VoiceMethod method) =>
+    method == VoicePreference.defaultMethod;
+
+/// 默认方式标记文案（非默认方式返回空串）。
+String voiceMethodDefaultBadge(VoiceMethod method) => isDefaultVoiceMethod(method)
+    ? L10n.t('推荐 · 默认', 'Recommended · default')
+    : '';
+
+/// 每种方式的固定说明（设置页标题下展示，不随当前可用性变化）。
+///
+/// 纪律：系统识别必须写明「取决于系统识别服务，部分机型可能不可用」；
+/// 电脑端本地识别必须写明前置条件；云端写明只需电脑端 Key 与计费。
+String voiceMethodNote(VoiceMethod method) => switch (method) {
+      VoiceMethod.deepSeekCloud => L10n.t(
+          '只需在电脑端配置 DEEPSEEK_API_KEY；音频发送到 DeepSeek 官方 ASR 并按音频时长计费。',
+          'Only DEEPSEEK_API_KEY on the computer is required; audio is sent to DeepSeek ASR and billed by duration.',
+        ),
+      VoiceMethod.system => L10n.t(
+          '取决于系统识别服务，部分机型可能不可用（国行 ROM 常见没有可用的识别服务）。',
+          'Depends on the system recognition service; unavailable on some devices (common on China ROMs).',
+        ),
+      VoiceMethod.hostLocal => L10n.t(
+          '前置条件：电脑端已启用语音服务，并已准备好本地模型（SenseVoice）。',
+          'Requires the host speech service enabled and the local model (SenseVoice) prepared.',
+        ),
+    };

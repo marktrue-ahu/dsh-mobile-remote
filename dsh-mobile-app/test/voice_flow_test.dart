@@ -1,6 +1,6 @@
 // GitLab #181：语音流程编排单测（假原生通道 + 假宿主 HTTP + 假偏好）。
 //
-// 覆盖：默认系统方式、记住方式、系统失败不保留同段、宿主准备/取消准备、
+// 覆盖：默认云端方式（#194）、记住方式、系统失败不保留同段、宿主准备/取消准备、
 // 云端首次告知与未配置凭据、后台中断保留段落并可重试、上限驱动 audioTooLong、
 // 自动触顶识别、不发送消息（无 /api/send）。
 import 'dart:async';
@@ -389,16 +389,16 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   group('初始化与方式记忆', () {
-    test('没有偏好 → 默认系统方式（4237 明确）', () async {
+    test('没有偏好 → 默认云端方式（#194 用户裁决）', () async {
       final platform = FakeVoicePlatform();
       final flow = makeFlow(platform, FakeHostBackend());
       await flow.init();
-      expect(flow.method, VoiceMethod.system);
+      expect(flow.method, VoiceMethod.deepSeekCloud);
       expect(platform.calls, contains('capability'));
       flow.dispose();
     });
 
-    test('记住了 host-local → 恢复该方式；未知值回系统', () async {
+    test('记住了 host-local → 恢复该方式；未知值回默认云端', () async {
       SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
       final flow = makeFlow(FakeVoicePlatform(), FakeHostBackend());
       await flow.init();
@@ -408,7 +408,7 @@ void main() {
       SharedPreferences.setMockInitialValues({'voice_method': 'bogus'});
       final flow2 = makeFlow(FakeVoicePlatform(), FakeHostBackend());
       await flow2.init();
-      expect(flow2.method, VoiceMethod.system);
+      expect(flow2.method, VoiceMethod.deepSeekCloud);
       flow2.dispose();
     });
 
@@ -437,7 +437,9 @@ void main() {
       );
       await chatFlow.init();
       await settingsFlow.init();
-      expect(chatFlow.method, VoiceMethod.system);
+      // GitLab #194：无偏好时两端都跟默认云端一致。
+      expect(chatFlow.method, VoiceMethod.deepSeekCloud);
+      expect(settingsFlow.method, VoiceMethod.deepSeekCloud);
 
       // 设置页写入偏好 → 会话页收到代数通知并重新读取。
       expect(await settingsFlow.chooseMethod(VoiceMethod.hostLocal), true);
@@ -449,6 +451,7 @@ void main() {
     });
 
     test('系统失败：能力位为真时 best-effort 上报白名单 JSON（#190）', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'system'});
       final platform = FakeVoicePlatform();
       final host = FakeHostBackend();
       final api = host.api()..voiceDiagnosticsSupported = true;
@@ -512,6 +515,7 @@ void main() {
     });
 
     test('旧宿主（能力位缺失）：失败不上报，不报错（#190）', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'system'});
       final platform = FakeVoicePlatform();
       final host = FakeHostBackend();
       final flow = makeFlow(platform, host);
@@ -528,6 +532,9 @@ void main() {
   });
 
   group('系统方式：识别结果只回调，不发送、不保留同段', () {
+    // GitLab #194：系统识别不再是默认，组内显式指定，保证测的是系统路径。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     test('开始→结束→最终结果', () async {
       final platform = FakeVoicePlatform();
       final host = FakeHostBackend();
@@ -849,6 +856,51 @@ void main() {
     });
   });
 
+  group('默认云端与 Key 缺失（#194）', () {
+    test('无偏好 → 云端；Key 未配置 → cloudNotConfigured，且不自动回退系统识别', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      (host.catalog['providers'] as List)[1] = {
+        'id': 'deepseek-cloud',
+        'name': 'DeepSeek ASR',
+        'location': 'cloud',
+        'preparation': 'ready',
+        'configured': false,
+      };
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      // 默认方式即云端（缺失偏好不再回系统识别）。
+      expect(flow.method, VoiceMethod.deepSeekCloud);
+      expect(flow.availability, VoiceAvailability.unavailable);
+
+      final outcome = await flow.start();
+      expect(outcome, VoiceStartOutcome.cloudNotConfigured);
+      expect(flow.reason, VoiceReason.credentialsMissing);
+      // 停用并引导：不录音、不启系统识别、不上传。
+      expect(platform.calls, isNot(contains('startRecording:120')));
+      expect(platform.calls, isNot(contains('startSystemRecognition:120')));
+      expect(host.paths, isNot(contains('/m/api/voice/transcribe')));
+      // 方式仍是云端（不自动切换）。
+      expect(flow.method, VoiceMethod.deepSeekCloud);
+      flow.dispose();
+    });
+
+    test('Key 配置好后云端可用；首次仍需告知（同意后才录音）', () async {
+      final platform = FakeVoicePlatform();
+      final host = FakeHostBackend();
+      final flow = makeFlow(platform, host);
+      await flow.init();
+      expect(await flow.start(), VoiceStartOutcome.needsCloudConsent);
+      expect(platform.calls, isNot(contains('startRecording:120')));
+
+      await flow.acceptCloudConsent();
+      expect(await flow.start(), VoiceStartOutcome.started);
+      expect(platform.calls, contains('startRecording:120'));
+      await flow.cancel();
+      flow.dispose();
+    });
+  });
+
   group('后台 / 来电中断', () {
     test('宿主方式中断：保留已录段落，回前台可识别（不自动上传）', () async {
       SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
@@ -872,6 +924,7 @@ void main() {
     });
 
     test('系统方式中断：进入等待决定，无保留段落', () async {
+      SharedPreferences.setMockInitialValues({'voice_method': 'system'});
       final platform = FakeVoicePlatform();
       final flow = makeFlow(platform, FakeHostBackend());
       await flow.init();
@@ -953,6 +1006,9 @@ void main() {
   });
 
   group('复审 P1：start 的 await 期间被后台打断（绝不在后台开麦/上传）', () {
+    // 本组多数用例验证系统方式的启动竞态；#194 后默认云端，这里显式系统方式。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     test('阻塞 catalog 时切后台：不启动原生、不识别、状态回 idle', () async {
       final platform = FakeVoicePlatform();
       final host = FakeHostBackend();
@@ -1096,6 +1152,9 @@ void main() {
   // 时序骨架：轮1 卡在 catalog/权限/原生启动 → 切后台（interrupt 作废轮1）→
   // 回前台轮2 正常 recording → 轮1 的 await 这才返回（stale）→ 必须只清理轮1自己。
   group('并发 P1：旧 start 的 stale 清理不得取消新一轮', () {
+    // 系统方式用例不再依赖「默认即系统」；#194 后默认是云端，这里显式钉住。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     /// 不变量：UI 回 idle 时原生不得还在采音（否则用户没有任何入口停）。
     void expectNoHiddenCapture(FakeVoicePlatform platform, VoiceFlow flow) {
       if (flow.phase == VoiceUiPhase.idle) {
@@ -1494,6 +1553,9 @@ void main() {
 
   // 并发 P1-2：附加式原生会话 id —— 迟到事件不误伤新一轮，跨 VoiceFlow 实例不互相停。
   group('并发 P1-2：原生会话 id（迟到事件 / 跨实例）', () {
+    // 未显式设置的用例走系统方式（#194 后默认云端，这里显式钉住被测路径）。
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     test('迟到 autoStopped（旧 sessionId）不停止、不转写新一轮', () async {
       SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
       final platform = FakeVoicePlatform();
@@ -1694,6 +1756,8 @@ void main() {
 
   // 并发 P1-3：stop/系统 stop 的会话归属 —— 迟到 stop 不得取走/停掉别人的音频。
   group('并发 P1-3：stop 的会话归属（跨实例串音）', () {
+    setUp(() => SharedPreferences.setMockInitialValues({'voice_method': 'system'}));
+
     test('a) A 触顶事件迟到 + B 起录：A 的 stop 不取 B 缓冲、不转写', () async {
       SharedPreferences.setMockInitialValues({'voice_method': 'host-local'});
       final platform = FakeVoicePlatform();

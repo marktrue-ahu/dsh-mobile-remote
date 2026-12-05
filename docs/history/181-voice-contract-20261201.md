@@ -517,8 +517,8 @@ ctx.inject(["speechToText"], (speechCtx) => {
 
 ### 7.3 方式选择与记忆
 
-- 键：全局 `shared_preferences` `voice_method`，值 = `storageKey`（`system`/`host-local`/`deepseek-cloud`）；未知值 → 回 `system`（fail-closed，不猜）。
-- 默认 `system`（4237 明确）。
+- 键：全局 `shared_preferences` `voice_method`，值 = `storageKey`（`system`/`host-local`/`deepseek-cloud`）；未知值 → 回默认方式（#194 前为 `system`，现为 `deepseek-cloud`；fail-closed，不猜）。
+- 默认 `system`（4237 明确）。**GitLab #194 起已变更**：默认改为 `deepseek-cloud`，系统识别降为可选；变更与理由见 §15（本节其余语义不变）。
 - 记忆的是**用户选择**，不是可用性：选中的方式后来变不可用 → 面板如实显示「不可用（原因）」，并保留选择（不自动换成别的）。
 - 未连接宿主时若记忆的是 host-local/cloud → 面板标「未连接电脑端」，按钮点击只提示，不回退系统方式。
 
@@ -686,3 +686,45 @@ S1 与 S2 都写 `lib/index.js` → 必须串行或事先约定插入点（建�
 2. **language 不被 provider 接受时的错误码（补充 §4.3/§4.4）**：契约表未给该场景的码。经裁定维持 **400 `unknown-provider`**（provider + language 选型整体不可用），在调用 provider 前拒绝；本轮 App 一律不传 language，无用户影响，契约表不改。
 3. **catalog 云端 `preparation` 的实际值（修正 §4.2 示例）**：DSH 的 `snapshot()` 会为无 preparation 的 provider 填 `{phase:'ready'}`，因此投影为真实的 `"ready"` 而非示例中的 `""`；App 对云端按 `configured` 判定，不做空串特判。
 4. **错误响应省略 `detail`（细化 §4.4 detail 纪律）**：语音端点错误体只回 `{error:<稳定码>}`，不带 `detail`。契约只允许 `detail` 为固定短常量，省略是安全子集；App 按 `error` 码映射 `VoiceReason`。
+
+---
+
+## 15. 默认值变更：系统识别 → DeepSeek 云端 ASR（2026-12-03，GitLab #194）
+
+> 本节记录对 §7.3「默认 `system`」的**显式变更**，不修改 §0–§14 的历史结论。
+> 用户裁决：issue #194 评论 4377（2026-12-03）。
+
+### 15.1 变更内容
+
+| 项 | #181 原契约 | #194 变更后 |
+|---|---|---|
+| 无偏好/未知偏好 | 默认 `system` | 默认 `deepseek-cloud`（`VoicePreference.defaultMethod`） |
+| 老用户已保存偏好 | 保持用户选择 | **一次性幂等迁移**：启动时把所有已保存偏好重置为云端一次；迁移标记存在后永不再改，用户之后的手动选择保留 |
+| Key 未配置 | 云端不可用，不自动换方式 | 不变（停用并引导，不自动回退系统识别）；默认方式变为云端后，此场景成为首次安装的主要状态，故补全配置指引 |
+| 系统识别 | 默认方式 | 可选方式（设置页标注「取决于系统识别服务，部分机型可能不可用」） |
+| 云端首次同意 | 必须 | 不变（发送对象 + 按音频时长计费；未同意不上传） |
+
+### 15.2 理由（实机事实）
+
+- 实机小米 14 / HyperOS 3.0.307.0 / Android 16：系统语音识别服务被指向 TTS 引擎
+  （`com.google.android.tts`），调用即 `ERROR_INSUFFICIENT_PERMISSIONS(9)`；
+  国行 ROM 常见「没有可用的标准 `RecognitionService`」。把系统识别当默认，
+  等于默认语音输入在主力机型上不可用。
+- #192 已让云端 ASR **不依赖**宿主 `speechToText`（catalog 无服务时仍投影云端 provider、
+  直接探测 `DEEPSEEK_API_KEY` 存在性），并在实机验收通过。云端因此成为唯一
+  「装好 App + 电脑端配 Key 即可用」的路径。
+- 不自动回退仍保留（#181 不变量 2）：Key 未配置时明确停用并引导配置，
+  绝不静默改送系统识别，避免用户以为在用云端/以为音频不出手机。
+
+### 15.3 实现与测试锚点
+
+- 默认值：`VoicePreference.defaultKey = 'deepseek-cloud'`、`VoicePreference.defaultMethod`；
+  `VoicePrefs.loadMethod()` 缺失/未知值回云端。
+- 迁移：独立 key `voice_method_default_cloud_migrated_v1`；只由 `main()` 在 `runApp`
+  前调用 `VoicePrefs.ensureDefaultMethodMigration()` 执行一次；进程内串行、flag 检查后写入，
+  迁移后用户选择不被覆盖。
+- UI：设置页云端置顶并标「推荐 · 默认」；系统识别标注机型风险；电脑端本地识别标注前置条件；
+  Key 缺失时设置页与语音面板均显示「电脑端未配置 DEEPSEEK_API_KEY」+「电脑端 设置 → 模型」
+  填写 + 保存后重启宿主。
+- 回归：默认值、迁移一次性/幂等、迁移后选择保留、Key 缺失不回退、云端同意流程、
+  设置页顺序与标记（`test/issue194_voice_default_cloud_test.dart` 等）。

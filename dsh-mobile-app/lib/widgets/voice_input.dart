@@ -16,6 +16,7 @@ String voiceAvailabilityLabel(
   VoiceMethod method,
   VoiceAvailability availability, {
   String reason = '',
+  bool configuredMissing = false,
 }) {
   switch (availability) {
     case VoiceAvailability.available:
@@ -31,8 +32,15 @@ String voiceAvailabilityLabel(
       if (method == VoiceMethod.hostLocal) {
         return voiceHostLocalStateText(voiceHostLocalStateForReason(reason));
       }
+      // GitLab #194：Key 未配置时点名 DEEPSEEK_API_KEY；其它原因保持笼统。
+      if (method == VoiceMethod.deepSeekCloud && configuredMissing) {
+        return L10n.t(
+          '不可用（电脑端未配置 DEEPSEEK_API_KEY）',
+          'Unavailable (DEEPSEEK_API_KEY is not configured on the computer)',
+        );
+      }
       return method == VoiceMethod.deepSeekCloud
-          ? L10n.t('不可用（电脑端未配置凭据）', 'Unavailable (no host credentials)')
+          ? L10n.t('不可用（云端未就绪）', 'Unavailable (cloud not ready)')
           : L10n.t('不可用', 'Unavailable');
   }
 }
@@ -79,9 +87,10 @@ String voiceReasonText(VoiceReason reason) {
         'This method has not been verified on a real device/host; it may fail.',
       );
     case VoiceReason.credentialsMissing:
+      // GitLab #194：默认方式为云端，Key 缺失时停用并给完整配置指引（不自动回退）。
       return L10n.t(
-        '电脑端未配置 DeepSeek 凭据（DEEPSEEK_API_KEY），云端方式不可用。',
-        'DeepSeek credentials (DEEPSEEK_API_KEY) are not configured on the computer.',
+        '电脑端未配置 DEEPSEEK_API_KEY：请在电脑端 设置 → 模型 填写，保存后重启宿主。云端方式不可用（不会自动切换到系统识别）。',
+        'DEEPSEEK_API_KEY is not configured on the computer: set it in Settings → Models, save, then restart the host. Cloud recognition is unavailable (the app will not fall back to system recognition).',
       );
     case VoiceReason.providerUnprepared:
       return L10n.t(
@@ -303,13 +312,45 @@ class VoiceStatusCard extends StatelessWidget {
     required this.onCopyDiagnostics,
   });
 
+  /// GitLab #194：当前方式是云端但电脑端未配置 `DEEPSEEK_API_KEY`。
+  ///
+  /// 默认方式已改为云端，Key 缺失时面板必须**常驻**给出「停用原因 + 在哪配 +
+  /// 配完重启宿主」，不能只在点麦克风时弹一个转瞬即逝的 toast，也不能悄悄切系统识别。
+  bool get _cloudMissingCredentials =>
+      flow.method == VoiceMethod.deepSeekCloud &&
+      flow.availability == VoiceAvailability.unavailable &&
+      flow.capabilities.providerOf(VoiceMethod.deepSeekCloud)?.configured ==
+          false;
+
   bool get _visible =>
-      flow.phase != VoiceUiPhase.idle || flow.hasRetainedClip;
+      flow.phase != VoiceUiPhase.idle ||
+      flow.hasRetainedClip ||
+      _cloudMissingCredentials;
 
   @override
   Widget build(BuildContext context) {
     if (!_visible) return const SizedBox.shrink();
     final cloud = flow.method == VoiceMethod.deepSeekCloud;
+    if (flow.phase == VoiceUiPhase.idle && _cloudMissingCredentials) {
+      return _shell(
+        context,
+        icon: Icons.key_off_outlined,
+        title: L10n.t(
+          '云端识别不可用：电脑端未配置 DEEPSEEK_API_KEY',
+          'Cloud recognition unavailable: DEEPSEEK_API_KEY is not configured on the computer',
+        ),
+        body: [
+          Text(
+            L10n.t(
+              '请在电脑端 DSH「设置 → 模型」填写 DEEPSEEK_API_KEY，保存后重启宿主；密钥不会下发手机。也可到「设置 → 对话 → 语音识别方式」手动选择手机系统识别或电脑端本地识别。',
+              'Enter DEEPSEEK_API_KEY in DSH Settings → Models on your computer, save, then restart the host; the key never reaches the phone. You can also pick phone system recognition or computer recognition in Settings → Chat → Voice input method.',
+            ),
+            style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+          ),
+        ],
+        actions: const [],
+      );
+    }
     switch (flow.phase) {
       case VoiceUiPhase.starting:
         return _shell(

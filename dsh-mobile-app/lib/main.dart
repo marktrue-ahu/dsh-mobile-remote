@@ -32,6 +32,7 @@ import 'screens/plugin_inventory_screen.dart';
 import 'screens/sheets.dart';
 import 'screens/usage_screen.dart';
 import 'toast.dart';
+import 'voice_prefs.dart';
 
 final AppStore store = AppStore();
 
@@ -51,6 +52,14 @@ void main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await AppLog.instance.init();
   AppLog.instance.log('main: 启动，baseUrl=${api.baseUrl.isNotEmpty ? "已配置" : "空"}');
+  // GitLab #194：一次性把历史语音识别方式偏好重置为云端默认（幂等；迁移后用户的
+  // 手动选择不会被覆盖）。失败不阻塞启动——loadMethod 仍以云端为默认。
+  try {
+    final migrated = await const VoicePrefs().ensureDefaultMethodMigration();
+    if (migrated) AppLog.instance.log('语音默认迁移：已重置为 DeepSeek 云端 ASR');
+  } catch (_) {
+    AppLog.instance.log('语音默认迁移：失败（按云端默认继续）');
+  }
   // 全局错误边界：build/布局异常不再白屏或静默闪退，直接显示错误文本（调试用）
   ErrorWidget.builder = (details) {
     AppLog.instance.error('build 异常: ${details.exceptionAsString()}');

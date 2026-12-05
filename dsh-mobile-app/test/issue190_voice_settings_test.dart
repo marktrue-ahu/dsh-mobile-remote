@@ -174,6 +174,20 @@ void main() {
     expect(find.text('电脑端本地识别（SenseVoice）'), findsOneWidget);
     expect(find.text('DeepSeek 云端 ASR'), findsOneWidget);
 
+    // GitLab #194：云端置顶并标「推荐 · 默认」；系统识别标注机型风险；
+    // 电脑端本地识别标注前置条件。
+    final cloudY = tester.getTopLeft(find.text('DeepSeek 云端 ASR')).dy;
+    final systemY = tester.getTopLeft(find.text('手机系统识别')).dy;
+    final hostY = tester.getTopLeft(find.text('电脑端本地识别（SenseVoice）')).dy;
+    expect(cloudY, lessThan(systemY));
+    expect(systemY, lessThan(hostY));
+    expect(find.text('推荐 · 默认'), findsOneWidget);
+    expect(
+      find.textContaining('取决于系统识别服务，部分机型可能不可用'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('前置条件：电脑端已启用语音服务'), findsOneWidget);
+
     // 系统方式：服务 + 权限满足；语言包/网络如实标「无法预验证」。
     expect(find.textContaining('系统语音识别服务：com.google.android.googlequicksearchbox'), findsOneWidget);
     expect(find.textContaining('麦克风权限：已授予'), findsOneWidget);
@@ -187,11 +201,15 @@ void main() {
     expect(backend.paths.contains('/m/api/voice/prepare'), false);
     expect(find.text('准备模型'), findsOneWidget);
 
-    // 云端：凭据缺失必须明确说明（密钥不下发手机）。
-    expect(find.textContaining('未配置 DEEPSEEK_API_KEY'), findsOneWidget);
+    // 云端：凭据缺失必须明确说明（密钥不下发手机 + 在哪配 + 配完重启宿主）。
+    expect(find.textContaining('未配置 DEEPSEEK_API_KEY'), findsWidgets);
     expect(find.textContaining('密钥不下发手机'), findsOneWidget);
-    // 计费提示可见。
-    expect(find.textContaining('按音频时长计费'), findsOneWidget);
+    expect(find.textContaining('设置 → 模型'), findsOneWidget);
+    expect(find.textContaining('重启宿主'), findsOneWidget);
+    // 不自动回退系统识别（#194 用户裁决）。
+    expect(find.textContaining('不会自动切换到系统识别'), findsOneWidget);
+    // 计费提示可见（固定说明 + 云端附加说明各一处）。
+    expect(find.textContaining('按音频时长计费'), findsWidgets);
 
     await tester.pumpWidget(const SizedBox.shrink());
     await tester.pump();
