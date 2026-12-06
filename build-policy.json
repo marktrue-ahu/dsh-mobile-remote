@@ -505,6 +505,15 @@
       "createdAt": "2026-12-05T15:43:54.303Z",
       "note": "dist-tags verified",
       "updatedAt": "2026-12-05T15:52:18.434Z"
+    },
+    {
+      "tag": "v3.3.2",
+      "pluginVersion": "3.3.2",
+      "carrierVersion": "3.3.2-app",
+      "build": 74,
+      "integrity": "sha512-1fQi3Ly3sBFIJVQVhDIz3mH3EmEVOchK6I7djqnooM6rBxPmsdf1QTHeLlCB3gtBdyWxTnNYiXExfjb8Kwk8Mw==",
+      "status": "submitted",
+      "createdAt": "2026-12-06T11:50:00.659Z"
     }
   ]
 }
