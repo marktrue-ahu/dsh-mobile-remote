@@ -71,6 +71,10 @@ class FakeResponse extends EventEmitter {
 		super();
 		this.headersSent = false;
 		this.chunks = [];
+		// issue #197 / 上游 F6：真实 http.ServerResponse 的 socket 由 node 创建，
+		// 「手机在线」判据读 `socket.destroyed`。测试替身必须建模，否则会被当成
+		// 半开连接 → 判离线（这些用例的前提是「手机在线」）。
+		this.socket = { destroyed: false, setKeepAlive() {}, setNoDelay() {} };
 	}
 	writeHead(statusCode) {
 		this.statusCode = statusCode;
@@ -86,6 +90,7 @@ class FakeResponse extends EventEmitter {
 	}
 	destroy() {
 		this.destroyed = true;
+		this.socket.destroyed = true;
 		this.emit("close");
 	}
 }
