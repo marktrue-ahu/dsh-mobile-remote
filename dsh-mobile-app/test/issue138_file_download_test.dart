@@ -230,7 +230,8 @@ void main() {
       await tester.tap(overflow);
       await tester.pumpAndSettle();
     }
-    expect(find.byKey(const ValueKey('sf-download-preview')), findsOneWidget);
+    // issue #97：预览页下载入口键名统一为 `sf-download`（与文件信息卡同页共用）。
+    expect(find.byKey(const ValueKey('sf-download')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

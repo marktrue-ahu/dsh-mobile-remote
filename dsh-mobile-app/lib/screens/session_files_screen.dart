@@ -25,7 +25,8 @@ import '../session_files_logic.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
-import '../turn_file_actions.dart' show mimeOfTurnFileName;
+import '../turn_file_actions.dart';
+import '../widgets/file_info_card.dart';
 import '../widgets/git_file_viewer.dart';
 import 'download_resume_picker.dart';
 import 'git_browser_sheet.dart';
@@ -121,6 +122,9 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       widget.initialPendingDownloads ?? const [];
   String? _doneDialogFor;
   String? _failureDialogFor;
+
+  /// issue #97：预览页直接保存进行中（断点续传组件不可用时的兜底入口）。
+  bool _downloading = false;
 
   @override
   void initState() {
@@ -678,16 +682,69 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   }
 
   List<Widget> _previewDownloadActions() {
-    if (widget.selectionMode ||
-        !_api.sessionRelativeFilesSupported ||
-        _c.previewPath.isEmpty) {
-      return const [];
+    if (widget.selectionMode || _c.previewPath.isEmpty) return const [];
+    final downloader = _downloader;
+    if (downloader == null || !_api.sessionRelativeFilesSupported) {
+      // issue #97：断点续传组件未就绪（私有目录不可用）或旧宿主没有
+      // session-relative 能力时，仍给一个「直接保存到手机」入口——F1 的保存
+      // 链路走绝对路径，旧宿主也支持，避免预览页完全没有下载动作。
+      return [
+        IconButton(
+          key: const Key('sf-download'),
+          tooltip: L10n.t('下载', 'Download'),
+          icon: _downloading
+              ? const SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Icon(Icons.download_outlined),
+          onPressed: _downloading ? null : () => unawaited(_downloadPreview()),
+        ),
+      ];
     }
     final button = _downloadActionButton(
       _c.previewPath,
       keyName: 'preview',
     );
     return button == null ? const [] : [button];
+  }
+
+  /// issue #97：预览页下载（按钮与文件信息卡共用）。
+  ///
+  /// 新宿主且断点续传控制器就绪时走 #138 的下载链路（可暂停/续传）；否则退回
+  /// F1 的 `savePreviewFileToPhone`（绝对路径流式下载 → 原生 `saveFileFromPath`）。
+  Future<void> _downloadPreview() async {
+    final path = _c.previewPath;
+    if (path.isEmpty) return;
+    final downloader = _downloader;
+    if (downloader != null && _api.sessionRelativeFilesSupported) {
+      await _startDownload(path);
+      return;
+    }
+    if (_downloading) return;
+    setState(() => _downloading = true);
+    try {
+      await savePreviewFileToPhone(
+        context,
+        api: _c.apiClient,
+        absolutePath: path,
+        name: _c.previewName,
+      );
+    } finally {
+      if (mounted) setState(() => _downloading = false);
+    }
+  }
+
+  /// 预览页是否正在下载（文件信息卡按钮据此转圈并禁用）。
+  bool get _previewDownloading {
+    final downloader = _downloader;
+    if (downloader == null || !_api.sessionRelativeFilesSupported) {
+      return _downloading;
+    }
+    if (!downloader.isCurrent(_c.previewPath)) return false;
+    return downloader.phase == SessionFileDownloadPhase.downloading ||
+        downloader.phase == SessionFileDownloadPhase.saving;
   }
 
   Widget? _downloadActionButton(String path, {required String keyName}) {
@@ -719,9 +776,14 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
         icon = const Icon(Icons.download_outlined, size: 20);
         onPressed = () => unawaited(_startDownload(path));
     }
+    final isPreview = keyName == 'preview';
     return IconButton(
-      key: ValueKey('sf-download-$keyName'),
-      tooltip: L10n.t('下载文件', 'Download file'),
+      key: isPreview
+          ? const Key('sf-download')
+          : ValueKey('sf-download-$keyName'),
+      tooltip: isPreview
+          ? L10n.t('下载', 'Download')
+          : L10n.t('下载文件', 'Download file'),
       onPressed: onPressed,
       icon: icon,
     );
@@ -910,6 +972,21 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   Widget _preview() {
     final v = _c.preview;
     if (v is PreviewUnavailable) {
+      // issue #97：不可预览不再只给一句提示——展示文件信息卡（类型/大小/
+      // 修改时间/前 64 字节 hexdump + 下载），用户能分辨「文件坏了」还是
+      // 「格式不支持预览」。返回与提交历史入口保持不变。
+      final info = _c.previewInfo;
+      if (info != null) {
+        return FileInfoCard(
+          key: const Key('sf-preview'),
+          info: info,
+          onDownload: () => unawaited(_downloadPreview()),
+          downloading: _previewDownloading,
+          leading: _previewBackButton(),
+          topActions: [..._historyActions(), ..._previewDownloadActions()],
+          keys: const FileInfoKeys(prefix: 'sf-preview'),
+        );
+      }
       return GitFileViewer(
         key: const Key('sf-preview'),
         mode: GitFileViewerMode.content,
