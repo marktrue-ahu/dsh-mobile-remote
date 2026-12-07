@@ -107,9 +107,14 @@ Future<void> showTurnFileActions(
 
 /// 下载预览中的文件到手机，返回 saved（Android 10+ 为 content:// URI）。
 ///
-/// [coordinate] 与 [absolutePath] 二选一：轮末产出物走 `/turn-file` 坐标，
-/// 会话文件浏览/确认路径走 `/files`。与「⋮ → 保存到手机」共用同一条流式下载 +
-/// 原生保存链路（保留 Android 10+ content:// 保存语义与 Android 9 私有路径降级）。
+/// [coordinate]、[absolutePath]、[relativePath] 三选一：
+/// - 轮末产出物走 `/turn-file` 坐标；
+/// - 会话文件浏览（新宿主能力存在）走 [sessionId] + [relativePath]；
+/// - 用户确认过的绝对路径（#83 行内路径、或旧宿主）走 [absolutePath]。
+///
+/// GitLab #204：能力存在时会话文件下载**只能**走 sessionId + cwd 相对路径；
+/// 绝不把绝对路径当降级 fallback（宿主无 sessionId 时按所有已登记 workspace
+/// 放行，可能跨会话读取）。
 ///
 /// [tempDir] 仅供测试注入临时目录（默认 path_provider 的应用临时目录）；
 /// [downloadClient] 仅供测试注入 HTTP 客户端（流式下载默认自建连接）。
@@ -117,14 +122,25 @@ Future<String?> downloadPreviewFileToPhone(
   Api api, {
   TurnFileCoordinate? coordinate,
   String? absolutePath,
+  String? relativePath,
+  String? sessionId,
   required String name,
   Directory? tempDir,
   http.Client? downloadClient,
 }) async {
-  assert(
-    (coordinate == null) != (absolutePath == null),
-    'coordinate 与 absolutePath 必须二选一',
-  );
+  final sources = [
+    coordinate != null,
+    absolutePath != null,
+    relativePath != null,
+  ].where((provided) => provided).length;
+  assert(sources == 1, 'coordinate / absolutePath / relativePath 必须恰好一个');
+  if (sources != 1) {
+    throw ArgumentError('coordinate / absolutePath / relativePath 必须恰好一个');
+  }
+  if (relativePath != null && (sessionId == null || sessionId.isEmpty)) {
+    // fail-closed：没有 sessionId 的相对路径请求没有会话边界，不发。
+    throw ArgumentError('sessionId 不能为空：会话相对路径下载必须带 sessionId');
+  }
   final dir = tempDir ?? await getTemporaryDirectory();
   final safeName = name.isEmpty ? 'file' : name;
   final target = File(
@@ -137,10 +153,19 @@ Future<String?> downloadPreviewFileToPhone(
         target,
         downloadClient: downloadClient,
       );
+    } else if (relativePath != null) {
+      await api.downloadFileToFile(
+        relativePath,
+        target,
+        sessionId: sessionId,
+        downloadClient: downloadClient,
+      );
     } else {
+      // #83：用户确认过的绝对路径——带显式 opt-in 头，新宿主才放行。
       await api.downloadFileToFile(
         absolutePath!,
         target,
+        absolutePathCompat: true,
         downloadClient: downloadClient,
       );
     }
@@ -164,6 +189,8 @@ Future<void> savePreviewFileToPhone(
   required Api api,
   TurnFileCoordinate? coordinate,
   String? absolutePath,
+  String? relativePath,
+  String? sessionId,
   required String name,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -183,6 +210,8 @@ Future<void> savePreviewFileToPhone(
       api,
       coordinate: coordinate,
       absolutePath: absolutePath,
+      relativePath: relativePath,
+      sessionId: sessionId,
       name: name,
     );
   } catch (e) {

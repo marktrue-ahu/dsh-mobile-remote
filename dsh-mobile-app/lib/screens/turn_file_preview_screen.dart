@@ -95,7 +95,15 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
 
   Future<DownloadPrefix> _prefix(int maxBytes) {
     final path = widget.absolutePath;
-    if (path != null) return widget.api.downloadFilePrefix(path, maxBytes);
+    if (path != null) {
+      // #83：用户确认过的绝对路径（不在轮末记录里）。GitLab #204 起新宿主对
+      // 「无 sessionId」读取 fail-closed，必须显式声明这是绝对路径预览。
+      return widget.api.downloadFilePrefix(
+        path,
+        maxBytes,
+        absolutePathCompat: true,
+      );
+    }
     return widget.api.turnFilePrefix(widget.coordinate!, maxBytes);
   }
 

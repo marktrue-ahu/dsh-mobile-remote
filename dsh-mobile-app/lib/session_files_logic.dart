@@ -471,6 +471,53 @@ String? relativePathWithinRoot(String root, String path) {
   return normalizeSessionRelativePath(rel);
 }
 
+/// 预览页下载目标（GitLab #204）。
+///
+/// 能力存在时**只**产出 `sessionId` + 会话 cwd 相对路径；只有旧宿主（没有
+/// `files.sessionRelative`）才回退绝对路径契约。这样预览页的降级 fallback
+/// 不会退化成「无 sessionId 绝对路径」——宿主在那种请求下按所有已登记 workspace
+/// 放行，可能跨会话读取。
+class PreviewDownloadTarget {
+  const PreviewDownloadTarget.sessionRelative({
+    required String this.relativePath,
+    required String this.sessionId,
+  }) : absolutePath = null;
+
+  const PreviewDownloadTarget.absolute(String this.absolutePath)
+    : relativePath = null,
+      sessionId = null;
+
+  /// 会话 cwd 相对路径（能力存在时）。
+  final String? relativePath;
+
+  /// 请求必须携带的会话 id（能力存在时）。
+  final String? sessionId;
+
+  /// 旧宿主的绝对路径（能力缺失时）。
+  final String? absolutePath;
+}
+
+/// 计算预览页下载的请求目标。
+///
+/// - 能力存在时路径必须能转成会话 cwd 相对路径且 [sessionId] 非空，否则返回
+///   null，由调用方 fail-closed 提示（绝不退回绝对路径）；
+/// - 旧宿主没有能力位时才返回 [PreviewDownloadTarget.absolute]。
+PreviewDownloadTarget? previewDownloadTarget({
+  required bool sessionRelative,
+  required String sessionId,
+  required String root,
+  required String path,
+}) {
+  if (!sessionRelative) return PreviewDownloadTarget.absolute(path);
+  if (sessionId.isEmpty) return null;
+  final relative = relativePathWithinRoot(root, path);
+  if (relative == null) return null;
+  return PreviewDownloadTarget.sessionRelative(
+    relativePath: relative,
+    sessionId: sessionId,
+  );
+}
+
 /// 路径归一：`\` → `/`，折叠重复分隔符。只用于比较，不用于拼路径。
 String normalizeBrowsePath(String path) {
   var s = path.replaceAll('\\', '/');
