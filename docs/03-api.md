@@ -477,6 +477,7 @@
 - `permissionPreset` 为 `danger-full-access` 时 `confirmDanger` 必须为 `true`，否则 `400 { "error": "risk-confirmation-required" }`（与 PC 端 Full access 需显式确认风险一致）。
 - 权限写入走 PC 端同一路径（`permission/preset` + sandbox/approval 旋钮事件）。
 - `teamEnabled`（v3.4，GitLab #200）为布尔值，切换**根会话**的智能体团队模式；休眠会话会先走与 `/send` 相同的恢复路径（不要求先有一条本地 Session），恢复失败返回 `409 session-not-live`。语义、`config.teamMode` 字段与错误码见 §6.32。
+- **组合字段请求是原子的（v3.4，GitLab #206）**：同一次 POST 可同时携带模型/强度、`permissionPreset` 与 `teamEnabled`。服务端在**任何写操作之前**完成全部校验——模型/强度的静态规则（成立条件、互斥、类型、只改强度时的 `next` 可确认性）、权限预设的可应用性与 `danger-full-access` 的 `confirmDanger`、`teamEnabled` 类型、团队能力位、`TEAM_PENDING` 锁，以及团队路径所需的休眠会话恢复。任一校验失败按对应状态码返回（`400` / `404` / `409` / `422`），且**不会改变**模型、权限或团队设置；全部通过后才按「模型 → 权限 → 团队」顺序执行。团队 pending 锁在组合请求期间覆盖整个写事务，避免检查与写入之间被另一入口插入。组合请求中团队部分依赖内核 `agentTeams.setEnabled` 等动态调用，内核侧拒绝仍按 §6.32 的错误码返回（此时先前已成功的写不会回滚——与单字段请求一致，客户端应按响应重新读取 `GET /session-config`）。
 - 模型选择会产生内核 `model/selection` 事件；`404 session-not-found` 通常表示会话不存在——但**请求带 `permissionPreset` 时，休眠（未挂载）会话也会 404**：权限预设需要本地 Session 对象才能 `applyPermissionPreset`，无法像模型/强度那样经内核 `selectModel` 对持久化会话生效（2026-10-04 补充）。
 ### 6.5 POST /m/api/sessions（新建会话）
 
@@ -1932,6 +1933,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 内核要求**活着的根 Agent**：休眠会话先走与 `/send`、`/commands` 同一条 `agents.resume` 路径（带折叠出的模型，避免恢复时静默降级），再切换；恢复不出来 → `409 session-not-live`；
 - 子代理会话由内核判定并拒绝（`TEAM_NOT_ROOT` 等错误码原样透传）；
 - 与 `POST /m/api/team`（§6.14 代理面板）共用同一把进程内 pending 锁：任一路径在写时，另一路径返回 `409 team-pending`，避免两个入口互相覆盖状态；
+- GitLab #206：与模型/权限字段组合提交时，该端点先完成全部预检（含本节的类型/能力/pending 锁与休眠恢复）再写任何字段；预检失败返回 `400`/`422`/`409`，请求里的模型/权限变更不会生效（详见 §6.4）；
 - 响应体与 GET 同形（`{ ok, sessionId, config }`），切换后即可看到新的 `config.teamMode`。
 
 **与代理面板（`/m/api/team`，issue #142）的划界（#200 取舍）**
