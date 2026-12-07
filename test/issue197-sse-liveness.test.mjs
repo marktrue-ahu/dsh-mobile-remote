@@ -7,7 +7,7 @@
 // 开 TCP keepalive，心跳先摘 `socket.destroyed` 的僵尸连接；503 分支补 `guardRes`。
 //
 // 本测试用假 response 显式控制 `res.socket.destroyed`，锁三条语义：
-//  1) 连接还在 `connections` 里、但 socket 已销毁 → 判「手机离线」，审批走离线 hold；
+//  1) 连接还在 `connections` 里、但 socket 已销毁 → 判「手机离线」，审批走离线接管（#202：不设超时）；
 //  2) socket 未销毁 → 仍判「手机在线」（防止修复退化成「永远离线」）；
 //  3) 503 响应先挂 error 守卫：客户端在 503 写出前后断开不再抛未捕获异常。
 import test from "node:test";
@@ -175,7 +175,9 @@ test("半开连接（socket 已销毁）不再被判「手机在线」：审批�
 		await sleep(20);
 
 		const text = infoLogs(harness);
-		assert.match(text, /手机接管（session-A tool=write，手机离线，最多等待 300s）/, "必须按离线 hold，而不是等满在线超时");
+		// GitLab #202 方案 A：离线接管不再按 offlineHoldMs（旧默认 300s）超时。
+		assert.match(text, /手机接管（session-A tool=write，离线：不设超时，等待结算\/容量逐出）/, "必须按离线接管，而不是等满在线超时");
+		assert.doesNotMatch(text, /最多等待 300s/, "离线不得再声称按 5 分钟超时");
 		assert.match(text, /双端呈现（手机离线，桌面兜底）/, "离线时启用桌面兜底（offlineAlsoDesktop）");
 		assert.doesNotMatch(text, /手机在线/, "半开连接不能被当作手机在线");
 
