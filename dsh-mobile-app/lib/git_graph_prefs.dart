@@ -7,9 +7,8 @@
 //   [ensureDefaultUnlimitedMigration] 永远 no-op，因此用户迁移后手动改回 5/10 不会被覆盖；
 // - 迁移先写 `'unlimited'`、后落标记：中途崩溃时下次启动重跑，结果仍是 unlimited（幂等）；
 // - 进程内并发调用通过静态队列串行，flag 在真正写入前检查，保证只写一次。
-import 'package:shared_preferences/shared_preferences.dart';
-
 import 'git_models.dart';
+import 'prefs_migration.dart';
 
 class GitGraphPrefs {
   /// 与 `AppStore` 的 `_kGitGraphBranchLimit` 保持一致（SharedPreferences 全局 key）。
@@ -22,7 +21,15 @@ class GitGraphPrefs {
   /// 迁移串行队列：同一进程内多个调用方并发触发时按序执行。
   static Future<void> _migrationQueue = Future<void>.value();
 
-  const GitGraphPrefs();
+  /// [store] 仅供测试注入持久层替身（模拟写入失败）；生产代码用默认值。
+  const GitGraphPrefs({PrefsStore? store})
+    // ignore: prefer_initializing_formals —— 公开参数名 store 与私有字段 _store 不能同名
+    : _store = store;
+
+  final PrefsStore? _store;
+
+  Future<PrefsStore> _openStore() async =>
+      _store ?? await SharedPreferencesStore.open();
 
   /// **一次性、幂等**地把已保存的档位重置为「不限」。
   ///
@@ -39,11 +46,14 @@ class GitGraphPrefs {
   }
 
   Future<bool> _runDefaultUnlimitedMigration() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getBool(migrationKey) == true) return false;
-    await prefs.setString(limitKey, GitGraphBranchLimit.unlimited.storageValue);
-    // 先改档位、后落标记：若中途崩溃，下次启动会重跑（结果仍是不限，幂等）。
-    await prefs.setBool(migrationKey, true);
-    return true;
+    final store = await _openStore();
+    // 先改档位、校验写入结果、成功后才落标记：值写失败时不落 flag，下次启动重试
+    // （#208；写入成功但崩溃时同样重跑，结果仍是不限，幂等）。
+    return writeValueThenFlag(
+      store: store,
+      valueKey: limitKey,
+      value: GitGraphBranchLimit.unlimited.storageValue,
+      flagKey: migrationKey,
+    );
   }
 }

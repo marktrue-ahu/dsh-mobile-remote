@@ -11,8 +11,8 @@
 // - `voice_cloud_consent_v1` = 是否已同意「音频发送到 DeepSeek 云端并按秒计费」；
 // - 绝不存音频、转写文字、Key、宿主地址或任何凭据。
 import 'package:flutter/foundation.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
+import 'prefs_migration.dart';
 import 'voice_input.dart';
 
 class VoicePrefs {
@@ -38,18 +38,26 @@ class VoicePrefs {
   /// 某一轮失败不影响后续调用（下一轮仍会重新判断 flag）。
   static Future<void> _migrationQueue = Future<void>.value();
 
-  const VoicePrefs();
+  /// [store] 仅供测试注入持久层替身（模拟写入失败）；生产代码用默认值。
+  const VoicePrefs({PrefsStore? store})
+    // ignore: prefer_initializing_formals —— 公开参数名 store 与私有字段 _store 不能同名
+    : _store = store;
+
+  final PrefsStore? _store;
+
+  Future<PrefsStore> _openStore() async =>
+      _store ?? await SharedPreferencesStore.open();
 
   /// 读取记住的方式；缺失/未知值 → [VoicePreference.defaultMethod]（云端，不猜）。
   Future<VoiceMethod> loadMethod() async {
-    final prefs = await SharedPreferences.getInstance();
-    return VoicePreference.parseStored(prefs.getString(methodKey)) ??
+    final store = await _openStore();
+    return VoicePreference.parseStored(store.getString(methodKey)) ??
         VoicePreference.defaultMethod;
   }
 
   Future<void> saveMethod(VoiceMethod method) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(methodKey, VoicePreference.serialize(method));
+    final store = await _openStore();
+    await store.setString(methodKey, VoicePreference.serialize(method));
     methodRevision.value++;
   }
 
@@ -68,26 +76,27 @@ class VoicePrefs {
   }
 
   Future<bool> _runDefaultMethodMigration() async {
-    final prefs = await SharedPreferences.getInstance();
-    if (prefs.getBool(methodMigrationKey) == true) return false;
-    await prefs.setString(
-      methodKey,
-      VoicePreference.serialize(VoicePreference.defaultMethod),
+    final store = await _openStore();
+    // 先改方式、校验写入结果、成功后才落标记：值写失败时不落 flag，下次启动重试
+    // （#208；写入成功但崩溃时同样重跑，结果仍是云端，幂等）。
+    final migrated = await writeValueThenFlag(
+      store: store,
+      valueKey: methodKey,
+      value: VoicePreference.serialize(VoicePreference.defaultMethod),
+      flagKey: methodMigrationKey,
     );
-    // 先改方式、后落标记：若中途崩溃，下次启动会重跑（结果仍是云端，幂等）。
-    await prefs.setBool(methodMigrationKey, true);
-    methodRevision.value++;
-    return true;
+    if (migrated) methodRevision.value++;
+    return migrated;
   }
 
   /// 云端首次启用告知是否已被接受（只存布尔）。
   Future<bool> cloudConsentGiven() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getBool(cloudConsentKey) ?? false;
+    final store = await _openStore();
+    return store.getBool(cloudConsentKey) ?? false;
   }
 
   Future<void> setCloudConsent(bool given) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setBool(cloudConsentKey, given);
+    final store = await _openStore();
+    await store.setBool(cloudConsentKey, given);
   }
 }
