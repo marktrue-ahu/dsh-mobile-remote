@@ -1671,25 +1671,28 @@ class AppStore extends ChangeNotifier {
 
   /// 把某会话的未读通知标为已读（S1：现在只有点单条才标已读，所以会积到几十条）。
   ///
-  /// 缓存只是加速手段，不是真源（issue #96）：点系统通知进会话时 App 可能刚从后台
-  /// 回来，缓存是旧的、不含这条通知——旧实现此时 `ids` 为空直接 return，一条都不标。
-  /// 现在缓存里找不到该会话的未读时，先重拉一次服务端再判定。
+  /// 缓存只是加速手段，不是真源（issue #96 / #205）：点系统通知进会话时 App 可能刚从
+  /// 后台回来，缓存是旧的。旧实现只在「缓存为空」或「缓存里没有该会话未读」时才重拉；
+  /// 缓存里只要留着该会话**一条旧未读**，`ids` 就非空 → 直接标旧 ID 返回 →
+  /// 后台期间新到的未读永远漏标。因此这里**每次进会话都先取权威列表**，
+  /// 不以缓存命中作为跳过依据；拉取结果带连接代次（profile/host/epoch/identity）守卫，
+  /// 代次变化时旧响应直接丢弃（与 #152/#207 的迟到帧同一判据）。
   Future<void> markSessionNotifsRead(String sessionId) async {
     try {
-      var items = notifs;
-      if (items.isEmpty) {
-        items = await api.notifications();
-        notifs = items;
+      final stamp = _hostReadStamp();
+      final items = await api.notifications();
+      if (!_hostReadStillCurrent(stamp)) {
+        // 请求期间连接已切换：这份列表属于上一个宿主，不得写缓存、不得据它标已读。
+        AppLog.instance.debug(
+          '通知：进入会话 $sessionId 的权威列表已过期（连接代次变化），丢弃',
+        );
+        return;
       }
-      var ids = _unreadIdsOfSession(items, sessionId);
-      if (ids.isEmpty) {
-        // 缓存非空但没命中：可能是后台期间新到的通知，或重连前拿到的旧列表。
-        items = await api.notifications();
-        notifs = items;
-        ids = _unreadIdsOfSession(items, sessionId);
-      }
+      notifs = items;
+      final ids = _unreadIdsOfSession(items, sessionId);
       if (ids.isEmpty) return;
       await api.markNotifsRead(ids: ids);
+      if (!_hostReadStillCurrent(stamp)) return;
       AppLog.instance.log('通知：进入会话 $sessionId，标记 ${ids.length} 条已读');
       await refreshNotifs(notify: false);
     } catch (e) {
