@@ -1315,28 +1315,33 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
     }
   }
 
-  /// task-28：旧宿主（无 graphTips/POST）打开面板时把已持久化的 10/不限回退 5，
-  /// 一次性 toast 并写回偏好（之后不再反复提示）。
+  /// task-28：旧宿主（无 graphTips/POST）打开面板时**只在运行时**降级为 5。
+  ///
+  /// issue #210：绝不把全局偏好写回 5——否则用户在新宿主上的「不限」默认会在连
+  /// 一次旧宿主后被永久改写，切回新宿主也无法恢复全部分支图。偏好保持原值，
+  /// 下次在新宿主打开分支图时仍按偏好决定档位/all 模式。
   void _maybeHandleLegacyLimit() {
     if (_legacyLimitNoticeDone || !mounted) return;
     final caps = widget.controller.state.capabilities;
     if (caps == null || caps.supportsGraphPost) return;
     _legacyLimitNoticeDone = true;
     final store = widget.store;
-    final needsPersist =
-        store != null && store.gitGraphBranchLimit != GitGraphBranchLimit.five;
-    if (needsPersist) {
-      unawaited(store.setGitGraphBranchLimit(GitGraphBranchLimit.five));
-    }
+    final preferred =
+        store?.gitGraphBranchLimit ?? widget.controller.branchLimit;
     if (widget.controller.branchLimit != GitGraphBranchLimit.five) {
       widget.controller.setBranchLimit(GitGraphBranchLimit.five);
     }
-    if (!needsPersist) return;
+    if (preferred == GitGraphBranchLimit.five) return;
     _toast(
-      L10n.t(
-        '电脑端版本过低：分支图上限已回退为 5',
-        'Desktop version too old: branch graph limit reverted to 5',
-      ),
+      preferred.isUnlimited
+          ? L10n.t(
+              '该电脑端不支持全部分支图，暂按最多 5 个勾选分支显示',
+              'This desktop does not support all-branch graphs; showing up to 5 selected branches for now',
+            )
+          : L10n.t(
+              '电脑端版本过低：分支图上限暂按 5 显示',
+              'Desktop version too old: graph limit temporarily capped at 5',
+            ),
     );
   }
 
@@ -1937,10 +1942,14 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
     final unlimited = widget.controller.branchLimit.isUnlimited;
     // issue #93：不限档 + 宿主 graphAll → 真正的全部分支模式（无选择集/筛选）。
     final allMode = widget.controller.graphAllMode;
-    // issue #203：旧宿主无 graphAll 时「不限」仍是选择集，必须明说，避免用户
-    // 以为看到了全部分支。
+    // issue #203/#210：旧宿主无 graphAll 时「不限」无法生效（真旧宿主已被运行时
+    // 降级为 5）；只要用户偏好仍是不限就要说明，避免误以为看到了全部分支。
+    final preferredUnlimited =
+        widget.store?.gitGraphBranchLimit.isUnlimited ?? false;
     final allModeUnsupported =
-        unlimited && !widget.controller.supportsAllGraph;
+        !widget.controller.supportsAllGraph &&
+        (unlimited || preferredUnlimited);
+    final legacySelectionCap = widget.controller.effectiveSelectionCap;
     final query = _graphQuery.trim().toLowerCase();
     final matches = state.branches.where(
       (branch) => branch.displayName.toLowerCase().contains(query),
@@ -2016,8 +2025,8 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(
                           L10n.t(
-                            '该电脑端不支持全部分支图，仍按勾选分支显示',
-                            'This desktop does not support all-branch graphs; showing selected branches',
+                            '该电脑端不支持全部分支图，暂按最多 $legacySelectionCap 个勾选分支显示',
+                            'This desktop does not support all-branch graphs; showing up to $legacySelectionCap selected branches for now',
                           ),
                           key: const Key('git-graph-all-unsupported'),
                           style: TextStyle(
