@@ -16,6 +16,7 @@ import 'attention.dart';
 import 'attention_write_queue.dart';
 import 'attention_storage.dart';
 import 'floating.dart';
+import 'git_graph_prefs.dart';
 import 'keep_alive.dart';
 import 'local_notifications.dart';
 import 'notify_diag.dart';
@@ -59,6 +60,15 @@ void main() async {
     if (migrated) AppLog.instance.log('语音默认迁移：已重置为 DeepSeek 云端 ASR');
   } catch (_) {
     AppLog.instance.log('语音默认迁移：失败（按云端默认继续）');
+  }
+  // GitLab #203：一次性把历史 git 分支图上限偏好重置为「不限制」（幂等；迁移后
+  // 用户手动改回 5/10 不会被覆盖）。必须早于 store.loadPrefs 读取档位。
+  try {
+    final migrated =
+        await const GitGraphPrefs().ensureDefaultUnlimitedMigration();
+    if (migrated) AppLog.instance.log('git 分支图默认迁移：已重置为不限制');
+  } catch (_) {
+    AppLog.instance.log('git 分支图默认迁移：失败（按默认不限继续）');
   }
   // 全局错误边界：build/布局异常不再白屏或静默闪退，直接显示错误文本（调试用）
   ErrorWidget.builder = (details) {

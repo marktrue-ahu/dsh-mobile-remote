@@ -429,7 +429,11 @@ void main() {
         fifth,
         sixth,
       ];
-    final controller = GitBrowserController(api);
+    final controller = GitBrowserController(
+      api,
+      // issue #203：默认档改为不限；本用例验证 5 档上限，显式指定。
+      branchLimit: GitGraphBranchLimit.five,
+    );
     await controller.open('session-a');
 
     await controller.openBranch(localFeature);

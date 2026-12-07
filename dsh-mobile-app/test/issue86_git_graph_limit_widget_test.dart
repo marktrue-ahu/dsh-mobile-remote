@@ -268,7 +268,7 @@ void main() {
     expect(controller.state.selectedBranches, hasLength(1), reason: '不自动全选');
     await _openFilter(tester);
     expect(
-      find.text('Selected 1 / limit Unlimited (desktop 128)'),
+      find.text('Selected 1 / limit Unlimited (up to 128 explicit)'),
       findsOneWidget,
     );
     expect(find.byKey(const Key('git-graph-select-all')), findsOneWidget);
@@ -286,7 +286,7 @@ void main() {
       containsAll(['b0', 'b1', 'b10', 'b11']),
     );
     expect(
-      find.text('Selected 4 / limit Unlimited (desktop 128)'),
+      find.text('Selected 4 / limit Unlimited (up to 128 explicit)'),
       findsOneWidget,
     );
 
@@ -379,7 +379,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('设置页三档：默认 5、切 10 后持久化，副标题显示当前值', (tester) async {
+  testWidgets('设置页三档：默认不限、切 10 后持久化，副标题显示当前值', (tester) async {
     SharedPreferences.setMockInitialValues({'dsh_mr_language': 'en'});
     final store = AppStore();
     await store.loadPrefs();
@@ -399,8 +399,19 @@ void main() {
       240,
       scrollable: find.byType(Scrollable).first,
     );
-    // 设置行 trailing 显示当前值（不是只在 sub 里）。
-    expect(find.descendant(of: row, matching: find.text('5')), findsOneWidget);
+    // 设置行 trailing 显示当前值（不是只在 sub 里）。issue #203：默认「不限」。
+    expect(
+      find.descendant(of: row, matching: find.text('Unlimited')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: row,
+        matching: find.textContaining('older desktops keep selected branches'),
+      ),
+      findsOneWidget,
+      reason: '不限档说明需覆盖旧宿主仍按勾选分支显示',
+    );
 
     await tester.tap(row);
     await tester.pumpAndSettle();
@@ -408,6 +419,7 @@ void main() {
     expect(find.byKey(const Key('git-graph-limit-10')), findsOneWidget);
     expect(find.byKey(const Key('git-graph-limit-unlimited')), findsOneWidget);
     expect(find.byKey(const Key('git-graph-limit-cancel')), findsOneWidget);
+    expect(find.text('Unlimited (default)'), findsOneWidget);
     expect(find.textContaining('Applies to all repositories'), findsOneWidget);
     await tester.tap(find.byKey(const Key('git-graph-limit-10')));
     await tester.pumpAndSettle();
@@ -491,7 +503,7 @@ void main() {
     expect(controller.state.selectedBranches, isEmpty);
     expect(find.byKey(const Key('git-graph-empty-selection')), findsOneWidget);
     expect(
-      find.text('Selected 0 / limit Unlimited (desktop 128)'),
+      find.text('Selected 0 / limit Unlimited (up to 128 explicit)'),
       findsOneWidget,
     );
     expect(api.graphCalls, callsBefore, reason: '0 选择不应发起 graph 请求');

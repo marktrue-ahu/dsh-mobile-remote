@@ -1350,7 +1350,10 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
     // re-review P2：状态里的上限用实际值 min(档位, host max)，与 controller 一致。
     final cap = widget.controller.effectiveSelectionCap;
     final label = limit.isUnlimited
-        ? L10n.t('不限（电脑端 $cap）', 'Unlimited (desktop $cap)')
+        ? L10n.t(
+            '不限（显式勾选最多 $cap 个）',
+            'Unlimited (up to $cap explicit)',
+          )
         : '$cap';
     return L10n.t(
       '已选 ${widget.controller.state.selectedBranches.length} / 上限 $label',
@@ -1440,6 +1443,9 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
         }
         final changed = await _showGraphLimitSheet(capReached: true);
         if (!mounted || !changed) return;
+        // issue #203：切到「不限」且宿主支持 all 时已进入全部分支图，没有「补选
+        // 触发项」的语义；继续 toggle 会把 graphAll 重置回选择集并让筛选按钮复现。
+        if (controller.graphAllMode) return;
         // 升档后按实际上限（可能仍受 host max 限制）补选触发项。
         final newCap = controller.effectiveSelectionCap;
         if (controller.state.selectedBranches.length >= newCap) return;
@@ -1931,6 +1937,10 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
     final unlimited = widget.controller.branchLimit.isUnlimited;
     // issue #93：不限档 + 宿主 graphAll → 真正的全部分支模式（无选择集/筛选）。
     final allMode = widget.controller.graphAllMode;
+    // issue #203：旧宿主无 graphAll 时「不限」仍是选择集，必须明说，避免用户
+    // 以为看到了全部分支。
+    final allModeUnsupported =
+        unlimited && !widget.controller.supportsAllGraph;
     final query = _graphQuery.trim().toLowerCase();
     final matches = state.branches.where(
       (branch) => branch.displayName.toLowerCase().contains(query),
@@ -2001,6 +2011,21 @@ class _GitBrowserSheetState extends State<GitBrowserSheet>
                         if (!allMode && _atSelectedBranchCap) _limitReachedChip(),
                       ],
                     ),
+                    if (allModeUnsupported)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Text(
+                          L10n.t(
+                            '该电脑端不支持全部分支图，仍按勾选分支显示',
+                            'This desktop does not support all-branch graphs; showing selected branches',
+                          ),
+                          key: const Key('git-graph-all-unsupported'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: DshColors.warn(context),
+                          ),
+                        ),
+                      ),
                   ],
                 ),
               ),

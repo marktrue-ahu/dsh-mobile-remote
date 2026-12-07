@@ -406,6 +406,17 @@ class GitBrowserController extends ChangeNotifier {
     final trimmed =
         selected.length <= cap ? 0 : selected.length - cap;
     if (trimmed > 0) selected.removeRange(cap, selected.length);
+    // issue #203：切到「不限」且宿主支持 all 模式时，必须与打开路径一样进入
+    // 全部分支图（openAllGraph）。否则这里会把 graphAll 清成 false 并只按选择集
+    // 重载，UI 的 graphAllMode 仍为 false → 筛选按钮继续显示但数据其实是选择集，
+    // 与「设置里为不限后打开」表现不一致。
+    if (allModeCapable && _state.repository != null) {
+      unawaited(openAllGraph(
+        focus: _state.repository?.currentBranch,
+        forceAll: true,
+      ));
+      return trimmed;
+    }
     _graphGeneration++; // 旧请求/旧超时作废
     _cancelGraphTimeout();
     _graphPageRequest = null;
