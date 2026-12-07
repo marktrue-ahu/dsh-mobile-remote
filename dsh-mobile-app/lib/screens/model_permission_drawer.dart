@@ -22,6 +22,7 @@ import '../toast.dart';
 import '../api.dart';
 import 'providers_screen.dart';
 import 'sheets.dart' show askDangerConfirm;
+import '../widgets/team_mode_switch.dart';
 
 /// 打开全屏抽屉。[initialTab] 0 = 模型与推理；1 = 权限预设。
 Future<void> showModelPermissionDrawer(
@@ -607,7 +608,12 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
         Expanded(
           child: ListView(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 24),
-            children: _buildModelsBody(context),
+            children: [
+              ..._buildModelsBody(context),
+              // GitLab #200（F4）：会话级团队开关。独立 widget（子代理/旧宿主/新建草稿
+              // 在 widget 内部隐藏），不改变模型列表的既有结构。
+              TeamModeSwitch(store: _store),
+            ],
           ),
         ),
       ],
