@@ -164,6 +164,23 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
     return ProfileNamespace.scopeFor(profileId, hostId);
   }
 
+  /// #207：当前连接的来源三重身份——队列/事件复核的比对基准。
+  AttentionSource get _currentAttentionSource => AttentionSource(
+    profileId: api.profileId,
+    hostId: api.hostIdentity,
+    epoch: api.connectionEpoch,
+  );
+
+  /// #207：事件是否仍属于当前连接（档案 scope + profile/host/epoch 都未变）。
+  /// 队列执行前与每个关键 await 之后都要复核，避免旧连接代的事件在重连后弹通知。
+  bool _attentionStillCurrent(AttentionEvent event, String scope) =>
+      attentionEventStillCurrent(
+        event: event,
+        scope: scope,
+        currentScope: ProfileNamespace.scope,
+        currentSource: _currentAttentionSource,
+      );
+
   Future<void> _reloadAttentionForProfile() async {
     final scope = ProfileNamespace.scope;
     // 入同一写者队列，避免与旧宿主已排队的 handle/save 并发；旧任务在队列里
@@ -183,14 +200,21 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
   }
 
   /// 通知账本的单写者队列：restore → event → persist（回放、结算、快照对账都串行）。
+  ///
+  /// [source] 可选：事件发起时的连接三重身份。队列暂停期间若发生同 host 重连
+  /// （epoch 递增而 scope 不变），旧任务在执行前/保存前被丢弃（GitLab #207）。
   Future<void> _queueAttention(
     Future<void> Function() action, {
     String? scope,
+    AttentionSource? source,
   }) {
     final captured = scope ?? ProfileNamespace.scope;
     final task = _attentionWrites.enqueue(
       scope: captured,
       currentScope: () => ProfileNamespace.scope,
+      isCurrent: source == null
+          ? null
+          : () => source.matches(_currentAttentionSource),
       action: () async {
         await _attentionReady;
         if (!mounted) return;
@@ -234,28 +258,48 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       });
     }
     // v3.3（吸收上游 #64）：通知账本单写者——恢复 → 事件 → 持久化；回放与结算同样串行。
+    // #207：事件/结算/快照都带发起连接的三重身份，队列执行前复核仍是当前连接。
     store.onAttentionEvent = (event) {
       final scope = _scopeOfSource(event.profileId, event.hostId);
-      _queueAttention(() => _handleAttention(event, scope), scope: scope);
+      _queueAttention(
+        () => _handleAttention(event, scope),
+        scope: scope,
+        source: event.connection,
+      );
     };
-    store.onAttentionResolved = (identity, profileId, hostId) {
+    store.onAttentionResolved = (identity, profileId, hostId, epoch) {
       final source = api.notificationScope;
       final scope = _scopeOfSource(profileId, hostId);
-      _queueAttention(() async {
+      final captured = AttentionSource(
+        profileId: profileId,
+        hostId: hostId,
+        epoch: epoch,
+      );
+      Future<void> resolveQueued() async {
         final id = _ledger.resolveByIdentity(identity, source: source);
-        if (id != null) {
-          await LocalNotifier.instance.cancel(id);
-          AppLog.instance.log('通知：结算撤销 identity=$identity id=$id');
-        }
-      }, scope: scope);
+        if (id == null) return;
+        // #207：账本查询后、真正撤销通知前再复核一次连接代。
+        if (!captured.matches(_currentAttentionSource)) return;
+        await LocalNotifier.instance.cancel(id);
+        AppLog.instance.log('通知：结算撤销 identity=$identity id=$id');
+      }
+
+      _queueAttention(resolveQueued, scope: scope, source: captured);
     };
-    store.onAttentionSnapshot = (source, pendingKeys, profileId, hostId) {
+    store.onAttentionSnapshot = (source, pending, profileId, hostId, epoch) {
       final scope = _scopeOfSource(profileId, hostId);
-      _queueAttention(() async {
-        for (final id in _ledger.reconcile(source, pendingKeys)) {
+      final captured = AttentionSource(
+        profileId: profileId,
+        hostId: hostId,
+        epoch: epoch,
+      );
+      Future<void> reconcileQueued() async {
+        for (final id in _ledger.reconcile(source, pending)) {
           await LocalNotifier.instance.cancel(id);
         }
-      }, scope: scope);
+      }
+
+      _queueAttention(reconcileQueued, scope: scope, source: captured);
     };
     // S1：进入会话 → 收掉横幅（未读标已读由 store 负责）。
     store.onChatOpened = (sessionId) {
@@ -437,9 +481,14 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
   }
 
   /// M1a：一条审批/问询事件的完整处理链路（判据 → 去重 → 展示 → 回写 ledger）。
+  ///
+  /// #207：每个关键 await（availability / showAttentionEvent）前后都复核连接代，
+  /// 旧连接的完成帧不得在重连后弹系统通知；已弹出的则撤掉。
   Future<void> _handleAttention(AttentionEvent event, String scope) async {
-    if (ProfileNamespace.scope != scope) return;
+    if (!_attentionStillCurrent(event, scope)) return;
     final available = await LocalNotifier.instance.availability();
+    // await 期间可能已重连（epoch 递增而 scope 不变）→ 旧事件丢弃。
+    if (!_attentionStillCurrent(event, scope)) return;
     final snapshot = AttentionSnapshot(
       phase: _resumed ? AppPhase.foreground : AppPhase.background,
       permissionGranted: available.permission,
@@ -471,7 +520,12 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
       return;
     }
     if (!reserved && entry?.status != AttentionStatus.blocked) return;
-    if (ProfileNamespace.scope != scope) return;
+    if (!_attentionStillCurrent(event, scope)) {
+      // #207：旧连接代不再展示。本次占位不得留在账本里，否则新连接上同 key 的
+      // 真实完成事件会被当成「近期已提醒」而漏报。
+      if (reserved) _ledger.forget(event.key);
+      return;
+    }
     String? title;
     for (final s in store.sessions) {
       if (s.id == event.sessionId) {
@@ -494,8 +548,10 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
           : null,
       sessionTitle: title,
     );
-    if (ProfileNamespace.scope != scope) {
+    if (!_attentionStillCurrent(event, scope)) {
+      // 展示期间连接代变了：撤销刚弹出的通知，并清掉本次占位（理由同上）。
       await LocalNotifier.instance.cancel(event.notificationId);
+      if (reserved) _ledger.forget(event.key);
       return;
     }
     final status = switch (result) {
