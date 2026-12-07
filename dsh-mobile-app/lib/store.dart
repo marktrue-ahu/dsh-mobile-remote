@@ -205,6 +205,19 @@ class AppStore extends ChangeNotifier {
 
   // ── 数据 ──
   String? sessionId; // 当前会话
+
+  /// GitLab #200（F4）：当前会话是否是**子代理**会话（团队模式只属于根会话）。
+  ///
+  /// 只认 `origin`，不用 `parentSession`——用户主动 fork 的会话有 parentSession 但它是
+  /// 新的根，可以有自己的团队选择（与 ADR / Session 模型注释一致）。
+  bool get currentSessionIsSubagent {
+    final id = sessionId;
+    if (id == null) return false;
+    for (final s in sessions) {
+      if (s.id == id) return s.origin == 'subagent';
+    }
+    return false;
+  }
   Catalog? catalog;
   SessionConfig sessionConfig = SessionConfig();
   List<Session> sessions = [];
