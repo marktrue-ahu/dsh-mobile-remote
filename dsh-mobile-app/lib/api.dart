@@ -352,6 +352,20 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 路径契约（不会把相对路径发进旧实现导致 404/错文件）。
   bool sessionRelativeFilesSupported = false;
 
+  /// GitLab #204：新 App 的 `/api/files` 读取契约声明（恒为 `session`）。
+  ///
+  /// 本 App 的会话文件读取一律带 `sessionId` + 会话 cwd 相对路径；宿主据此把
+  /// 「声明了契约却省略 sessionId」的请求 fail-closed（`400 session-required`），
+  /// 不再按所有已登记 workspace 放行。没有这个头的旧 App 仍走绝对路径兼容分支。
+  static const filesContractHeader = 'x-mobile-files-contract';
+  static const filesContractSession = 'session';
+
+  /// GitLab #204：**用户确认过的绝对路径**读取的显式 opt-in 请求头。
+  ///
+  /// 只有 #83 行内绝对路径预览（用户在确认框里同意读取电脑上的该路径）才带它。
+  /// 会话文件下载不得用它，必须走 `sessionId` + 会话 cwd 相对路径。
+  static const absolutePathHeader = 'x-mobile-files-absolute';
+
   /// issue #157：服务端是否声明 `files.imagePreview`（会话文件图片预览）。
   /// 旧插件缺失 → false，文件列表回退旧的文本/二进制预览路径。
   bool filesImagePreviewSupported = false;
@@ -888,6 +902,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     if (token.isNotEmpty) 'x-mobile-token': token,
     // 电脑端据此判定两端对齐；旧 App 不带这个头，那本身就是"旧 App"的信号
     if (appVersion.isNotEmpty) 'x-mobile-app-version': appVersion,
+    // GitLab #204：声明文件读取契约——宿主对省略 sessionId 的请求 fail-closed。
+    filesContractHeader: filesContractSession,
   };
 
   Future<Map<String, dynamic>> getJson(
@@ -979,6 +995,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     Duration connectTimeout = const Duration(seconds: 15),
     Duration idleTimeout = const Duration(seconds: 30),
     http.Client? downloadClient,
+    Map<String, String>? extraHeaders,
   }) async {
     if (startOffset < 0 ||
         (startOffset > 0 &&
@@ -1028,6 +1045,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       req.headers.addAll(_headers);
       req.headers.remove('content-type');
       req.headers['accept-encoding'] = 'identity';
+      if (extraHeaders != null) req.headers.addAll(extraHeaders);
       if (startOffset > 0) {
         req.headers['range'] = 'bytes=$startOffset-';
         if (expectedEtag != null) req.headers['if-range'] = expectedEtag;
@@ -1134,6 +1152,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     Duration connectTimeout = const Duration(seconds: 15),
     Duration idleTimeout = const Duration(seconds: 30),
     http.Client? downloadClient,
+    Map<String, String>? extraHeaders,
   }) async {
     if (maxBytes <= 0) throw ArgumentError.value(maxBytes, 'maxBytes');
     final client = downloadClient ?? _client;
@@ -1141,6 +1160,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       final req = http.Request('GET', uri)..followRedirects = false;
       req.headers.addAll(_headers);
       req.headers.remove('content-type');
+      if (extraHeaders != null) req.headers.addAll(extraHeaders);
       if (fileRangeSupported) {
         req.headers['range'] = 'bytes=0-${maxBytes - 1}';
       }
@@ -1197,10 +1217,15 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   ///
   /// [sessionId] 非空时与 [downloadFilePrefix] 一致：服务端按会话 cwd 校验
   /// [remotePath]（应为相对路径）；#138 会话文件浏览走这条路径。
+  ///
+  /// GitLab #204：[absolutePathCompat] 只给**用户确认过的绝对路径**（#83 行内
+  /// 路径预览）用；它会带 `x-mobile-files-absolute` 头，让新宿主放行这个显式
+  /// 的绝对路径读取。会话文件下载不得用它，必须传 [sessionId] + 相对路径。
   Future<DownloadResult> downloadFileToFile(
     String remotePath,
     File target, {
     String? sessionId,
+    bool absolutePathCompat = false,
     DownloadCancelToken? cancel,
     void Function(DownloadProgress)? onProgress,
     Future<void> Function(DownloadMetadata)? onMetadata,
@@ -1225,16 +1250,19 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     connectTimeout: connectTimeout,
     idleTimeout: idleTimeout,
     downloadClient: downloadClient,
+    extraHeaders: absolutePathCompat ? const {absolutePathHeader: '1'} : null,
   );
 
   /// `/api/files?path=` 的前缀读取入口（保留既有签名/语义）。
   ///
   /// [sessionId] 非空时服务端按该会话 cwd 校验相对路径（GitLab #16）；旧调用
-  /// 仍可省略，服务端按已注册工作区做兼容收紧。
+  /// 仍可省略，服务端按已注册工作区做兼容收紧。[absolutePathCompat] 语义同
+  /// [downloadFileToFile]：只给用户确认过的绝对路径预览用。
   Future<DownloadPrefix> downloadFilePrefix(
     String remotePath,
     int maxBytes, {
     String? sessionId,
+    bool absolutePathCompat = false,
     Duration connectTimeout = const Duration(seconds: 15),
     Duration idleTimeout = const Duration(seconds: 30),
     http.Client? downloadClient,
@@ -1247,6 +1275,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     connectTimeout: connectTimeout,
     idleTimeout: idleTimeout,
     downloadClient: downloadClient,
+    extraHeaders: absolutePathCompat ? const {absolutePathHeader: '1'} : null,
   );
 
   /// `/turn-file` 坐标 URI：客户端只给记录坐标，不给路径（§6.23）。

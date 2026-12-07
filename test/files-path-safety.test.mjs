@@ -267,6 +267,125 @@ test("session 模式：非法/过期会话与跨会话路径拒绝", async () =>
 	}
 });
 
+test("session 模式：跨注册根的中间目录符号链接换向被拒绝（GitLab #204）", async (t) => {
+	const rootA = makeWorkspace("wb-path-root-a-");
+	const rootB = makeWorkspace("wb-path-root-b-");
+	writeFileSync(join(rootB, "secret-in-b.txt"), "B-SECRET\n");
+	// rootB 也是**已登记** workspace：换向到另一个注册根不能绕过会话 cwd 收紧。
+	let linkCreated = true;
+	try {
+		symlinkSync(rootB, join(rootA, "cross-root"));
+	} catch (err) {
+		linkCreated = false;
+		t.skip(`宿主不允许创建符号链接（${err.code}），跳过跨根换向部分`);
+	}
+	const harness = createHarness({
+		sessions: new Map([["s1", sessionFor("s1", rootA)]]),
+		workspaceRoots: [rootA, rootB],
+	});
+	const harnessB = createHarness({
+		sessions: new Map([["s2", sessionFor("s2", rootB)]]),
+		workspaceRoots: [rootA, rootB],
+	});
+	try {
+		if (linkCreated) {
+			const crossed = await call(harness.route, {
+				url: filesUrl({ sessionId: "s1", path: "cross-root/secret-in-b.txt" }),
+			});
+			assert.equal(crossed.status, 403, "换向到另一个注册根必须拒绝");
+			assert.equal(crossed.body.error, "path-outside-workspace");
+			assert.ok(!crossed.text.includes("B-SECRET"), "不得泄露跨会话内容");
+
+			// 同一条链路的目录入口也拒绝：词法路径在 rootA 内，拒绝来自 open 的
+			// O_NOFOLLOW/ELOOP 与 /proc/self/fd 复核，而不是字符串前缀。
+			const linkDir = await call(harness.route, {
+				url: filesUrl({ sessionId: "s1", path: "cross-root" }),
+			});
+			assert.equal(linkDir.status, 403);
+			assert.equal(linkDir.body.error, "path-outside-workspace");
+		}
+		// 同一文件在它自己的会话（cwd=rootB）里仍可读：拒绝的是跨会话，不是路径本身。
+		const own = await call(harnessB.route, {
+			url: filesUrl({ sessionId: "s2", path: "secret-in-b.txt" }),
+		});
+		assert.equal(own.status, 200);
+		assert.equal(own.raw.toString("utf8"), "B-SECRET\n");
+	} finally {
+		harness.clean();
+		harnessB.clean();
+	}
+});
+
+test("无 sessionId 分支：仅未声明会话契约的旧 App 放行（GitLab #204）", async () => {
+	const root = makeWorkspace();
+	const harness = createHarness({ workspaceRoots: [root] });
+	const absolute = join(root, "README.md");
+	try {
+		// 旧 App：没有 x-mobile-files-contract 声明 → 维持「已注册工作区内的绝对
+		// 路径」兼容契约。即使旧 App 上报了版本头也不能因此收紧（否则旧 App 的
+		// 会话文件浏览会整体 400）。
+		const legacy = await call(harness.route, { url: filesUrl({ path: absolute }) });
+		assert.equal(legacy.status, 200);
+		assert.equal(legacy.raw.toString("utf8"), "hello 世界\n");
+
+		const legacyVersioned = await call(harness.route, {
+			url: filesUrl({ path: absolute }),
+			headers: { "x-mobile-app-version": "3.2.0+60" },
+		});
+		assert.equal(legacyVersioned.status, 200);
+
+		// 新 App（声明 x-mobile-files-contract: session）省略 sessionId：fail-closed，
+		// 避免降级 fallback 借「所有已登记 workspace」跨会话读取。
+		const newApp = await call(harness.route, {
+			url: filesUrl({ path: absolute }),
+			headers: { "x-mobile-files-contract": "session" },
+		});
+		assert.equal(newApp.status, 400);
+		assert.equal(newApp.body.error, "session-required");
+
+		// #83 用户确认过的行内绝对路径预览：显式 opt-in 才放行。
+		const optedIn = await call(harness.route, {
+			url: filesUrl({ path: absolute }),
+			headers: {
+				"x-mobile-files-contract": "session",
+				"x-mobile-files-absolute": "1",
+			},
+		});
+		assert.equal(optedIn.status, 200);
+		assert.equal(optedIn.raw.toString("utf8"), "hello 世界\n");
+
+		// opt-in 不能突破「已登记工作区」限制。
+		const outside = makeWorkspace("wb-path-optin-outside-");
+		writeFileSync(join(outside, "secret.txt"), "no\n");
+		const optInOutside = await call(harness.route, {
+			url: filesUrl({ path: join(outside, "secret.txt") }),
+			headers: {
+				"x-mobile-files-contract": "session",
+				"x-mobile-files-absolute": "1",
+			},
+		});
+		assert.equal(optInOutside.status, 403);
+		assert.equal(optInOutside.body.error, "path-outside-workspace");
+	} finally {
+		harness.clean();
+	}
+
+	// 新 App 带 sessionId 的会话相对路径照旧放行（契约头不影响 session 分支）。
+	const sessionHarness = createHarness({
+		sessions: new Map([["s1", sessionFor("s1", root)]]),
+	});
+	try {
+		const withContract = await call(sessionHarness.route, {
+			url: filesUrl({ sessionId: "s1", path: "README.md" }),
+			headers: { "x-mobile-files-contract": "session" },
+		});
+		assert.equal(withContract.status, 200);
+		assert.equal(withContract.raw.toString("utf8"), "hello 世界\n");
+	} finally {
+		sessionHarness.clean();
+	}
+});
+
 test("旧调用兼容：无 sessionId 仅允许已注册工作区内的绝对路径", async () => {
 	const root = makeWorkspace();
 	const outside = makeWorkspace("wb-path-unregistered-");

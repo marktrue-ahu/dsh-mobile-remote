@@ -686,8 +686,11 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     final downloader = _downloader;
     if (downloader == null || !_api.sessionRelativeFilesSupported) {
       // issue #97：断点续传组件未就绪（私有目录不可用）或旧宿主没有
-      // session-relative 能力时，仍给一个「直接保存到手机」入口——F1 的保存
-      // 链路走绝对路径，旧宿主也支持，避免预览页完全没有下载动作。
+      // session-relative 能力时，仍给一个「直接保存到手机」入口，避免预览页
+      // 完全没有下载动作。
+      //
+      // GitLab #204：新宿主（能力存在）且组件未就绪时，这个入口的请求仍是
+      // sessionId + cwd 相对路径；只有旧宿主才回退绝对路径契约。
       return [
         IconButton(
           key: const Key('sf-download'),
@@ -712,8 +715,11 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
 
   /// issue #97：预览页下载（按钮与文件信息卡共用）。
   ///
-  /// 新宿主且断点续传控制器就绪时走 #138 的下载链路（可暂停/续传）；否则退回
-  /// F1 的 `savePreviewFileToPhone`（绝对路径流式下载 → 原生 `saveFileFromPath`）。
+  /// 新宿主且断点续传控制器就绪时走 #138 的下载链路（可暂停/续传）。否则退回
+  /// `savePreviewFileToPhone` 的流式下载 → 原生 `saveFileFromPath`：
+  /// - 能力存在（新宿主）时**仍带 sessionId + 会话 cwd 相对路径**（GitLab #204）；
+  ///   路径不在 cwd 内则 fail-closed 提示，绝不退回无 sessionId 绝对路径；
+  /// - 旧宿主没有 session-relative 能力时维持 F1 的绝对路径契约。
   Future<void> _downloadPreview() async {
     final path = _c.previewPath;
     if (path.isEmpty) return;
@@ -725,10 +731,31 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     if (_downloading) return;
     setState(() => _downloading = true);
     try {
+      // GitLab #204：宿主在「无 sessionId」时按所有已登记 workspace 放行，
+      // 降级 fallback 绝不能把会话文件当绝对路径发出去：能力存在 → sessionId
+      // + cwd 相对路径；路径越界 → fail-closed 提示。
+      final target = previewDownloadTarget(
+        sessionRelative: _api.sessionRelativeFilesSupported,
+        sessionId: widget.sessionId,
+        root: _c.root,
+        path: path,
+      );
+      if (target == null) {
+        showToast(
+          context,
+          L10n.t(
+            '无法下载：文件不在当前会话工作目录内',
+            'Cannot download: file is outside this session workspace',
+          ),
+        );
+        return;
+      }
       await savePreviewFileToPhone(
         context,
         api: _c.apiClient,
-        absolutePath: path,
+        absolutePath: target.absolutePath,
+        relativePath: target.relativePath,
+        sessionId: target.sessionId,
         name: _c.previewName,
       );
     } finally {
