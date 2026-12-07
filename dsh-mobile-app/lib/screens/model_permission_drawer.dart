@@ -24,11 +24,22 @@ import 'providers_screen.dart';
 import 'sheets.dart' show askDangerConfirm;
 
 /// 打开全屏抽屉。[initialTab] 0 = 模型与推理；1 = 权限预设。
+///
+/// #201：传入 [draft] / [permissionDraft] 即进入「新建会话」模式——抽屉只把
+/// 选择写进草稿（[onDraftChanged] 通知调用方刷新），不触碰当前会话的
+/// `sessionConfig`；点「创建」时由调用方随创建请求提交。两条入口共用本组件。
 Future<void> showModelPermissionDrawer(
   BuildContext context,
   AppStore store, {
   int initialTab = 0,
+  NewSessionModelDraft? draft,
+  NewSessionPermissionDraft? permissionDraft,
+  VoidCallback? onDraftChanged,
 }) {
+  assert(
+    draft == null || permissionDraft != null,
+    '新建会话模式必须同时提供模型与权限草稿',
+  );
   final hostContext = context;
   return showModalBottomSheet<void>(
     context: context,
@@ -45,10 +56,16 @@ Future<void> showModelPermissionDrawer(
       child: ModelPermissionDrawer(
         store: store,
         initialTab: initialTab,
-        onOpenProviders: () {
-          Navigator.of(sheetCtx).pop();
-          openProviders(hostContext, store);
-        },
+        draft: draft,
+        permissionDraft: permissionDraft,
+        onDraftChanged: onDraftChanged,
+        // 新建会话不离开草稿弹层；会话内仍保留「前往提供商设置」回退入口。
+        onOpenProviders: draft != null
+            ? null
+            : () {
+                Navigator.of(sheetCtx).pop();
+                openProviders(hostContext, store);
+              },
       ),
     ),
   );
@@ -59,11 +76,23 @@ class ModelPermissionDrawer extends StatefulWidget {
   final int initialTab;
   final VoidCallback? onOpenProviders;
 
+  /// #201：新建会话模型草稿；null 表示会话内模式（直接写 `sessionConfig`）。
+  final NewSessionModelDraft? draft;
+
+  /// #201：新建会话权限草稿；与 [draft] 同时提供。
+  final NewSessionPermissionDraft? permissionDraft;
+
+  /// #201：草稿变化后通知调用方（新建会话弹层刷新摘要行）。
+  final VoidCallback? onDraftChanged;
+
   const ModelPermissionDrawer({
     super.key,
     required this.store,
     this.initialTab = 0,
     this.onOpenProviders,
+    this.draft,
+    this.permissionDraft,
+    this.onDraftChanged,
   });
 
   @override
@@ -141,29 +170,62 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
   }
 
   void _expandCurrentProvider() {
-    final provider = _store.sessionConfig.provider ?? _selectedModel?.provider;
+    // #201：新建模式没有「当前会话」；优先展开草稿所选供应商，未选时展开第一组，
+    // 避免列表全折叠。会话内保持 #189 语义（当前供应商，缺失则不展开）。
+    final provider =
+        _activeProvider ??
+        _selectedModel?.provider ??
+        (widget.draft != null ? _providerOrder.firstOrNull : null);
     if (provider == null || provider.isEmpty) return;
     _expandedProviders.add(provider);
   }
+
+  // ── 选择目标（#201：会话内配置 vs 新建会话草稿） ──────────────────
+
+  bool get _isNewSession => widget.draft != null;
+
+  String? get _activeProvider =>
+      _isNewSession ? widget.draft!.model?.provider : _store.sessionConfig.provider;
+
+  String? get _activeModelId =>
+      _isNewSession ? widget.draft!.model?.id : _store.sessionConfig.model;
+
+  String? get _activeEffort =>
+      _isNewSession ? widget.draft!.reasoningEffort : _store.sessionConfig.reasoningEffort;
+
+  String? get _activePermission => _isNewSession
+      ? widget.permissionDraft!.permissionPreset
+      : _store.sessionConfig.permissionPreset;
+
+  bool get _needsEffortReselection =>
+      _isNewSession && widget.draft!.needsEffortReselection;
+
+  bool _isActiveModel(CatalogModel model) {
+    final id = _activeModelId;
+    if (id == null || id != model.id) return false;
+    final provider = _activeProvider;
+    return provider == null || provider == model.provider;
+  }
+
+  void _notifyDraftChanged() => widget.onDraftChanged?.call();
 
   // ── 目录派生 ──────────────────────────────────────────────────────
 
   List<CatalogModel> get _models => _catalog?.models ?? const <CatalogModel>[];
 
   CatalogModel? get _selectedModel {
-    final cfg = _store.sessionConfig;
+    final id = _activeModelId;
+    if (id == null) return null;
+    final provider = _activeProvider;
     for (final m in _models) {
-      if (m.id == cfg.model &&
-          (cfg.provider == null || m.provider == cfg.provider)) {
+      if (m.id == id && (provider == null || m.provider == provider)) {
         return m;
       }
     }
-    if (cfg.model != null) {
-      for (final m in _models) {
-        if (m.id == cfg.model) return m;
-      }
+    for (final m in _models) {
+      if (m.id == id) return m;
     }
-    return null;
+    return _isNewSession ? widget.draft!.model : null;
   }
 
   String _providerName(String? providerId) {
@@ -192,7 +254,10 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
 
   String _currentEffortLabel() {
     final model = _selectedModel;
-    final current = _store.sessionConfig.reasoningEffort;
+    if (_needsEffortReselection) {
+      return L10n.t('需重新选择', 'Reselect');
+    }
+    final current = _activeEffort;
     if (current != null) return _effortName(model, current);
     final fallback = model?.reasoning?.defaultEffort;
     if (fallback != null) return _effortName(model, fallback);
@@ -280,6 +345,13 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
 
   Future<void> _pickModel(CatalogModel model) async {
     if (_saving) return;
+    // #201：新建模式只暂存进草稿，不写当前会话 sessionConfig。
+    if (_isNewSession) {
+      widget.draft!.selectModel(model);
+      setState(() => _expandedProviders.add(model.provider));
+      _notifyDraftChanged();
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _saving = true);
     try {
@@ -302,8 +374,22 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
     }
   }
 
+  /// #201：新建模式回到「电脑端默认模型」（不指定 provider/model）。
+  void _pickDesktopDefault() {
+    if (!_isNewSession) return;
+    widget.draft!.selectModel(null);
+    setState(() {});
+    _notifyDraftChanged();
+  }
+
   Future<void> _pickEffort(String? effort) async {
     if (_saving) return;
+    if (_isNewSession) {
+      widget.draft!.selectEffort(effort);
+      setState(() {});
+      _notifyDraftChanged();
+      return;
+    }
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _saving = true);
     try {
@@ -329,7 +415,7 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
     if (_saving || !_canPickEffort) return;
     final model = _selectedModel!;
     final efforts = model.reasoning!.efforts;
-    final isDefault = _store.sessionConfig.reasoningEffort == null;
+    final isDefault = _activeEffort == null && !_needsEffortReselection;
     final picked = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
@@ -390,7 +476,7 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
                           sub: effort.description,
                           active:
                               !isDefault &&
-                              _store.sessionConfig.reasoningEffort == effort.id,
+                              _activeEffort == effort.id,
                           onTap: () => Navigator.of(ctx).pop(effort.id),
                         ),
                     ],
@@ -413,12 +499,22 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
 
   Future<void> _pickPermission(PermissionPreset preset) async {
     if (_saving) return;
-    if (_store.sessionConfig.permissionPreset == preset.id) return;
+    if (_activePermission == preset.id) return;
     final messenger = ScaffoldMessenger.of(context);
     final danger = preset.id == 'danger-full-access';
     if (danger) {
       final confirmed = await askDangerConfirm(context);
       if (!mounted || confirmed != true) return;
+    }
+    // #201：新建模式只暂存；danger 的确认意图一并记入草稿，创建时不再二次询问。
+    if (_isNewSession) {
+      widget.permissionDraft!.select(preset.id, confirmed: danger);
+      setState(() {});
+      _notifyDraftChanged();
+      if (danger) {
+        showToastAt(messenger, L10n.t('已启用完全访问', 'Full access enabled'));
+      }
+      return;
     }
     setState(() => _saving = true);
     try {
@@ -615,12 +711,19 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
   }
 
   Widget _buildCurrentModelCard(BuildContext context) {
-    final cfg = _store.sessionConfig;
     final model = _selectedModel;
-    final modelLabel =
-        cfg.model ?? model?.name ?? L10n.t('未配置', 'Not configured');
-    final provider = _providerName(cfg.provider ?? model?.provider);
+    final isDraft = _isNewSession;
+    final modelLabel = isDraft
+        ? (widget.draft!.model?.name ?? L10n.t('电脑端默认', 'Desktop default'))
+        : (_activeModelId ?? model?.name ?? L10n.t('未配置', 'Not configured'));
+    final provider = _providerName(_activeProvider ?? model?.provider);
     final effort = _currentEffortLabel();
+    final sub = isDraft && widget.draft!.model == null
+        ? L10n.t(
+            '跟随电脑端当前默认模型',
+            'Uses the desktop default model',
+          )
+        : '$provider · ${L10n.t('推理强度', 'Effort')} $effort';
     return Container(
       key: const ValueKey('drawer-current-config'),
       constraints: const BoxConstraints(minHeight: 80),
@@ -637,7 +740,9 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
               mainAxisSize: MainAxisSize.min,
               children: [
                 Text(
-                  L10n.t('当前模型', 'Current model'),
+                  isDraft
+                      ? L10n.t('新建会话模型', 'New session model')
+                      : L10n.t('当前模型', 'Current model'),
                   style: TextStyle(
                     fontSize: 10.5,
                     color: DshColors.ink2(context),
@@ -655,7 +760,7 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
                 ),
                 const SizedBox(height: 2),
                 Text(
-                  '$provider · ${L10n.t('推理强度', 'Effort')} $effort',
+                  sub,
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
                   style: TextStyle(
@@ -783,6 +888,43 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
       return _buildEmptyBody(context);
     }
     return [
+      // #201：新建会话可显式回到「电脑端默认模型」（等价于不指定 provider/model）。
+      if (_isNewSession && !_isSearching) ...[
+        _buildDesktopDefaultRow(context),
+        const SizedBox(height: 10),
+      ],
+      if (_isNewSession && widget.draft!.needsModelReselection) ...[
+        Padding(
+          key: const ValueKey('drawer-draft-model-reselection'),
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            L10n.t(
+              '原选模型已不可用，请重新选择',
+              'Selected model unavailable; choose again',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              color: DshColors.danger(context),
+            ),
+          ),
+        ),
+      ],
+      if (_needsEffortReselection) ...[
+        Padding(
+          key: const ValueKey('drawer-draft-effort-reselection'),
+          padding: const EdgeInsets.only(bottom: 8),
+          child: Text(
+            L10n.t(
+              '原选强度已失效，请重新选择强度或模型',
+              'Previous effort is unavailable; choose an effort or model',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              color: DshColors.danger(context),
+            ),
+          ),
+        ),
+      ],
       if (_isSearching)
         Padding(
           padding: const EdgeInsets.only(bottom: 8),
@@ -797,6 +939,84 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
       for (final providerId in visible)
         _buildProviderGroup(context, providerId, groups[providerId]!),
     ];
+  }
+
+  /// #201：新建模式的「电脑端默认模型」行（恢复不指定模型）。
+  Widget _buildDesktopDefaultRow(BuildContext context) {
+    final active =
+        widget.draft!.model == null && !widget.draft!.needsModelReselection;
+    return Container(
+      decoration: BoxDecoration(
+        color: DshColors.surface(context),
+        borderRadius: BorderRadius.circular(14),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Semantics(
+        button: true,
+        selected: active,
+        label: L10n.t(
+          '电脑端默认模型，跟随电脑端当前默认部署',
+          'Desktop default model, follows the desktop deployment',
+        ),
+        child: ExcludeSemantics(
+          child: InkWell(
+            key: const ValueKey('drawer-model-default'),
+            onTap: _pickDesktopDefault,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minHeight: 56),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            L10n.t('电脑端默认模型', 'Desktop default model'),
+                            style: TextStyle(
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                              color: active ? DshColors.brand(context) : null,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            L10n.t(
+                              '跟随电脑端当前默认部署',
+                              'Follows the desktop deployment default',
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: DshColors.ink2(context),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    if (active)
+                      Icon(
+                        Icons.check,
+                        size: 18,
+                        color: DshColors.brand(context),
+                      )
+                    else
+                      const SizedBox(width: 18),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 
   List<Widget> _buildLoadingBody(BuildContext context) {
@@ -1073,10 +1293,7 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
   }
 
   Widget _buildModelRow(BuildContext context, CatalogModel model) {
-    final current =
-        _store.sessionConfig.model == model.id &&
-        (_store.sessionConfig.provider == null ||
-            _store.sessionConfig.provider == model.provider);
+    final current = _isActiveModel(model);
     final dormant = _isProviderDormant(model.provider);
     final reason = dormant
         ? L10n.t('提供商未配置密钥', 'Provider key not configured')
@@ -1188,8 +1405,7 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
   Widget _buildPermissionsTab(BuildContext context) {
     final presets = _catalog?.permissionPresets ?? const <PermissionPreset>[];
     final effectiveId =
-        _store.sessionConfig.permissionPreset ??
-        _catalog?.defaults['permissionPreset'] as String?;
+        _activePermission ?? _catalog?.defaults['permissionPreset'] as String?;
     // 当前权限卡常驻，预设列表与说明滚动。
     return Column(
       key: const ValueKey('drawer-permissions-tab-content'),
@@ -1292,7 +1508,9 @@ class _ModelPermissionDrawerState extends State<ModelPermissionDrawer> {
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
-            L10n.t('当前权限', 'Current permission'),
+            _isNewSession
+                ? L10n.t('新建会话权限', 'New session permission')
+                : L10n.t('当前权限', 'Current permission'),
             style: TextStyle(fontSize: 10.5, color: DshColors.ink2(context)),
           ),
           const SizedBox(height: 2),

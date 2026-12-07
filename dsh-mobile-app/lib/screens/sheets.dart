@@ -1,14 +1,13 @@
 // 底部弹层组：模型与推理 / 权限预设（含风险确认）/ 新建会话 / 目录选择 / 新建文件夹 / 执行动作
 import 'package:flutter/material.dart';
 import '../api.dart';
-import '../fmt.dart';
 import '../git_models.dart';
 import '../l10n.dart';
 import '../models.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
-import 'providers_screen.dart';
+import 'new_session_picker.dart';
 
 /// 通用底部弹层容器（对齐网页端 sheet：圆角顶、拖拽把手、标题）。
 void showSheet(BuildContext context, String title, List<Widget> children) {
@@ -284,281 +283,6 @@ Widget _sheetItem(BuildContext context, {Key? key, required String name, String?
   );
 }
 
-// ── 模型与推理 ──
-void showModelSheet(
-  BuildContext context,
-  AppStore store, {
-  NewSessionModelDraft? draft,
-  VoidCallback? onDraftChanged,
-}) {
-  final cat = store.catalog;
-  if (cat == null) return;
-  var saving = false;
-  showModalBottomSheet<void>(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: DshColors.surface(context),
-    shape: const RoundedRectangleBorder(
-      borderRadius: BorderRadius.vertical(
-        top: Radius.circular(DshTheme.radiusLg),
-      ),
-    ),
-    builder: (sheetCtx) => StatefulBuilder(
-      builder: (sheetCtx, setSheet) {
-        final currentCat = store.catalog ?? cat;
-        final selected = draft != null
-            ? draft.model
-            : currentCat.models
-                  .where(
-                    (m) =>
-                        m.provider == store.sessionConfig.provider &&
-                        m.id == store.sessionConfig.model,
-                  )
-                  .firstOrNull;
-        final selectedEffort = draft == null
-            ? store.sessionConfig.reasoningEffort
-            : draft.reasoningEffort;
-        // 内核可能把模型默认强度具体化；GET 不能追溯用户当初选择默认还是显式 off。
-        // 只有 null 可以确定为未指定；off 始终是独立的可选等级。
-        final isDefault = selectedEffort == null && (draft?.needsEffortReselection != true);
-        Future<void> pickModel(CatalogModel? model) async {
-          if (saving) return;
-          if (draft != null) {
-            setSheet(() => draft.selectModel(model));
-            onDraftChanged?.call();
-            return;
-          }
-          if (model == null) return;
-          setSheet(() => saving = true);
-          try {
-            await store.applySessionConfig({
-              'provider': model.provider,
-              'model': model.id,
-            });
-            if (sheetCtx.mounted) setSheet(() {});
-          } catch (e) {
-            // 目录可能已过期：明确报错并强制绕开服务端 15 秒缓存重拉能力。
-            if (e is ApiException && (e.code == 'session/model-unavailable' || e.code == 'model-select-failed')) {
-              await store.refreshCatalog(force: true);
-            }
-            if (sheetCtx.mounted) {
-              showToast(sheetCtx, '${L10n.t('切换失败：', 'Switch failed: ')}$e');
-            }
-          } finally {
-            if (sheetCtx.mounted) setSheet(() => saving = false);
-          }
-        }
-
-        Future<void> pickEffort(String? effort) async {
-          if (saving || selected == null) return;
-          if (draft != null) {
-            setSheet(() => draft.selectEffort(effort));
-            onDraftChanged?.call();
-            return;
-          }
-          setSheet(() => saving = true);
-          try {
-            await store.applySessionConfig(
-              effort == null
-                  ? {'resetReasoningEffort': true}
-                  : {'reasoningEffort': effort},
-            );
-            if (sheetCtx.mounted) setSheet(() {});
-          } catch (e) {
-            // 目录可能已过期：明确报错并强制绕开服务端 15 秒缓存重拉能力。
-            if (e is ApiException && (e.code == 'session/model-unavailable' || e.code == 'model-select-failed')) {
-              await store.refreshCatalog(force: true);
-            }
-            if (sheetCtx.mounted) {
-              showToast(sheetCtx, '${L10n.t('切换失败：', 'Switch failed: ')}$e');
-            }
-          } finally {
-            if (sheetCtx.mounted) setSheet(() => saving = false);
-          }
-        }
-
-        // v2.6：按提供商分组显示（组名来自 catalog.providers，与 PC 端目录同源）
-        final providerNames = <String, String>{};
-        final dormantIds = <String>{};
-        for (final p in currentCat.providers) {
-          providerNames[p.id] = p.name;
-          if (p.dormant) dormantIds.add(p.id);
-        }
-        final groups = <String, List<CatalogModel>>{};
-        final groupOrder = <String>[];
-        for (final m in currentCat.models) {
-          final pid = m.provider;
-          if (!groups.containsKey(pid)) {
-            groups[pid] = [];
-            groupOrder.add(pid);
-          }
-          groups[pid]!.add(m);
-        }
-        final sheetChildren = <Widget>[
-          if (draft != null)
-            _sheetItem(
-              sheetCtx,
-              name: L10n.t('电脑端默认模型', 'Desktop default model'),
-              active: selected == null && !draft.needsModelReselection,
-              onTap: () => pickModel(null),
-            ),
-          for (final pid in groupOrder) ...[
-            Padding(
-              padding: const EdgeInsets.only(top: 12, bottom: 4),
-              child: Text(
-                providerNames[pid] ?? pid,
-                style: TextStyle(
-                  fontSize: 12,
-                  fontWeight: FontWeight.w700,
-                  color: DshColors.ink2(context),
-                ),
-              ),
-            ),
-            ...groups[pid]!.map(
-              (model) => _sheetItem(
-                context,
-                name: model.name,
-                // v3.0.0 图像链路：图片能力标注（PC 端目录同源 inputModalities）
-                sub: model.imageSupported
-                    ? '${model.id} · 📷 ${L10n.t('支持图片', 'images')}'
-                    : model.id,
-                active:
-                    selected?.provider == model.provider &&
-                    selected?.id == model.id,
-                onTap: () => pickModel(model),
-              ),
-            ),
-          ],
-          // 新建会话不离开草稿弹层；现有会话保留提供商设置入口。
-          if (draft == null && dormantIds.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.only(top: 10),
-              child: InkWell(
-                onTap: () {
-                  Navigator.of(context).pop();
-                  // Phase 2：与设置页共用提供商页打开入口
-                  openProviders(context, store);
-                },
-                borderRadius: BorderRadius.circular(8),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        '${L10n.t('还有 ', '')}${dormantIds.length}${L10n.t(' 个提供商未配置', ' more providers not configured')}',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          color: DshColors.ink3(context),
-                        ),
-                      ),
-                    ),
-                    Text(
-                      L10n.t('前往设置 ➜', 'Go to Settings ➜'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: DshColors.brand(context),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-        ];
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(18, 10, 18, 18),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Center(
-                  child: Container(
-                    width: 36,
-                    height: 4,
-                    decoration: BoxDecoration(
-                      color: DshColors.line(sheetCtx),
-                      borderRadius: BorderRadius.circular(2),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Text(
-                  L10n.t('模型与推理', 'Model & Reasoning'),
-                  style: const TextStyle(
-                    fontSize: 16,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-                const SizedBox(height: 12),
-                Flexible(
-                  child: SingleChildScrollView(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        ...sheetChildren,
-                        if (draft?.needsEffortReselection == true) ...[
-                          const SizedBox(height: 8),
-                          Text(L10n.t('原选强度已失效，请重新选择强度或模型', 'Previous effort is unavailable; choose an effort or model'),
-                            style: TextStyle(fontSize: 12, color: DshColors.danger(sheetCtx))),
-                        ],
-                        if (selected?.reasoning != null &&
-                            selected!.reasoning!.efforts.isNotEmpty) ...[
-                          const SizedBox(height: 12),
-                          Text(
-                            L10n.t('推理强度', 'Reasoning Effort'),
-                            style: const TextStyle(
-                              fontSize: 15,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          _sheetItem(
-                            sheetCtx,
-                            name: L10n.t('跟随模型默认', 'Use model default'),
-                            sub: selected.reasoning!.defaultEffort == null
-                                ? null
-                                : '${L10n.t('默认强度', 'Default effort')}: ${selected.reasoning!.defaultEffort}',
-                            active: isDefault,
-                            onTap: () => pickEffort(null),
-                          ),
-                          for (final effort in selected.reasoning!.efforts)
-                            _sheetItem(
-                              sheetCtx,
-                              name: effort.name,
-                              sub: effort.description,
-                              active: !isDefault && selectedEffort == effort.id,
-                              onTap: () => pickEffort(effort.id),
-                            ),
-                        ] else if (selected != null) ...[
-                          const SizedBox(height: 12),
-                          Text(L10n.t('此模型不提供推理强度选择', 'This model has no reasoning effort options'),
-                            style: TextStyle(fontSize: 12, color: DshColors.ink3(sheetCtx))),
-                        ] else ...[
-                          // 复核补正（PR #27，2026-10-04）：`selected == null` 时上面两个分支都不命中，
-                          // 整块强度选择会**静默消失**，用户既看不到控件也看不到原因。
-                          // 两种进入路径都会命中：① 新建会话草稿尚未选模型；
-                          // ② 会话的 `modelSelection.next` 为 null（内核投影允许），或模型不在目录里
-                          //   （目录过期 / 第三方提供商）。
-                          const SizedBox(height: 12),
-                          Text(
-                            L10n.t(
-                              '尚未确定当前模型，先在上方选择一个模型，再选择推理强度',
-                              'No model selected yet — pick a model above to choose a reasoning effort',
-                            ),
-                            style: TextStyle(fontSize: 12, color: DshColors.ink3(sheetCtx)),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                ),
-                if (saving) const LinearProgressIndicator(),
-              ],
-            ),
-          ),
-        );
-      },
-    ),
-  );
-}
-
 // ── 权限预设（danger 需风险确认） ──
 void showPermSheet(BuildContext context, AppStore store) {
   final cat = store.catalog;
@@ -660,35 +384,6 @@ void _showDangerConfirm(BuildContext context, AppStore store) {
   });
 }
 
-/// issue #6：新建会话弹层的权限预设选择——danger 先过风险确认（与设置页一致），
-/// 确认后回调 (id, true)；普通预设直接回调 (id, false)。
-void _pickPermForSession(
-  BuildContext context,
-  Catalog catalog,
-  void Function(String id, bool confirmed) onPick, {
-  String? current,
-}) {
-  showSheet(context, L10n.t('权限预设', 'Permission Presets'), [
-    ...catalog.permissionPresets.map((p) => _sheetItem(
-          context,
-          name: p.name,
-          sub: p.description,
-          active: current == p.id,
-          onTap: () {
-            Navigator.of(context).pop();
-            if (p.id == 'danger-full-access') {
-              askDangerConfirm(context).then((ok) {
-                if (ok == true) onPick('danger-full-access', true);
-              });
-              return;
-            }
-            onPick(p.id, false);
-          },
-        )),
-    Text(L10n.t('选择完全访问需确认风险', 'Selecting Full Access requires a risk confirmation'), textAlign: TextAlign.center, style: TextStyle(fontSize: 11, color: DshColors.ink3(context))),
-  ]);
-}
-
 // ── 新建会话 ──
 Future<void> showNewSessionSheet(
   BuildContext context,
@@ -698,19 +393,19 @@ Future<void> showNewSessionSheet(
   String? pendingMode;
   String? pendingDir;
   final modelDraft = NewSessionModelDraft();
+  // issue #6 / #201：本次会话的权限预设草稿（默认跟随设置页的默认预设）。
+  // danger-full-access 必须先过风险确认（permissionDraft.confirmed），doCreate 才带
+  // confirmDanger: true；旧版整条链路缺失 → 默认预设设成完全访问后，新建会话必 400
+  // risk-confirmation-required（死锁）。草稿只暂存，创建时随请求提交。
+  final permissionDraft = NewSessionPermissionDraft();
   VoidCallback? refreshNewSessionSheet;
-  // issue #6：本次会话的权限预设（默认跟随设置页的默认预设）。
-  // danger-full-access 必须先过风险确认（permConfirmed），doCreate 才带 confirmDanger: true；
-  // 旧版整条链路缺失 → 默认预设设成完全访问后，新建会话必 400 risk-confirmation-required（死锁）。
-  String? pendingPerm;
-  var permConfirmed = false;
   // 默认工作目录 = 当前选中的工作区（未选时回退第一个已注册工作区）。
   // v3.1.1(issue #5)：条目保留服务端原始路径（规范化只用于匹配比较）——
   // 旧实现把 path 归一成 `\` 形态存入，WSL/Linux 上 `\home\user` 会直接被当作 cwd 发回服务端。
   var ws = store.workspaces;
   if (ws.isEmpty) {
     try {
-      ws = await api.workspaces();
+      ws = await store.api.workspaces();
     } catch (_) {}
   }
   if (ws.isNotEmpty) {
@@ -745,13 +440,13 @@ Future<void> showNewSessionSheet(
       // issue #6：目标预设为完全访问且未经本弹层确认时，先弹风险确认；
       // 确认后显式带 confirmDanger: true（服务端契约，lib/index.js:1753）。
       // 默认预设即完全访问（设置页已确认）也不再默认放行——本会话仍须显式确认。
-      final perm = pendingPerm ?? 'workspace-write';
-      if (perm == 'danger-full-access' && !permConfirmed) {
+      final perm = permissionDraft.permissionPreset ?? 'workspace-write';
+      if (perm == 'danger-full-access' && !permissionDraft.confirmed) {
         final ok = await askDangerConfirm(context);
         if (ok != true) return; // finally 会复位 creating
-        permConfirmed = true;
+        permissionDraft.confirmed = true;
       }
-      final created = await api.createSession({
+      final created = await store.api.createSession({
         'preset': preset,
         'cwd': ?pendingDir,
         ...modelDraft.createFields,
@@ -789,7 +484,7 @@ Future<void> showNewSessionSheet(
     return;
   }
   final catalog = cat; // 非空最终引用，供弹层闭包使用
-  pendingPerm ??= catalog.defaults['permissionPreset'] as String?;
+  permissionDraft.permissionPreset ??= catalog.defaults['permissionPreset'] as String?;
   await showModalBottomSheet<void>(
     context: context,
     isScrollControlled: true,
@@ -863,82 +558,13 @@ Future<void> showNewSessionSheet(
                             ),
                           ),
                         ),
-                        // 模型与推理仅保存在新建草稿，不修改当前会话。
-                        InkWell(
-                          onTap: () {
-                            showModelSheet(sheetCtx, store,
-                              draft: modelDraft,
-                              onDraftChanged: () {
-                                if (sheetCtx.mounted) refresh();
-                              });
-                          },
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 2),
-                            child: Row(
-                              children: [
-                                Icon(Icons.smart_toy_outlined, size: 15, color: DshColors.ink3(context)),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(L10n.t('模型与推理强度', 'Model & Reasoning Effort'), style: const TextStyle(fontSize: 14)),
-                                      Text(
-                                        modelDraft.needsModelReselection
-                                            ? L10n.t('原选模型已不可用，请重新选择', 'Selected model unavailable; choose again')
-                                            : modelDraft.needsEffortReselection
-                                                ? L10n.t('原选强度已不可用，请重新选择', 'Selected effort unavailable; choose again')
-                                                : modelDraft.model == null
-                                                    ? L10n.t('电脑端默认', 'Desktop default')
-                                                    : '${modelDraft.model!.name} · ${modelDraft.reasoningEffort ?? L10n.t('模型默认', 'Model default')}',
-                                        style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Text(L10n.t('选择 ▸', 'Choose ▸'), style: TextStyle(fontSize: 12, color: DshColors.brand(context))),
-                              ],
-                            ),
-                          ),
-                        ),
-                        // issue #6：新建会话可单独选择权限预设（danger 走风险确认）；
-                        // 未选择时跟随设置页默认预设，doCreate 兜底校验
-                        InkWell(
-                          onTap: () => _pickPermForSession(
-                            context,
-                            catalog,
-                            (id, confirmed) {
-                              pendingPerm = id;
-                              permConfirmed = confirmed;
-                              refresh();
-                            },
-                            current: pendingPerm,
-                          ),
-                          child: Padding(
-                            padding: const EdgeInsets.symmetric(vertical: 11, horizontal: 2),
-                            child: Row(
-                              children: [
-                                Icon(Icons.shield_outlined, size: 15, color: DshColors.ink3(context)),
-                                const SizedBox(width: 8),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(L10n.t('权限预设', 'Permission Preset'), style: const TextStyle(fontSize: 14)),
-                                      Text(
-                                        '${permNameOf(pendingPerm) ?? L10n.t('默认（工作区写入）', 'Default (Workspace Write)')}'
-                                        '${pendingPerm == 'danger-full-access' && !permConfirmed ? L10n.t(' · 需风险确认', ' · confirm required') : ''}',
-                                        style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Text(L10n.t('选择 ▸', 'Choose ▸'), style: TextStyle(fontSize: 12, color: DshColors.brand(context))),
-                              ],
-                            ),
-                          ),
+                        // #201：模型/推理强度与权限预设复用 #189 的全屏抽屉，
+                        // 选择只进草稿（不写当前会话），创建时随请求提交。
+                        NewSessionPickerRows(
+                          store: store,
+                          draft: modelDraft,
+                          permissionDraft: permissionDraft,
+                          onChanged: refresh,
                         ),
                       ],
                     ),

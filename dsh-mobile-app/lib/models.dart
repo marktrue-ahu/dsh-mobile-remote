@@ -499,6 +499,18 @@ class NewSessionModelDraft {
   }
 }
 
+/// 新建会话专用权限草稿（#201）：只暂存，点「创建」时随请求提交，
+/// 不读取或修改当前聊天会话的配置。[confirmed] 表示 danger 已在本流程确认过。
+class NewSessionPermissionDraft {
+  String? permissionPreset;
+  bool confirmed = false;
+
+  void select(String? id, {bool confirmed = false}) {
+    permissionPreset = id;
+    this.confirmed = confirmed;
+  }
+}
+
 class SessionConfig {
   final String? model;
   final String? provider; // v2.6：当前模型所属提供商
