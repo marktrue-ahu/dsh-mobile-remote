@@ -1653,11 +1653,22 @@ class AppStore extends ChangeNotifier {
   void Function(AttentionEvent event)? onAttentionEvent;
 
   /// M1a：事件已结算（`approval/resolved` / `question/resolved`），参数是 identity。
-  void Function(String identity, String profileId, String hostId)? onAttentionResolved;
+  /// #207：附带发起连接的 `profileId/hostId/epoch`，队列执行前复核仍是同一条连接
+  /// （否则同 host 重连后旧 resolved 会撤掉新连接的提醒）。
+  void Function(String identity, String profileId, String hostId, int epoch)?
+  onAttentionResolved;
 
   /// v3.3：重连时挂起帧回放后的完整待办快照（source, pendingKeys）——
   /// 只据此撤销该宿主已不在待办中的业务通知，不凭超时猜测。
-  void Function(String source, Set<String> pendingKeys, String profileId, String hostId)? onAttentionSnapshot;
+  /// #207：同时带 `epoch`，避免旧连接代入队的快照在执行时误撤新连接的提醒。
+  void Function(
+    String source,
+    Set<String> pendingKeys,
+    String profileId,
+    String hostId,
+    int epoch,
+  )?
+  onAttentionSnapshot;
 
   /// S1：用户打开了某个会话——调用方应清掉该会话的横幅并标已读。
   void Function(String sessionId)? onChatOpened;
@@ -3667,7 +3678,13 @@ class AppStore extends ChangeNotifier {
           ),
         );
       }
-      onAttentionSnapshot?.call(source, keys, api.profileId, api.hostIdentity);
+      onAttentionSnapshot?.call(
+        source,
+        keys,
+        api.profileId,
+        api.hostIdentity,
+        api.connectionEpoch,
+      );
       return;
     }
     if (type == 'mobile/frame') {
@@ -3756,7 +3773,12 @@ class AppStore extends ChangeNotifier {
         _clearPendingQuestion(rid);
         if (hadPending) notifyListeners();
         if (rid is String && rid.isNotEmpty) {
-          onAttentionResolved?.call(rid, api.profileId, api.hostIdentity);
+          onAttentionResolved?.call(
+            rid,
+            api.profileId,
+            api.hostIdentity,
+            api.connectionEpoch,
+          );
         }
         AppLog.instance.debug(
           'question/resolved rpcId=${rid ?? ''} questionId=${f['questionId'] ?? ''} '
@@ -3833,7 +3855,12 @@ class AppStore extends ChangeNotifier {
         // M1a：按 identity 精确撤销对应系统通知（resolved 帧不带 sessionId，
         // 所以不能靠 sessionId 重建 key）。
         if (aid is String && aid.isNotEmpty) {
-          onAttentionResolved?.call(aid, api.profileId, api.hostIdentity);
+          onAttentionResolved?.call(
+            aid,
+            api.profileId,
+            api.hostIdentity,
+            api.connectionEpoch,
+          );
         }
         // 无条件转发：聊天页据此收起审批卡片
         _emitChatEvent(

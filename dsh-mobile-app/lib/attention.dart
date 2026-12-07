@@ -69,6 +69,46 @@ enum InAppAlertsMode {
 /// 后一次结果原地替换前一条（按会话合并，不在通知栏堆一列）。
 const String terminalAttentionIdentity = '_session';
 
+/// GitLab #207：事件发起时的连接来源三重身份（`profileId` / `hostId` / `epoch`）。
+///
+/// 收帧层 `store.connect()` 里的 `current()` 守卫只在**收帧那一刻**过滤旧连接；
+/// 事件进入异步队列后，可能要等初始化/前项任务/`availability()` 才执行，期间同
+/// profile、同 host 重连会让 `api.connectionEpoch` 递增而 `ProfileNamespace.scope`
+/// 不变。仅比较 scope 会让旧连接的完成帧在重连后弹出**幽灵完成通知**，因此队列
+/// 执行前与关键 await 之后都必须用 [matches] 与当前连接复核。
+class AttentionSource {
+  const AttentionSource({
+    required this.profileId,
+    required this.hostId,
+    required this.epoch,
+  });
+
+  final String profileId;
+  final String hostId;
+  final int epoch;
+
+  /// 是否仍是同一条连接；任一项不同即视为旧连接代（含同 host 重连）。
+  bool matches(AttentionSource other) =>
+      profileId == other.profileId &&
+      hostId == other.hostId &&
+      epoch == other.epoch;
+
+  @override
+  String toString() => 'AttentionSource($profileId,$hostId,epoch=$epoch)';
+}
+
+/// GitLab #207：事件在队列里执行前 / 关键 await 之后的统一复核判据。
+///
+/// 同时覆盖两个维度：档案 `scope`（#152：换 profile/host）与连接三重身份
+/// （#207：同 host 重连导致 epoch 递增）。任一变化都说明这是旧连接代的事件，
+/// 不得再产生/保留通知。
+bool attentionEventStillCurrent({
+  required AttentionEvent event,
+  required String scope,
+  required String currentScope,
+  required AttentionSource currentSource,
+}) => currentScope == scope && event.connection.matches(currentSource);
+
 /// 一条需要用户处理的事件（审批或问询）。
 class AttentionEvent {
   const AttentionEvent({
@@ -114,6 +154,10 @@ class AttentionEvent {
   );
 
   int get notificationId => stableNotificationId(key);
+
+  /// 本事件发起时的连接来源（#207：队列执行前/await 之后的复核依据）。
+  AttentionSource get connection =>
+      AttentionSource(profileId: profileId, hostId: hostId, epoch: epoch);
 
   @override
   String toString() => 'AttentionEvent($key, at=${at.toIso8601String()})';
