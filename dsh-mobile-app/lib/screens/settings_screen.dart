@@ -1496,18 +1496,20 @@ class _SettingsScreenState extends State<SettingsScreen>
       };
 
   /// issue #86：设置行说明（§2.1 文案表；下次打开分支图时生效，不暗示持久化已选）。
+  /// issue #203：默认改为「不限」，并按真实边界说明（128 只是显式 tips 上限；
+  /// 全部分支图受 4096 refs / 5000 commits / 每页 16 / 服务端 25s deadline 约束）。
   String get _gitGraphLimitSub => switch (widget.store.gitGraphBranchLimit) {
     GitGraphBranchLimit.five => L10n.t(
-      '最多同时选中 5 个分支（默认）；下次打开分支图时生效',
-      'Up to 5 selected branches (default); applies the next time you open the branch graph',
+      '最多同时选中 5 个分支；下次打开分支图时生效',
+      'Up to 5 selected branches; applies the next time you open the branch graph',
     ),
     GitGraphBranchLimit.ten => L10n.t(
       '最多同时选中 10 个分支；下次打开分支图时生效',
       'Up to 10 selected branches; applies the next time you open the branch graph',
     ),
     GitGraphBranchLimit.unlimited => L10n.t(
-      '不限制已选分支数；大仓库可能较慢，30 秒超时会提示改回 10 档',
-      'No cap on selected branches; large repos may be slow, and a 30s timeout suggests switching to 10',
+      '默认：显式勾选最多 128 个；电脑端支持时显示全部分支（4096 refs / 5000 提交 / 每页 16 / 25 秒软超时），旧版电脑端不支持则仍按勾选分支显示',
+      'Default: up to 128 explicitly selected; supported desktops show all branches (4096 refs / 5000 commits / 16 per page / 25s soft timeout); older desktops keep selected branches',
     ),
   };
 

@@ -122,11 +122,11 @@ Future<GitGraphBranchLimit?> showGitGraphLimitSheet(
                         name: limit == current
                             ? switch (limit) {
                                 GitGraphBranchLimit.five =>
-                                  L10n.t('5 个分支（默认）', '5 branches (default)'),
+                                  L10n.t('5 个分支', '5 branches'),
                                 GitGraphBranchLimit.ten =>
                                   L10n.t('10 个分支', '10 branches'),
                                 GitGraphBranchLimit.unlimited =>
-                                  L10n.t('不限', 'Unlimited'),
+                                  L10n.t('不限（默认）', 'Unlimited (default)'),
                               }
                             : switch (limit) {
                                 GitGraphBranchLimit.five =>
@@ -194,8 +194,8 @@ String _graphLimitOptionSub(
       'Up to 10; colors stay distinct',
     ),
     GitGraphBranchLimit.unlimited => L10n.t(
-      '不限制数量；大仓库可能 30 秒超时',
-      'No cap; large repos may time out after 30s',
+      '默认；显式勾选最多 128 个；电脑端支持时显示全部分支（4096 refs / 5000 提交），旧版电脑端仍按勾选分支显示',
+      'Default; up to 128 explicit; all branches when supported (4096 refs / 5000 commits); selected branches only on older desktops',
     ),
   };
   if (!supportsGraphPost && limit != GitGraphBranchLimit.five) {

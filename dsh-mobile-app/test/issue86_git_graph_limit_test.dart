@@ -233,40 +233,51 @@ void main() {
   setUp(() => SharedPreferences.setMockInitialValues({}));
 
   group('GitGraphBranchLimit 档位', () {
-    test('默认 5；storage 值稳定解析（旧/坏值回退 5）', () {
-      expect(GitGraphBranchLimit.fallback, GitGraphBranchLimit.five);
+    // issue #203：默认档改为「不限」；显式保存的 5/10 仍原样解析。
+    test('默认不限；storage 值稳定解析（旧/坏值回退不限）', () {
+      expect(GitGraphBranchLimit.fallback, GitGraphBranchLimit.unlimited);
       expect(GitGraphBranchLimit.five.max, 5);
       expect(GitGraphBranchLimit.ten.max, 10);
       expect(GitGraphBranchLimit.unlimited.max, isNull);
       expect(GitGraphBranchLimit.unlimited.isUnlimited, isTrue);
+      expect(GitGraphBranchLimit.fromStorage('5'), GitGraphBranchLimit.five);
       expect(GitGraphBranchLimit.fromStorage('10'), GitGraphBranchLimit.ten);
       expect(
         GitGraphBranchLimit.fromStorage('unlimited'),
         GitGraphBranchLimit.unlimited,
       );
-      expect(GitGraphBranchLimit.fromStorage(null), GitGraphBranchLimit.five);
-      expect(GitGraphBranchLimit.fromStorage('99'), GitGraphBranchLimit.five);
+      expect(
+        GitGraphBranchLimit.fromStorage(null),
+        GitGraphBranchLimit.unlimited,
+      );
+      expect(
+        GitGraphBranchLimit.fromStorage('99'),
+        GitGraphBranchLimit.unlimited,
+      );
     });
 
-    test('全局偏好持久化：默认 5，切 10/不限后重启保留', () async {
+    test('全局偏好持久化：默认不限，切 10/5 后重启保留', () async {
       final store = AppStore();
       await store.loadPrefs();
-      expect(store.gitGraphBranchLimit, GitGraphBranchLimit.five);
+      expect(store.gitGraphBranchLimit, GitGraphBranchLimit.unlimited);
       await store.setGitGraphBranchLimit(GitGraphBranchLimit.ten);
       final restored = AppStore();
       await restored.loadPrefs();
       expect(restored.gitGraphBranchLimit, GitGraphBranchLimit.ten);
-      await restored.setGitGraphBranchLimit(GitGraphBranchLimit.unlimited);
+      await restored.setGitGraphBranchLimit(GitGraphBranchLimit.five);
       final restored2 = AppStore();
       await restored2.loadPrefs();
-      expect(restored2.gitGraphBranchLimit, GitGraphBranchLimit.unlimited);
+      expect(restored2.gitGraphBranchLimit, GitGraphBranchLimit.five);
     });
   });
 
   group('controller 上限行为', () {
-    test('默认 5：第 6 个分支被拒绝；升到 10 后可继续选', () async {
+    test('5 档：第 6 个分支被拒绝；升到 10 后可继续选', () async {
       final api = _FakeGitApi();
-      final controller = GitBrowserController(api);
+      final controller = GitBrowserController(
+        api,
+        branchLimit: GitGraphBranchLimit.five,
+      );
       addTearDown(controller.dispose);
       await controller.open('s');
       for (var i = 1; i < 5; i++) {
@@ -363,7 +374,10 @@ void main() {
     });
 
     test('5/10 档不暴露全选/清空（controller 层也拒绝）', () async {
-      final controller = GitBrowserController(_FakeGitApi());
+      final controller = GitBrowserController(
+        _FakeGitApi(),
+        branchLimit: GitGraphBranchLimit.five,
+      );
       addTearDown(controller.dispose);
       await controller.open('s');
       controller.selectGraphBranches(_branches(12));
@@ -457,7 +471,10 @@ void main() {
     });
 
     test('5/10 取消最后一项仍被拒绝（至少保留 1 个）', () async {
-      final controller = GitBrowserController(_FakeGitApi());
+      final controller = GitBrowserController(
+        _FakeGitApi(),
+        branchLimit: GitGraphBranchLimit.five,
+      );
       addTearDown(controller.dispose);
       await controller.open('s');
       expect(await controller.toggleGraphBranch(_branches(12)[0]), isFalse);

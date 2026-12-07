@@ -466,7 +466,11 @@ Future<GitBrowserController> mountSheet(
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   addTearDown(tester.view.reset);
-  final controller = GitBrowserController(api);
+  final controller = GitBrowserController(
+    api,
+    // 既有用例按 5 档语义编写；issue #203 后默认档为不限，helper 显式固定 5。
+    branchLimit: GitGraphBranchLimit.five,
+  );
   final graphScrollController = ScrollController();
   addTearDown(graphScrollController.dispose);
   await controller.open('session-1');
@@ -1413,8 +1417,8 @@ void main() {
     final api = TagWidgetApi();
     final controller = await mountSheet(tester, api);
     addTearDown(controller.dispose);
-    controller.setBranchLimit(GitGraphBranchLimit.unlimited);
-    await tester.pumpAndSettle();
+    // issue #203：切到不限会直接进入 all 模式并预载 missing-oid，本用例要验证
+    // 「窗口外 tag 发起一次 focus」，保持在 5 档选择集路径。
     await tester.tap(find.byKey(const Key('git-branch-subtab-2')));
     await tester.pumpAndSettle();
     expect(find.text('v1.0.0'), findsOneWidget);

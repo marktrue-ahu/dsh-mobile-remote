@@ -3,6 +3,8 @@ import 'dart:collection';
 /// issue #86：Git 分支图选中上限三档（全局本地偏好）。
 ///
 /// 5 / 10 为有界选择；unlimited 取消硬上限（仍由用户手动选择，不自动全选）。
+/// issue #203：默认档改为 [unlimited]；宿主支持 graphAll 时「不限」走全部分支图，
+/// 旧宿主仍按勾选分支显示（显式勾选受宿主 tips 上限约束）。
 enum GitGraphBranchLimit {
   five(5, '5'),
   ten(10, '10'),
@@ -18,14 +20,19 @@ enum GitGraphBranchLimit {
 
   bool get isUnlimited => max == null;
 
+  /// 解析已保存的档位；未知/缺失值回退 [fallback]（issue #203：默认不限）。
+  ///
+  /// 显式保留 `'5'`：迁移前保存过 5 档的用户仍按 5 档读取；迁移由 App 启动时
+  /// 单独的一次性迁移完成（见 `git_graph_prefs.dart`）。
   static GitGraphBranchLimit fromStorage(Object? value) => switch (value) {
+    '5' => GitGraphBranchLimit.five,
     '10' => GitGraphBranchLimit.ten,
     'unlimited' => GitGraphBranchLimit.unlimited,
-    _ => GitGraphBranchLimit.five,
+    _ => fallback,
   };
 
-  /// 默认档位（兼容旧行为）。
-  static const GitGraphBranchLimit fallback = GitGraphBranchLimit.five;
+  /// 默认档位（issue #203：不限制；新装/未保存偏好用户直接使用全部分支图）。
+  static const GitGraphBranchLimit fallback = GitGraphBranchLimit.unlimited;
 }
 
 /// 兼容旧引用：默认档位 5 的硬上限。
