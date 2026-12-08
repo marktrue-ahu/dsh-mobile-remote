@@ -1,5 +1,30 @@
 # Changelog
 
+## v3.4.0-rc.1（build 76，issues #200–#210）— 3.4.0 候选发布
+
+> 插件 `3.4.0-rc.1` / App `3.4.0+76` / 载体 `3.4.0-rc.1-app`。
+
+在 `3.4.0-alpha.1`（上游同步）基础上，本轮加入智能体团队开关、新建会话一致性与离线提问/审批不超时，并合入审查 P2 七条修复。
+
+### 新功能
+
+- **#200 智能体团队开关（上游 F4 回归）**：`capabilities.teamMode` 仅在 `agentTeams.setEnabled` 与 `agentTeam` 投影读写两侧都可用时声明 supported；`/m/api/session-config` 读写 `teamMode`（活会话读投影、休眠会话按事件折叠、子代理会话不下发）；App 模型/权限抽屉新增独立 `TeamModeSwitch`——仅根会话、仅宿主支持时出现，不做乐观更新。
+- **#201 新建会话复用模型/权限抽屉**：新建会话的模型、推理强度与权限入口改为复用 #189 抽屉（draft 模式），选择只暂存草稿，点「创建」时随 `createSession` 提交，**不**调用 `applySessionConfig`、不改当前会话；危险权限档仍二次确认；删除旧选择器。
+- **#203 git 分支图默认不限制 + 切档筛选一致**：默认改为「全部」（unlimited），并提供**一次性幂等迁移**（先写值后落标记，中途崩溃重跑仍为 unlimited；迁移后用户手动改回 5/10 不会被覆盖）；修复切档筛选时数据与 UI 状态不一致的问题。
+
+### 修复
+
+- **#202 离线不再 5 分钟取消提问/审批（方案 A）**：`phoneOnline === false` 时**不 arm 超时**——条目保留到结算 / 另一端先答 / Context 释放 / 容量逐出（200 条成对清理）；在线仍按 60 分钟 fail-close。`capabilities.hold` 增加 `offlineNoTimeout` / `offlineTakeover` 语义（`offlineHoldMs=0` 仍表示离线一律交桌面）。
+  - **评审 P1（三处清理路径）**：容量逐出改为**原子结算**（本地条目 rejected / UserQuestionError，统一走 finish* 完成删除、回放帧、timer、resolved 广播）；dispose 只结算 `localTakeover` 条目；问询 `phoneKey` 增加随机后缀避免身份覆盖。
+  - **复审 P1（`$events` 回归）**：容量逐出与 dispose 统一走 `retirePendingEntry`——`$events` 条目**只撤卡不结算**（保留网关结算权），不再误 rejected。
+- **审查 P2 七条（#204–#210）**：预览下载 fallback 保持会话边界（`sessionId` + cwd 相对路径，**#204**）；进会话标已读改取权威列表并加连接代次守卫（**#205**）；`/session-config` 组合字段先完成全部校验再写入、失败零副作用（**#206**）；通知队列复核连接 epoch，丢弃重连后的幽灵完成事件（**#207**）；迁移检查 SharedPreferences 写入返回值，失败不落标记（**#208**）；`agent/disposed` 结算该会话的待答条目（**#209**）；旧宿主仅运行时降级分支图上限、不写回全局偏好（**#210**）。
+
+### 已知限制 / 未验证
+
+- 本轮改动**尚未真机验收**（rc.1 即为验收版本）；真机验收清单见发布记录引用的 `dist/tmp/testdocs/340-device-acceptance.md`。
+- 上游配对发布/更新体系与团队开关之外的 F4 相关行为仍不引入；跨 core 更新限制沿用 `docs/10-release.md` §12.4。
+
+
 ## v3.4.0-alpha.1（build 75，issues #96/#97/#197/#199）— 上游同步：SSE 判活、预览下载与通知
 
 > 插件 `3.4.0-alpha.1` / App `3.4.0+75` / 载体 `3.4.0-alpha.1-app`。
