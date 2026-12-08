@@ -1,5 +1,34 @@
 # Changelog
 
+## v3.4.1-alpha.1（build 78，issues #193/#211/#214）— DSH 0.2.3-alpha.3/4 兼容补丁
+
+> 插件 `3.4.1-alpha.1` / App `3.4.1+78` / 载体 `3.4.1-alpha.1-app`。
+
+### 兼容性
+
+- **#211 DSH `0.2.3-alpha.3` / `0.2.3-alpha.4` 兼容**：`session/modelCatalog` → `models/catalog` 改为**运行时探测 + 回退**（旧名优先；只有 `gateway/invocation-unavailable` 才回退，`arguments-invalid` / `result-invalid` / 超时原样抛出；载荷保持 `{}`，进程内只缓存正解、不持久化）。
+- `@deepseek-ai/schemastery` peer 扩为 `">=3.18.1 || >=3.20.0-alpha.0"`（alpha.3 起宿主使用 `~3.20.0-alpha.N` 预发布，原范围不接受）。
+
+### 诊断
+
+- 新增 `hostCapabilities["models.catalog"]`（`ok` / `missing` / `drift` + 原因码）与 `hostGeneration.modelsEndpoint`（含候选序列）；模型目录探针不再依赖「有活动会话」，fresh host 也能判定代际。
+- `/m/api/catalog` 增增量字段 `modelsUnavailable{code,endpoint}`（旧 App 忽略），并留一条脱敏 warn，让「200 + 空列表」可归因。
+
+### 修复
+
+- **#193 系统识别四态预检**：Kotlin 纯函数判定 `recognizer-ok` / `recognizer-misconfigured` / `recognizer-unset` / `no-recognizer`（不硬编码包名，覆盖「设置指向 TTS 包」的实机场景）；设置页系统项**可见但禁用** + 「打开系统语音设置」+「重新检测」+ 快捷切换云端/电脑端，语音面板失败卡同步；三级归因（App 缺权限 / 预检异常 / 服务自身权限），证据不足回退 #190 措辞；三方式全不可用时顶部汇总。
+- **#214 解析 `capabilities.hold`**：App 按宿主声明的「离线不超时 / 在线等待档位」调整展示与行为（旧宿主保持原行为）。
+
+### 测试
+
+- 新增**白名单假网关**（未知端点回 `invocation-unavailable`）+ **9 条端点代际用例**（只有新名/只有旧名/两者都在且只用旧名/两端都缺/载荷 `{}`/只探测一次/不误回退/drift 归类/fresh host），旧代码上 9/9 红；新增三代宿主端点表契约夹具（158/167/168）与 `host-compat-022` 的 schemastery 断言；canary `capabilityNames` 同步 `models.catalog` 并加形状护栏。
+
+### 未验证
+
+- **真宿主 DSH 0.2.3-alpha.3 / alpha.4 端到端未验证**：本机 Node `v24.19.0` 低于宿主要求 `^24.22.3 || >=26.13.1`，宿主无法启动；端点代际由离线契约夹具覆盖。
+- **#193 真机系统识别 TTS 指向场景未实测**（本版仅 Kotlin/Dart 单测与 widget 测试）。
+
+
 ## v3.4.0-alpha.1（build 75，issues #96/#97/#197/#199）— 上游同步：SSE 判活、预览下载与通知
 
 > 插件 `3.4.0-alpha.1` / App `3.4.0+75` / 载体 `3.4.0-alpha.1-app`。
