@@ -131,7 +131,7 @@ class FakeVoicePlatform implements VoicePlatform {
   }
 
   @override
-  Future<VoiceNativeCapability> capability() async {
+  Future<VoiceNativeCapability> capability({bool refresh = false}) async {
     calls.add('capability');
     return capabilityResult ??
         const VoiceNativeCapability(
@@ -154,6 +154,12 @@ class FakeVoicePlatform implements VoicePlatform {
   @override
   Future<bool> openAppSettings() async {
     calls.add('openAppSettings');
+    return true;
+  }
+
+  @override
+  Future<bool> openVoiceInputSettings() async {
+    calls.add('openVoiceInputSettings');
     return true;
   }
 

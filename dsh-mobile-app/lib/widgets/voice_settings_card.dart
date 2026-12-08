@@ -26,6 +26,12 @@ class VoiceMethodSettingsSection extends StatelessWidget {
   /// 用户点选某方式（由设置页持久化并提示）。
   final Future<void> Function(VoiceMethod method) onSelect;
 
+  /// GitLab #193：手动重查系统识别预检（毫秒级；设置页负责 toast 结果）。
+  final VoidCallback onRecheckRecognizer;
+
+  /// GitLab #193：打开系统「语音输入」设置页（设置页负责失败时的文字回退）。
+  final VoidCallback onOpenVoiceSettings;
+
   /// 云端首次告知是否已接受（只影响展示，不触发任何请求）。
   final bool cloudConsentGiven;
 
@@ -34,6 +40,8 @@ class VoiceMethodSettingsSection extends StatelessWidget {
     required this.flow,
     required this.onRefresh,
     required this.onSelect,
+    required this.onRecheckRecognizer,
+    required this.onOpenVoiceSettings,
     this.cloudConsentGiven = false,
   });
 
@@ -47,9 +55,29 @@ class VoiceMethodSettingsSection extends StatelessWidget {
         final preparing = flow.phase == VoiceUiPhase.preparing;
         final phase = local?.preparationPhase ?? '';
         final failed = phase == 'failed' || phase == 'cancelled';
+        final allUnavailable = allVoiceMethodsUnavailable(
+          flow.capabilities,
+          flow.systemCapability,
+        );
         return Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            // GitLab #193：三种方式都不可用 → 顶部一行汇总（不隐藏任何方式）。
+            if (allUnavailable)
+              Container(
+                key: const Key('voice-all-unavailable'),
+                width: double.infinity,
+                margin: const EdgeInsets.only(bottom: 6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+                decoration: BoxDecoration(
+                  color: DshColors.brandSoft(context),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Text(
+                  voiceAllMethodsUnavailableSummary(),
+                  style: TextStyle(fontSize: 11, color: DshColors.ink2(context)),
+                ),
+              ),
             // GitLab #194：云端置顶（推荐/默认），系统识别与电脑端本地识别随后。
             for (final method in voiceMethodDisplayOrder)
               _methodTile(
@@ -65,7 +93,7 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                       )
                     : method == VoiceMethod.deepSeekCloud
                         ? _cloudExtra(context)
-                        : null,
+                        : _systemExtra(context, selected: flow.method == method),
               ),
             Padding(
               padding: const EdgeInsets.only(top: 2, bottom: 4),
@@ -143,7 +171,11 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                     children: [
                       Text(
                         voiceMethodTitle(method),
-                        style: const TextStyle(fontSize: 14),
+                        style: TextStyle(
+                          fontSize: 14,
+                          // GitLab #193：不可用时选项**可见但禁用**（灰显），不隐藏。
+                          color: selectable ? null : DshColors.ink3(context),
+                        ),
                       ),
                       // GitLab #194：每种方式的固定说明（推荐理由/前置条件/机型风险）。
                       Padding(
@@ -173,6 +205,9 @@ class VoiceMethodSettingsSection extends StatelessWidget {
                                     .providerOf(method)
                                     ?.configured ==
                                 false,
+                            // #193：系统识别按四态给不同文案（配置异常 ≠ 没有服务）。
+                            recognizerStatus:
+                                flow.systemCapability.recognizerStatus,
                           ),
                           style: TextStyle(
                             fontSize: 11,
@@ -269,6 +304,12 @@ class VoiceMethodSettingsSection extends StatelessWidget {
         final label = L10n.t('系统语音识别服务', 'System speech recognition service');
         if (condition.state == VoiceConditionState.satisfied) {
           return detail.isEmpty ? label : '$label：$detail';
+        }
+        // GitLab #193：状态行区分「配置指向非识别包」与「设备没有识别服务」；
+        // 自动识别不可用时**不**自动换服务，只给下一步指引。
+        final status = flow.systemCapability.recognizerStatus;
+        if (status.isAbnormal) {
+          return '$label：${voiceRecognizerStatusLabel(status)}';
         }
         return L10n.t(
           '$label：未检测到（系统没有可用的语音识别服务）',
@@ -374,6 +415,60 @@ class VoiceMethodSettingsSection extends StatelessWidget {
       default:
         return condition.id;
     }
+  }
+
+  Widget? _systemExtra(BuildContext context, {required bool selected}) {
+    final status = flow.systemCapability.recognizerStatus;
+    final abnormal = status.isAbnormal;
+    // #193：系统项旁常驻「重新检测」（毫秒级本地重查）；异常时再给状态指引、
+    // 「打开系统语音设置」与「改用云端/电脑端」——只放用户显式动作，不自动换服务。
+    return Padding(
+      padding: const EdgeInsets.only(left: 30, top: 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (abnormal)
+            Text(
+              voiceRecognizerStatusGuidance(status),
+              style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+            ),
+          Wrap(
+            spacing: 2,
+            children: [
+              if (abnormal)
+                TextButton(
+                  key: const Key('voice-open-system-settings'),
+                  onPressed: onOpenVoiceSettings,
+                  child: Text(
+                    L10n.t('打开系统语音设置', 'Open system voice settings'),
+                  ),
+                ),
+              TextButton(
+                key: const Key('voice-recheck-recognizer'),
+                onPressed: onRecheckRecognizer,
+                child: Text(L10n.t('重新检测', 'Recheck')),
+              ),
+              if (abnormal &&
+                  selected &&
+                  flow.method != VoiceMethod.deepSeekCloud)
+                TextButton(
+                  key: const Key('voice-use-cloud'),
+                  onPressed: () => onSelect(VoiceMethod.deepSeekCloud),
+                  child: Text(L10n.t('改用云端', 'Use cloud')),
+                ),
+              if (abnormal &&
+                  selected &&
+                  flow.method != VoiceMethod.hostLocal)
+                TextButton(
+                  key: const Key('voice-use-computer-from-system'),
+                  onPressed: () => onSelect(VoiceMethod.hostLocal),
+                  child: Text(L10n.t('改用电脑端', 'Use computer')),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
   }
 
   Widget? _hostLocalExtra(

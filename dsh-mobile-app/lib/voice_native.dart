@@ -25,6 +25,12 @@ class VoiceNativeCapability {
   /// 系统识别服务包名（GitLab #190；旧原生不带 → 空串）。
   final String recognizerService;
 
+  /// 设置包是否在注册列表中（GitLab #193；旧原生不带 → null，不猜）。
+  final bool? recognizerRegistered;
+
+  /// 四态预检标签（GitLab #193；旧原生不带 → unknown，走兼容布尔回退）。
+  final VoiceSystemRecognizerStatus recognizerStatus;
+
   const VoiceNativeCapability({
     this.platformAvailable = false,
     this.recognizerServiceAvailable = false,
@@ -32,12 +38,15 @@ class VoiceNativeCapability {
     this.microphoneGranted = false,
     this.sdkInt = 0,
     this.recognizerService = '',
+    this.recognizerRegistered,
+    this.recognizerStatus = VoiceSystemRecognizerStatus.unknown,
   });
 
   factory VoiceNativeCapability.fromMap(Map<Object?, Object?> map) {
     bool flag(Object? v) => v == true;
     final sdk = map['sdkInt'];
     final service = map['recognizerService']?.toString() ?? '';
+    final registered = map['recognizerRegistered'];
     return VoiceNativeCapability(
       platformAvailable: flag(map['platformAvailable']),
       recognizerServiceAvailable: flag(map['recognizerServiceAvailable']),
@@ -45,6 +54,11 @@ class VoiceNativeCapability {
       microphoneGranted: flag(map['microphoneGranted']),
       sdkInt: sdk is int ? sdk : 0,
       recognizerService: service.length <= 128 ? service : service.substring(0, 128),
+      // GitLab #193：只接受显式布尔 / 已知四态码；缺失即未知（不猜）。
+      recognizerRegistered: registered is bool ? registered : null,
+      recognizerStatus: VoiceSystemRecognizerStatus.fromWire(
+        map['recognizerStatus']?.toString(),
+      ),
     );
   }
 
@@ -54,6 +68,8 @@ class VoiceNativeCapability {
         microphoneGranted: microphoneGranted,
         recognizerServiceAvailable: recognizerServiceAvailable,
         recognizerService: recognizerService,
+        recognizerRegistered: recognizerRegistered,
+        recognizerStatus: recognizerStatus,
       );
 }
 
@@ -162,11 +178,16 @@ abstract class VoicePlatform {
   /// 原生事件流（单订阅语义由实现保证；不要在上层再缓存音频）。
   Stream<VoiceNativeEvent> get events;
 
-  Future<VoiceNativeCapability> capability();
+  Future<VoiceNativeCapability> capability({bool refresh = false});
 
   Future<VoicePermission> requestPermission();
 
   Future<bool> openAppSettings();
+
+  /// GitLab #193：打开系统「语音输入」设置页（`ACTION_VOICE_INPUT_SETTINGS`）。
+  ///
+  /// 返回 false 表示没有该入口/跳转失败（ROM 差异），调用方必须退化为文字指引。
+  Future<bool> openVoiceInputSettings();
 
   /// 开始录音（`maxSeconds` 是原生侧的硬上限；Dart 侧另有计时器双保险）。
   ///
@@ -212,9 +233,13 @@ class MethodChannelVoicePlatform implements VoicePlatform {
       .cast<VoiceNativeEvent>();
 
   @override
-  Future<VoiceNativeCapability> capability() async {
+  Future<VoiceNativeCapability> capability({bool refresh = false}) async {
     try {
-      final map = await _channel.invokeMapMethod<Object?, Object?>('capability');
+      // GitLab #193：原生默认用进程内缓存；只有手动「重新检测」才带 refresh=true 重查。
+      final map = await _channel.invokeMapMethod<Object?, Object?>(
+        'capability',
+        refresh ? const {'refresh': true} : null,
+      );
       if (map == null) return const VoiceNativeCapability();
       return VoiceNativeCapability.fromMap(map);
     } on PlatformException {
@@ -223,6 +248,17 @@ class MethodChannelVoicePlatform implements VoicePlatform {
     } on MissingPluginException {
       // 通道不存在（旧包/非 Android）→ fail-closed。
       return const VoiceNativeCapability();
+    }
+  }
+
+  @override
+  Future<bool> openVoiceInputSettings() async {
+    try {
+      return await _channel.invokeMethod<bool>('openVoiceInputSettings') ?? false;
+    } on PlatformException {
+      return false;
+    } on MissingPluginException {
+      return false;
     }
   }
 

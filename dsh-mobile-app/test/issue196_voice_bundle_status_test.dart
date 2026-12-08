@@ -89,7 +89,7 @@ class FakeVoicePlatform implements VoicePlatform {
   Stream<VoiceNativeEvent> get events => controller.stream;
 
   @override
-  Future<VoiceNativeCapability> capability() async =>
+  Future<VoiceNativeCapability> capability({bool refresh = false}) async =>
       const VoiceNativeCapability(platformAvailable: true, sdkInt: 34);
 
   @override
@@ -98,6 +98,9 @@ class FakeVoicePlatform implements VoicePlatform {
 
   @override
   Future<bool> openAppSettings() async => true;
+
+  @override
+  Future<bool> openVoiceInputSettings() async => true;
 
   @override
   Future<void> startRecording({int maxSeconds = 120, String? sessionId}) async {}
@@ -147,6 +150,8 @@ Future<void> pumpSettingsSection(
             flow: flow,
             onRefresh: () async {},
             onSelect: onSelect ?? (_) async {},
+            onRecheckRecognizer: () async {},
+            onOpenVoiceSettings: () async {},
           ),
         ),
       ),

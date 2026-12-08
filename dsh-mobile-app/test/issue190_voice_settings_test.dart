@@ -30,7 +30,7 @@ class FakeVoicePlatform implements VoicePlatform {
   Stream<VoiceNativeEvent> get events => controller.stream;
 
   @override
-  Future<VoiceNativeCapability> capability() async {
+  Future<VoiceNativeCapability> capability({bool refresh = false}) async {
     calls.add('capability');
     return VoiceNativeCapability(
       platformAvailable: true,
@@ -47,6 +47,12 @@ class FakeVoicePlatform implements VoicePlatform {
 
   @override
   Future<bool> openAppSettings() async => true;
+
+  @override
+  Future<bool> openVoiceInputSettings() async {
+    calls.add('openVoiceInputSettings');
+    return true;
+  }
 
   @override
   Future<void> startRecording({int maxSeconds = 120, String? sessionId}) async {}

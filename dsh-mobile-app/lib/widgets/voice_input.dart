@@ -7,6 +7,7 @@ import 'package:flutter/material.dart';
 
 import '../l10n.dart';
 import '../theme.dart';
+import '../toast.dart';
 import '../voice_flow.dart';
 import '../voice_input.dart';
 import '../voice_settings.dart';
@@ -17,17 +18,34 @@ String voiceAvailabilityLabel(
   VoiceAvailability availability, {
   String reason = '',
   bool configuredMissing = false,
+  // GitLab #193：系统识别按四态预检给不同文案（no-recognizer 与配置异常必须分开）。
+  VoiceSystemRecognizerStatus recognizerStatus =
+      VoiceSystemRecognizerStatus.unknown,
 }) {
   switch (availability) {
     case VoiceAvailability.available:
       return L10n.t('可用', 'Available');
     case VoiceAvailability.unverified:
-      return method == VoiceMethod.system
-          ? L10n.t('未验证（真机未验收）', 'Unverified (no device test yet)')
-          : L10n.t('未验证（允许尝试）', 'Unverified (may fail)');
+      if (method == VoiceMethod.system) {
+        if (recognizerStatus == VoiceSystemRecognizerStatus.unset) {
+          return L10n.t(
+            '未验证（系统未指定识别服务，将用系统默认）',
+            'Unverified (no default recognizer configured; system default is used)',
+          );
+        }
+        return L10n.t('未验证（真机未验收）', 'Unverified (no device test yet)');
+      }
+      return L10n.t('未验证（允许尝试）', 'Unverified (may fail)');
     case VoiceAvailability.needsPreparation:
       return L10n.t('需先准备模型', 'Needs model preparation');
     case VoiceAvailability.unavailable:
+      // GitLab #193：系统识别不可用时说清是「配置指向非识别包」还是「设备没服务」。
+      if (method == VoiceMethod.system) {
+        if (recognizerStatus.isAbnormal) {
+          return voiceRecognizerStatusLabel(recognizerStatus);
+        }
+        return L10n.t('不可用（无系统识别服务）', 'Unavailable (no system recognizer)');
+      }
       // GitLab #192/#196：宿主明确给出的 host-local 不可用原因照实说，并给下一步动作。
       if (method == VoiceMethod.hostLocal) {
         return voiceHostLocalStateText(voiceHostLocalStateForReason(reason));
@@ -130,12 +148,22 @@ String voiceErrorCodeLabel(VoiceFailureDetails details) {
 }
 
 /// 识别器环境摘要（失败卡片第二行；只含白名单字段）。
+///
+/// GitLab #193：追加四态标签 + `recognizerRegistered` 原始值 + 麦克风权限；
+/// 仅为 App 本地展示（宿主 v2 上报契约不变，见 `VoiceRecognitionDiagnostics.toJson`）。
 String voiceDiagnosticEnvironment(VoiceRecognitionDiagnostics? diagnostics) {
   if (diagnostics == null) return '';
+  final status = diagnostics.recognizerStatus;
   final parts = <String>[
     diagnostics.recognitionAvailable
         ? L10n.t('系统识别服务可用', 'System recognizer available')
         : L10n.t('无系统识别服务', 'No system recognizer'),
+    if (status != VoiceSystemRecognizerStatus.unknown)
+      voiceRecognizerStatusLabel(status),
+    if (diagnostics.recognizerRegistered != null)
+      'registered=${diagnostics.recognizerRegistered}',
+    if (diagnostics.microphoneGranted != null)
+      'mic=${diagnostics.microphoneGranted}',
     if (diagnostics.recognizerService.isNotEmpty) diagnostics.recognizerService,
     diagnostics.languageTag.isEmpty
         ? L10n.t('language=系统默认', 'language=system default')
@@ -146,8 +174,31 @@ String voiceDiagnosticEnvironment(VoiceRecognitionDiagnostics? diagnostics) {
   return parts.join(' · ');
 }
 
+/// 失败当时的四态：当前能力快照若显示异常（用户刚重查过的更新事实）优先；
+/// 否则用失败快照（最接近失败那一刻）；都没有则为 unknown。
+VoiceSystemRecognizerStatus _recognizerStatusFor(
+  VoiceFailureDetails details,
+  VoiceSystemCapability? system,
+) {
+  final current = system?.recognizerStatus ??
+      VoiceSystemRecognizerStatus.unknown;
+  if (current.isAbnormal) return current;
+  final diagnostic = details.diagnostics?.recognizerStatus;
+  if (diagnostic != null && diagnostic != VoiceSystemRecognizerStatus.unknown) {
+    return diagnostic;
+  }
+  return current;
+}
+
 /// 按 numeric code / 稳定短码给出可操作提示（不静默降级、不自动换服务）。
-String voiceFailureHint(VoiceFailureDetails details) {
+///
+/// GitLab #193：`ERROR_INSUFFICIENT_PERMISSIONS(9)` 走三级归因——App 缺麦克风权限 /
+/// 预检配置异常（不是权限问题）/ 预检正常但服务仍拒绝（服务自身权限）；证据不足时
+/// 保持 #190 的原措辞，不硬下结论。
+String voiceFailureHint(
+  VoiceFailureDetails details, {
+  VoiceSystemCapability? system,
+}) {
   final code = details.errorCode;
   final reason = details.reasonCode;
   if (code == 12 || code == 13) {
@@ -169,10 +220,40 @@ String voiceFailureHint(VoiceFailureDetails details) {
     );
   }
   if (code == 9 || reason == 'permission') {
-    return L10n.t(
-      '系统识别缺少麦克风权限，请在系统设置中允许后重试。',
-      'The system recognizer lacks microphone permission; allow it in system settings and retry.',
-    );
+    final status = _recognizerStatusFor(details, system);
+    final appMic =
+        details.diagnostics?.microphoneGranted ?? system?.microphoneGranted;
+    switch (voicePermissionBlame(
+      appMicrophoneGranted: appMic,
+      recognizerStatus: status,
+    )) {
+      case VoicePermissionBlame.appPermission:
+        return L10n.t(
+          'App 还没有麦克风权限：请在系统设置中允许本 App 使用麦克风后重试（不是识别服务的问题）。',
+          'The app lacks microphone permission: allow microphone access in system settings and retry (this is not a recognizer problem).',
+        );
+      case VoicePermissionBlame.recognizerConfig:
+        return status == VoiceSystemRecognizerStatus.misconfigured
+            ? L10n.t(
+                '不是权限问题：系统的语音识别服务被指向了非识别包（常见于被指向 TTS 引擎）。'
+                    '请点「打开系统语音设置」把「语音识别服务」改回识别服务，或改用云端/电脑端识别。',
+                'This is not a permission problem: the system voice-recognition service points at a non-recognizer package (often a TTS engine). Open the system voice-input settings and select a recognition service, or use cloud/computer recognition.',
+              )
+            : L10n.t(
+                '不是权限问题：设备没有可用的系统语音识别服务，请改用云端或电脑端识别。',
+                'This is not a permission problem: the device has no usable system recognizer; use cloud or computer recognition.',
+              );
+      case VoicePermissionBlame.servicePermission:
+        return L10n.t(
+          'App 已获麦克风权限、识别服务预检也正常；是识别服务自身拒绝了录音权限（可能是服务自身的权限设置），请到系统语音设置检查，或改用云端/电脑端识别。',
+          'The app has microphone permission and the recognizer preflight looks OK; the recognizer itself rejected audio permission (possibly its own permission settings). Check the system voice-input settings, or use cloud/computer recognition.',
+        );
+      case VoicePermissionBlame.unknown:
+        return L10n.t(
+          '系统识别缺少麦克风权限，请在系统设置中允许后重试。',
+          'The system recognizer lacks microphone permission; allow it in system settings and retry.',
+        );
+    }
   }
   if (code == 3 || code == 5 || reason == 'audio') {
     return L10n.t(
@@ -185,6 +266,10 @@ String voiceFailureHint(VoiceFailureDetails details) {
       '没有检测到语音或没听清，请靠近麦克风重新录音。',
       'No speech was detected or it was unclear; move closer and record again.',
     );
+  }
+  final status = _recognizerStatusFor(details, system);
+  if (status.isAbnormal) {
+    return voiceRecognizerStatusGuidance(status);
   }
   if (details.diagnostics?.recognitionAvailable == false) {
     return L10n.t(
@@ -212,6 +297,19 @@ String voiceDiagnosticText(VoiceFailureDetails details) {
   final diagnostics = details.diagnostics;
   if (diagnostics != null) {
     b.writeln('recognitionAvailable: ${diagnostics.recognitionAvailable}');
+    // GitLab #193：四态 + 原始注册布尔 + 失败时的 App 麦克风权限（只用于本地排查）。
+    if (diagnostics.recognizerStatus !=
+        VoiceSystemRecognizerStatus.unknown) {
+      b.writeln(
+        'recognizerStatus: ${diagnostics.recognizerStatus.wireName}',
+      );
+    }
+    if (diagnostics.recognizerRegistered != null) {
+      b.writeln('recognizerRegistered: ${diagnostics.recognizerRegistered}');
+    }
+    if (diagnostics.microphoneGranted != null) {
+      b.writeln('microphoneGranted: ${diagnostics.microphoneGranted}');
+    }
     if (diagnostics.recognizerService.isNotEmpty) {
       b.writeln('recognizerService: ${diagnostics.recognizerService}');
     }
@@ -225,6 +323,44 @@ String voiceDiagnosticText(VoiceFailureDetails details) {
   }
   b.writeln('occurredAt: ${details.at.toUtc().toIso8601String()}');
   return b.toString().trimRight();
+}
+
+/// GitLab #193：手动「重新检测」系统识别预检并把结果 toast 出来（设置页/语音面板共用）。
+Future<void> recheckVoiceRecognizerWithToast(
+  BuildContext context,
+  VoiceFlow flow,
+) async {
+  final status = await flow.recheckSystemRecognizer();
+  if (!context.mounted) return;
+  showToast(
+    context,
+    status == VoiceSystemRecognizerStatus.unknown
+        ? L10n.t(
+            '重新检测未拿到结果（原生通道不可用），请稍后再试。',
+            'Recheck returned no result (native channel unavailable); try again later.',
+          )
+        : L10n.t(
+            '已重新检测：${voiceRecognizerStatusLabel(status)}',
+            'Rechecked: ${voiceRecognizerStatusLabel(status)}',
+          ),
+  );
+}
+
+/// GitLab #193：打开系统语音输入设置；没有该入口时退化为文字指引（不假装已打开）。
+Future<void> openSystemVoiceSettingsWithToast(
+  BuildContext context,
+  VoiceFlow flow,
+) async {
+  final opened = await flow.openSystemVoiceSettings();
+  if (!context.mounted) return;
+  if (opened) return;
+  showToast(
+    context,
+    L10n.t(
+      '这台设备没有「语音输入设置」入口：请手动前往 系统设置 → 语言和输入法 → 语音输入，检查识别服务。',
+      'This device has no "voice input settings" screen: go to System settings → Languages & input → Voice input and check the recognizer.',
+    ),
+  );
 }
 
 /// 麦克风按钮（视觉 32×32，命中区 44dp；录音中同位置变「停止」）。
@@ -297,6 +433,15 @@ class VoiceStatusCard extends StatelessWidget {
   /// 失败恢复动作「改用电脑端」（不是方式选择器；点击后持久化切换）。
   final VoidCallback onUseComputer;
 
+  /// 失败恢复动作「改用云端」/「改用电脑端」（#193；点了才改设置，目标不可用立即给引导）。
+  final VoidCallback onUseCloud;
+
+  /// GitLab #193：手动重查系统识别预检（毫秒级；由调用方 toast 结果）。
+  final VoidCallback onRecheckRecognizer;
+
+  /// GitLab #193：打开系统「语音输入」设置页（失败时由调用方退化为文字指引）。
+  final VoidCallback onOpenVoiceSettings;
+
   /// 复制诊断信息（纯文本；由调用方写剪贴板并提示）。
   final VoidCallback onCopyDiagnostics;
 
@@ -309,6 +454,9 @@ class VoiceStatusCard extends StatelessWidget {
     required this.onDiscard,
     required this.onCancelPrepare,
     required this.onUseComputer,
+    required this.onUseCloud,
+    required this.onRecheckRecognizer,
+    required this.onOpenVoiceSettings,
     required this.onCopyDiagnostics,
   });
 
@@ -325,13 +473,29 @@ class VoiceStatusCard extends StatelessWidget {
   bool get _visible =>
       flow.phase != VoiceUiPhase.idle ||
       flow.hasRetainedClip ||
-      _cloudMissingCredentials;
+      _cloudMissingCredentials ||
+      // GitLab #193：三种方式都不可用时，面板也要给一行汇总（不只设置在设置页）。
+      _allMethodsUnavailable;
+
+  /// GitLab #193：三种方式（系统/电脑端本地/云端）当前全部不可用。
+  bool get _allMethodsUnavailable => allVoiceMethodsUnavailable(
+        flow.capabilities,
+        flow.systemCapability,
+      );
+
+  /// 失败时的系统识别四态（优先失败快照，其次当前能力快照）。
+  VoiceSystemRecognizerStatus _failureRecognizerStatus(
+    VoiceFailureDetails failure,
+  ) =>
+      _recognizerStatusFor(failure, flow.systemCapability);
 
   @override
   Widget build(BuildContext context) {
     if (!_visible) return const SizedBox.shrink();
     final cloud = flow.method == VoiceMethod.deepSeekCloud;
-    if (flow.phase == VoiceUiPhase.idle && _cloudMissingCredentials) {
+    if (flow.phase == VoiceUiPhase.idle &&
+        _cloudMissingCredentials &&
+        !_allMethodsUnavailable) {
       return _shell(
         context,
         icon: Icons.key_off_outlined,
@@ -542,11 +706,20 @@ class VoiceStatusCard extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.only(top: 2),
                 child: Text(
-                  voiceFailureHint(failure),
+                  voiceFailureHint(failure, system: flow.systemCapability),
                   style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
                 ),
               ),
             ],
+            // GitLab #193：三种方式都不可用时，失败卡也同步一行汇总（与设置页同源）。
+            if (_allMethodsUnavailable)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  voiceAllMethodsUnavailableSummary(),
+                  style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                ),
+              ),
           ],
           actions: [
             if (retained)
@@ -563,10 +736,31 @@ class VoiceStatusCard extends StatelessWidget {
                 onPressed: onRetry,
                 child: Text(L10n.t('重新录音', 'Record again')),
               ),
-            TextButton(
-              onPressed: onUseComputer,
-              child: Text(L10n.t('改用电脑端', 'Use computer')),
-            ),
+            // GitLab #193：快捷切换只改设置（用户显式点击）；目标不可用时由调用方
+            // 立即展示该方式的现有引导，不静默失败、不自动换服务。
+            if (flow.method != VoiceMethod.deepSeekCloud)
+              TextButton(
+                onPressed: onUseCloud,
+                child: Text(L10n.t('改用云端', 'Use cloud')),
+              ),
+            if (flow.method != VoiceMethod.hostLocal)
+              TextButton(
+                onPressed: onUseComputer,
+                child: Text(L10n.t('改用电脑端', 'Use computer')),
+              ),
+            // GitLab #193：失败卡里系统方式可以手动重查预检（毫秒级），
+            // 配置异常时再给「打开系统语音设置」入口（无入口时由调用方回退文字）。
+            if (failure != null && flow.method == VoiceMethod.system)
+              TextButton(
+                onPressed: onRecheckRecognizer,
+                child: Text(L10n.t('重新检测', 'Recheck')),
+              ),
+            if (failure != null &&
+                _failureRecognizerStatus(failure).isAbnormal)
+              TextButton(
+                onPressed: onOpenVoiceSettings,
+                child: Text(L10n.t('打开系统语音设置', 'Open system voice settings')),
+              ),
             if (failure != null)
               TextButton(
                 onPressed: onCopyDiagnostics,
@@ -579,7 +773,66 @@ class VoiceStatusCard extends StatelessWidget {
           ],
         );
       case VoiceUiPhase.idle:
-        return const SizedBox.shrink();
+        // GitLab #193：三种方式都不可用 → 面板给一行汇总 + 分项指引 + 重查入口
+        // （不自动换服务，也不隐藏）。
+        if (!_allMethodsUnavailable) return const SizedBox.shrink();
+        final systemStatus = flow.systemCapability.recognizerStatus;
+        return _shell(
+          context,
+          icon: Icons.warning_amber_rounded,
+          title: L10n.t(
+            '三种语音识别方式都不可用',
+            'No voice input method is available',
+          ),
+          body: [
+            Text(
+              voiceAllMethodsUnavailableSummary(),
+              style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+            ),
+            if (_cloudMissingCredentials)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  // 与设置页同源：在哪配 Key、配完重启宿主、不会自动换服务。
+                  voiceReasonText(VoiceReason.credentialsMissing),
+                  style:
+                      TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+                ),
+              ),
+            if (flow.capsFor(VoiceMethod.hostLocal) ==
+                VoiceAvailability.unavailable)
+              Padding(
+                padding: const EdgeInsets.only(top: 2),
+                child: Text(
+                  voiceHostLocalStateText(
+                    voiceHostLocalStateOf(flow.capabilities),
+                  ),
+                  style:
+                      TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+                ),
+              ),
+            Padding(
+              padding: const EdgeInsets.only(top: 2),
+              child: Text(
+                voiceRecognizerStatusGuidance(systemStatus),
+                style: TextStyle(fontSize: 11, color: DshColors.ink3(context)),
+              ),
+            ),
+          ],
+          actions: [
+            if (systemStatus.isAbnormal)
+              TextButton(
+                onPressed: onOpenVoiceSettings,
+                child: Text(
+                  L10n.t('打开系统语音设置', 'Open system voice settings'),
+                ),
+              ),
+            TextButton(
+              onPressed: onRecheckRecognizer,
+              child: Text(L10n.t('重新检测', 'Recheck')),
+            ),
+          ],
+        );
     }
   }
 

@@ -101,6 +101,13 @@ class VoiceBridge(
     private var recognizer: SpeechRecognizer? = null
     private var recognizerSession = 0
 
+    /**
+     * GitLab #193：系统识别预检缓存（App 启动首算；手动「重新检测」才重查）。
+     *
+     * 只缓存「设置包 + 注册列表」的判定；麦克风权限每次读取都现取（见 [recognizerPreflight]）。
+     */
+    private var recognizerPreflightCache: SystemRecognizerStatus.Result? = null
+
     /** 本轮系统识别的会话 id；null = 旧版客户端。录音与系统识别互斥，至多一个活跃。 */
     @Volatile private var recognizerSessionId: String? = null
 
@@ -176,9 +183,13 @@ class VoiceBridge(
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
-            "capability" -> result.success(capabilityMap())
+            // GitLab #193：`refresh=true` 才重算预检（App 启动首算 + 手动「重新检测」）。
+            "capability" -> result.success(
+                capabilityMap(refresh = call.argument<Boolean>("refresh") == true),
+            )
             "requestPermission" -> requestPermission(result)
             "openAppSettings" -> result.success(openAppSettings())
+            "openVoiceInputSettings" -> result.success(openVoiceInputSettings())
             "startRecording" -> startRecording(call, result)
             "stopRecording" -> stopRecording(call, result)
             "abortRecording" -> {
@@ -206,12 +217,7 @@ class VoiceBridge(
         }
     }
 
-    private fun capabilityMap(): Map<String, Any?> {
-        val recognitionAvailable = try {
-            SpeechRecognizer.isRecognitionAvailable(activity)
-        } catch (e: Exception) {
-            false
-        }
+    private fun capabilityMap(refresh: Boolean = false): Map<String, Any?> {
         val onDevice = if (Build.VERSION.SDK_INT >= 31) {
             try {
                 SpeechRecognizer.isOnDeviceRecognitionAvailable(activity)
@@ -221,67 +227,92 @@ class VoiceBridge(
         } else {
             false
         }
+        val preflight = recognizerPreflight(refresh)
         return mapOf(
             "platformAvailable" to true,
-            "recognizerServiceAvailable" to recognitionAvailable,
+            // GitLab #193：语义改为四态预检结果（ok/unset 才算可用），不再只看
+            // `isRecognitionAvailable()`——后者在设置指向 TTS 包时仍返回 true。
+            "recognizerServiceAvailable" to preflight.usable,
             "onDeviceAvailable" to onDevice,
-            "microphoneGranted" to hasPermission(),
+            "microphoneGranted" to preflight.microphoneGranted,
             "sdkInt" to Build.VERSION.SDK_INT,
             // GitLab #190：设置页/诊断展示用（只是包名，不含路径或用户数据）。
-            "recognizerService" to recognizerServicePackage(),
+            "recognizerService" to SystemRecognitionError.safe(
+                preflight.servicePackage,
+                SystemRecognitionError.MAX_SERVICE_CHARS,
+            ),
+            // GitLab #193：仅 App 本地（不进宿主 /m/api/voice/diagnostics v2）。
+            "recognizerRegistered" to preflight.registered,
+            "recognizerStatus" to preflight.status,
         )
     }
 
     /**
-     * 当前系统识别服务包名（只读、安全）。
+     * GitLab #193：系统识别预检快照（进程内缓存；`refresh` 时重查）。
      *
-     * 优先取系统设置里的默认语音识别服务（`voice_recognition_service`），
-     * 回退到已注册的 `RecognitionService` 列表第一个；取不到给空串（不猜）。
-     * 只返回包名，绝不返回组件/路径。
+     * 只缓存「设置包 + 注册列表」的判定结果：麦克风权限随时可能被用户改，
+     * 每次读取都用**当前**权限覆盖，避免缓存把「刚授权」误报成未授权。
      */
-    private fun recognizerServicePackage(): String {
-        val fromSetting = try {
-            Settings.Secure.getString(activity.contentResolver, "voice_recognition_service")
-        } catch (e: Exception) {
-            null
+    private fun recognizerPreflight(refresh: Boolean = false): SystemRecognizerStatus.Result {
+        val cached = recognizerPreflightCache
+        val snapshot = if (cached != null && !refresh) {
+            cached
+        } else {
+            val fresh = SystemRecognizerStatus.evaluate(
+                settingPackage = recognizerSettingPackage(),
+                registeredPackages = registeredRecognizerPackages(),
+                microphoneGranted = hasPermission(),
+            )
+            recognizerPreflightCache = fresh
+            fresh
         }
-        val packageFromSetting = fromSetting?.substringBefore('/')?.trim().orEmpty()
-        if (packageFromSetting.isNotEmpty()) return packageFromSetting
-        return try {
-            val intent = Intent(RecognitionService.SERVICE_INTERFACE)
-            val services = if (Build.VERSION.SDK_INT >= 33) {
-                activity.packageManager.queryIntentServices(
-                    intent,
-                    PackageManager.ResolveInfoFlags.of(0),
-                )
-            } else {
-                @Suppress("DEPRECATION")
-                activity.packageManager.queryIntentServices(intent, 0)
-            }
-            services.firstOrNull()?.serviceInfo?.packageName.orEmpty()
-        } catch (e: Exception) {
-            ""
+        return snapshot.copy(microphoneGranted = hasPermission())
+    }
+
+    /** 系统设置里的默认识别服务原始值（`package/component`）；读取失败给空串（不猜）。 */
+    private fun recognizerSettingPackage(): String = try {
+        Settings.Secure.getString(activity.contentResolver, "voice_recognition_service").orEmpty()
+    } catch (e: Exception) {
+        ""
+    }
+
+    /** 已注册的 `RecognitionService` 包名列表（可能为空 = 设备没有识别服务）。 */
+    private fun registeredRecognizerPackages(): List<String> = try {
+        val intent = Intent(RecognitionService.SERVICE_INTERFACE)
+        val services = if (Build.VERSION.SDK_INT >= 33) {
+            activity.packageManager.queryIntentServices(
+                intent,
+                PackageManager.ResolveInfoFlags.of(0),
+            )
+        } else {
+            @Suppress("DEPRECATION")
+            activity.packageManager.queryIntentServices(intent, 0)
         }
+        services.mapNotNull { it.serviceInfo?.packageName }
+    } catch (e: Exception) {
+        emptyList()
     }
 
     /**
      * GitLab #190：系统识别环境摘要（随 `error` 事件下发，并写入 `Log.w` 一行）。
      *
-     * 只含白名单字段：识别可用性、服务包名、实际下发的 language、设备 locale、SDK。
-     * 绝不含音频、转写文本、路径、用户名或凭据。
+     * 只含白名单字段：预检可用性/四态、服务包名、注册布尔、麦克风权限、实际下发的
+     * language、设备 locale、SDK。绝不含音频、转写文本、路径、用户名或凭据。
      */
     private fun recognizerDiagnostics(): Map<String, Any?> {
-        val available = try {
-            SpeechRecognizer.isRecognitionAvailable(activity)
-        } catch (e: Exception) {
-            false
-        }
+        // 失败时用**当前缓存**的预检（不逐次重查，避免每次失败多一次 PackageManager 查询）；
+        // 归因需要的四态与注册事实都在这里，重查由用户手动「重新检测」触发。
+        val preflight = recognizerPreflight()
         return mapOf(
-            "recognitionAvailable" to available,
+            "recognitionAvailable" to preflight.usable,
             "recognizerService" to SystemRecognitionError.safe(
-                recognizerServicePackage(),
+                preflight.servicePackage,
                 SystemRecognitionError.MAX_SERVICE_CHARS,
             ),
+            // GitLab #193：仅 App 本地诊断（宿主 v2 契约不变）。
+            "recognizerStatus" to preflight.status,
+            "recognizerRegistered" to preflight.registered,
+            "microphoneGranted" to preflight.microphoneGranted,
             "languageTag" to SystemRecognitionError.safe(
                 recognizerLanguageTag,
                 SystemRecognitionError.MAX_LOCALE_CHARS,
@@ -355,6 +386,35 @@ class VoiceBridge(
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         )
         true
+    } catch (e: Exception) {
+        false
+    }
+
+    /**
+     * GitLab #193：打开系统「语音输入」设置页（`ACTION_VOICE_INPUT_SETTINGS`）。
+     *
+     * 部分 ROM 没有该入口或禁止外部跳转：`resolveActivity` 为空/抛异常时返回 false，
+     * 由 Dart 侧退化为文字指引（绝不假装已打开）。
+     */
+    private fun openVoiceInputSettings(): Boolean = try {
+        val intent = Intent(Settings.ACTION_VOICE_INPUT_SETTINGS)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        // 用 queryIntentActivities 判可达（与上面 queryIntentServices 同一套 API 版本处理）；
+        // 部分 ROM 没有该入口，此时不 startActivity，交给 Dart 退化为文字指引。
+        val pm = activity.packageManager
+        val resolvable = if (Build.VERSION.SDK_INT >= 33) {
+            pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0))
+                .isNotEmpty()
+        } else {
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent, 0).isNotEmpty()
+        }
+        if (!resolvable) {
+            false
+        } else {
+            activity.startActivity(intent)
+            true
+        }
     } catch (e: Exception) {
         false
     }
@@ -640,12 +700,9 @@ class VoiceBridge(
             result.error("voice-permission", "record audio permission missing", null)
             return
         }
-        val available = try {
-            SpeechRecognizer.isRecognitionAvailable(activity)
-        } catch (e: Exception) {
-            false
-        }
-        if (!available) {
+        // GitLab #193：用缓存的四态预检兜底（不逐次重查），比 isRecognitionAvailable 更早
+        // 拦住「设置指向 TTS 包」这类必败场景；用户手动「重新检测」后缓存才会更新。
+        if (!recognizerPreflight().usable) {
             result.error("voice-unavailable", "no recognition service", null)
             return
         }
