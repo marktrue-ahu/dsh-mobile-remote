@@ -35,7 +35,7 @@ Status: accepted（2026-12-08）；#181/#190/#192/#194/#196 已实施，系统�
 
 - 新安装、缺失或未知偏好都回落到云端：`VoicePreference.defaultKey = 'deepseek-cloud'`、`defaultMethod = VoiceMethod.deepSeekCloud`（`dsh-mobile-app/lib/voice_input.dart:808-825`；#194 note 4377）。
 - 老用户已保存的偏好**一次性重置为云端**，用独立迁移 key `voice_method_default_cloud_migrated_v1`；迁移只在 `main()` 的 `runApp` 前执行一次（`dsh-mobile-app/lib/main.dart:59`；`dsh-mobile-app/lib/voice_prefs.dart:24-28`、`:66-96`）。
-- 迁移顺序是**先写入方式、校验写入结果、成功后才落 flag**；值写失败不落 flag，下次启动重试；flag 已存在则 no-op，用户迁移之后的手动选择不会再被覆盖（`dsh-mobile-app/lib/prefs_migration.dart:55-67`；`dsh-mobile-app/lib/voice_prefs.dart:86-96`；写入失败缺陷见 #208）。
+- 迁移顺序是**先写入方式、校验写入结果、成功后才落 flag**；值写失败不落 flag，下次启动重试；flag 已存在则 no-op，用户迁移之后的手动选择不会再被覆盖（`dsh-mobile-app/lib/prefs_migration.dart:55-65`；`dsh-mobile-app/lib/voice_prefs.dart:86-96`；写入失败缺陷见 #208）。
 - Key 未配置时，云端**停用并给出配置指引**，不回退系统识别；首次云端使用仍必须经过“发送对象 + 按音频时长计费”的同意流程（#194 note 4377；`dsh-mobile-app/lib/voice_flow.dart:400-408`；`dsh-mobile-app/lib/voice_settings.dart:231-240`）。
 - 默认值变更不改变“不自动切换”的语义；默认只是用户未表达选择时的初始值（#194 需求 6；见决策 3）。
 
@@ -94,7 +94,7 @@ Status: accepted（2026-12-08）；#181/#190/#192/#194/#196 已实施，系统�
 - 隐私边界随方式而变：系统识别可能把音频交给联网的识别服务；电脑端本地的音频只到电脑；云端音频必须离开设备并事先取得用户同意。三者不能共用一句“音频不出设备”之类的笼统承诺（#181 评论 4237；#181 契约 §5.4、§6.1）。
 - 云端默认意味着**音频会离开设备**并产生费用；重试会再次计费，取消不承诺退费；文案只能陈述官方计费口径，不得自造换算（#181 契约 §5.4-§5.5；#194 需求“成本提示不得省略”）。
 - 系统识别可能联网且失败后无法保留同一段音频（Android `onBufferReceived` 不保证回调），只能重新录音；文案必须写实（#181 契约 §3.9、R1）。
-- 一次性迁移会把所有老用户的选择重置为云端；迁移必须“写值→校验→落 flag”，否则会出现“标记完成但值没写”的永久错配（#208；`prefs_migration.dart:55-67`）。
+- 一次性迁移会把所有老用户的选择重置为云端；迁移必须“写值→校验→落 flag”，否则会出现“标记完成但值没写”的永久错配（#208；`prefs_migration.dart:55-65`）。
 - 电脑端本地识别依赖实验性 Bundle 与模型；bundle 未启用/待重启/模型未准备是三种不同操作，不能合并成一句“不可用”（#196）。
 - 旧宿主没有 `voiceDiagnostics`/`speech` 能力位时 App 不上报诊断，云端/本地方式按能力缺失 fail-closed 为不可用；`speechToText` 缺失时 host-local 只能显式不可用（#190、#192；`dsh-mobile-app/lib/voice_input.dart:399-430`）。
 - 诊断白名单故意收窄：语言包缺失、网络不可达只能靠运行时错误码提示，不能预先验证（#193 决策 3）。
