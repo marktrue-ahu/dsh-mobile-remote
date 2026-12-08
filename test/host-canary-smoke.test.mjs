@@ -242,7 +242,7 @@ test('Docker CLI driver validates output and never returns raw logs', async () =
   await assert.rejects(hostile.wait(id,undefined,'runtime'), e => e.code === 'docker-output-invalid' && !String(e).includes('secret-token'));
   const overflowed = dockerCliDriver(async () => ({code:0,stdout:'0',overflow:true}));
   await assert.rejects(overflowed.wait(id,undefined,'install'),e => e.code === 'docker-operation-failed');
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const checks = ['auth','bootstrap','diagnostics',...names.map(key => `host-capability:${key}:ok`)];
   const parse = (status,data,phase) => dockerCliDriver(async args => ({code:0,stdout:args[0] === 'wait' ? String(status) : JSON.stringify(data)})).wait(id,undefined,phase);
   assert.deepEqual(await parse(0,{ok:true,checks},'runtime'),{exitCode:0,ok:true,checks,errorCode:null});
@@ -393,7 +393,7 @@ test('source identity requires exact commit and clean tracked content', async t 
     assert.equal(listed.status,0); assert.match(listed.stdout,/lib\/a\.js/);
   } finally { await removeSourceArchive(archived.root); }
   const containers = new Map(); let next = 0, runtimeFailure = null, installFailure = null, omitBundle = false;
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const checks = ['auth','bootstrap','diagnostics',...names.map(name => `host-capability:${name}:ok`)];
   const fake = {
     ensureImage: async () => imageEnv,
@@ -730,7 +730,7 @@ test('runtime worker restores the bundle declaration that npm install overwrites
 
 test('mocked canary reports a successful isolated run', async () => {
   const calls = [];
-  const checks = ['auth','bootstrap','diagnostics',...['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'].map(name => `host-capability:${name}:ok`)];
+  const checks = ['auth','bootstrap','diagnostics',...['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'].map(name => `host-capability:${name}:ok`)];
   const result = await runCanary({hostVersion:'1.2.3', pluginRoot:'/plugin', pluginSha:'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'}, {
     prepare: async () => { calls.push('prepare'); return '/isolated'; },
     install: async () => calls.push('install'),
@@ -772,7 +772,7 @@ test('a real 0.2.1-rc.5 payload shape satisfies the probed contract', () => {
   // serving this plugin, including fields the canary does not read. One verbatim
   // sample guards against tightening the contract into something no real host
   // actually emits.
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const caps = Object.fromEntries(names.map(name => [name,'ok']));
   const pid = 24451;
   const unauth = {status:401,body:{error:'auth-required',detail:'访问口令未通过验证'}};
@@ -802,7 +802,7 @@ test('browser-session-gated capabilities are reported but never decide the verdi
   // never opens a browser by design, so they stay missing/drift; judging them
   // would make every run inconclusive regardless of real compatibility. Their
   // compatibility is the human on-device verification the canary asks for.
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const pid = 7;
   const unauth = {status:401,body:{error:'auth-required'}};
   const bootstrap = {status:200,body:{ok:true,auth:{enabled:true},plugin:{name:'dsh-mobile-remote',version:'1.0.0',pid},capabilities:{}}};
@@ -817,8 +817,35 @@ test('browser-session-gated capabilities are reported but never decide the verdi
   assert.throws(() => evaluateResponses(unauth,bootstrap,diagnosticsWith({'gateway.wireStream':'missing'}),'1.0.0',pid), e => e.code === 'host-capabilities-inconclusive');
 });
 
+test('issue #211: models.catalog 只上报不判定（进程内 Peer 门），端点名只接受枚举值', () => {
+  // canary 不打开浏览器 → 没有进程内 Peer → 模型目录 RPC 调不动（网关 assertPeerLive）。
+  // 与 #40 的 gateway.eventsPeer 同一道门：硬判会把每次运行变成不确定，所以只上报；
+  // 端点代际的真实护栏是离线可跑的 test/host-compat-023-endpoint-contract.test.mjs。
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
+  const pid = 11;
+  const unauth = {status:401,body:{error:'auth-required'}};
+  const bootstrap = {status:200,body:{ok:true,auth:{enabled:true},plugin:{name:'dsh-mobile-remote',version:'1.0.0',pid},capabilities:{}}};
+  const diagnosticsWith = (overrides = {}, checks = {}) => ({status:200,body:{ok:true,plugin:{name:'dsh-mobile-remote',version:'1.0.0'},runtime:{authEnabled:true,lanBridge:{listening:false}},services:{webServer:true},checks:{...checks,hostCapabilities:Object.fromEntries(names.map(n => [n, overrides[n] ?? 'ok']))}}});
+
+  // 只上报：models.catalog 与 gateway.eventsPeer 非 ok 也不判红（两者都是 Peer 门）
+  const reported = evaluateResponses(unauth,bootstrap,diagnosticsWith({'models.catalog':'drift','gateway.eventsPeer':'drift'}, {modelsRpc:false,hostGeneration:{modelsEndpoint:'session/modelCatalog'}}),'1.0.0',pid);
+  assert.equal(reported.length, 3 + names.length);
+  assert.ok(reported.includes('host-capability:models.catalog:drift'));
+  // 非 gated 能力仍然拦截（护栏没被放宽）
+  assert.throws(() => evaluateResponses(unauth,bootstrap,diagnosticsWith({'models.catalog':'drift','settings.read':'missing'}),'1.0.0',pid), e => e.code === 'host-capabilities-inconclusive');
+
+  // 形状护栏：端点名只接受四个枚举值，modelsRpc 必须是布尔
+  for (const modelsEndpoint of ['session/modelCatalog','models/catalog','untried','none']) {
+    assert.ok(evaluateResponses(unauth,bootstrap,diagnosticsWith({}, {modelsRpc:true,hostGeneration:{modelsEndpoint}}),'1.0.0',pid).includes('host-capability:models.catalog:ok'));
+  }
+  const badEndpoint = diagnosticsWith({}, {hostGeneration:{modelsEndpoint:'session/modelsRpc'}});
+  assert.throws(() => evaluateResponses(unauth,bootstrap,badEndpoint,'1.0.0',pid,{diagnostics:badEndpoint}), e => e.code === 'compatibility-check-failed');
+  const badModelsRpc = diagnosticsWith({}, {modelsRpc:'yes',hostGeneration:{modelsEndpoint:'models/catalog'}});
+  assert.throws(() => evaluateResponses(unauth,bootstrap,badModelsRpc,'1.0.0',pid,{diagnostics:badModelsRpc}), e => e.code === 'compatibility-check-failed');
+});
+
 test('response contract checks identity, authentication, diagnostics and capability drift', () => {
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const caps = Object.fromEntries(names.map(name => [name,'ok']));
   const unauth = {status:401,body:{error:'auth-required'}};
   const bootstrap = {status:200,body:{ok:true,auth:{enabled:true},plugin:{name:'dsh-mobile-remote',version:'1.0.0',pid:123},capabilities:{}}};
@@ -836,7 +863,7 @@ test('response contract checks identity, authentication, diagnostics and capabil
 });
 
 test('probe waits through non-ready responses without visiting arbitrary endpoints', async () => {
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const bootstrap = {status:200,body:{ok:true,auth:{enabled:true},plugin:{name:'dsh-mobile-remote',version:'1.0.0',pid:9},capabilities:{}}};
   const diagnostics = {status:200,body:{ok:true,plugin:{name:'dsh-mobile-remote',version:'1.0.0'},runtime:{authEnabled:true,lanBridge:{listening:false}},services:{webServer:true},checks:{hostCapabilities:Object.fromEntries(names.map(name => [name,'ok']))}}};
   const boot = {status:401,body:{error:'auth-required'}};
@@ -872,7 +899,7 @@ test('probe waits through non-ready responses without visiting arbitrary endpoin
 });
 
 test('probe rejects exit during diagnostics even with valid responses', async () => {
-  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+  const names = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
   const denied = {status:401,body:{error:'auth-required'}};
   const bootstrap = {status:200,body:{ok:true,auth:{enabled:true},plugin:{name:'dsh-mobile-remote',version:'1.0.0',pid:9},capabilities:{}}};
   const diagnostics = {status:200,body:{ok:true,plugin:{name:'dsh-mobile-remote',version:'1.0.0'},runtime:{authEnabled:true,lanBridge:{listening:false}},services:{webServer:true},checks:{hostCapabilities:Object.fromEntries(names.map(name => [name,'ok']))}}};
