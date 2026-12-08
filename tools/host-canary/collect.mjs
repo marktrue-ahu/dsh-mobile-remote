@@ -9,12 +9,13 @@ import { RUNTIME_ERROR_CODES, INSTALL_ERROR_CODES } from './diagnostics.mjs';
 
 const STATUSES = new Set(['passed', 'compatibility-failure', 'infrastructure-failure']);
 const SOURCES = new Set(['fixed', 'latest', 'next', 'alpha']);
-const CAPABILITIES = Object.freeze(['jobs.callerShape', 'jobs.eventsApi', 'settings.read', 'gateway.wireStream', 'permissionPresets.apply', 'permissionPresets.catalog', 'workspaceRegistry.stateWrite', 'gateway.eventsPeer', 'subagents.catalog', 'subagents.interrupt']);
+const CAPABILITIES = Object.freeze(['jobs.callerShape', 'jobs.eventsApi', 'settings.read', 'gateway.wireStream', 'permissionPresets.apply', 'permissionPresets.catalog', 'workspaceRegistry.stateWrite', 'gateway.eventsPeer', 'subagents.catalog', 'subagents.interrupt', 'models.catalog']);
 const PASS_CHECKS = Object.freeze(['auth', 'bootstrap', 'diagnostics', ...CAPABILITIES.map(name => `host-capability:${name}:ok`)]);
 // Capabilities that only become 'ok' after a real browser GUI session connects.
 // A passing canary still reports them, and may report them as missing/drift,
 // because it never opens a browser; those paths need human device verification.
-const SESSION_GATED = Object.freeze(['workspaceRegistry.stateWrite', 'gateway.eventsPeer']);
+// issue #211：models.catalog 走进程内 Peer（与 gateway.eventsPeer 同一道门），无浏览器会话时无法检验 → 只上报。
+const SESSION_GATED = Object.freeze(['workspaceRegistry.stateWrite', 'gateway.eventsPeer', 'models.catalog']);
 const isSessionGatedIndex = i => i >= 3 && SESSION_GATED.includes(CAPABILITIES[i - 3]);
 const isPassingChecks = checks => Array.isArray(checks) && checks.length === PASS_CHECKS.length &&
   checks.every((value, i) => value === PASS_CHECKS[i] || (isSessionGatedIndex(i) && ['missing', 'drift'].some(state => value === `host-capability:${CAPABILITIES[i - 3]}:${state}`)));

@@ -635,8 +635,13 @@ export function createCliAdapter({env = process.env, signal} = {}) {
 // They are still reported for diagnosis, but they must not decide the verdict:
 // compatibility of those paths needs a human on a real device, which is exactly
 // the manual confirmation step the canary asks for.
-const sessionGatedCapabilityNames = Object.freeze(['workspaceRegistry.stateWrite','gateway.eventsPeer']);
-const capabilityNames = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt'];
+const sessionGatedCapabilityNames = Object.freeze(['workspaceRegistry.stateWrite','gateway.eventsPeer','models.catalog']);
+// issue #211：`models.catalog` 也走**进程内 Peer**（`apiRpc` → `gatewayPeer()`），与
+// `gateway.eventsPeer` 同一道门（网关 `assertPeerLive`）。canary 不打开浏览器 → 无 Peer
+// 就调不动模型目录，硬判会像 #40 一样把每次运行变成不确定；因此只上报、不判定。
+// 端点在代际间的真实护栏是离线可跑的 `test/host-compat-023-endpoint-contract.test.mjs`
+// （三代宿主端点表夹具 + 候选覆盖断言），这里只保证形状与顺序稳定。
+const capabilityNames = ['jobs.callerShape','jobs.eventsApi','settings.read','gateway.wireStream','permissionPresets.apply','permissionPresets.catalog','workspaceRegistry.stateWrite','gateway.eventsPeer','subagents.catalog','subagents.interrupt','models.catalog'];
 export function evaluateResponses(unauth, bootstrap, diagnostics, version, pid, repeats = {}) {
   const checks = [];
   const mismatch = (stage, value) => {
@@ -658,6 +663,11 @@ export function evaluateResponses(unauth, bootstrap, diagnostics, version, pid, 
     if (!['ok','missing','drift'].includes(state)) mismatch('diagnostics',diagnostics);
     checks.push(`host-capability:${name}:${state}`);
   }
+  // issue #211：模型目录代际字段只做**形状**护栏（取值好坏由 host-capability:models.catalog 判定）。
+  // 端点名写错/退化成别的字符串会让上面那条能力位永远绿，所以这里把枚举钉死。
+  const modelsEndpoint = data?.checks?.hostGeneration?.modelsEndpoint;
+  if (modelsEndpoint !== undefined && !['session/modelCatalog','models/catalog','untried','none'].includes(modelsEndpoint)) mismatch('diagnostics',diagnostics);
+  if (data?.checks?.modelsRpc !== undefined && typeof data.checks.modelsRpc !== 'boolean') mismatch('diagnostics',diagnostics);
   // Missing or drifting services can be caused by an incomplete isolated host.
   // Until service loading is independently proven, this is inconclusive, not
   // evidence of a host/plugin protocol incompatibility.
