@@ -545,8 +545,10 @@
       "carrierVersion": "3.4.0-app",
       "build": 77,
       "integrity": "sha512-1t9Bn5PoIGxeeuyff6cQSUqibwX1aDd+oyaLDwG3EXL3XrK8RP46MxAHFW1UTuQGBGiv3XAsKNjMnRUH9Uva6g==",
-      "status": "submitted",
-      "createdAt": "2026-12-08T03:26:52.121Z"
+      "status": "published",
+      "createdAt": "2026-12-08T03:26:52.121Z",
+      "note": "dist-tags verified",
+      "updatedAt": "2026-12-08T03:33:45.624Z"
     }
   ]
 }
