@@ -728,3 +728,78 @@ S1 与 S2 都写 `lib/index.js` → 必须串行或事先约定插入点（建�
   填写 + 保存后重启宿主。
 - 回归：默认值、迁移一次性/幂等、迁移后选择保留、Key 缺失不回退、云端同意流程、
   设置页顺序与标记（`test/issue194_voice_default_cloud_test.dart` 等）。
+
+## 16. 系统识别预检四态 + 三级归因（2026-12-08，GitLab #193）
+
+> 本节修正 §3.2/§7.2 对「系统识别可用性」的判定，不修改 §0–§15 的历史结论。
+> 用户已逐项确认 issue #193 描述（四态、时机、UI、归因、诊断、兼容、验收）。
+
+### 16.1 问题（已实证）
+
+`SpeechRecognizer.isRecognitionAvailable()` 只看系统里**存在**识别服务，不看
+`Settings.Secure "voice_recognition_service"` 指向谁。Android 16 / sdkInt 36 实机上该
+setting 被指向 TTS 包 `com.google.android.tts`，`isRecognitionAvailable()` 仍为 `true`，
+真正调用才抛 `ERROR_INSUFFICIENT_PERMISSIONS(9)`，用户看起来像「权限问题」。
+
+### 16.2 四态稳定码（仅 App 本地，不硬编码包名）
+
+| 稳定码 | 判定 |
+|---|---|
+| `recognizer-ok` | 设置里的包 ∈ `queryIntentServices(RecognitionService)` 列表 |
+| `recognizer-misconfigured` | 设置包非空但**不在**注册列表（TTS 包天然不注册识别服务） |
+| `recognizer-unset` | 设置为空但列表非空 → 沿用「取第一个」回退，**不算异常**，仅标记未配置 |
+| `no-recognizer` | 注册列表为空（设备确实没有识别服务） |
+
+- `recognizerServiceAvailable`（保留字段）语义改为「四态可用」：`ok`/`unset` 为 true；
+  `misconfigured`/`no-recognizer` 为 false。旧原生不带四态时 Dart 回退该布尔（`unknown`）。
+- 计算时机：App 启动算一次（原生进程内缓存）+ 手动「重新检测」（`capability(refresh:true)`）；
+  **不**在每次录音前重算。麦克风权限不进缓存，每次读取现取。
+- 语言包**不**预检（无法可靠预验证，仍由服务运行时提示）。
+
+### 16.3 capability / diagnostics 白名单
+
+`MethodChannel("dsh/voice")` 的 `capability` 新增：`recognizerRegistered`（布尔原始事实：
+设置包非空且已注册）、`recognizerStatus`（四态稳定码）；`recognizerService` 在
+`unset` 时回退为第一个注册包。原生 `error` 事件的 `diagnostics` 追加
+`recognizerStatus`、`recognizerRegistered`、`microphoneGranted`。
+
+**宿主 `/m/api/voice/diagnostics` v2 契约不变**：`VoiceRecognitionDiagnostics.toJson()`
+仍是原五字段，四态/注册布尔/麦克风权限只用于 App 本地展示与归因。
+
+### 16.4 UI
+
+- 系统识别不可用（`misconfigured`/`no-recognizer`）→ 选项**可见但禁用**（灰），旁注状态文案；
+  `no-recognizer`（「设备没有可用的识别服务」）与 `recognizer-misconfigured`
+  （「识别服务配置异常」）文案与指引分开；**不自动切换**其它方式。
+- 「打开系统语音设置」（`Settings.ACTION_VOICE_INPUT_SETTINGS`；`resolveActivity` 为空/抛异常
+  →返回 false→ 文字指引）与「重新检测」：设置页系统项旁、语音面板失败卡各一处；
+  重查结果 toast「已重新检测：<结果>」。
+- 快捷「改用云端」/「改用电脑端」：**点击才改偏好**；目标不可用时立即展示该方式的现有引导
+  （Key 未配置 / bundle 未启用-待重启-服务缺失 / 系统预检异常）。
+- 三种方式都不可用 → 设置页「语音识别方式」顶部一行汇总 + 分项指引；语音面板空状态与
+  失败卡同步该汇总。
+
+### 16.5 三级归因（`ERROR_INSUFFICIENT_PERMISSIONS(9)`）
+
+| 事实 | 归因文案 |
+|---|---|
+| App 缺 `RECORD_AUDIO` | 「App 还没有麦克风权限」（不是识别服务的问题） |
+| App 有权限 + 预检异常（`misconfigured`/`no-recognizer`） | 「不是权限问题：系统的语音识别服务被指向了非识别包…」/「不是权限问题：设备没有可用的…」 |
+| App 有权限 + 预检正常（`ok`/`unset`）+ 仍 code 9 | 「识别服务自身拒绝了录音权限（可能是服务自身权限）」 |
+| 证据不足（旧原生无四态/权限快照） | 保持 #190 原措辞，不硬下结论 |
+
+四态取值顺序：当前能力快照显示异常（用户刚重查过）优先，其次失败快照，最后 `unknown`。
+
+### 16.6 实现与测试锚点
+
+- Kotlin 纯函数：`SystemRecognizerStatus.evaluate(settingPackage, registeredPackages, microphoneGranted)`
+  （`dsh-mobile-app/android/app/src/main/kotlin/com/dsh/remote/SystemRecognizerStatus.kt`）；
+  `SystemRecognizerStatusTest` 覆盖 TTS 指向 / 未注册包 / 正常 / 无 setting 回退 / 列表空 /
+  `package/component` 规范化 / 麦克风权限不参与判定。真机改不了该 setting（无
+  `WRITE_SECURE_SETTINGS`），「指向未注册包」只由单测覆盖。
+- Dart：`VoiceSystemRecognizerStatus`、`VoiceSystemCapability.recognizerUsable/availability`、
+  `voicePermissionBlame`、`voiceRecognizerStatusLabel/Guidance`、`voiceSystemUnavailableText`、
+  `allVoiceMethodsUnavailable`、`VoiceFlow.recheckSystemRecognizer/openSystemVoiceSettings`。
+- 测试：`test/issue193_recognizer_preflight_test.dart`（四态解析/文案分叉/三级归因/诊断白名单/
+  重查 toast/设置页禁用与快捷切换/面板汇总），以及既有 voice 测试（#181/#190/#192/#194/#196）回归。
+- 未验证：真机真实 TTS 场景（本设备）与「服务正常设备」回归需真机验收；验收清单另行排期。

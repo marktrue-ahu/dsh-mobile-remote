@@ -126,7 +126,8 @@ List<VoiceCondition> voiceConditionsFor(
       return [
         VoiceCondition(
           'system.service',
-          system.platformAvailable && system.recognizerServiceAvailable
+          // GitLab #193：可用性按四态预检（ok/unset 才算有可用识别服务）。
+          system.platformAvailable && system.recognizerUsable
               ? VoiceConditionState.satisfied
               : VoiceConditionState.unsatisfied,
           detail: system.recognizerService,
@@ -224,6 +225,99 @@ bool isDefaultVoiceMethod(VoiceMethod method) =>
 String voiceMethodDefaultBadge(VoiceMethod method) => isDefaultVoiceMethod(method)
     ? L10n.t('推荐 · 默认', 'Recommended · default')
     : '';
+
+/// GitLab #193：系统识别预检四态 → 用户可见标签（设置页状态行、诊断卡、toast 共用）。
+///
+/// 纪律：`no-recognizer` 与 `recognizer-misconfigured` **必须分开表述**——前者是
+/// 「设备没有识别服务」，后者是「识别服务被系统设置指向了非识别包」，用户下一步不同。
+String voiceRecognizerStatusLabel(VoiceSystemRecognizerStatus status) =>
+    switch (status) {
+      VoiceSystemRecognizerStatus.ok =>
+        L10n.t('识别服务正常', 'Recognizer OK'),
+      VoiceSystemRecognizerStatus.misconfigured => L10n.t(
+          '识别服务配置异常（被指向了非识别包）',
+          'Recognizer misconfigured (points at a non-recognizer package)',
+        ),
+      VoiceSystemRecognizerStatus.unset => L10n.t(
+          '系统未指定识别服务（使用系统默认）',
+          'No default recognizer configured (system default is used)',
+        ),
+      VoiceSystemRecognizerStatus.noRecognizer => L10n.t(
+          '设备没有可用的识别服务',
+          'No recognizer available on this device',
+        ),
+      VoiceSystemRecognizerStatus.unknown => L10n.t(
+          '四态预检结果不可用（旧版原生）',
+          'Preflight result unavailable (older native)',
+        ),
+    };
+
+/// GitLab #193：四态 → 下一步指引（失败卡/设置页/空状态共用同一份措辞，不自动换服务）。
+String voiceRecognizerStatusGuidance(VoiceSystemRecognizerStatus status) =>
+    switch (status) {
+      VoiceSystemRecognizerStatus.ok => L10n.t(
+          '系统识别服务正常。若仍然失败，请查看下方错误码。',
+          'The system recognizer looks OK. If it still fails, see the error code below.',
+        ),
+      VoiceSystemRecognizerStatus.misconfigured => L10n.t(
+          '系统的语音识别服务被指向了非识别包（常见于被指向 TTS 引擎），因此一调用就会报权限错误。'
+              '请点「打开系统语音设置」把「语音识别服务」改回识别服务，或改用云端/电脑端识别。',
+          'The system voice-recognition service points at a non-recognizer package (often a TTS engine), so every call fails with a permission error. Open the system voice-input settings and select a recognition service, or switch to cloud/computer recognition.',
+        ),
+      VoiceSystemRecognizerStatus.unset => L10n.t(
+          '系统没有指定默认识别服务，目前使用系统回退。若识别失败，请打开系统语音设置选择识别服务。',
+          'No default recognizer is configured, so the system fallback is used. If recognition fails, open the system voice-input settings and pick a recognizer.',
+        ),
+      VoiceSystemRecognizerStatus.noRecognizer => L10n.t(
+          '这台设备没有安装可用的语音识别服务；请改用云端或电脑端识别。',
+          'This device has no usable speech recognition service installed; use cloud or computer recognition instead.',
+        ),
+      VoiceSystemRecognizerStatus.unknown => L10n.t(
+          '旧版原生没有提供四态预检结果，只能按运行时错误判断。',
+          'The older native layer does not report the preflight state; only runtime errors are available.',
+        ),
+    };
+
+/// GitLab #193：三种方式都不可用时的顶部汇总（设置页「语音识别方式」顶部 + 语音面板同步）。
+String voiceAllMethodsUnavailableSummary() => L10n.t(
+      '三种语音识别方式当前都不可用：请在电脑端启用语音服务并配置 DEEPSEEK_API_KEY，'
+          '或到系统语音设置修复识别服务；文字输入不受影响。',
+      'All three voice input methods are currently unavailable: enable the host speech service and configure DEEPSEEK_API_KEY, or fix the system recognizer in the system voice-input settings. Typing still works.',
+    );
+
+/// 三种方式是否**全部**不可用（#193 空状态汇总的唯一判定，不按文案猜）。
+///
+/// 能力还没探测完（App 启动首帧：平台未答且宿主未投影）时不下结论，
+/// 避免「探测中」被误报成「全不可用」的横幅闪一下。
+bool allVoiceMethodsUnavailable(
+  VoiceCapabilities capabilities,
+  VoiceSystemCapability system,
+) {
+  if (!system.platformAvailable && !capabilities.supported) return false;
+  return VoiceMethod.values.every(
+    (m) =>
+        capabilities.availabilityFor(m, system: system) ==
+        VoiceAvailability.unavailable,
+  );
+}
+
+/// #193：系统识别不可用时的短指引（麦克风点按 toast / 面板提示共用）。
+String voiceSystemUnavailableText(VoiceSystemRecognizerStatus status) =>
+    switch (status) {
+      VoiceSystemRecognizerStatus.misconfigured =>
+        L10n.t(
+          '系统识别服务配置异常：识别服务被指向了非识别包。请到「设置 → 对话 → 语音识别方式」点「打开系统语音设置」修复，或改用云端/电脑端识别。',
+          'System recognition is misconfigured: the recognizer service points at a non-recognizer package. Fix it via Settings → Chat → Voice input method → Open system voice settings, or use cloud/computer recognition.',
+        ),
+      VoiceSystemRecognizerStatus.noRecognizer => L10n.t(
+          '设备没有可用的系统语音识别服务，请改用云端或电脑端识别。',
+          'This device has no usable system speech recognition service; use cloud or computer recognition.',
+        ),
+      _ => L10n.t(
+          '手机系统语音识别当前不可用，请改用云端或电脑端识别。',
+          'Phone system speech recognition is unavailable; use cloud or computer recognition.',
+        ),
+    };
 
 /// 每种方式的固定说明（设置页标题下展示，不随当前可用性变化）。
 ///

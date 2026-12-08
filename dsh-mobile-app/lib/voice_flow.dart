@@ -273,7 +273,7 @@ class VoiceFlow extends ChangeNotifier {
     _notify();
   }
 
-  Future<void> refreshSystemCapability() async {
+  Future<void> refreshSystemCapability({bool refresh = false}) async {
     // 原生能力探测必须有界：通道缺失/挂起时不能卡住设置页或开录流程（fail-closed）。
     // 用可取消的 Timer 而不是 Future.timeout：dispose 时能清掉悬挂定时器
     // （widget 测试对「树销毁后仍有 pending timer」是硬失败）。
@@ -286,7 +286,8 @@ class VoiceFlow extends ChangeNotifier {
       if (!completer.isCompleted) completer.complete(null);
     });
     unawaited(
-      platform.capability().then((value) {
+      // GitLab #193：默认读原生缓存（App 启动算一次）；refresh=true 才重查设置/注册列表。
+      platform.capability(refresh: refresh).then((value) {
         if (!completer.isCompleted) completer.complete(value);
       }).catchError((Object _) {
         if (!completer.isCompleted) completer.complete(null);
@@ -301,6 +302,23 @@ class VoiceFlow extends ChangeNotifier {
     if (_disposed) return;
     _system = (native ?? const VoiceNativeCapability()).toSystemCapability();
     _notify();
+  }
+
+  /// GitLab #193：手动「重新检测」系统识别预检（毫秒级，仅本地查询）。
+  ///
+  /// 返回重查后的四态标签；探测定时/通道缺失时返回 unknown（fail-closed，不假装已检测）。
+  Future<VoiceSystemRecognizerStatus> recheckSystemRecognizer() async {
+    await refreshSystemCapability(refresh: true);
+    return _system.recognizerStatus;
+  }
+
+  /// GitLab #193：打开系统「语音输入」设置页；false = 该 ROM 没有入口（调用方给文字指引）。
+  Future<bool> openSystemVoiceSettings() async {
+    try {
+      return await platform.openVoiceInputSettings();
+    } catch (_) {
+      return false;
+    }
   }
 
   /// 用户切换方式（只存选择，不自动改可用性；非 idle 不允许切换）。
@@ -414,6 +432,10 @@ class VoiceFlow extends ChangeNotifier {
       platformAvailable: _system.platformAvailable,
       microphoneGranted: permission.isGranted,
       recognizerServiceAvailable: _system.recognizerServiceAvailable,
+      // GitLab #193：预检四态/包名/注册事实随权限更新一起保留（不因一次授权丢失）。
+      recognizerService: _system.recognizerService,
+      recognizerRegistered: _system.recognizerRegistered,
+      recognizerStatus: _system.recognizerStatus,
     );
     _notify();
     if (!permission.isGranted) {

@@ -207,6 +207,50 @@ class VoiceProviderInfo {
   bool get isCloud => location == 'cloud';
 }
 
+/// 系统识别预检四态（GitLab #193 原生 `recognizerStatus` 稳定码）。
+///
+/// 原生只看「设置包 + 已注册 `RecognitionService` 列表」，**不硬编码包名**：
+/// - [ok]：设置里的包 ∈ 注册列表（`recognizer-ok`）；
+/// - [misconfigured]：设置包非空但不在列表（典型：被指向 TTS 引擎，`recognizer-misconfigured`）；
+/// - [unset]：设置为空但列表非空 → 沿用「取第一个」的回退，**不算异常**（`recognizer-unset`）；
+/// - [noRecognizer]：注册列表为空，设备确实没有识别服务（`no-recognizer`）；
+/// - [unknown]：旧原生不带该字段（不猜，按兼容布尔回退）。
+enum VoiceSystemRecognizerStatus {
+  ok,
+  misconfigured,
+  unset,
+  noRecognizer,
+  unknown;
+
+  /// wire 稳定码（`unknown` 没有 wire 值）。
+  String get wireName => switch (this) {
+        VoiceSystemRecognizerStatus.ok => 'recognizer-ok',
+        VoiceSystemRecognizerStatus.misconfigured => 'recognizer-misconfigured',
+        VoiceSystemRecognizerStatus.unset => 'recognizer-unset',
+        VoiceSystemRecognizerStatus.noRecognizer => 'no-recognizer',
+        VoiceSystemRecognizerStatus.unknown => '',
+      };
+
+  static VoiceSystemRecognizerStatus fromWire(String? raw) => switch (raw) {
+        'recognizer-ok' => VoiceSystemRecognizerStatus.ok,
+        'recognizer-misconfigured' => VoiceSystemRecognizerStatus.misconfigured,
+        'recognizer-unset' => VoiceSystemRecognizerStatus.unset,
+        'no-recognizer' => VoiceSystemRecognizerStatus.noRecognizer,
+        _ => VoiceSystemRecognizerStatus.unknown,
+      };
+
+  /// 预检异常：配置指向非识别包 / 设备没有识别服务。[unset] 不算异常（有回退）。
+  bool get isAbnormal =>
+      this == VoiceSystemRecognizerStatus.misconfigured ||
+      this == VoiceSystemRecognizerStatus.noRecognizer;
+
+  /// 四态自证「有可用识别服务」（ok/unset）。未知状态要用兼容布尔兜底，见
+  /// [VoiceSystemCapability.recognizerUsable]。
+  bool get impliesUsable =>
+      this == VoiceSystemRecognizerStatus.ok ||
+      this == VoiceSystemRecognizerStatus.unset;
+}
+
 /// 手机侧系统识别能力（与 DSH 宿主无关；由平台通道/权限实测填写）。
 ///
 /// 系统识别走 Android SpeechRecognizer，**不依赖**宿主 speech 能力：即便 DSH 没有
@@ -218,26 +262,40 @@ class VoiceSystemCapability {
   /// 麦克风权限是否已授予（未授予不等于不可用，UI 应引导申请）。
   final bool microphoneGranted;
 
-  /// 有至少一个能处理识别的系统服务（Android 上 SpeechRecognizer 需系统服务）。
+  /// 有至少一个能处理识别的系统服务（GitLab #193：语义改为四态预检的 `usable`，
+  /// 不再等于 `isRecognitionAvailable()`；字段名保留以兼容旧原生/旧测试）。
   final bool recognizerServiceAvailable;
 
   /// 系统识别服务包名（仅设置页/诊断展示；旧原生不带 → 空串）。
   final String recognizerService;
+
+  /// 设置里的包是否在注册列表中（GitLab #193 原始事实；旧原生/未知 → null）。
+  final bool? recognizerRegistered;
+
+  /// 四态预检标签（GitLab #193；旧原生 → [VoiceSystemRecognizerStatus.unknown]）。
+  final VoiceSystemRecognizerStatus recognizerStatus;
 
   const VoiceSystemCapability({
     this.platformAvailable = false,
     this.microphoneGranted = false,
     this.recognizerServiceAvailable = false,
     this.recognizerService = '',
+    this.recognizerRegistered,
+    this.recognizerStatus = VoiceSystemRecognizerStatus.unknown,
   });
 
-  /// 平台不支持 → unavailable；支持但未授权/无服务 → unverified（可引导用户授权/检查服务）；
+  /// 是否有可用的系统识别服务：四态已知时以四态为准，未知（旧原生）回退兼容布尔。
+  bool get recognizerUsable =>
+      recognizerStatus == VoiceSystemRecognizerStatus.unknown
+          ? recognizerServiceAvailable
+          : recognizerStatus.impliesUsable;
+
+  /// 平台不支持 / 预检异常（配置指向非识别包、设备无识别服务）→ unavailable；
+  /// 有服务但未授权 → unverified（可引导用户授权）。
   /// 三者齐备仍只是 unverified——同段音频重试依赖真实设备 onAudioBuffer，未真机验证。
   VoiceAvailability get availability {
     if (!platformAvailable) return VoiceAvailability.unavailable;
-    if (!microphoneGranted || !recognizerServiceAvailable) {
-      return VoiceAvailability.unverified;
-    }
+    if (!recognizerUsable) return VoiceAvailability.unavailable;
     return VoiceAvailability.unverified; // 同段重试未真机验证，绝不标 available。
   }
 }
@@ -253,12 +311,26 @@ class VoiceRecognitionDiagnostics {
   final String deviceLocale;
   final int sdkInt;
 
+  /// GitLab #193：失败当时的四态预检标签（旧原生不带 → unknown）。
+  final VoiceSystemRecognizerStatus recognizerStatus;
+
+  /// GitLab #193：设置包是否在注册列表中（旧原生不带 → null，不猜）。
+  final bool? recognizerRegistered;
+
+  /// GitLab #193：失败当时 App 自身是否已授予 RECORD_AUDIO（旧原生 → null）。
+  ///
+  /// 用于三级归因：App 缺权限 / 预检异常 / 服务自身权限。
+  final bool? microphoneGranted;
+
   const VoiceRecognitionDiagnostics({
     this.recognitionAvailable = false,
     this.recognizerService = '',
     this.languageTag = '',
     this.deviceLocale = '',
     this.sdkInt = 0,
+    this.recognizerStatus = VoiceSystemRecognizerStatus.unknown,
+    this.recognizerRegistered,
+    this.microphoneGranted,
   });
 
   /// 旧原生不带该字段 → null（不猜环境）。
@@ -271,15 +343,23 @@ class VoiceRecognitionDiagnostics {
     }
 
     final sdk = raw['sdkInt'];
+    bool? optBool(Object? v) => v is bool ? v : null;
     return VoiceRecognitionDiagnostics(
       recognitionAvailable: raw['recognitionAvailable'] == true,
       recognizerService: str(raw['recognizerService'], 128),
       languageTag: str(raw['languageTag'], 35),
       deviceLocale: str(raw['deviceLocale'], 35),
       sdkInt: sdk is int ? sdk : 0,
+      // GitLab #193：四态与注册布尔只在本机展示/归因；宿主 v2 契约不新增字段。
+      recognizerStatus: VoiceSystemRecognizerStatus.fromWire(
+        raw['recognizerStatus']?.toString(),
+      ),
+      recognizerRegistered: optBool(raw['recognizerRegistered']),
+      microphoneGranted: optBool(raw['microphoneGranted']),
     );
   }
 
+  /// 上报宿主的白名单 JSON（GitLab #193 明确：四态/注册布尔/mic 权限**不进** v2 契约）。
   Map<String, dynamic> toJson() => {
         'recognitionAvailable': recognitionAvailable,
         'recognizerService': recognizerService,
@@ -287,6 +367,36 @@ class VoiceRecognitionDiagnostics {
         'deviceLocale': deviceLocale,
         'sdkInt': sdkInt,
       };
+}
+
+/// GitLab #193：`ERROR_INSUFFICIENT_PERMISSIONS(9)` 的三级归因。
+enum VoicePermissionBlame {
+  /// App 自身缺 `RECORD_AUDIO`。
+  appPermission,
+
+  /// App 有权限，但系统识别预检异常（配置指向非识别包 / 设备没有识别服务）。
+  recognizerConfig,
+
+  /// App 有权限、预检正常，识别服务仍拒绝录音权限（可能是服务自身权限）。
+  servicePermission,
+
+  /// 证据不足（旧原生没有四态/权限快照）：保持 #190 的原措辞，不硬下结论。
+  unknown,
+}
+
+/// 三级归因的纯函数（#193）：只据事实下结论，证据不足时返回 [VoicePermissionBlame.unknown]。
+VoicePermissionBlame voicePermissionBlame({
+  required bool? appMicrophoneGranted,
+  required VoiceSystemRecognizerStatus recognizerStatus,
+}) {
+  if (appMicrophoneGranted == false) return VoicePermissionBlame.appPermission;
+  if (recognizerStatus.isAbnormal) {
+    return VoicePermissionBlame.recognizerConfig;
+  }
+  if (appMicrophoneGranted == true && recognizerStatus.impliesUsable) {
+    return VoicePermissionBlame.servicePermission;
+  }
+  return VoicePermissionBlame.unknown;
 }
 
 /// 一次失败的诊断快照（GitLab #190；UI 复制与宿主上报共用同一份数据）。

@@ -37,6 +37,10 @@ import '../voice_input.dart';
 import '../voice_native.dart';
 import '../voice_prefs.dart';
 import '../voice_settings.dart';
+import '../widgets/voice_input.dart' show
+    openSystemVoiceSettingsWithToast,
+    recheckVoiceRecognizerWithToast,
+    voiceReasonText;
 import '../widgets/voice_settings_card.dart';
 import 'sheets.dart';
 import 'log_sheet.dart';
@@ -741,6 +745,20 @@ class _SettingsScreenState extends State<SettingsScreen>
     setState(() => _voiceCloudConsentGiven = consent);
   }
 
+  /// GitLab #193：手动「重新检测」系统识别预检（毫秒级；结果用 toast 回报）。
+  Future<void> _recheckVoiceRecognizer() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    await recheckVoiceRecognizerWithToast(context, flow);
+  }
+
+  /// GitLab #193：打开系统语音输入设置；没有该入口时退化为文字指引（不假装已打开）。
+  Future<void> _openSystemVoiceSettings() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    await openSystemVoiceSettingsWithToast(context, flow);
+  }
+
   Future<void> _selectVoiceMethod(VoiceMethod method) async {
     final flow = _voiceFlow;
     if (flow == null) return;
@@ -763,6 +781,26 @@ class _SettingsScreenState extends State<SettingsScreen>
         'Switched to "${voiceMethodTitle(method)}"; applied immediately and remembered.',
       ),
     );
+    // GitLab #193：目标方式不可用时立刻展示它的现有引导（不静默失败、不自动换回）。
+    if (flow.capsFor(method) == VoiceAvailability.unavailable) {
+      final guidance = switch (method) {
+        VoiceMethod.system =>
+          voiceSystemUnavailableText(flow.systemCapability.recognizerStatus),
+        VoiceMethod.hostLocal =>
+          voiceHostLocalStateText(voiceHostLocalStateOf(flow.capabilities)),
+        VoiceMethod.deepSeekCloud =>
+          flow.capabilities.providerOf(method)?.configured == false
+              ? voiceReasonText(VoiceReason.credentialsMissing)
+              : voiceReasonText(VoiceReason.methodUnavailable),
+      };
+      showToast(
+        context,
+        L10n.t(
+          '但该方法当前不可用：$guidance',
+          'That method is currently unavailable: $guidance',
+        ),
+      );
+    }
   }
 
   Future<void> _initBubbleState() async {
@@ -2531,6 +2569,9 @@ class _SettingsScreenState extends State<SettingsScreen>
                       flow: flow,
                       onRefresh: _refreshVoiceSettings,
                       onSelect: _selectVoiceMethod,
+                      // GitLab #193：手动重查预检 / 打开系统语音设置（失败回退文字）。
+                      onRecheckRecognizer: _recheckVoiceRecognizer,
+                      onOpenVoiceSettings: _openSystemVoiceSettings,
                       cloudConsentGiven: _voiceCloudConsentGiven,
                     )
                   else

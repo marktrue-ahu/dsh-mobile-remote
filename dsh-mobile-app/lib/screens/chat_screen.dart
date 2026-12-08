@@ -8183,9 +8183,9 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         showToast(
           context,
           flow.method == VoiceMethod.system
-              ? L10n.t(
-                  '手机没有可用的系统语音识别服务，请改用电脑端识别。',
-                  'No usable system speech recognition service; use computer recognition instead.',
+              // GitLab #193：按四态预检给不同指引（配置异常 ≠ 设备没有服务）。
+              ? voiceSystemUnavailableText(
+                  flow.systemCapability.recognizerStatus,
                 )
               : flow.method == VoiceMethod.hostLocal
                   // GitLab #196：区分「未启用 / 待重启 / 服务缺失」，给下一步动作。
@@ -8223,15 +8223,16 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     await _onVoiceTap();
   }
 
-  /// GitLab #190：失败卡片上的「改用电脑端」——**持久化**切到电脑端本地识别，
-  /// 并提示重新录音（不自动开麦、不自动上传）。设置页通过同一份偏好同步显示。
-  Future<void> _useComputerInstead() async {
+  /// GitLab #190/#193：失败卡片上的快捷切换（「改用电脑端」/「改用云端」）——
+  /// **持久化**切到目标方式，并提示重新录音（不自动开麦、不自动上传）。
+  /// 目标方式不可用时立刻展示它已有的引导文案，不静默失败、不自动换回。
+  Future<void> _useMethodInstead(VoiceMethod target) async {
     final flow = _voiceFlow;
     if (flow == null) return;
     // 当前处于 awaitingDecision（可能还有保留段）：先丢弃本段，再切换方式。
     await flow.discard();
     if (!mounted) return;
-    final changed = await flow.chooseMethod(VoiceMethod.hostLocal);
+    final changed = await flow.chooseMethod(target);
     if (!mounted) return;
     if (!changed) {
       showToast(
@@ -8240,13 +8241,25 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       );
       return;
     }
-    final availability = flow.capsFor(VoiceMethod.hostLocal);
+    final title = voiceMethodTitle(target);
+    final availability = flow.capsFor(target);
+    // 既有路径的文案保持 #190 原措辞（回归不回归）；新方式/新场景才用统一措辞。
     if (availability == VoiceAvailability.unavailable) {
+      final guidance = switch (target) {
+        VoiceMethod.system =>
+          voiceSystemUnavailableText(flow.systemCapability.recognizerStatus),
+        VoiceMethod.hostLocal =>
+          voiceHostLocalStateText(voiceHostLocalStateOf(flow.capabilities)),
+        VoiceMethod.deepSeekCloud =>
+          flow.capabilities.providerOf(target)?.configured == false
+              ? voiceReasonText(VoiceReason.credentialsMissing)
+              : voiceReasonText(VoiceReason.methodUnavailable),
+      };
       showToast(
         context,
         L10n.t(
-          '已切换到电脑端本地识别，但电脑端语音服务当前不可用：请检查电脑端连接与语音服务。',
-          'Switched to computer recognition, but the host speech service is unavailable. Check the connection and speech service.',
+          '已切换到「$title」，但该方法当前不可用：$guidance',
+          'Switched to "$title", but it is currently unavailable: $guidance',
         ),
       );
       return;
@@ -8254,20 +8267,49 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     if (availability == VoiceAvailability.needsPreparation) {
       showToast(
         context,
-        L10n.t(
-          '已切换到电脑端本地识别；模型尚未准备好，请到「设置 → 对话 → 语音识别方式」准备模型。',
-          'Switched to computer recognition; the model is not ready. Prepare it in Settings → Chat → Voice input method.',
-        ),
+        target == VoiceMethod.hostLocal
+            ? L10n.t(
+                '已切换到电脑端本地识别；模型尚未准备好，请到「设置 → 对话 → 语音识别方式」准备模型。',
+                'Switched to computer recognition; the model is not ready. Prepare it in Settings → Chat → Voice input method.',
+              )
+            : L10n.t(
+                '已切换到「$title」；模型尚未准备好，请到「设置 → 对话 → 语音识别方式」准备模型。',
+                'Switched to "$title"; the model is not ready. Prepare it in Settings → Chat → Voice input method.',
+              ),
       );
       return;
     }
     showToast(
       context,
-      L10n.t(
-        '已切换到电脑端本地识别，请重新录音。',
-        'Switched to computer recognition; record again.',
-      ),
+      switch (target) {
+        VoiceMethod.hostLocal => L10n.t(
+            '已切换到电脑端本地识别，请重新录音。',
+            'Switched to computer recognition; record again.',
+          ),
+        VoiceMethod.deepSeekCloud => L10n.t(
+            '已切换到云端识别（DeepSeek ASR），请重新录音。',
+            'Switched to cloud recognition (DeepSeek ASR); record again.',
+          ),
+        VoiceMethod.system => L10n.t(
+            '已切换到手机系统识别，请重新录音。',
+            'Switched to phone system recognition; record again.',
+          ),
+      },
     );
+  }
+
+  /// GitLab #193：面板失败卡/空状态里的「重新检测」（毫秒级，toast 结果）。
+  Future<void> _recheckVoiceRecognizer() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    await recheckVoiceRecognizerWithToast(context, flow);
+  }
+
+  /// GitLab #193：面板里的「打开系统语音设置」；没有入口时退化为文字指引。
+  Future<void> _openSystemVoiceSettings() async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    await openSystemVoiceSettingsWithToast(context, flow);
   }
 
   /// GitLab #190：复制失败诊断（纯文本；不含音频/转写文本/令牌/路径）。
@@ -8306,7 +8348,11 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
         onCancelRecording: () => flow.cancel(),
         onDiscard: () => flow.discard(),
         onCancelPrepare: () => flow.cancelPrepare(),
-        onUseComputer: _useComputerInstead,
+        onUseComputer: () => _useMethodInstead(VoiceMethod.hostLocal),
+        // GitLab #193：快捷「改用云端」/「重新检测」/「打开系统语音设置」。
+        onUseCloud: () => _useMethodInstead(VoiceMethod.deepSeekCloud),
+        onRecheckRecognizer: _recheckVoiceRecognizer,
+        onOpenVoiceSettings: _openSystemVoiceSettings,
         onCopyDiagnostics: _copyVoiceDiagnostics,
       ),
     );

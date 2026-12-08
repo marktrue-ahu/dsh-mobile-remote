@@ -293,7 +293,9 @@ void main() {
       );
       expect(platformMissing.availability, VoiceAvailability.unavailable);
       expect(denied.availability, VoiceAvailability.unverified);
-      expect(noService.availability, VoiceAvailability.unverified);
+      // GitLab #193：无可用识别服务（旧原生的兼容布尔为 false）现在是 unavailable，
+      // 不再只是 unverified——设置页据此把系统方式显示为「可见但禁用」。
+      expect(noService.availability, VoiceAvailability.unavailable);
       // 即便权限与服务齐全，同段重试未真机验证，不能标 available。
       const ready = VoiceSystemCapability(
         platformAvailable: true,
