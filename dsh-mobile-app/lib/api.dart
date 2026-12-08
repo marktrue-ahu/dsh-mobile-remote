@@ -388,6 +388,21 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// App 长按插话直接失败保留草稿，绝不走会入队的旧 steer 通路。
   bool strictSteerSupported = false;
 
+  /// GitLab #214：宿主待办等待上限能力位（`capabilities.hold`）。
+  ///
+  /// 旧宿主不下发 / 形状不符 → null，访问器同样返回 null，行为等价旧版
+  /// （三态语义：null = 宿主没声明，false = 宿主明确声明否）。
+  HoldCapabilities? holdCapabilities;
+
+  /// 在线 fail-close 等待上限（毫秒）；旧宿主未声明 → null。
+  int? get holdOnlineMs => holdCapabilities?.onlineMs;
+
+  /// 宿主是否显式声明「离线不按时间取消」；旧宿主未声明 → null（保持旧行为）。
+  bool? get holdOfflineNoTimeout => holdCapabilities?.offlineNoTimeout;
+
+  /// 宿主是否在手机离线时仍创建（接管）待办条目；旧宿主未声明 → null。
+  bool? get holdOfflineTakeover => holdCapabilities?.offlineTakeover;
+
   /// GitLab #181：宿主语音能力只读投影（fail-closed）。
   /// 旧插件不下发/字段缺失 → supported=false，系统方式由手机侧独立判定。
   VoiceCapabilities voiceCapabilities = const VoiceCapabilities();
@@ -705,6 +720,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     strictSteerSupported =
         c['strictSteer'] is Map &&
         (c['strictSteer'] as Map)['supported'] == true;
+    // GitLab #214：待办等待上限能力位；旧宿主缺失/形状不符 → null（等价旧行为）。
+    holdCapabilities = HoldCapabilities.tryParse(c['hold']);
     // GitLab #181：语音能力（fail-closed）；旧插件缺失 / 字段异常 → supported=false。
     voiceCapabilities = VoiceCapabilities.fromJson(
       c['speech'] is Map ? Map<String, dynamic>.from(c['speech'] as Map) : null,
