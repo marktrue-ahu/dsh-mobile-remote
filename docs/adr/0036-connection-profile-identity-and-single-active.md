@@ -112,3 +112,21 @@
 - 首版多宿主并发；
 - 默认允许公网明文；
 - 把旧 `baseUrls` 合并到新档案。
+
+## 补充（2026-12-08，issue #197 / #207）
+
+**SSE 半开连接不算「手机在线」，这直接决定审批/提问的等待档位。** 旧判据是 `connections.size > 0`：App 进程被杀或静默断网后服务端仍留一条记录，`res.write` 也不报错，于是审批按「手机在线」等满 1 小时才回落桌面（#197 F6）。该修复由上游 3.3.0 引入，本仓库经 #197 于 3.4.0 合入：
+
+- SSE 建链开 TCP keepalive（30s 起探测，内核判失效后 close/error 触发清理），`livePhoneConnections()` 只统计**未销毁的 socket**（`lib/index.js:8840-8857`、`:9169-9178`）；
+- `holdMs = phoneOnline ? PENDING_TIMEOUT_MS : null`：在线保留 60 分钟 fail-close（`DEFAULT_PENDING_TIMEOUT_MS`），离线**不挂超时**，由结算/容量逐出收尾（`lib/index.js:6639`、`:15351`、`:15631-15634`；ADR 0041 决策 1）；
+- `capabilities.hold = {onlineMs, offlineMs: 0, offlineNoTimeout: true, offlineTakeover}` 在 bootstrap 与 SSE `hello` 同判据下发，`offlineMs: 0` 表示「无时间上限」而不是立即取消（`lib/index.js:6653-6660`；`docs/03-api.md:135`）。
+
+结论：本 ADR 的「旧 SSE 迟到帧必须被门禁丢弃」解决的是**身份串台**；半开判活解决的是**在线状态谎报**。两者都在连接层，但前者影响数据归属，后者影响等待策略——不要用增加心跳频率代替身份门禁，也不要用 `connections.size` 判断在线（#197 F6；#202）。
+
+**通知/提醒的异步队列也必须复核连接代次（#207）。** 本 ADR 决策 2 只要求「递增 `connectionEpoch` + `_refreshGeneration`」与「旧 SSE 迟到帧被门禁丢弃」，但收帧层过滤只覆盖「收到帧那一刻」：事件进入异步队列后，可能因初始化/前项任务/`availability()` 而延后执行，期间同 profile、同 host 重连会让 `connectionEpoch` 递增而 `ProfileNamespace.scope` 不变，仅比较 scope 会让旧连接的完成帧弹出**幽灵通知**。因此补充：
+
+- `AttentionEvent` / resolved / snapshot 都必须携带 `(profileId, hostId, epoch)`；缺字段的事件不构造（`dsh-mobile-app/lib/attention.dart:72-110`、`:186-215`）；
+- 队列执行前复核一次，`availability()` 与 `showAttentionEvent()` 等关键 await 之后各再复核一次；展示期间代次变化要撤销刚弹出的通知并清掉账本占位（`dsh-mobile-app/lib/main.dart:176-231`、`:487-565`；`store.dart:1653-1674`）；
+- 通知账本按 `(profileId, hostId)` scope 持久化，切换档案时清空内存账本并撤销系统通知（本 ADR 决策 3 的 `local notification ledger` 一条，落地见 `dsh-mobile-app/lib/attention_storage.dart:9-45`、`main.dart:184-200`）。
+
+**未验证**：真机「杀连接 → 重连」的完整链路（收帧 → 队列 → 展示 → 撤销）只由受控队列暂停 + epoch 递增的单测覆盖（`dsh-mobile-app/test/issue207_attention_queue_epoch_test.dart`），未做真机专项验收；半开连接的 keepalive 判定在厂商省电策略下的时延未实测。
