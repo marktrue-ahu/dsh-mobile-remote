@@ -1,5 +1,27 @@
 # Changelog
 
+## v3.4.1-alpha.2（build 79，issues #216）— P0 路由准入修复
+
+> 插件 `3.4.1-alpha.2` / App `3.4.1+79` / 载体 `3.4.1-alpha.2-app`。
+
+### P0 修复
+
+- **#216 DSH ≥ `0.2.3-alpha.1` 上移动端 `/m/api/*` 被宿主层 401**：新版 `webServer.register()` 的 `auth` 默认值为 `required`，手机端没有浏览器 Cookie / Peer 凭据，请求在**宿主准入层**就被纯文本 `unauthorized` 拦下（到不了插件口令校验）；`/m/qr.png` 漏改会导致二维码渲染失败。现将两条路由显式声明 `auth:"anonymous"`。
+- **安全边界不变**：匿名只移除 DSH 层 Peer 凭据要求；插件自身的 host 白名单、`x-mobile-token` 常量时间比对、登录限流、跨站拦截与 loopback/代理头围栏均不变。旧宿主（0.2.2-rc.5 的 `register` 仅 `Map.set`）忽略未知字段，无需版本分支。
+
+### 测试
+
+- 新增 `test/host-compat-023-route-auth.test.mjs`：用假 `webServer` 捕获 `register` 入参，正向断言两条路由都带 `auth:"anonymous"`，并提供「移除该字段」「只漏 `/m/qr.png`」两个负向对照。
+
+### 已知
+
+- **`3.4.1-alpha.1` 在 DSH `0.2.3-alpha.4` 上手机端不可用**（即上述 401）；本版为**最小修复**，功能面与 alpha.1 相同（#211 端点探测、#193 系统识别四态预检、#214 `capabilities.hold`）。
+
+### 未验证
+
+- **真机 LAN 验收未做**：需要非 loopback 地址（宿主准入与局域网实际链路），本机仅有契约测试覆盖；该场景建议作为本 alpha 的真机验收重点。
+
+
 ## v3.4.1-alpha.1（build 78，issues #193/#211/#214）— DSH 0.2.3-alpha.3/4 兼容补丁
 
 > 插件 `3.4.1-alpha.1` / App `3.4.1+78` / 载体 `3.4.1-alpha.1-app`。
