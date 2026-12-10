@@ -54,7 +54,14 @@ class VoiceFlow extends ChangeNotifier {
   /// 旧轮次/另一个实例的迟到事件与 abort 都不会误伤（#181 并发 P1）。
   static int _instanceSeq = 0;
 
-  final Api api;
+  /// 当前绑定连接的 Api（GitLab #217：主机切换后可经 [rebindApi] 重绑/替换）。
+  ///
+  /// 生产里 `ConnectionManager` 是**原地 mutate** 同一个 Api（`applyConnection`），
+  /// 所以「旧 api 实例」并不是过期快照的唯一形态；catalog/能力缓存才是真正会过期的
+  /// 投影。两者都在 [rebindApi] 里按连接身份重新取。
+  Api _api;
+  Api get api => _api;
+
   final VoicePlatform platform;
   final VoicePrefs prefs;
   final VoiceRecognizer? recognizerOverride;
@@ -75,7 +82,7 @@ class VoiceFlow extends ChangeNotifier {
   final DateTime Function() clock;
 
   VoiceFlow({
-    required this.api,
+    required Api api,
     required this.platform,
     this.prefs = const VoicePrefs(),
     this.recognizerOverride,
@@ -83,13 +90,15 @@ class VoiceFlow extends ChangeNotifier {
     this.prepareTimeout = const Duration(minutes: 30),
     this.catalogRetryInterval = const Duration(seconds: 30),
     DateTime Function()? clock,
-  }) : clock = clock ?? DateTime.now {
-    _recognizer = recognizerOverride ?? VoiceHostRecognizer(api);
+  }) : _api = api, // ignore: prefer_initializing_formals —— 公开参数名 api 与私有字段 _api 不能同名
+       clock = clock ?? DateTime.now {
+    _recognizer = recognizerOverride ?? VoiceHostRecognizer(_api);
+    _boundConnectionKey = connectionKeyOf(_api);
   }
 
   final String _instanceId = 'vf${++_instanceSeq}';
 
-  late final VoiceRecognizer _recognizer;
+  late VoiceRecognizer _recognizer;
   StreamSubscription<VoiceNativeEvent>? _sub;
 
   VoiceCapabilities _caps = const VoiceCapabilities();
@@ -138,6 +147,17 @@ class VoiceFlow extends ChangeNotifier {
   /// catalog 失败退避状态（GitLab #192）：失败时间 + 当前是否不可用 + 稳定原因。
   bool _catalogUnavailable = false;
   DateTime? _catalogFailedAt;
+
+  /// GitLab #217：当前绑定连接的「身份快照」（profileId/hostId/连接代/地址+口令）。
+  ///
+  /// 只在本对象内用于判定「是否换了主机」；token 只参与比较，绝不写日志/界面。
+  String _boundConnectionKey = '';
+
+  /// 连接变化发生在录音/识别/准备进行中时的待重绑 Api：结束后再应用。
+  Api? _pendingApi;
+
+  /// 正在按新连接刷新（防重入；期间的新变化继续排队）。
+  bool _rebinding = false;
 
   /// 方式偏好跨页变更监听（设置页写入 → 本实例在 idle 时立即跟上）。
   VoidCallback? _methodRevisionListener;
@@ -310,6 +330,75 @@ class VoiceFlow extends ChangeNotifier {
   Future<VoiceSystemRecognizerStatus> recheckSystemRecognizer() async {
     await refreshSystemCapability(refresh: true);
     return _system.recognizerStatus;
+  }
+
+  /// GitLab #217：连接身份快照（profileId / hostId / 连接代 + 地址、路径、口令）。
+  ///
+  /// 口令只参与比较（同一档案重输口令也算换连接），不会写日志或界面。
+  static String connectionKeyOf(Api api) =>
+      '${api.connectionEpoch}\u0000${api.profileId}\u0000${api.hostIdentity}'
+      '\u0000${api.connectionIdentity}';
+
+  /// 本 flow 是否已绑定到 [api] 的当前连接身份。
+  bool isBoundTo(Api api) =>
+      identical(api, _api) && connectionKeyOf(api) == _boundConnectionKey;
+
+  /// 是否有等「录音/识别结束后再刷新」的连接变化。
+  bool get hasPendingRebind => _pendingApi != null;
+
+  /// GitLab #217：把 flow 重绑到当前连接，并立即重取 catalog（force）+ 系统识别预检。
+  ///
+  /// [next] 通常是 `store.api`：生产里 ConnectionManager 会**原地 mutate** 同一个
+  /// Api 实例，所以这里同时用 [connectionKeyOf] 比较身份；替换实例时也会重建识别器。
+  ///
+  /// 返回 `true` = 已按当前身份刷新完成；`false` = 正在录音/识别/准备，已登记为
+  /// 待重绑，等回到 idle 再刷新（进行中的会话绝不切到新主机）。
+  Future<bool> rebindApi(Api next) async {
+    if (_disposed) return false;
+    if (_rebinding) {
+      _pendingApi = next;
+      return false;
+    }
+    if (isBoundTo(next)) return true;
+    if (_phase != VoiceUiPhase.idle || _stopping) {
+      _pendingApi = next;
+      return false;
+    }
+    await _applyRebind(next);
+    return true;
+  }
+
+  Future<void> _applyRebind(Api next) async {
+    if (_disposed) return;
+    _rebinding = true;
+    try {
+      final replaced = !identical(next, _api);
+      _api = next;
+      if (replaced && recognizerOverride == null) {
+        _recognizer = VoiceHostRecognizer(next);
+      }
+      _boundConnectionKey = connectionKeyOf(next);
+      // 系统识别预检是**设备本地**属性：借连接变化这个时机按最新系统设置重算一次
+      // （毫秒级），避免用户刚从系统设置改完回来仍看到旧结论。
+      await refreshSystemCapability(refresh: true);
+      if (_disposed) return;
+      // 新主机的 catalog 必须现取：旧主机的失败退避/能力快照都不跨主机继承。
+      await refreshCatalog(force: true);
+    } finally {
+      _rebinding = false;
+    }
+    _maybeApplyPendingRebind();
+  }
+
+  /// 进行中的会话结束后补上排队中的连接变化（只在 idle 时执行）。
+  void _maybeApplyPendingRebind() {
+    if (_disposed || _rebinding) return;
+    final next = _pendingApi;
+    if (next == null) return;
+    if (_phase != VoiceUiPhase.idle || _stopping) return;
+    _pendingApi = null;
+    if (isBoundTo(next)) return;
+    unawaited(_applyRebind(next));
   }
 
   /// GitLab #193：打开系统「语音输入」设置页；false = 该 ROM 没有入口（调用方给文字指引）。
@@ -935,6 +1024,7 @@ class VoiceFlow extends ChangeNotifier {
     }
     _prepareToken++;
     _flowGeneration++;
+    _pendingApi = null;
     _autoStop?.cancel();
     _autoStop = null;
     _cancelPollWait();
@@ -1157,6 +1247,8 @@ class VoiceFlow extends ChangeNotifier {
 
   void _notify() {
     if (_disposed) return;
+    // GitLab #217：录音/识别结束回到 idle 时，补上因「不打断会话」而排队的连接刷新。
+    _maybeApplyPendingRebind();
     onChange?.call();
     notifyListeners();
   }

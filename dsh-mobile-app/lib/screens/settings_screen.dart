@@ -681,6 +681,19 @@ class _SettingsScreenState extends State<SettingsScreen>
   bool _voiceCloudConsentGiven = false;
   bool _voiceSettingsLoading = true;
 
+  /// GitLab #217：语音 flow 当前绑定的连接身份/连接状态快照。
+  ///
+  /// 身份（profileId/hostId/连接代/地址+口令）变化即重绑刷新；`offline/connecting
+  /// → connected` 也补一次（首次连上/断链重连后宿主投影才可读）。
+  String _voiceConnectionKey = '';
+  String _voiceConnState = '';
+
+  /// 已提示过「进行中，结束后自动刷新」的身份；避免反复 toast。
+  String _voiceDeferredNoticeKey = '';
+
+  /// flow.init() 是否已完成（完成前不做重绑，避免和 init 的首次拉取重复/交错）。
+  bool _voiceFlowReady = false;
+
   // 插件更新进度：只在更新进行中轮询，终态后保留结果卡片。
   Timer? _progressTimer;
   String _progressOpId = '';
@@ -713,8 +726,12 @@ class _SettingsScreenState extends State<SettingsScreen>
   /// GitLab #190：设置页的语音方式 flow（与 ChatScreen 各建一个实例，共享同一份
   /// VoicePrefs 偏好；方式变更通过 VoicePrefs.methodRevision 双向同步）。
   Future<void> _initVoiceSettings() async {
+    final api = widget.store.api;
+    // GitLab #217：记下建 flow 时的连接身份，随后的 store 通知据此判定是否换主机。
+    _voiceConnectionKey = VoiceFlow.connectionKeyOf(api);
+    _voiceConnState = widget.store.connState;
     final flow = VoiceFlow(
-      api: widget.store.api,
+      api: api,
       platform: widget.voicePlatform ?? const MethodChannelVoicePlatform(),
       prefs: widget.voicePrefs ?? const VoicePrefs(),
     );
@@ -731,7 +748,52 @@ class _SettingsScreenState extends State<SettingsScreen>
       flow.dispose();
       return;
     }
+    // init 期间也可能已经换了主机/连上：补一次自动刷新，避免停在启动时的快照。
+    _voiceFlowReady = true;
+    _syncVoiceConnection();
     setState(() => _voiceSettingsLoading = false);
+  }
+
+  /// GitLab #217：连接身份/连接状态变化 → 让语音 flow 重绑并刷新宿主相关状态。
+  void _syncVoiceConnection() {
+    final flow = _voiceFlow;
+    if (flow == null || !_voiceFlowReady) return;
+    final api = widget.store.api;
+    final key = VoiceFlow.connectionKeyOf(api);
+    final conn = widget.store.connState;
+    final identityChanged = key != _voiceConnectionKey;
+    final reconnected = conn == 'connected' && _voiceConnState != 'connected';
+    _voiceConnectionKey = key;
+    _voiceConnState = conn;
+    if (!identityChanged && !reconnected) return;
+    unawaited(_refreshVoiceForConnection(api));
+  }
+
+  Future<void> _refreshVoiceForConnection(Api api) async {
+    final flow = _voiceFlow;
+    if (flow == null) return;
+    final applied = await flow.rebindApi(api);
+    if (!mounted) return;
+    if (!applied) {
+      // 另一次刷新正在进行：它收尾时会自动补上最新连接，不重复提示。
+      if (flow.phase == VoiceUiPhase.idle) return;
+      // 录音/识别/准备进行中：不打断会话，结束后自动补刷新（轻提示一次）。
+      final key = VoiceFlow.connectionKeyOf(api);
+      if (_voiceDeferredNoticeKey == key) return;
+      _voiceDeferredNoticeKey = key;
+      showToast(
+        context,
+        L10n.t(
+          '正在录音/识别，结束后会自动刷新语音状态。',
+          'Recording or recognizing; voice settings refresh when it finishes.',
+        ),
+      );
+      return;
+    }
+    _voiceDeferredNoticeKey = '';
+    final consent = await flow.cloudConsentGiven();
+    if (!mounted) return;
+    setState(() => _voiceCloudConsentGiven = consent);
   }
 
   Future<void> _refreshVoiceSettings() async {
@@ -997,6 +1059,7 @@ class _SettingsScreenState extends State<SettingsScreen>
     _tabController.dispose();
     _diagTimer?.cancel();
     _progressTimer?.cancel();
+    _voiceFlowReady = false;
     _voiceFlow?.dispose();
     _voiceFlow = null;
     widget.store.removeListener(_onStoreChanged);
@@ -1016,6 +1079,8 @@ class _SettingsScreenState extends State<SettingsScreen>
 
   void _onStoreChanged() {
     _syncUpdateProgressWatcher();
+    // GitLab #217：切主机/重连后自动重绑并刷新语音状态（不要求用户手动「刷新状态」）。
+    _syncVoiceConnection();
     if (mounted) setState(() {});
   }
 
