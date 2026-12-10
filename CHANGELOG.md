@@ -1,5 +1,43 @@
 # Changelog
 
+## v3.4.1（build 81，issues #193/#211/#214/#216/#217）— 3.4.1 稳定版
+
+> 插件 `3.4.1` / App `3.4.1+81` / 载体 `3.4.1-app`。
+
+`3.4.1` 稳定版，内容等于 `3.4.1-alpha.3`（build 80）——**无功能代码变更**，仅版本号与 CHANGELOG。
+
+**验收**：用户已确认 **`3.4.1-alpha.3`（build 80）真机验收通过（2026-12-10）**；本稳定版相对 alpha.3 无功能代码变更，沿用该验收结论；**build 81 的 APK 未单独装机验证**（内容与 alpha.3 一致）。
+
+### 本版相对 3.4.0 的变化
+
+- 插件 `3.4.0` → `3.4.1`；App `3.4.0+77` → `3.4.1+81`；载体 `3.4.1-app`。
+- 功能面变更全部来自 alpha.1 → alpha.3 三个预发布（#211 / #216 / #193 / #214 / #217）。
+- `latest` dist-tag 按 `tools/release-gate.mjs` 单调决策移动（候选 `3.4.1` > 当前 `3.4.0` → 应 move）；`rc`/`alpha` 通道不回退。
+
+### 兼容性（DSH 0.2.3）
+
+- **#211 模型目录端点探测**：`session/modelCatalog` → `models/catalog` 运行时探测 + 回退（旧名优先；仅 `gateway/invocation-unavailable` 回退；载荷保持 `{}`；进程内只缓存正解）。
+- `@deepseek-ai/schemastery` peer 扩为 `">=3.18.1 || >=3.20.0-alpha.0"`。
+- 诊断：`hostCapabilities["models.catalog"]`（ok/missing/drift + 原因码）、`hostGeneration.modelsEndpoint`（含候选）；`/m/api/catalog` 增 `modelsUnavailable{code,endpoint}` + 脱敏 warn。
+
+### P0 修复（路由准入）
+
+- **#216**：DSH ≥ `0.2.3-alpha.1` 起 `webServer.register()` 默认 `auth: required`，手机端无浏览器 Cookie/Peer 凭据，`/m/api/*` 在宿主准入层被纯文本 401（到不了插件口令校验），`/m/qr.png` 漏改会让二维码渲染失败。现两条路由显式 `auth:"anonymous"`；**安全边界不变**（插件 host 白名单、`x-mobile-token` 常量时间比对、限流、跨站、loopback/代理头围栏）；旧宿主忽略未知字段。
+- 测试：`host-compat-023-route-auth`（正向 + 「移除字段」「只漏 qr.png」负向对照）。
+
+### 其它修复
+
+- **#193 系统识别四态预检**：`recognizer-ok/misconfigured/unset/no-recognizer`；设置页可见禁用 + 打开系统语音设置 + 重新检测 + 快捷切换云端/电脑端；三级归因；三方式全不可用汇总。
+- **#214 解析 `capabilities.hold`**：按宿主声明调整离线/在线等待展示与行为（旧宿主保持原行为）。
+- **#217 切换主机后语音状态自动刷新**：`VoiceFlow` 重绑；idle 立即刷新 catalog/系统预检，录音/识别中延后到结束后补刷新、不打断不串主机；旧主机失败退避不跨主机继承。
+
+### 已知边界 / 未验证
+
+- **#218（P3，已知边界）**：ChatScreen 的录音 flow 未接入重绑——会话页内切主机后，录音状态仍以页面创建时的连接为准；本版只覆盖设置页/语音面板的 flow。
+- **真宿主 DSH 0.2.3-alpha.3 端到端未验证**：端点层已由离线契约夹具与 **alpha.4 真宿主**覆盖；alpha.3 宿主本身未单独实测。
+- 真机 A→B 双主机切换未实测（#217，需第二台宿主）；本版为 alpha.3 真机验收结论的沿用。
+
+
 ## v3.4.1-alpha.3（build 80，issues #217）— 语音状态刷新修复
 
 > 插件 `3.4.1-alpha.3` / App `3.4.1+80` / 载体 `3.4.1-alpha.3-app`。
