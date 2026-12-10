@@ -567,8 +567,10 @@
       "carrierVersion": "3.4.1-alpha.2-app",
       "build": 79,
       "integrity": "sha512-AyqhZgS7UlCC5Af1jP4RYU+qwzimrKhjWEPWIloe8gdaxoWesAVJrlU7YBY8JpC98VAaXrRYk+aLA6SIdlOzrA==",
-      "status": "submitted",
-      "createdAt": "2026-12-10T01:30:48.825Z"
+      "status": "published",
+      "createdAt": "2026-12-10T01:30:48.825Z",
+      "note": "dist-tags verified",
+      "updatedAt": "2026-12-10T01:39:14.517Z"
     }
   ]
 }
