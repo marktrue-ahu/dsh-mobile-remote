@@ -589,10 +589,10 @@
       "carrierVersion": "3.4.1-app",
       "build": 81,
       "integrity": "sha512-xljqPLcVorJvf1Ms6d6Da78/xU41h2XrAxLtwEfPWvMs2OUOrv/9fq4ZqQAtA+lB+12o8Vp9uidabCg8wNBNHQ==",
-      "status": "unknown",
+      "status": "published",
       "createdAt": "2026-12-10T14:17:10.004Z",
-      "note": "carrier visibility timeout",
-      "updatedAt": "2026-12-10T14:32:42.905Z"
+      "note": "late visibility: carrier visible at 15:12Z; plugin pending partial-carrier recovery",
+      "updatedAt": "2026-12-11T03:11:00.114Z"
     }
   ]
 }
