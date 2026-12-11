@@ -83,7 +83,7 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
 - **alpha 线在 develop**：`vX.Y.Z-alpha.N` tag 允许直接打在 `origin/develop` 的可达提交上；rc/stable 仍只允许 `release/vX.Y.Z`。CI 用 `git merge-base --is-ancestor` 校验可达性，不声称 Git 不存在的“来源分支”语义。
 - **发布 build 号全局单调**：`next = max(release-meta.watermark, 历史 tag build, 发布前沿) + 1`；发布前沿 = npm 上已发布 carrier 的 `appVersion` build 与 `legacyCarriers.appBuild` 的最大值。工作区 pubspec、未发布 tag、设备安装记录都不构成发布前沿。
 - **全局权威是受保护分支 `release-meta` 的 `build-policy.json`**（`schema`、`watermark`、`legacyTags`、`legacyCarriers`、发布意图），**唯一权威在 GitHub（`github/release-meta`）**：本机分配端用 `node tools/next-build.mjs --remotes github` 只校验该远端；CI（`origin`=GitHub）读取自己的 `origin/release-meta`。**分支内同名文件只是提案镜像，不是分配或校验依据**；缺失、非法一律 fail-closed。GitLab 上可能残留历史 `release-meta`（停在某个旧提交），它是**历史快照、不是权威**，不要用同步它来“修复”发布状态。
-- **发布意图**：每次发布在提交 npm publish 之前，把 tag / 插件与 carrier 版本 / build / 期望 integrity / 状态 `submitted` 写入 release-meta；确认可见后标记 `published`。提交后无法确认可见性（E409/staged、轮询超时、响应丢失）时标记 `unknown`，阻断后续发布与通道移动，必须人工查询 registry 后恢复；**不得把超时当作“确定未发布”，不得删除 tag 重新分配**。
+- **发布意图**：每次发布在提交 npm publish 之前，把 tag / 插件与 carrier 版本 / build / 期望 integrity / 状态 `submitted` 写入 release-meta；carrier 确认可见但插件未发时标记 `carrier-published`（半发布，可同一 tag 续跑），全部成功后才标记 `published`。提交后无法确认可见性（E409/staged、可见性窗口耗尽、响应丢失）时标记 `unknown`，阻断后续发布与通道移动，必须人工查询 registry（或 `tools/recheck-release-intent.mjs`）后恢复；**不得把超时当作“确定未发布”，不得删除 tag 重新分配**。
 - **迁移水位**：迁移时 `watermark = 32`（develop 当前 build），历史 8 个 tag 进入 `legacyTags`，8 个已发布 carrier 逐一登记 `legacyCarriers`（3 个缺顶层 `appVersion` 的旧 carrier 必须下载 tarball、按 `dist.integrity` 校验后读内嵌清单/APK build）。初始化/校验命令见 §12。
 - **app / channel 指针只前进**：`app` 按 carrier 的**配对插件版本**（剥离 `-app`）比较，只有候选更新才移动；alpha/rc 的插件 channel 同样先比较后移动，候选 ≤ 当前时插件用 `<channel>-staging` 发布、channel 保持不变（反回退）。latest 只有 stable 可前进。
 - **RC 期间不再冻结 develop tag**：alpha 与 rc 可交错发布，按发布时间安装的 versionCode 单调。本期只保证**同 core** 交错；跨 core 更新仍需人工安装（见 §12.4）。
@@ -425,21 +425,21 @@ NODE
 4. 已发布状态判定 → build 前沿校验 → app/latest/channel 决策（`tools/release-gate.mjs`；channel 反回退：候选不大于当前 channel 时用 staging tag）；
 5. 现场构建签名 APK、校验证书、跑完整发版演练，并断言 BUILD = `manifest.app.version` = carrier 记录/内嵌清单（`verify-package`）；
 6. 在 release-meta 记录发布意图（`submitted`）；
-7. 先载体后插件发布；E409/staged/轮询超时 → `unknown` 并阻断（见 §10.3）；
-8. 按决策移动 channel/app/latest（app/channel 只前进；channel 决策为 staging 时插件留在 staging tag、channel 不动；latest 仅 stable），发布后校验指针不回退；
+7. 先载体后插件发布：carrier 以 `app-staging` 发布（**不移动 `app`**）；可见性用指数退避轮询 45–60 分钟，并读 `npm view <pkg> time` 区分「从未接受 / 已接受未可见 / staged」——已接受未可见继续等待而不是判 `unknown`；carrier 确认可见后意图写 `carrier-published`（半发布），插件成功后才进入下一步；E409/staged/窗口超时 → `unknown` 并阻断（见 §10.3）。失败/unknown 时输出并上传**脱敏** npm publish 日志（不含 token）；
+8. **插件确认可见后**才按决策移动 channel/app/latest（`app` 只前进；channel 决策为 staging 时插件留在 staging tag、channel 不动；latest 仅 stable），发布后校验指针不回退；
 9. 关闭发布意图（`published`），校验 tarball integrity 与 carrier 身份元数据。
 
 > 旧 tag 重跑（插件与 carrier 均已发布）是**只读幂等成功**：不要求当前 channel 仍指向旧版本，也不会把 app/latest 指回旧版。
 
 **人工兜底**（workflow 不可用且已获授权时）必须遵守同一政策：
 
-1. **先发载体**（默认 `app` tag，绝不 latest；若候选配对插件版本不大于当前 `app`，改用临时 tag 发布并保持 `app` 原值）：
+1. **先发载体**（用临时 `app-staging` tag 发布，**绝不**在插件发布成功前移动 `app` 或 `latest`；少量等待可见性，不要用退出码代替 registry 核验）：
 
    ```bash
    PLUGIN_VERSION=3.2.4-alpha.N
    CARRIER_VERSION="${PLUGIN_VERSION}-app"
    npm publish "dsh-mobile-app/dist/marktrue-dsh-mobile-remote-${CARRIER_VERSION}.tgz" \
-     --tag app --registry=https://registry.npmjs.org \
+     --tag app-staging --registry=https://registry.npmjs.org \
      --@marktrue:registry=https://registry.npmjs.org
    ```
 
@@ -450,7 +450,7 @@ NODE
      --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org
    npm view @marktrue/dsh-mobile-remote dist-tags --json \
      --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org
-   # 期望：app 指针 = 本次 carrier（或保持更高的原值）；latest 不被预发布移动
+   # 期望：版本可解析；app 指针在本步骤**不变**（仍指向旧 carrier）；latest 不被预发布移动
    ```
 
 3. **发布同一份主插件 tgz**（禁止重打）：alpha→`--tag alpha`、rc→`--tag rc`、stable→`--tag latest`。**先比较当前 channel**：若候选插件版本不大于当前 alpha/rc channel（或 stable 的 latest 决策是 keep），改用 `<channel>-staging`/`release-staging` 临时 tag 发布，**不移动 channel/latest**；只有候选更新时才移动。
@@ -459,19 +459,22 @@ NODE
    npm publish dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz \
      --tag alpha --registry=https://registry.npmjs.org \
      --@marktrue:registry=https://registry.npmjs.org
+   # 插件确认可见后，才前移 app（这一步失败时 app 不得单独指到新载体）：
+   npm dist-tag add "@marktrue/dsh-mobile-remote@${CARRIER_VERSION}" app \
+     --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org
    npm view @marktrue/dsh-mobile-remote dist-tags --json \
      --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org
    # 必须看到 alpha = 本次版本、app = 本次 carrier、latest 保持原值
    ```
 
-4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 已随第 2 步发布到 npm `app` tag、主插件 tarball 随第 3 步发布到对应 channel；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
+4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 随第 2 步发布、插件确认可见后在第 3 步移到 npm `app` tag；主插件 tarball 随第 3 步发布到对应 channel；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
 5. **记录结果**：两次发布各自的耗时/结果/公开 URL；失败与部分成功按 §10 处理。
 
-> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ...`），发布后标记 published/failed；无法确认可见性时标记 unknown 并停止。
+> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ...`），发布后标记 published/failed；carrier 确认可见、插件未发时可标记 `carrier-published` 并续跑；无法确认可见性时标记 unknown 并停止（见 §10.3）。
 
 ### 8.2 发布窗口注意事项
 
-- 载体已发、主插件未发期间，`pnpm add @marktrue/dsh-mobile-remote` 会 404——这是**预期 fail-closed**（防止装到没有配对载体的插件），不是故障；尽快完成第 3 步。
+- 载体已发、主插件未发期间，`pnpm add @marktrue/dsh-mobile-remote` 会 404——这是**预期 fail-closed**（防止装到没有配对载体的插件），不是故障；尽快完成第 3 步。该窗口内 `app`/`latest` 都保持旧值（carrier 只挂在 `app-staging`），不会出现「新载体 + 旧插件」的配对。
 - 跨 npm/Release 无原子事务：任何一步成功都算部分完成；重试只能复用**已成功的同一内容**，已发布版本禁止覆盖。
 - **alpha 在 develop**：先推 develop、再推 tag（双远端）。RC 期间 develop 保持与 release 相同 core，避免跨 core 更新失败。
 - **不要冻结 develop tag**：alpha/rc 可交错；但必须先通过 `next-build` 基于最新发布前沿分配 build，再 bump/tag。
@@ -491,7 +494,7 @@ NODE
 2. **字节一致（按发布方式区分）**：
    - **CI 默认链路**：CI 现场 `flutter build apk --release` 重新构建（workflow `Build, verify, and publish` 步骤），产物字节与本地构建**允许不同**。核对方式：**实际下载** registry 上的 carrier 与插件 tarball，分别计算其 SHA-512 SRI，与各自 `npm view <pkg>@<ver> dist.integrity` 对比；再解包 carrier，核对内部 APK 的 size/sha256 与 carrier 内 `manifest.json` 吻合。**不得**只把 `dist.integrity` 与 `npm view` 返回的同一字段自比（那是同一份元数据，无法证明实际下载的字节正确），也**不得**要求 registry 上的 tgz 与本地 tgz 的 `dist.integrity` 相等。
    - **人工兜底链路**：`npm publish` 的是本地 `<dist>` 产物，此时才要求 registry 上的 tgz 与本地 tgz `sha512`（`dist.integrity`）逐字节一致，下载后 sha256 同样一致。
-3. **发布意图状态**：`git show github/release-meta:build-policy.json`（注意本机 `origin` 是 GitLab，其 `release-meta` 只是历史快照）中本次 tag 的意图应为 `published`，且没有为其它 tag 的未关闭 `submitted`/`unknown` 意图；未知状态按 §10.3 人工恢复。
+3. **发布意图状态**：`git show github/release-meta:build-policy.json`（注意本机 `origin` 是 GitLab，其 `release-meta` 只是历史快照）中本次 tag 的意图应为 `published`，且没有为其它 tag 的未关闭 `submitted`/`carrier-published`/`unknown` 意图；未知状态按 §10.3 人工恢复。
 4. **镜像可取性**：在有代表性的镜像/网络环境重试上述查询与下载（记录耗时）。
 5. **全新安装冒烟**：在隔离 HOME/新目录 `pnpm add @marktrue/dsh-mobile-remote@<本次插件版本>`，确认精确别名目录存在且版本为 `<本次插件版本>-app`、APK 哈希与清单一致。
 6. **载体产物一致性（npm 分发，无 GitHub Release）**：按发布方式区分——
@@ -515,11 +518,11 @@ NODE
 | 演练失败 | 安装/别名/dist-tag/更新链路问题 | 按 reason + 证据日志修复；重跑演练 |
 | `E403`/`EPUBLISHCONFLICT`（版本已存在） | 同版本已发布（不可覆盖） | 申请**新版本**；如属误发立即评估 unpublish 政策，不静默覆盖 |
 | `E413`（请求体过大） | registry 体积上限 | 换用支持大包的 registry 配置/方案；记录证据，回到方案选择 |
-| 载体已发、主插件失败 | 部分成功（预期 fail-closed 窗口） | 修因后用**同一 tgz** 重试；不得重打；记录部分成功 |
+| 载体已发、主插件失败 | 部分成功（预期 fail-closed 窗口；意图 `carrier-published`） | 修因后用**同一 tgz** 重试；不得重打；同一 tag 直接续跑，无需 revert 台账 |
 | 宿主拉不到/装不上 | 镜像滞后或版本选择问题 | 核验镜像可取性；给出诊断与手工兜底路径（见 §9） |
 | build 不大于已发布前沿（过期发布） | 排队期间更高 build 已发布 | 不发布；确认从未提交 publish 请求且获授权后才可删 tag 重新分配；绝不覆盖已发布版本 |
-| 部分发布（carrier 已发、插件未发） | 恢复会话 | 用同一 tag 重跑；CI 排除自身 carrier 后校验 build；若已有更高版本发布则拒绝恢复，重新分配 |
-| 提交后可见性未知（E409/staged/轮询超时/响应丢失） | 发布意图 `unknown` | 阻断后续发布；按 §10.3 人工查询 registry 后恢复；不得删除 tag 重新分配 |
+| 部分发布（carrier 已发、插件未发） | 恢复会话（`carrier-published`） | 用同一 tag 重跑；CI 排除自身 carrier 后校验 build；若已有更高版本发布则拒绝恢复，重新分配 |
+| 提交后可见性未知（E409/staged/可见性窗口耗尽/响应丢失） | 发布意图 `unknown` | 阻断后续发布；按 §10.3 用 `tools/recheck-release-intent.mjs` 复核（`time`+`integrity`）或显式 `resume_unknown` 恢复；不得删除 tag 重新分配 |
 | release-meta 缺失/schema 非法（或显式配置的第二远端不一致） | 政策记录不可用 | fail-closed：先按 §12 修复 release-meta，不得跳过或改用分支内副本 |
 | 历史 legacy carrier 缺 `appVersion` 且未登记 | 无发布前沿证据 | 按 §12 下载核验并登记后才可参与前沿；不得静默跳过 |
 | app 指针指向非 carrier / 异常历史 | 无法自动比较 | 不自动移动；记录稳定 reason，人工确认后再发布或修指针 |
@@ -534,24 +537,117 @@ NODE
   3. App：不自动降级已装 App；如需降级须人工卸载重装并重扫连接码。
   4. 记录：在发布记录中写明回滚时间、原因、恢复版本与验证结果。
 
-### 10.3 未确认发布（unknown/staged）、过期 tag 与人工恢复
+### 10.3 未确认发布（unknown/staged）、半发布恢复与人工复核
 
-- 每次发布在提交 npm publish **之前**，先把发布意图（tag、插件/carrier 版本、build、期望 integrity、状态 `submitted`）写入 `release-meta`。确认可见后标记 `published` 并清除未关闭状态。
-- 以下情况必须进入 `unknown` 并**阻断后续发布/通道移动**：E409/staged、可见性轮询超时、publish 响应丢失或其它无法确认最终状态的情况。不得把超时当作“确定未发布”，不得删除 tag 重新分配，也不得自动重发。
-- 人工恢复：
-  1. 只读查询 registry 的最终状态（版本是否可见、`dist.integrity` 是否符合意图）；
-  2. 已确认可见 → 用 registry 实际 integrity 标记 published：
-     ```bash
-     REMOTE_INTEGRITY="$(npm view "@marktrue/dsh-mobile-remote@${CARRIER_VERSION}" dist.integrity --json \
-       --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org | jq -r '.')"
-     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
-       --tag "$TAG" --status published --integrity "$REMOTE_INTEGRITY"
-     ```
-     确认未接受 → `--status failed`（该 tag 才可按 §10.2 授权后重新分配）；
-  3. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
-- 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑；CI 使用“排除自身 carrier 后的发布前沿”校验 build。若期间已有更高版本发布，恢复必须被拒绝（不能借恢复把通道回退），只能重新分配。
-- **残留 submitted 意图**：若插件与 carrier 都已可见但发布意图仍是 `submitted`（例如上次 job 在 publish 后、mark-published 前退出），fully-published 重跑会**只读成功**并在输出中报告 `leftover-intent`。按本节人工恢复：用 registry 实际 integrity 执行 `mark-intent --status published` 并推送 release-meta；不要重新发布、不要删 tag。
-- tag 已创建但 CI 失败且**从未提交 publish 请求**（无发布意图/unknown）时，才可在授权后删除 tag 重新分配；已部分发布或状态未知时必须走恢复流程。
+#### 发布意图状态机（issue #219 P0-2）
+
+| 状态 | 含义 | 允许迁移到（`mark-intent`） |
+|---|---|---|
+| `submitted` | 已写意图，尚未确认任何产物可见 | `carrier-published` / `unknown` / `published` / `failed` |
+| `carrier-published` | **半发布**：carrier 已确认可见、插件未确认 | `unknown` / `published` / `failed` |
+| `unknown` | 提交后可见性无法确认，必须复核或显式授权恢复 | `carrier-published` / `published` / `failed` |
+| `published` / `failed` | 终态 | 不可再迁移 |
+
+- `submitted` / `carrier-published` / `unknown` 都是**未关闭**意图，阻断其它 tag 的发布与通道移动；
+  `submitted` 与 `carrier-published` 允许**同一 tag** 直接续跑，**不需要 revert 台账**。
+- 旧台账（只有 submitted/unknown/published/failed）仍按原语义读取：`submitted → published/failed`、
+  `unknown → published/failed` 保持兼容；非法迁移（如 `published → failed`、`carrier-published → submitted`）
+  fail-closed，返回 `release-intent-transition-invalid`。
+- 每次发布在提交 npm publish **之前**，先把发布意图（tag、插件/carrier 版本、build、期望 integrity、状态
+  `submitted`）写入 `release-meta`。
+
+#### 可见性窗口与三态（issue #219 P0-1）
+
+- `npm publish` 退出 0 不等于版本已可见：90MB+ carrier 在 v3.4.1 实测延迟 **40 分钟**。
+- CI 轮询改为**指数退避**（15/30/60/120/240/300… 秒），默认窗口 **3300 秒（55 分钟，落在 45–60 分钟）**，
+  可用 `VISIBILITY_WINDOW_SECONDS` 覆盖；窗口内反复探测，不会因单次 `npm view` 404 判失败。
+- 每次探测同时读 `npm view <pkg> time`，区分：
+
+  | 证据 | 判定 | 处理 |
+  |---|---|---|
+  | `npm view <pkg>@<version>` 可解析 | 已可见 | 继续发布 |
+  | 版本不可见但 `time` 已有该版本条目 | **已接受、未收敛** | 继续等待（绝不重发） |
+  | publish 返回 E409/staged 且无 `time` 条目 | staged/并发冲突 | 窗口后记 `unknown`（需人工批准/处理） |
+  | `time` 可读但无该版本条目 | 疑似从未接受 | 窗口后记 `unknown`，用复核脚本确认 |
+  | `time` 也不可读 | 证据不足 | 窗口后记 `unknown`，不得当作未发布 |
+
+- 只有窗口耗尽才记 `unknown`；`unknown` 的 note 写明上述分类，便于人工复核。
+- 以下情况必须进入 `unknown` 并**阻断后续发布/通道移动**：E409/staged、可见性窗口耗尽、publish 响应丢失或
+  其它无法确认最终状态的情况。不得把超时当作“确定未发布”，不得删除 tag 重新分配，也不得自动重发。
+
+#### 半发布：carrier 已发、插件未发
+
+CI 在 carrier 确认可见后自动写 `carrier-published`，然后才发布插件；插件成功后最终标 `published`。
+用同一 tag 重跑时可直接续跑（重建产物字节不同也允许，`--resume` 不比对 integrity）：
+
+```bash
+node tools/release-gate.mjs record-intent --policy <release-meta-wt>/build-policy.json \
+  --tag "$TAG" --build "$BUILD" --resume
+# 插件成功后收敛终态（以 registry 实际 integrity 为准）
+node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
+  --tag "$TAG" --status published --integrity "$REMOTE_INTEGRITY"
+```
+
+- `carrier-published` 不会阻止同一 tag 续跑，**不需要** `git revert` 发布台账；其它 tag 仍被阻断。
+- 插件最终失败时允许 `carrier-published → failed`（note 写明原因），该 tag 才可按 §10.2 重新分配。
+
+#### 显式授权的 unknown 恢复（issue #219 P1-2）
+
+- `prepare` 默认对 `unknown` 一律阻断（连同一 tag 重跑也阻断）。
+- 手动触发 `publish-npm.yml`（`workflow_dispatch`）时提供：
+  - `tag`：要恢复的 release tag（必填）；
+  - `resume_unknown`：默认 `false`；设为 `true` 才放行**同一 tag** 的 `unknown` 意图；
+  - `resume_reason`：`resume_unknown=true` 时**必填**，写入日志与意图 note 供审计。
+- 等价 CLI：
+
+```bash
+node tools/release-gate.mjs prepare --tag "$TAG" --policy <release-meta-wt>/build-policy.json \
+  --resume-unknown --resume-reason "v3.4.1 carrier 迟到可见复核（#219）"
+```
+
+  缺理由 fail-closed（`release-resume-reason-required`）；`resume_unknown` **不会**放行其它 tag 的 unknown。
+
+#### 迟到可见复核脚本（issue #219 P2-2）
+
+`tools/recheck-release-intent.mjs` 只读查询 registry，把 `unknown` 收敛为确定结论：
+
+```bash
+# 只读：打印结论，不改台账
+node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.json --tag "$TAG"
+# 结论明确时写回台账（写后仍需人工按授权提交/推送 release-meta）
+node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.json --tag "$TAG" \
+  --write --out <release-meta-wt>/build-policy.json
+```
+
+判定规则：
+- 插件 + carrier 均可见且 `dist.integrity` 与意图记录一致（或意图未记录）→ `published`；
+- 只有 carrier 可见 → `carrier-published`（随后用 `record-intent --resume` 续跑插件）；
+- 都不可见且 `time` 可读、无对应条目 → `failed`（确认从未接受）；
+- `time` 已有版本条目但不可见 / `time` 不可读 → `inconclusive`，**稍后重试，不写 failed**；
+- 插件先于载体可见 → 退出码 1，人工处理；integrity 不符 → 写 `failed` 并要求人工调查。
+
+退出码：`0` 结论明确（published/carrier-published/failed）；`1` 需要人工处理；`2` 证据不足。
+
+#### 日志可追溯（issue #219 P2-1）
+
+- publish 失败/unknown 时，CI 打印脱敏后的 npm publish 日志 tail，并把脱敏全文上传为 artifact
+  `npm-publish-logs-<run_id>`（保留 14 天）。
+- 脱敏覆盖 URL 内嵌凭据、`_authToken=`、`Bearer`、`x-access-token`、`npm_*` token；artifact 不含发布 token。
+
+#### app 标签时序（issue #219 P1-1）
+
+- carrier 一律以 `app-staging` 发布；`app` dist-tag **只在插件确认可见后**由 dist-tag 步骤前移，
+  插件失败时不得单独前移，避免「app 指新载体、插件仍旧版」的配对窗口。
+- 旧 tag 全发布重跑仍是只读幂等：不改任何 dist-tag。
+
+#### 其它恢复约定
+
+- 残留 `submitted`/`carrier-published` 意图的 fully-published 重跑会**只读成功**并报告 `leftover-intent`；
+  按本节人工收敛（`published` 或 `carrier-published`），不要重新发布、不要删 tag。
+- 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑；CI 使用“排除自身 carrier 后的发布前沿”
+  校验 build。若期间已有更高版本发布，恢复必须被拒绝（不能借恢复把通道回退），只能重新分配。
+- tag 已创建但 CI 失败且**从未提交 publish 请求**（无发布意图/unknown）时，才可在授权后删除 tag 重新分配；
+  已部分发布或状态未知时必须走恢复流程。
 - 迟到可见的版本不得覆盖已分配/已发布的更高 build；release-meta 的恢复记录保留。
 
 > 应急手工兜底：从受信发布源/维护者取得**同一次发布**的 APK + 完整清单，放入人工区（宿主不自动改写人工区），由宿主**读取时校验**后服务——校验发生在 `/update/manifest` 的清单结构校验与 `/update/plugin` 的 sha256 比对，人工区没有导入动作；不要用其他版本的 APK 顶替。
@@ -568,7 +664,8 @@ NODE
 - 演练结果：`run.json` 路径、`RESULT`、耗时、失败 reason（如有）。
 - 试发布（如有）：包名、版本、dist-tag、unpublish 窗口、镜像核验结果。
 - 正式发布：两次 `npm publish` 的结果与 registry 核验输出、部分成功状态。**当前发布链不创建 GitHub Release**；若本次为人工兜底发布，另记录所发布的 tarball 文件名与本地 `<dist>` 路径以便追溯。
-- 发布政策：release-meta 的 commit、全局 build 分配依据（watermark/历史 tag/发布前沿/next）、发布意图状态（submitted/published/unknown/failed）、发布前/后 channel/app/latest 指针。
+- 发布政策：release-meta 的 commit、全局 build 分配依据（watermark/历史 tag/发布前沿/next）、发布意图状态（submitted/carrier-published/unknown/published/failed）、发布前/后 channel/app/latest 指针。
+- 可见性证据（issue #219）：轮询窗口与退避结果、`npm view <pkg> time` 分类（从未接受/接受未可见/staged）、退避/失败时的脱敏 publish 日志 artifact 名称。
 - 发布状态：`fresh` / `partial-carrier` / `fully-published`（旧 tag 重跑为只读幂等），以及 tag 可达性证据（alpha→develop、rc/stable→release/v<core>）。
 - 回滚（如有）：原因、时间、恢复版本、验证结果。
 

@@ -4,7 +4,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+	INTENT_STATUSES,
+	OPEN_INTENT_STATUSES,
 	PUBLISH_STATES,
+	VISIBILITY_STATES,
 	appDistTagDecision,
 	applyReleaseIntent,
 	assertNewBuild,
@@ -13,14 +16,17 @@ import {
 	assertReleaseMetaSources,
 	assertWatermarkNotRegressed,
 	classifyPublishState,
+	classifyRegistryVisibility,
 	compareSemver,
 	computePublishedFrontier,
 	frontierInputFromCarriers,
+	intentStatusTransitionAllowed,
 	latestDistTagDecision,
 	markReleaseIntent,
 	openReleaseIntents,
 	parseBuildPolicy,
 	parseCarrierVersion,
+	reconcileUnknownReleaseIntent,
 	parseReleaseTag,
 	releaseChannel,
 	parseSemver,
@@ -445,4 +451,212 @@ test("m6: markReleaseIntent refuses to create an intent for an unknown tag", () 
 	const result = markReleaseIntent(policyWith(), { tag: "v3.2.4-alpha.9", status: "published" });
 	assert.equal(result.ok, false);
 	assert.ok(result.reasons.some((item) => item.code === "release-intent-missing"));
+});
+
+// ── 半发布状态与状态迁移矩阵（issue #219 P0-2）────────────────────────────────────────
+
+const HALF_TAG = "v3.2.4-alpha.2";
+const HALF_INTENT = {
+	tag: HALF_TAG,
+	pluginVersion: "3.2.4-alpha.2",
+	carrierVersion: "3.2.4-alpha.2-app",
+	build: 33,
+	integrity: integrity("half"),
+};
+
+function intentInput(overrides = {}) {
+	return { ...HALF_INTENT, ...overrides };
+}
+
+test("intent status matrix: submitted→carrier-published→published, half state resumes same tag", () => {
+	let policy = policyWith();
+	assert.deepEqual([...OPEN_INTENT_STATUSES].sort(), ["carrier-published", "submitted", "unknown"]);
+	assert.deepEqual([...INTENT_STATUSES].sort(), ["carrier-published", "failed", "published", "submitted", "unknown"]);
+
+	const submitted = applyReleaseIntent(policy, intentInput());
+	assert.equal(submitted.ok, true, JSON.stringify(submitted.reasons));
+	policy = submitted.policy;
+
+	// 载体可见、插件未发布：写入半发布状态（不再把整条 intent 判成终态）。
+	const half = markReleaseIntent(policy, { tag: HALF_TAG, status: "carrier-published", note: "carrier visible" });
+	assert.equal(half.ok, true, JSON.stringify(half.reasons));
+	assert.equal(half.changed, true);
+	policy = half.policy;
+	assert.equal(policy.intents.at(-1).status, "carrier-published");
+	assert.equal(openReleaseIntents(policy).length, 1, "半发布仍是未关闭意图（阻断其它发布）");
+
+	// 同一 tag 可直接续跑，无需 revert 台账；其它 tag 仍被阻断。
+	assert.equal(assertNoOpenReleaseIntents(policy, { tag: HALF_TAG }).ok, true, "carrier-published 同 tag 续跑允许");
+	assert.equal(assertNoOpenReleaseIntents(policy, { tag: "v3.2.4-alpha.3" }).ok, false, "其它 tag 必须阻断");
+	// 重建产物字节可能不同：record-intent --resume 的幂等语义（同 tag/plugin/carrier/build）允许续跑。
+	const resumed = applyReleaseIntent(policy, intentInput());
+	assert.equal(resumed.ok, true, JSON.stringify(resumed.reasons));
+	assert.equal(resumed.changed, false, "同一会话内容一致时幂等");
+
+	const published = markReleaseIntent(policy, { tag: HALF_TAG, status: "published", integrity: integrity("registry") });
+	assert.equal(published.ok, true, JSON.stringify(published.reasons));
+	assert.equal(published.policy.intents.at(-1).status, "published");
+	assert.equal(openReleaseIntents(published.policy).length, 0);
+});
+
+test("intent status matrix: illegal transitions rejected; terminal states are final", () => {
+	// 终态不可再迁移。
+	const publishedPolicy = policyWith({
+		intents: [{ ...HALF_INTENT, status: "published" }],
+	});
+	for (const status of ["failed", "unknown", "carrier-published"]) {
+		const result = markReleaseIntent(publishedPolicy, { tag: HALF_TAG, status });
+		assert.equal(result.ok, false, `published -> ${status} 必须拒绝`);
+		assert.ok(result.reasons.some((item) => item.code === "release-intent-transition-invalid"), JSON.stringify(result.reasons));
+	}
+	const failedPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "failed" }] });
+	assert.equal(markReleaseIntent(failedPolicy, { tag: HALF_TAG, status: "published" }).ok, false, "failed -> published 必须拒绝");
+	assert.equal(markReleaseIntent(failedPolicy, { tag: HALF_TAG, status: "carrier-published" }).ok, false, "failed -> carrier-published 必须拒绝");
+
+	// 未关闭状态也不能回退到 submitted；`mark-intent` 不接受 submitted。
+	const halfPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "carrier-published" }] });
+	const backToSubmitted = markReleaseIntent(halfPolicy, { tag: HALF_TAG, status: "submitted" });
+	assert.equal(backToSubmitted.ok, false);
+	assert.ok(backToSubmitted.reasons.some((item) => item.code === "release-intent-status-invalid"), JSON.stringify(backToSubmitted.reasons));
+	assert.equal(intentStatusTransitionAllowed("carrier-published", "submitted"), false);
+	assert.equal(intentStatusTransitionAllowed("carrier-published", "published"), true);
+	assert.equal(intentStatusTransitionAllowed("carrier-published", "failed"), true);
+	assert.equal(intentStatusTransitionAllowed("unknown", "carrier-published"), true, "显式 resume 的半发布路径");
+	assert.equal(intentStatusTransitionAllowed("published", "failed"), false);
+
+	// 同状态是幂等 no-op（重跑安全）。
+	const noop = markReleaseIntent(halfPolicy, { tag: HALF_TAG, status: "carrier-published" });
+	assert.equal(noop.ok, true);
+	assert.equal(noop.changed, false);
+});
+
+test("old ledger compatibility: legacy intent statuses still parse and follow legacy transitions", () => {
+	const legacy = policyWith({
+		intents: [
+			{ ...HALF_INTENT, tag: "v3.2.3-alpha.1", pluginVersion: "3.2.3-alpha.1", carrierVersion: "3.2.3-alpha.1-app", status: "published" },
+			{ ...HALF_INTENT, tag: "v3.2.3-rc.1", pluginVersion: "3.2.3-rc.1", carrierVersion: "3.2.3-rc.1-app", status: "failed" },
+			{ ...HALF_INTENT, status: "unknown" },
+		],
+	});
+	const parsed = parseBuildPolicy(serializeBuildPolicy(legacy));
+	assert.equal(parsed.ok, true, JSON.stringify(parsed.reasons));
+	assert.equal(parsed.policy.intents.length, 3);
+	// 旧台账 unknown 仍可用既有路径收敛（unknown -> published / failed）。
+	const viaPublished = markReleaseIntent(parsed.policy, { tag: HALF_TAG, status: "published" });
+	assert.equal(viaPublished.ok, true, JSON.stringify(viaPublished.reasons));
+	const viaFailed = markReleaseIntent(parsed.policy, { tag: HALF_TAG, status: "failed" });
+	assert.equal(viaFailed.ok, true, JSON.stringify(viaFailed.reasons));
+	// 旧台账 submitted 也可以直接 published（兼容旧成功路径）。
+	const submittedLegacy = policyWith({ intents: [{ ...HALF_INTENT, status: "submitted" }] });
+	assert.equal(markReleaseIntent(submittedLegacy, { tag: HALF_TAG, status: "published" }).ok, true);
+});
+
+test("resumeUnknown is explicit, reason-bound and only unlocks the same tag", () => {
+	const policy = policyWith({ intents: [{ ...HALF_INTENT, status: "unknown" }] });
+	assert.equal(assertNoOpenReleaseIntents(policy, { tag: HALF_TAG }).ok, false, "默认 unknown 连同一 tag 也阻断");
+	assert.equal(assertNoOpenReleaseIntents(policy, { tag: HALF_TAG, resumeUnknown: true }).ok, true, "显式 resume_unknown 放行同一 tag");
+	assert.equal(assertNoOpenReleaseIntents(policy, { tag: "v3.2.4-alpha.3", resumeUnknown: true }).ok, false, "resume 不得放行其它 tag");
+	// 半发布不需要 resume_unknown；它本身允许同 tag 续跑。
+	const halfPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "carrier-published" }] });
+	assert.equal(assertNoOpenReleaseIntents(halfPolicy, { tag: HALF_TAG }).ok, true);
+});
+
+// ── registry 可见性三态与迟到复核（issue #219 P0-1/P2-2）────────────────────────────
+
+test("registry visibility classification distinguishes never-accepted / accepted-not-visible / staged", () => {
+	assert.equal(classifyRegistryVisibility({ visible: true }), VISIBILITY_STATES.VISIBLE);
+	assert.equal(
+		classifyRegistryVisibility({ visible: false, versionTime: "2026-12-10T15:12:00.000Z" }),
+		VISIBILITY_STATES.ACCEPTED_NOT_VISIBLE,
+		"time 已有版本条目但版本不可见 → 继续等待，不是从未接受",
+	);
+	assert.equal(
+		classifyRegistryVisibility({ visible: false, versionTime: null, packageTimeAvailable: true }),
+		VISIBILITY_STATES.NOT_ACCEPTED,
+	);
+	assert.equal(
+		classifyRegistryVisibility({ visible: false, versionTime: null, stagedHint: true }),
+		VISIBILITY_STATES.STAGED,
+	);
+	assert.equal(
+		classifyRegistryVisibility({ visible: false, versionTime: null, packageTimeAvailable: false }),
+		VISIBILITY_STATES.UNKNOWN,
+	);
+});
+
+test("late recheck: unknown converges to published/carrier-published/failed with registry evidence", () => {
+	const carrierIntegrity = integrity("registrycarrier");
+	const intent = {
+		...HALF_INTENT,
+		status: "unknown",
+		integrity: carrierIntegrity,
+	};
+	const times = {
+		[HALF_INTENT.pluginVersion]: "2026-12-10T15:12:00.000Z",
+		[HALF_INTENT.carrierVersion]: "2026-12-10T15:12:00.000Z",
+	};
+
+	const both = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
+		carrierIntegrity,
+		versionTimes: times,
+	});
+	assert.equal(both.ok, true, JSON.stringify(both.reasons));
+	assert.equal(both.conclusion, "published");
+	assert.equal(both.markStatus, "published");
+	assert.equal(both.integrity, carrierIntegrity);
+
+	const mismatch = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
+		carrierIntegrity: integrity("othercarrier"),
+		versionTimes: times,
+	});
+	assert.equal(mismatch.ok, true);
+	assert.equal(mismatch.conclusion, "failed", "同版本内容与意图 integrity 不符 → failed 交人工调查");
+
+	const carrierOnly = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [HALF_INTENT.carrierVersion],
+		carrierIntegrity,
+		versionTimes: times,
+	});
+	assert.equal(carrierOnly.ok, true);
+	assert.equal(carrierOnly.conclusion, "carrier-published", "半发布收敛，可走 resume 续跑");
+
+	const pluginOnly = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [HALF_INTENT.pluginVersion],
+		versionTimes: times,
+	});
+	assert.equal(pluginOnly.ok, false);
+	assert.equal(pluginOnly.conclusion, "manual", "插件先于载体可见不得自动收敛");
+
+	const acceptedPending = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [],
+		carrierIntegrity: null,
+		versionTimes: { [HALF_INTENT.carrierVersion]: "2026-12-10T15:12:00.000Z" },
+	});
+	assert.equal(acceptedPending.ok, false);
+	assert.equal(acceptedPending.conclusion, "inconclusive", "已接受未可见：继续等，不得判未发布");
+	assert.equal(acceptedPending.visibility.carrier, VISIBILITY_STATES.ACCEPTED_NOT_VISIBLE);
+
+	const neverAccepted = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [],
+		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
+	});
+	assert.equal(neverAccepted.ok, true);
+	assert.equal(neverAccepted.conclusion, "failed", "time 可读且无版本条目 → 确认从未接受");
+
+	const noEvidence = reconcileUnknownReleaseIntent({ intent, visibleVersions: [], versionTimes: null });
+	assert.equal(noEvidence.ok, false);
+	assert.equal(noEvidence.conclusion, "inconclusive", "time 不可读时不得当作未发布");
+
+	const notUnknown = reconcileUnknownReleaseIntent({ intent: { ...intent, status: "published" }, visibleVersions: [] });
+	assert.equal(notUnknown.ok, false);
+	assert.equal(notUnknown.conclusion, "not-unknown");
+	assert.ok(notUnknown.reasons.some((item) => item.code === "release-intent-not-unknown"));
 });

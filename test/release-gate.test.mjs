@@ -541,3 +541,128 @@ test("release-gate CLI: mark-intent for a tag without existing intent fails clos
 	assert.equal(result.status, 1);
 	assert.ok(JSON.parse(result.stdout).reasons.some((item) => item.code === "release-intent-missing"));
 });
+
+// ── issue #219：半发布状态 / 显式 resume_unknown / 状态矩阵 ─────────────────────────────
+
+test("release-gate CLI: carrier-published half state resumes and closes without reverting the ledger", async (t) => {
+	const intent = {
+		tag: "v3.2.4-alpha.2",
+		pluginVersion: "3.2.4-alpha.2",
+		carrierVersion: "3.2.4-alpha.2-app",
+		build: 33,
+		integrity: `sha512-${"A".repeat(86)}==`,
+		status: "carrier-published",
+	};
+	const fixture = makeGateFixture(t, { intents: [intent] });
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile };
+	const before = fs.readFileSync(fixture.policyFile, "utf8");
+
+	// 载体已发布、插件未发布：同一 tag 的 prepare 直接续跑（不再需要 revert 台账后重来）。
+	const prepared = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(prepared.ok, true, JSON.stringify(prepared.reasons));
+	assert.equal(prepared.state, "fresh");
+
+	// 重建产物字节不同也允许续跑：--resume 命中同一半发布会话，不改写台账。
+	const resumed = runGateCli([
+		"record-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--build", "33",
+		"--integrity", `sha512-${"B".repeat(86)}==`, "--resume", "--json",
+	], env);
+	assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
+	const resumedResult = JSON.parse(resumed.stdout);
+	assert.equal(resumedResult.ok, true);
+	assert.equal(resumedResult.resumed, true);
+	assert.equal(resumedResult.changed, false);
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), before, "续跑不得改写既有半发布意图");
+
+	// 插件发布成功后可收敛为 published（carrier-published → published）。
+	const registryIntegrity = `sha512-${"C".repeat(86)}==`;
+	const published = runGateCli([
+		"mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "published",
+		"--integrity", registryIntegrity, "--json",
+	], env);
+	assert.equal(published.status, 0, published.stdout + published.stderr);
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	assert.equal(policy.intents.at(-1).status, "published");
+	assert.equal(policy.intents.at(-1).integrity, registryIntegrity);
+
+	// 终态不可再迁移。
+	const backwards = runGateCli([
+		"mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "failed", "--json",
+	], env);
+	assert.equal(backwards.status, 1);
+	assert.ok(JSON.parse(backwards.stdout).reasons.some((item) => item.code === "release-intent-transition-invalid"));
+});
+
+test("release-gate CLI: carrier-published may fail with a reason and stays resumable until then", (t) => {
+	const intent = {
+		tag: "v3.2.4-alpha.2",
+		pluginVersion: "3.2.4-alpha.2",
+		carrierVersion: "3.2.4-alpha.2-app",
+		build: 33,
+		status: "carrier-published",
+	};
+	const fixture = makeGateFixture(t, { intents: [intent] });
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile };
+	const failed = runGateCli([
+		"mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "failed", "--note", "plugin rejected after carrier published", "--json",
+	], env);
+	assert.equal(failed.status, 0, failed.stdout + failed.stderr);
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	assert.equal(policy.intents.at(-1).status, "failed");
+});
+
+test("gate prepare: resume_unknown requires a reason and only unlocks the explicit same tag", async (t) => {
+	const unknownIntent = {
+		tag: "v3.2.4-alpha.2",
+		pluginVersion: "3.2.4-alpha.2",
+		carrierVersion: "3.2.4-alpha.2-app",
+		build: 33,
+		status: "unknown",
+	};
+	const fixture = makeGateFixture(t, { intents: [unknownIntent] });
+
+	// 默认（未授权）unknown 连同一 tag 也阻断。
+	const blocked = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(blocked.ok, false);
+	assert.ok(codes(blocked).includes("release-intent-unknown"));
+
+	// 授权但缺理由 → fail-closed。
+	const noReason = await prepare(fixture, "v3.2.4-alpha.2", { resumeUnknown: true });
+	assert.equal(noReason.ok, false);
+	assert.ok(codes(noReason).includes("release-resume-reason-required"));
+
+	// 显式授权 + 理由：同一 tag 续跑。
+	const allowed = await prepare(fixture, "v3.2.4-alpha.2", {
+		resumeUnknown: true,
+		resumeReason: "#219 v3.4.1 carrier 迟到可见复核",
+	});
+	assert.equal(allowed.ok, true, JSON.stringify(allowed.reasons));
+	assert.equal(allowed.resumeUnknown, true);
+	assert.match(allowed.resumeReason, /#219/);
+
+	// resume 不得放行其它 tag 的 unknown。
+	const otherTag = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.3",
+		build: 34,
+		intents: [unknownIntent],
+	});
+	const other = await prepare(otherTag, "v3.2.4-alpha.3", { resumeUnknown: true, resumeReason: "test" });
+	assert.equal(other.ok, false);
+	assert.ok(codes(other).includes("release-intent-unknown"));
+
+	// CLI：--resume-unknown/--resume-reason 写入 GITHUB_ENV，供 workflow 审计。
+	const envFile = path.join(fixture.dir, "github-env-resume");
+	const cli = runGateCli([
+		"prepare", "--root", fixture.root, "--tag", "v3.2.4-alpha.2",
+		"--policy", fixture.policyFile, "--adapters", FAKE_ADAPTERS,
+		"--resume-unknown", "--resume-reason", "#219 恢复", "--github-env", envFile, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+	const envText = fs.readFileSync(envFile, "utf8");
+	assert.match(envText, /^RESUME_UNKNOWN=1$/m);
+	assert.match(envText, /^RESUME_REASON=#219 恢复$/m);
+});

@@ -5,8 +5,12 @@
 // 子命令：
 //   prepare          tag 身份 + 发布状态判定 + build 前沿校验 + app/latest 决策，
 //                    输出 GITHUB_ENV（--github-env）与机器可读 JSON（--json）。
-//   record-intent   提交 registry **之前**写入 release 意图（submitted）。
-//   mark-intent     unknown / published / failed 状态更新（人工恢复也用它）。
+//                    `--resume-unknown --resume-reason <理由>` 是显式授权的恢复入口
+//                    （对应 workflow_dispatch 的 resume_unknown；缺理由 fail-closed）。
+//   record-intent   提交 registry **之前**写入 release 意图（submitted）；`--resume`
+//                    允许 submitted/carrier-published/unknown 的同一 tag 会话续跑。
+//   mark-intent     carrier-published / unknown / published / failed 状态更新
+//                    （半发布与人工恢复也用它；迁移矩阵见 tools/lib/release-policy.mjs）。
 //   verify-tags     发布后 dist-tag 校验（不回退、通道/最新指针符合决策）。
 //   verify-readonly 全发布旧 tag 重跑的只读幂等校验（不要求当前 channel 等于旧版本）。
 //
@@ -46,11 +50,12 @@ export const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
 
 const USAGE = `用法:
   node tools/release-gate.mjs prepare --tag vX.Y.Z[-pre] --policy FILE [--root DIR]
-        [--registry URL] [--adapters MODULE] [--github-env FILE] [--json]
+        [--registry URL] [--adapters MODULE] [--github-env FILE]
+        [--resume-unknown --resume-reason REASON] [--json]
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         [--integrity sha512-...] [--resume] [--root DIR] [--out FILE] [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
-        --status unknown|published|failed [--note TEXT] [--integrity sha512-...] [--out FILE] [--json]
+        --status carrier-published|unknown|published|failed [--note TEXT] [--integrity sha512-...] [--out FILE] [--json]
   node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
         --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE
         [--app-decision move|keep] [--app-before V] [--latest-before V] [--latest-decision move|keep]
@@ -87,6 +92,8 @@ function parseArgs(argv) {
 		channelDecision: null,
 		channelBefore: null,
 		resume: false,
+		resumeUnknown: false,
+		resumeReason: "",
 	};
 	const take = (index) => argv[index];
 	for (let index = 1; index < argv.length; index += 1) {
@@ -116,6 +123,8 @@ function parseArgs(argv) {
 			case "--channel-decision": options.channelDecision = take(++index); break;
 			case "--channel-before": options.channelBefore = take(++index); break;
 			case "--resume": options.resume = true; break;
+			case "--resume-unknown": options.resumeUnknown = true; break;
+			case "--resume-reason": options.resumeReason = take(++index) ?? ""; break;
 			case "--help": case "-h": options.help = true; break;
 			default: throw new Error(`未知参数: ${arg}`);
 		}
@@ -186,9 +195,24 @@ function readLocalIdentity(root) {
 	};
 }
 
-/** prepare：CI 发布前判定（不发布、不写 release-meta）。 */
-export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, packageName = null } = {}) {
+/**
+ * prepare：CI 发布前判定（不发布、不写 release-meta）。
+ * `resumeUnknown` 是**显式授权**的恢复入口：只放行同一 tag 的 unknown 意图，且必须给理由。
+ */
+export async function gatePrepare({
+	adapters,
+	root = REPO_ROOT,
+	tag,
+	policy,
+	packageName = null,
+	resumeUnknown = false,
+	resumeReason = "",
+} = {}) {
 	const reasons = [];
+	const resumeReasonText = String(resumeReason ?? "").trim();
+	if (resumeUnknown && resumeReasonText === "") {
+		return failResult([reason("release-resume-reason-required", "--resume-unknown 需要显式恢复理由（workflow_dispatch: resume_reason）")]);
+	}
 	const identity = readLocalIdentity(root);
 	if (!identity.ok) return failResult(identity.reasons);
 	const name = packageName ?? identity.packageJson.name;
@@ -236,7 +260,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 		leftoverIntent = [...(buildPolicy.intents ?? [])].reverse().find((intent) => intent.tag === tag && OPEN_INTENT_STATUSES.includes(intent.status)) ?? null;
 	} else {
-		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag });
+		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag, resumeUnknown });
 		if (!intents.ok) return failResult(intents.reasons);
 	}
 
@@ -340,6 +364,8 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		channelDecision: channelDecision.action,
 		channelDecisionReason: channelDecision.reason,
 		leftoverIntent,
+		resumeUnknown: resumeUnknown === true,
+		resumeReason: resumeUnknown === true ? resumeReasonText : "",
 		policy,
 	};
 }
@@ -357,7 +383,9 @@ function gatePrepareEnv(result) {
 		PLUGIN_TAG: result.pluginTag,
 		PLUGIN_PUBLISH_TAG: stableKeep || channelStaging ? stagingTag : result.pluginTag,
 		PLUGIN_STAGING_TAG: stagingTag,
-		CARRIER_PUBLISH_TAG: result.appDecision === "move" ? "app" : "app-staging",
+		// issue #219 P1-1：carrier 一律以 app-staging 发布；app dist-tag 只在插件发布成功
+		// 之后由 dist-tag 步骤前移，避免「app 已指新载体、插件仍是旧版」的窗口。
+		CARRIER_PUBLISH_TAG: "app-staging",
 		APP_STAGING_TAG: "app-staging",
 		CHANNEL_DECISION: result.channelDecision,
 		CHANNEL_DECISION_REASON: result.channelDecisionReason,
@@ -378,6 +406,9 @@ function gatePrepareEnv(result) {
 		LATEST_DECISION: result.latestDecision,
 		LATEST_DECISION_REASON: result.latestDecisionReason,
 		CHANNEL_CURRENT: result.channelCurrent,
+		RESUME_UNKNOWN: result.resumeUnknown ? "1" : "0",
+		// GITHUB_ENV 值不得含换行；理由只用于审计/日志，折叠成单行。
+		RESUME_REASON: result.resumeReason ? String(result.resumeReason).replace(/[\r\n]+/g, " ") : null,
 	};
 }
 
@@ -397,6 +428,8 @@ async function cmdPrepare(options) {
 		tag: options.tag,
 		policy: options.policy,
 		packageName,
+		resumeUnknown: options.resumeUnknown,
+		resumeReason: options.resumeReason,
 	});
 	if (result.ok) appendGitHubEnv(options.githubEnv, gatePrepareEnv(result));
 	return result;
@@ -426,8 +459,9 @@ function cmdRecordIntent(options) {
 	if (options.resume) {
 		// 重跑/部分恢复：同一 tag 的未关闭意图视为续跑同一会话。重建产物字节可能不同
 		// （APK 构建/打包非逐字节稳定），不能因此把续跑误判为“冲突”。
+		// 半发布（carrier-published）同样视为续跑同一会话：不需要 revert 台账。
 		const existing = [...(policyResult.policy.intents ?? [])].reverse().find((entry) => entry.tag === intent.tag
-			&& ["submitted", "unknown"].includes(entry.status)
+			&& OPEN_INTENT_STATUSES.includes(entry.status)
 			&& entry.pluginVersion === intent.pluginVersion
 			&& entry.carrierVersion === intent.carrierVersion
 			&& entry.build === intent.build);
@@ -625,6 +659,9 @@ function printHuman(command, result) {
 		console.log(`app=${result.appCurrent ?? "<unset>"} -> ${result.appDecision} (${result.appDecisionReason})`);
 		console.log(`latest=${result.latestBefore ?? "<unset>"} -> ${result.latestDecision} (${result.latestDecisionReason})`);
 		console.log(`channel=${result.channelCurrent ?? "<unset>"} -> ${result.channelDecision} (${result.channelDecisionReason})`);
+		if (result.resumeUnknown) {
+			console.log(`RESUME-UNKNOWN authorized: ${result.resumeReason}`);
+		}
 		if (result.leftoverIntent) {
 			console.log(`WARNING leftover-intent: ${result.leftoverIntent.tag} status=${result.leftoverIntent.status}；发布已完成但意图未关闭，需按 docs/10-release.md §10.3 人工恢复。`);
 		}

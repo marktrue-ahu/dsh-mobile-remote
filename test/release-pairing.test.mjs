@@ -835,8 +835,10 @@ test("预发布核心版本不配对被拒：App core 必须等于插件 core（
 
 test("npm publish workflow delegates release policy to release-gate (latest only stable, app pointer pre-compared)", async () => {
 	const workflow = await readFile(join(ROOT, ".github", "workflows", "publish-npm.yml"), "utf8");
-	assert.match(workflow, /node tools\/release-gate\.mjs prepare[\s\S]*?--github-env "\$GITHUB_ENV"/,
+	// issue #219：prepare 参数改为数组（支持 resume_unknown 追加），仍必须调用 release-gate prepare。
+	assert.match(workflow, /node tools\/release-gate\.mjs prepare "\$\{prepare_args\[@\]\}"/,
 		"workflow must run the testable release-gate preflight");
+	assert.match(workflow, /--github-env "\$GITHUB_ENV"/, "prepare must write GITHUB_ENV");
 	assert.match(workflow, /PLUGIN_PUBLISH_TAG/, "plugin publish must use the pre-computed channel/staging tag");
 	assert.doesNotMatch(workflow, /latest_decision="\$\$?\(node/, "inline latest auto-advance logic must be removed");
 	assert.doesNotMatch(workflow, /--tag latest[\s\\]/, "publish must not hardcode latest");

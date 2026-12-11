@@ -18,6 +18,7 @@
 //   npm: {
 //     listVersions(packageName) -> string[]         半开区间：E404 → []
 //     viewVersion(packageName, version) -> object|null  E404 → null；对象含 version/appVersion/dist.integrity
+//     versionTimes(packageName) -> Record<string,string>  `npm view <pkg> time`；E404 → {}
 //     distTags(packageName) -> Record<string,string>    E404 → {}
 //     downloadTarball(packageName, version, destDir) -> {file}  npm pack（只读下载）
 //   }
@@ -207,6 +208,13 @@ export function createDefaultNpmAdapter({ packageName, registry = null, env = pr
 			const result = npmView({ packageName: pkg, packageSpec: `${pkg}@${version}` }, { registry, env });
 			if (result.missing) return null;
 			return result.value;
+		},
+		versionTimes(pkg = packageName) {
+			// `npm view <pkg> time`：registry 接受发布后会出现该版本时间戳（issue #219 P0-1/P2-2），
+			// 用来区分「从未接受 / 接受未可见 / staged」，不得把超时当作确定未发布。
+			const result = npmView({ packageName: pkg, fields: ["time"] }, { registry, env });
+			if (result.missing) return {};
+			return result.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value : {};
 		},
 		distTags(pkg = packageName) {
 			const result = npmView({ packageName: pkg, fields: ["dist-tags"] }, { registry, env });

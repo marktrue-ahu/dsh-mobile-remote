@@ -65,6 +65,10 @@ export function createAdapters({ env = process.env } = {}) {
 			if (state.npmViewError) throw new Error(state.npmViewError);
 			return state.npm?.metadata?.[version] ?? null;
 		},
+		versionTimes() {
+			if (state.npmVersionTimesError) throw new Error(state.npmVersionTimesError);
+			return state.npm?.versionTimes ?? {};
+		},
 		distTags() {
 			if (state.npmDistTagsError) throw new Error(state.npmDistTagsError);
 			return state.npm?.distTags ?? {};

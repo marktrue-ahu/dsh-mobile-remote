@@ -30,6 +30,7 @@ const WORKFLOW = parseWorkflowFile(WORKFLOW_FILE);
 const STEPS = workflowSteps(WORKFLOW);
 const BLOCKS = runBlocks(WORKFLOW);
 const GATE = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
+const POLICY = fs.readFileSync(path.join(ROOT, "tools", "lib", "release-policy.mjs"), "utf8");
 
 function stepByName(name) {
 	const step = STEPS.find((candidate) => candidate.name === name);
@@ -45,7 +46,13 @@ function blockByName(name) {
 
 test("workflow: YAML parses and keeps required triggers/permissions/concurrency", () => {
 	assert.equal(WORKFLOW.name, "Publish npm release");
-	assert.deepEqual(WORKFLOW.on, { push: { tags: ["v*"] } });
+	assert.deepEqual(WORKFLOW.on.push, { tags: ["v*"] });
+	assert.deepEqual(Object.keys(WORKFLOW.on).sort(), ["push", "workflow_dispatch"]);
+	const dispatchInputs = WORKFLOW.on.workflow_dispatch.inputs;
+	assert.equal(dispatchInputs.tag.required, "true");
+	assert.equal(dispatchInputs.resume_unknown.default, "false", "issue #219：恢复入口默认关闭");
+	assert.equal(dispatchInputs.resume_unknown.type, "boolean");
+	assert.equal(dispatchInputs.resume_reason.required, "false");
 	assert.deepEqual(WORKFLOW.permissions, { contents: "write", "id-token": "write" });
 	assert.equal(WORKFLOW.concurrency.group, "npm-publish");
 	assert.equal(WORKFLOW.concurrency["cancel-in-progress"], "false");
@@ -96,9 +103,11 @@ test("workflow: every run block passes bash -n; every inline node snippet passes
 
 test("workflow: tag identity and ancestry — alpha reachable from origin/develop; rc/stable from release/v<core>", () => {
 	const ancestry = blockByName("Enforce tag ancestry (alpha → develop, rc/stable → release/vX.Y.Z)").run;
-	assert.match(ancestry, /merge-base --is-ancestor "\$GITHUB_SHA" refs\/remotes\/origin\/develop/);
+	// workflow_dispatch 的 GITHUB_SHA 是触发分支的提交，不是输入 tag 的提交：用签出后的 HEAD。
+	assert.match(ancestry, /release_sha="\$\(git rev-parse HEAD\)"/);
+	assert.match(ancestry, /merge-base --is-ancestor "\$release_sha" refs\/remotes\/origin\/develop/);
 	assert.match(ancestry, /branch="release\/v\$\{CORE_VERSION\}"/);
-	assert.match(ancestry, /merge-base --is-ancestor "\$GITHUB_SHA" "refs\/remotes\/origin\/\$\{branch\}"/);
+	assert.match(ancestry, /merge-base --is-ancestor "\$release_sha" "refs\/remotes\/origin\/\$\{branch\}"/);
 	assert.match(ancestry, /release-branch-core-mismatch/);
 	assert.match(ancestry, /alpha tag reachability OK/);
 	assert.doesNotMatch(WORKFLOW_TEXT, /branch -r --contains/, "不得用 contains 推断来源分支语义");
@@ -167,7 +176,9 @@ test("workflow: build frontier comes from release-gate (never full tag max)", ()
 test("workflow: app pointer pre-compared and moved only forward (never `--tag app` unconditionally)", () => {
 	const carrier = blockByName("Publish carrier").run;
 	assert.match(carrier, /--tag "\$CARRIER_PUBLISH_TAG"/);
-	assert.match(GATE, /CARRIER_PUBLISH_TAG: result\.appDecision === "move" \? "app" : "app-staging"/);
+	// issue #219 P1-1：carrier 一律以 app-staging 暂存，app 只在插件成功后的 dist-tag 步骤前移。
+	assert.match(GATE, /CARRIER_PUBLISH_TAG: "app-staging"/);
+	assert.doesNotMatch(carrier, /npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/, "carrier 发布步骤不得前移 app");
 	assert.match(GATE, /appDistTagDecision/);
 	const tags = blockByName("Set and verify channel / app / latest dist-tags").run;
 	assert.match(tags, /if \[\[ "\$APP_DECISION" == "move" \]\]; then[\s\S]*?npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/);
@@ -207,9 +218,9 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.ok(intentIndex < carrierIndex, "发布意图必须在 npm publish 之前写入 release-meta");
 	const intent = blockByName("Record release intent (submitted) in release-meta").run;
 	assert.match(intent, /record-intent[\s\S]*?--tag "\$TAG"[\s\S]*?--integrity "\$integrity"[\s\S]*?--resume/);
-	assert.match(WORKFLOW_TEXT, /release-visibility-unknown/);
+	assert.match(WORKFLOW_TEXT, /release-visibility-(pending|staged|never-accepted|evidence-insufficient)/);
 	assert.match(WORKFLOW_TEXT, /release_meta_mark unknown/);
-	assert.match(WORKFLOW_TEXT, /manual recovery required \(do not republish\/delete tag\)/);
+	assert.match(WORKFLOW_TEXT, /不重发、不删 tag/);
 	assert.match(WORKFLOW_TEXT, /E409[\s\S]*?polling visibility without republishing/);
 	assert.match(WORKFLOW_TEXT, /--tag "\$TAG" --status published --note "dist-tags verified"/);
 	assert.match(WORKFLOW_TEXT, /--integrity "\$remote_integrity"/);
@@ -274,4 +285,86 @@ test("workflow: caches Gradle and runs Node/Flutter tests in parallel", () => {
 
 	assert.equal(STEPS.some((step) => step.name === "Run Node tests"), false);
 	assert.equal(STEPS.some((step) => step.name === "Run Flutter analysis and tests"), false);
+});
+
+// ── issue #219：发布流水线缺陷修复的契约 ───────────────────────────────────────────────
+
+test("workflow #219: long exponential visibility window with time-based tri-state (P0-1)", () => {
+	const helpers = stepByName("Write registry visibility polling helpers");
+	assert.equal(helpers.if, "${{ env.STATE != 'fully-published' }}");
+	const run = helpers.run;
+	// 45–60 分钟窗口（默认 3300s = 55 分钟）+ 指数退避；不再是固定 90×10s=15 分钟。
+	assert.match(run, /VISIBILITY_WINDOW_SECONDS:-3300/);
+	assert.match(run, /delay=15 max_delay=300/);
+	assert.match(run, /delay=\$\(\(delay \* 2\)\)/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /seq 1 90/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /not visible after 15 minutes/);
+	// 读 npm view <pkg> time 区分「从未接受 / 接受未可见 / staged」。
+	assert.match(run, /npm view "\$pkg" time --json/);
+	assert.match(run, /accepted-not-visible/);
+	assert.match(run, /release-visibility-pending/);
+	assert.match(run, /release-visibility-staged/);
+	assert.match(run, /release-visibility-never-accepted/);
+	assert.match(run, /finished|finish_publish_wait/);
+	for (const name of ["Publish carrier", "Publish plugin"]) {
+		const block = blockByName(name).run;
+		assert.match(block, /source "\$RUNNER_TEMP\/visibility-helpers\.sh"/, `${name} 必须使用统一可见性轮询`);
+		assert.match(block, /finish_publish_wait "\$PACKAGE_NAME"/, `${name} 必须走 finish_publish_wait`);
+	}
+});
+
+test("workflow #219: carrier-published half state, app timing, resume gate, sanitized logs (P0-2/P1-1/P1-2/P2-1)", () => {
+	// P0-2：carrier 可见后写半发布状态，插件成功后由最后一步写 published。
+	const carrier = blockByName("Publish carrier").run;
+	assert.match(carrier, /release_meta_mark carrier-published/);
+	assert.match(carrier, /release_meta_intent_status/);
+	assert.match(WORKFLOW_TEXT, /release_meta_intent_status\(\)/);
+	assert.match(blockByName("Mark release intent published").run, /--status published/);
+	assert.match(POLICY, /"carrier-published"/);
+	assert.match(POLICY, /INTENT_STATUS_TRANSITIONS/);
+
+	// P1-1：插件步骤先于 dist-tag 步骤；app 只在插件成功后前移。
+	const pluginIndex = STEPS.indexOf(stepByName("Publish plugin"));
+	const tagIndex = STEPS.indexOf(stepByName("Set and verify channel / app / latest dist-tags"));
+	assert.ok(pluginIndex < tagIndex, "app/channel/latest 必须晚于插件发布");
+	assert.match(blockByName("Set and verify channel / app / latest dist-tags").run, /npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/);
+	assert.match(GATE, /CARRIER_PUBLISH_TAG: "app-staging"/);
+
+	// P1-2：dispatch 恢复入口默认 false + 必填理由 + prepare --resume-unknown。
+	const resolve = blockByName("Resolve release tag kind and version").run;
+	assert.match(resolve, /resume_unknown="false"/);
+	assert.match(resolve, /release-resume-reason-required/);
+	assert.match(resolve, /INPUT_RESUME_UNKNOWN/);
+	const prepare = blockByName("Decide publish state, build frontier, and dist-tag movements").run;
+	assert.match(prepare, /--resume-unknown --resume-reason/);
+	assert.match(GATE, /release-resume-reason-required/);
+	assert.match(GATE, /resumeUnknown/);
+
+	// P2-1：失败/unknown 输出脱敏 tail，并上传脱敏 artifact。
+	const helpers = blockByName("Write registry visibility polling helpers").run;
+	assert.match(helpers, /sanitize_publish_log/);
+	assert.match(helpers, /_authToken/);
+	assert.match(helpers, /x-access-token/);
+	assert.match(helpers, /emit_publish_log_tail/);
+	assert.match(carrier, /emit_publish_log_tail "\$publish_log" carrier/);
+	assert.match(blockByName("Publish plugin").run, /emit_publish_log_tail "\$publish_log" plugin/);
+	const upload = stepByName("Upload sanitized npm publish logs");
+	assert.equal(upload.if, "failure()");
+	assert.equal(upload.uses, "actions/upload-artifact@v4");
+	assert.match(upload.with.path, /publish-logs/);
+});
+
+test("workflow #219: late recheck script exists and is documented (P2-2)", () => {
+	const recheckPath = path.join(ROOT, "tools", "recheck-release-intent.mjs");
+	assert.ok(fs.existsSync(recheckPath), "缺少 tools/recheck-release-intent.mjs");
+	const recheck = fs.readFileSync(recheckPath, "utf8");
+	assert.match(recheck, /reconcileUnknownReleaseIntent/);
+	assert.match(recheck, /versionTimes/);
+	assert.match(recheck, /--write/);
+	const docs = fs.readFileSync(path.join(ROOT, "docs", "10-release.md"), "utf8");
+	assert.match(docs, /recheck-release-intent\.mjs/);
+	assert.match(docs, /carrier-published/);
+	assert.match(docs, /resume_unknown/);
+	assert.match(docs, /app-staging/);
+	assert.match(docs, /VISIBILITY_WINDOW_SECONDS|45–60 分钟/);
 });

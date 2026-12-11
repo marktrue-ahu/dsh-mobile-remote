@@ -17,6 +17,16 @@ name: Publish npm release
 #   - 发布请求提交前把 release 意图写入 release-meta（submitted）；可见性无法确认时
 #     标记 unknown 并阻断后续发布，必须人工恢复；绝不把超时当作“确定未发布”。
 #
+# issue #219（v3.4.1 发布事故）加固：
+#   - 可见性轮询改为指数退避、默认 55 分钟窗口（45–60 分钟），并读 `npm view <pkg> time`
+#     区分「从未接受 / 已接受未可见 / staged」；已接受未可见继续等待而不是判 unknown。
+#   - 发布意图增加半发布状态 `carrier-published`（carrier 可见、插件未发）：同一 tag
+#     可直接续跑，不需要 revert 台账；`mark-intent` 允许 carrier-published → published/failed。
+#   - carrier 一律用 `app-staging` 发布，`app` dist-tag 只在**插件发布成功后**前移。
+#   - `workflow_dispatch` 提供显式 `resume_unknown`（默认 false）+ 必填 `resume_reason`，
+#     只有显式授权才放行同一 tag 的 unknown 意图。
+#   - npm publish 失败/unknown 时输出脱敏日志 tail，并上传脱敏日志 artifact（不含 token）。
+#
 # 需要的仓库设置（fail-closed）：
 #   - 受保护分支 release-meta（内容 build-policy.json）。
 #   - secret RELEASE_META_TOKEN（或允许 GitHub Actions 绕过分支保护的 github.token），
@@ -32,6 +42,22 @@ on:
   push:
     tags:
       - 'v*'
+  # 显式恢复入口（issue #219）：默认只允许 tag 触发；dispatch 必须指定要恢复的 tag。
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '要恢复的 release tag（如 v3.4.1）'
+        required: true
+        type: string
+      resume_unknown:
+        description: '显式授权跳过 release-intent-unknown 阻断并按半发布状态续跑（默认 false）'
+        required: false
+        default: false
+        type: boolean
+      resume_reason:
+        description: '恢复理由（resume_unknown=true 时必填，写入发布意图 note/日志）'
+        required: false
+        type: string
 
 permissions:
   contents: write
@@ -50,12 +76,15 @@ jobs:
     name: Build, verify, and publish npm packages
     runs-on: ubuntu-24.04
     environment: npm-publish
-    timeout-minutes: 120
+    # issue #219：carrier/plugin 各自最多 55 分钟可见性窗口，叠加构建/演练需要余量。
+    timeout-minutes: 180
 
     steps:
       - name: Check out tagged release
         uses: actions/checkout@v6
         with:
+          # push 触发时默认签出 tag；workflow_dispatch 显式签出输入的 tag。
+          ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
           fetch-depth: 0
           persist-credentials: false
 
@@ -72,13 +101,39 @@ jobs:
 
       - name: Resolve release tag kind and version
         shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RESUME_UNKNOWN: ${{ inputs.resume_unknown }}
+          INPUT_RESUME_REASON: ${{ inputs.resume_reason }}
         run: |
           set -euo pipefail
-          [[ "${GITHUB_REF_TYPE:-}" == "tag" ]] || {
-            echo '::error::release-tag-required: this workflow only publishes version tags.'
-            exit 1
-          }
-          tag="$GITHUB_REF_NAME"
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            tag="${INPUT_TAG:-}"
+            tag="${tag#refs/tags/}"
+            [[ "$tag" == v* ]] || {
+              echo "::error::release-tag-required: workflow_dispatch 必须提供以 v 开头的 tag（实际=${tag:-<empty>}）"
+              exit 1
+            }
+          else
+            [[ "${GITHUB_REF_TYPE:-}" == "tag" ]] || {
+              echo '::error::release-tag-required: this workflow only publishes version tags.'
+              exit 1
+            }
+            tag="$GITHUB_REF_NAME"
+          fi
+          # 恢复入口必须显式授权且给理由；默认 false，普通 tag 发布完全不经过该路径。
+          resume_unknown="false"
+          resume_reason=""
+          if [[ "${INPUT_RESUME_UNKNOWN:-false}" == "true" ]]; then
+            resume_unknown="true"
+            resume_reason="${INPUT_RESUME_REASON:-}"
+            if [[ -z "${resume_reason//[[:space:]]/}" ]]; then
+              echo '::error::release-resume-reason-required: resume_unknown=true 需要填写 resume_reason'
+              exit 1
+            fi
+            echo "::notice::workflow_dispatch resume_unknown authorized for ${tag}: ${resume_reason}"
+          fi
+          RESUME_UNKNOWN_INPUT="$resume_unknown" RESUME_REASON_INPUT="$resume_reason" \
           node --input-type=module -e '
             import { readFileSync, writeFileSync } from "node:fs";
             import { pluginPublishTag } from "./dsh-mobile-app/tools/lib/release-checks.mjs";
@@ -103,14 +158,19 @@ jobs:
               console.error(`::error::plugin-dist-tag-invalid: ${parsed.pluginVersion}`);
               process.exit(1);
             }
+            const resumeReason = String(process.env.RESUME_REASON_INPUT ?? "").replace(/[\r\n]+/g, " ");
             writeFileSync(process.env.GITHUB_ENV, [
               `PACKAGE_NAME=${pkg.name}`,
+              `TAG=${tag}`,
+              `RELEASE_TAG=${tag}`,
               `TAG_KIND=${parsed.kind}`,
               `CORE_VERSION=${parsed.core}`,
               `PLUGIN_VERSION=${parsed.pluginVersion}`,
               `PLUGIN_TAG=${pluginTag}`,
+              `RESUME_UNKNOWN=${process.env.RESUME_UNKNOWN_INPUT ?? "false"}`,
+              ...(resumeReason ? [`RESUME_REASON=${resumeReason}`] : []),
             ].join("\n") + "\n", { flag: "a" });
-            console.log(`tag=${tag} kind=${parsed.kind} core=${parsed.core} plugin=${parsed.pluginVersion} channel=${pluginTag}`);
+            console.log(`tag=${tag} kind=${parsed.kind} core=${parsed.core} plugin=${parsed.pluginVersion} channel=${pluginTag} resume_unknown=${process.env.RESUME_UNKNOWN_INPUT ?? "false"}`);
           ' "$tag"
 
       - name: Validate tag and version pairing
@@ -123,7 +183,7 @@ jobs:
             import { isPluginVersion, parseAppVersion } from "./tools/lib/release-policy.mjs";
 
             const pluginVersion = process.env.PLUGIN_VERSION;
-            const tagVersion = process.env.GITHUB_REF_NAME.replace(/^v/, "");
+            const tagVersion = process.env.TAG.replace(/^v/, "");
             if (tagVersion !== pluginVersion) {
               console.error(`::error::tag-version-mismatch: tag=${tagVersion} package.json=${pluginVersion}`);
               process.exit(1);
@@ -164,6 +224,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          release_sha="$(git rev-parse HEAD)"
+          echo "release commit: ${release_sha} (tag=${TAG})"
           case "${TAG_KIND}" in
             alpha)
               git fetch origin '+refs/heads/develop:refs/remotes/origin/develop' --no-tags
@@ -171,11 +233,11 @@ jobs:
                 echo '::error::branch-ancestry-missing: origin/develop 不存在'
                 exit 1
               }
-              if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/develop; then
+              if ! git merge-base --is-ancestor "$release_sha" refs/remotes/origin/develop; then
                 echo '::error::branch-ancestry-mismatch: alpha tag 提交必须可达于 origin/develop（先推 develop 再推 tag）'
                 exit 1
               fi
-              echo "alpha tag reachability OK: $GITHUB_SHA is an ancestor of origin/develop"
+              echo "alpha tag reachability OK: $release_sha is an ancestor of origin/develop"
               ;;
             rc|stable)
               branch="release/v${CORE_VERSION}"
@@ -184,7 +246,7 @@ jobs:
                 echo "::error::release-branch-missing: rc/stable tag 需要对应 core 的 origin/${branch}"
                 exit 1
               fi
-              if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/${branch}"; then
+              if ! git merge-base --is-ancestor "$release_sha" "refs/remotes/origin/${branch}"; then
                 echo "::error::branch-ancestry-mismatch: tag 提交必须可达于 origin/${branch}"
                 exit 1
               fi
@@ -194,7 +256,7 @@ jobs:
                 echo "::error::release-branch-core-mismatch: origin/${branch} core=${releasePackageVersion} tag core=${CORE_VERSION}"
                 exit 1
               fi
-              echo "${TAG_KIND} tag reachability OK: $GITHUB_SHA is an ancestor of origin/${branch} (core ${CORE_VERSION})"
+              echo "${TAG_KIND} tag reachability OK: $release_sha is an ancestor of origin/${branch} (core ${CORE_VERSION})"
               ;;
             *)
               echo "::error::tag-kind-unsupported: ${TAG_KIND}"
@@ -263,11 +325,16 @@ jobs:
           set -euo pipefail
           # B1：本步骤只运行 release-gate prepare（它自行打印判定摘要）。$GITHUB_ENV 写入的
           # STATE/BUILD/... 只对**后续步骤**可见；同一 shell 里引用会因 set -u 直接失败。
-          node tools/release-gate.mjs prepare \
-            --tag "$GITHUB_REF_NAME" \
-            --policy "$RUNNER_TEMP/build-policy.json" \
-            --registry "$REGISTRY" \
+          prepare_args=(
+            --tag "$RELEASE_TAG"
+            --policy "$RUNNER_TEMP/build-policy.json"
+            --registry "$REGISTRY"
             --github-env "$GITHUB_ENV"
+          )
+          if [[ "${RESUME_UNKNOWN:-false}" == "true" ]]; then
+            prepare_args+=(--resume-unknown --resume-reason "${RESUME_REASON:?resume_unknown 需要理由}")
+          fi
+          node tools/release-gate.mjs prepare "${prepare_args[@]}"
 
       # failure/unknown 处理需要把状态写回 release-meta；脚本在发布前生成，只有真正要发布的
       # 会话才会用到。写操作需要可绕过 release-meta 保护分支的 token（未配置则 fail-closed）。
@@ -312,9 +379,169 @@ jobs:
               --tag "$TAG" --status "$status" --note "$note"
             release_meta_push "intent-${status}"
           }
+          # 读取当前 tag 的意图状态（不改台账）；用于避免把终态台账降级。
+          release_meta_intent_status() {
+            release_meta_checkout
+            node -e '
+              const fs = require("fs");
+              const policy = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              const intent = [...(policy.intents || [])].reverse().find((entry) => entry.tag === process.argv[2]);
+              process.stdout.write(intent ? String(intent.status) : "missing");
+            ' "$RELEASE_META_WT/build-policy.json" "$TAG"
+          }
           SH
           chmod +x "$RUNNER_TEMP/release-meta-helpers.sh"
           echo "release-meta helpers ready"
+
+      # issue #219 P0-1/P2-1：可见性轮询（指数退避 45–60 分钟）+ 三态区分 + 脱敏日志。
+      - name: Write registry visibility polling helpers
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/visibility-helpers.sh" <<'SH'
+          set -euo pipefail
+          # 指数退避 15,30,60,120,240,300,300...；默认窗口 3300s（55 分钟，落在 45–60 分钟），
+          # 覆盖 v3.4.1 carrier 实测 40 分钟的迟到可见。可用 VISIBILITY_WINDOW_SECONDS 覆盖。
+          VISIBILITY_WINDOW_SECONDS="${VISIBILITY_WINDOW_SECONDS:-3300}"
+          PUBLISH_LOG_DIR="$RUNNER_TEMP/publish-logs"
+
+          # 脱敏：URL 内嵌凭据、_authToken、Bearer、x-access-token、npm token。
+          sanitize_publish_log() {
+            sed -E \
+              -e 's#(https?://)[^/@[:space:]]+@#\1***@#g' \
+              -e 's#(//[^/[:space:]]+/:_authToken=)[^[:space:]]+#\1***#g' \
+              -e 's#(_authToken=)[^[:space:]]+#\1***#g' \
+              -e 's#(Bearer[[:space:]]+)[A-Za-z0-9._~+/=-]+#\1***#gi' \
+              -e 's#(x-access-token:[[:space:]]*)[^[:space:]]+#\1***#g' \
+              -e 's#(npm_[A-Za-z0-9]{20,})#npm_***#g'
+          }
+
+          # 脱敏日志落盘（供 artifact 上传）并把 tail 打到 job 输出。
+          emit_publish_log_tail() {
+            local file="$1" label="$2" lines="${3:-80}"
+            mkdir -p "$PUBLISH_LOG_DIR"
+            if [[ -s "$file" ]]; then
+              sanitize_publish_log < "$file" > "$PUBLISH_LOG_DIR/${label}.log"
+            else
+              : > "$PUBLISH_LOG_DIR/${label}.log"
+              echo "(no npm publish output captured for ${label})" >> "$PUBLISH_LOG_DIR/${label}.log"
+            fi
+            echo "----- ${label} npm publish log (sanitized tail ${lines}) -----"
+            tail -n "$lines" "$PUBLISH_LOG_DIR/${label}.log" || true
+            echo "----- end ${label} npm publish log -----"
+          }
+
+          # 一次探测：visible / accepted-not-visible / staged / not-accepted / unknown。
+          registry_visibility_probe() {
+            local pkg="$1" version="$2" time_json="" time_rc=0 time_state=1
+            if npm view "${pkg}@${version}" version --json --prefer-online \
+              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
+              echo visible
+              return 0
+            fi
+            # 版本不可见时读 packument 的 time：出现该版本条目 = registry 已接受发布。
+            if time_json="$(npm view "$pkg" time --json --prefer-online \
+              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" 2>/dev/null)"; then
+              time_rc=0
+            else
+              time_rc=$?
+            fi
+            if [[ "$time_rc" -ne 0 ]]; then
+              echo unknown
+              return 0
+            fi
+            printf '%s' "$time_json" | node -e '
+              let text = "";
+              process.stdin.on("data", (chunk) => { text += chunk; });
+              process.stdin.on("end", () => {
+                let times = {};
+                try { times = JSON.parse(text); } catch { process.exit(2); }
+                process.exit(Object.prototype.hasOwnProperty.call(times, process.argv[1]) ? 0 : 1);
+              });
+            ' "$version" && time_state=0 || time_state=$?
+            case "$time_state" in
+              0) echo accepted-not-visible ;;
+              1) echo not-accepted ;;
+              *) echo unknown ;;
+            esac
+          }
+
+          # 指数退避轮询直到可见或窗口耗尽。返回 0=visible，3=未接受/证据不足，
+          # 4=已接受未可见，5=staged/并发冲突（均需记 unknown，禁止重发）。
+          poll_publish_visibility() {
+            local pkg="$1" version="$2" label="$3" staged_hint="${4:-0}"
+            local window="${VISIBILITY_WINDOW_SECONDS:-3300}"
+            local delay=15 max_delay=300 start now elapsed attempt=0 state="unknown" sleep_for remaining
+            start="$(date +%s)"
+            while :; do
+              attempt=$((attempt + 1))
+              state="$(registry_visibility_probe "$pkg" "$version")"
+              if [[ "$state" == "visible" ]]; then
+                echo "::notice::${label} ${version} visible after ${attempt} probe(s) / $(($(date +%s) - start))s."
+                return 0
+              fi
+              now="$(date +%s)"
+              elapsed=$((now - start))
+              if (( elapsed >= window )); then break; fi
+              sleep_for=$delay
+              remaining=$((window - elapsed))
+              (( sleep_for > remaining )) && sleep_for="$remaining"
+              echo "${label} ${version} not visible yet (attempt ${attempt}, elapsed=${elapsed}s, state=${state}); next probe in ${sleep_for}s (window=${window}s)."
+              sleep "$sleep_for"
+              delay=$((delay * 2))
+              (( delay > max_delay )) && delay="$max_delay"
+            done
+            state="$(registry_visibility_probe "$pkg" "$version")"
+            # 顺序：已可见 → 已接受未收敛（继续等，不判未发布）→ staged/并发冲突 →
+            # time 可读且无条目（疑似从未接受）→ time 不可读（证据不足）。
+            if [[ "$state" == "visible" ]]; then
+              echo "::notice::${label} ${version} visible after ${attempt} probe(s)."
+              return 0
+            fi
+            if [[ "$state" == "accepted-not-visible" ]]; then
+              echo "::error::release-visibility-pending: ${label} ${version} 已被 registry 接受（npm view time 有该版本条目）但 ${window}s 内未收敛可见；按 unknown 记录（不是“从未接受”，不得重发）。"
+              return 4
+            fi
+            if [[ "$staged_hint" != "0" ]]; then
+              echo "::error::release-visibility-staged: ${label} ${version} 处于 staged/并发冲突（npm E409/staged），窗口内未可见；按 unknown 记录。"
+              return 5
+            fi
+            if [[ "$state" == "not-accepted" ]]; then
+              echo "::error::release-visibility-never-accepted: ${label} ${version} 在 ${window}s 内不可见，registry time 可读且无该版本条目（疑似从未接受）；按 unknown 记录，需人工复核。"
+              return 3
+            fi
+            echo "::error::release-visibility-evidence-insufficient: ${label} ${version} 在 ${window}s 内不可见且 registry time 无法确认；按 unknown 记录，需人工复核。"
+            return 3
+          }
+
+          # finish_publish_wait <pkg> <version> <label> <publish_status> <staged_hint> <log_file>
+          # 可见返回 0；否则输出脱敏日志 tail 并把意图标记 unknown（阻止重发），返回 1。
+          finish_publish_wait() {
+            local pkg="$1" version="$2" label="$3" publish_status="$4" staged_hint="${5:-0}" log_file="${6:-}"
+            local wait_rc=0 reason_text
+            set +e
+            poll_publish_visibility "$pkg" "$version" "$label" "$staged_hint"
+            wait_rc=$?
+            set -e
+            if [[ "$wait_rc" -eq 0 ]]; then
+              if [[ "$publish_status" -ne 0 ]]; then
+                echo "::warning::${label} publish 返回 ${publish_status}，但版本已可见：按“响应丢失但发布已接受”处理，不重发。"
+              fi
+              return 0
+            fi
+            case "$wait_rc" in
+              4) reason_text="${label} ${version} 已被 registry 接受（time 有记录）但可见性窗口内未收敛" ;;
+              5) reason_text="${label} ${version} 处于 staged/并发冲突（npm E409/staged）且窗口内未可见" ;;
+              *) reason_text="${label} ${version} 可见性窗口内不可见（需人工复核 registry time）" ;;
+            esac
+            if [[ -n "$log_file" ]]; then emit_publish_log_tail "$log_file" "$label"; fi
+            release_meta_mark unknown "${reason_text}；不重发、不删 tag，按 docs/10-release.md §10.3 用 tools/recheck-release-intent.mjs 复核" || true
+            return 1
+          }
+          SH
+          chmod +x "$RUNNER_TEMP/visibility-helpers.sh"
+          echo "visibility helpers ready (window=${VISIBILITY_WINDOW_SECONDS:-3300}s)"
 
       - name: Fully-published rerun read-only verification
         if: ${{ env.STATE == 'fully-published' }}
@@ -325,11 +552,11 @@ jobs:
           # 但 app 指针不得被回退（verify-readonly 断言）。
           node tools/release-gate.mjs verify-readonly \
             --policy "$RUNNER_TEMP/build-policy.json" \
-            --tag "$GITHUB_REF_NAME" \
+            --tag "$TAG" \
             --plugin-version "$PLUGIN_VERSION" \
             --carrier-version "$CARRIER_VERSION" \
             --registry "$REGISTRY"
-          echo "fully-published read-only verification PASSED for $GITHUB_REF_NAME; no publish, no dist-tag changes."
+          echo "fully-published read-only verification PASSED for $TAG; no publish, no dist-tag changes."
           if [[ -n "${LEFTOVER_INTENT_STATUS:-}" ]]; then
             echo "::warning::leftover-intent: tag=${TAG} status=${LEFTOVER_INTENT_STATUS}。版本已发布但发布意图未关闭；按 docs/10-release.md §10.3 用 registry integrity 执行 mark-intent --status published 并推送 release-meta（禁止重新发布）。"
           fi
@@ -530,13 +757,26 @@ jobs:
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
+          source "$RUNNER_TEMP/visibility-helpers.sh"
           if [[ "${CARRIER_ALREADY_PUBLISHED:-0}" == "1" ]]; then
             echo "Carrier $CARRIER_VERSION already published; skip republish (identity is verified later)."
+            # 半发布/恢复：载体已可见时把意图推进到 carrier-published（已是该状态则幂等），
+            # 插件发布成功后才会标 published。
+            current_status="$(release_meta_intent_status)"
+            case "$current_status" in
+              submitted|unknown|carrier-published)
+                release_meta_mark carrier-published "carrier already published before this session"
+                ;;
+              *)
+                echo "::warning::carrier already published but intent status=${current_status}；不降级终态台账，继续插件发布。"
+                ;;
+            esac
             exit 0
           fi
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
+          publish_status=0
           set +e
           npm publish "$carrier_file" \
             --tag "$CARRIER_PUBLISH_TAG" --access public \
@@ -544,36 +784,39 @@ jobs:
             --@marktrue:registry="$REGISTRY" > "$publish_log" 2>&1
           publish_status=$?
           set -e
+          staged_hint=0
           if [[ "$publish_status" -ne 0 ]]; then
             code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
             case "$code" in
               E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
                 echo "::error::Carrier publish rejected (npm code=${code}); no publish request was accepted."
+                emit_publish_log_tail "$publish_log" carrier
                 exit "$publish_status"
                 ;;
               E409)
+                staged_hint=1
                 echo '::warning::npm reports a staged/conflicting carrier version; polling visibility without republishing.'
                 ;;
               *)
-                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "carrier publish unknown (code=${code:-unknown})" || true
-                exit "$publish_status"
+                echo "::warning::carrier publish 返回非零（npm code=${code:-unknown}）；不立即判失败，先轮询 registry 确认是否已接受。"
                 ;;
             esac
           fi
-
-          # npm can stage/process a successful publish. Poll; never retry the PUT.
-          for attempt in $(seq 1 90); do
-            if npm view "$PACKAGE_NAME@$CARRIER_VERSION" version --json --prefer-online \
-              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
-              echo "Carrier $CARRIER_VERSION is visible on npmjs (attempt $attempt)."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo '::error::release-visibility-unknown: Carrier is not visible after 15 minutes; recorded as unknown, manual recovery required (do not republish/delete tag).'
-          release_meta_mark unknown "carrier visibility timeout" || true
-          exit 1
+          # npm 可能已接受但 packument 未收敛（v3.4.1 carrier 迟到 40 分钟）：指数退避轮询
+          # 45–60 分钟，并用 npm view time 区分“从未接受/接受未可见/staged”，超时才记 unknown。
+          finish_publish_wait "$PACKAGE_NAME" "$CARRIER_VERSION" carrier "$publish_status" "$staged_hint" "$publish_log"
+          # 载体可见、插件尚未发布：写入半发布状态；同一 tag 可直接续跑（无需 revert 台账）。
+          current_status="$(release_meta_intent_status)"
+          case "$current_status" in
+            submitted|unknown|carrier-published)
+              release_meta_mark carrier-published "carrier visible on registry (${CARRIER_VERSION})"
+              ;;
+            *)
+              echo "::warning::carrier visible but intent status=${current_status}；不降级终态台账，继续插件发布。"
+              ;;
+          esac
+          # app dist-tag 保持原值（carrier 以 app-staging 发布），插件成功后才前移。
+          echo "Carrier $CARRIER_VERSION is published; app dist-tag stays at ${APP_CURRENT:-<unset>} until plugin succeeds."
 
       - name: Publish plugin
         if: ${{ env.STATE != 'fully-published' }}
@@ -583,6 +826,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
+          source "$RUNNER_TEMP/visibility-helpers.sh"
           if [[ "${PLUGIN_ALREADY_PUBLISHED:-0}" == "1" ]]; then
             echo "Plugin $PLUGIN_VERSION already published; skip republish (identity is verified later)."
             exit 0
@@ -590,6 +834,7 @@ jobs:
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
+          publish_status=0
           set +e
           npm publish "$plugin_file" \
             --tag "$PLUGIN_PUBLISH_TAG" --access public \
@@ -597,35 +842,26 @@ jobs:
             --@marktrue:registry="$REGISTRY" > "$publish_log" 2>&1
           publish_status=$?
           set -e
+          staged_hint=0
           if [[ "$publish_status" -ne 0 ]]; then
             code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
             case "$code" in
               E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
                 echo "::error::Plugin publish rejected (npm code=${code}); no publish request was accepted."
+                emit_publish_log_tail "$publish_log" plugin
                 exit "$publish_status"
                 ;;
               E409)
+                staged_hint=1
                 echo '::warning::npm reports a staged/conflicting plugin version; polling visibility without republishing.'
                 ;;
               *)
-                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "plugin publish unknown (code=${code:-unknown})" || true
-                exit "$publish_status"
+                echo "::warning::plugin publish 返回非零（npm code=${code:-unknown}）；不立即判失败，先轮询 registry 确认是否已接受。"
                 ;;
             esac
           fi
-
-          for attempt in $(seq 1 90); do
-            if npm view "$PACKAGE_NAME@$PLUGIN_VERSION" version --json --prefer-online \
-              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
-              echo "Plugin $PLUGIN_VERSION is visible on npmjs (attempt $attempt)."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo '::error::release-visibility-unknown: Plugin is not visible after 15 minutes; recorded as unknown, manual recovery required (do not republish/delete tag).'
-          release_meta_mark unknown "plugin visibility timeout" || true
-          exit 1
+          finish_publish_wait "$PACKAGE_NAME" "$PLUGIN_VERSION" plugin "$publish_status" "$staged_hint" "$publish_log"
+          echo "Plugin $PLUGIN_VERSION is published."
 
       - name: Set and verify channel / app / latest dist-tags
         if: ${{ env.STATE != 'fully-published' }}
@@ -663,7 +899,9 @@ jobs:
             echo "prerelease never moves latest; latest=${LATEST_BEFORE:-<unset>} (unchanged)"
           fi
 
-          # app：先比较后移动；候选不大于当前时只在 staging tag 发布，app 保持原值。
+          # app（issue #219 P1-1）：carrier 以 app-staging 发布，只有插件已确认可见后才在
+          # 这里前移 app；插件失败时 app 保持旧值，不会出现“新载体 + 旧插件”的配对窗口。
+          # 先比较后移动；候选不大于当前时 app 保持原值。
           if [[ "$APP_DECISION" == "move" ]]; then
             npm dist-tag add "$PACKAGE_NAME@$CARRIER_VERSION" app \
               --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
@@ -698,7 +936,7 @@ jobs:
             sleep 5
           done
           if [[ "$verified" != "1" ]]; then
-            echo '::error::dist-tag-verification-failed: dist-tags did not converge; release intent remains submitted (manual recovery).'
+            echo '::error::dist-tag-verification-failed: dist-tags did not converge; release intent remains carrier-published/submitted (manual recovery).'
             exit 1
           fi
 
@@ -768,3 +1006,14 @@ jobs:
             --integrity "$remote_integrity"
           release_meta_push "intent-published"
           echo "Release intent for $TAG marked published (registry integrity)."
+
+      # issue #219 P2-1：失败/unknown 时保留可追溯证据（runner 销毁后仍可下载）；
+      # 日志已在 emit_publish_log_tail 中脱敏，artifact 不含 token。
+      - name: Upload sanitized npm publish logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npm-publish-logs-${{ github.run_id }}
+          path: ${{ runner.temp }}/publish-logs/*.log
+          if-no-files-found: warn
+          retention-days: 14
