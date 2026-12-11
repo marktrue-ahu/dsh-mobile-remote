@@ -593,6 +593,15 @@
       "createdAt": "2026-12-10T14:17:10.004Z",
       "note": "partial-carrier recovery: carrier late-visible at 15:12Z; closing session to reopen",
       "updatedAt": "2026-12-11T06:34:44.786Z"
+    },
+    {
+      "tag": "v3.4.1",
+      "pluginVersion": "3.4.1",
+      "carrierVersion": "3.4.1-app",
+      "build": 81,
+      "integrity": "sha512-o9E9Kz1VZV3xNAZPt7ce98nifrajvDjaNqPvuC5nB+pcjodbze3nrt32Fix6749NNIJTj32e+PKphFw3efFgrw==",
+      "status": "submitted",
+      "createdAt": "2026-12-11T06:48:33.692Z"
     }
   ]
 }
