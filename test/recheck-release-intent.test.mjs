@@ -163,15 +163,36 @@ test("recheck: plugin-phase attempt + only carrier visible is inconclusive (no d
 });
 
 test("recheck: authoritative rejection code converges to failed; publishing intents are recheckable", (t) => {
-	// 请求到达 registry 被明确拒绝（无接受痕迹）→ 唯一由「拒绝证据」允许的 failed。
+	// 请求到达 registry 被明确拒绝：必须有可核验日志证据才允许 failed。
 	const rejected = makeRecheckFixture(t, {
 		versions: [],
 		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
 	});
-	const rejectedResult = run(rejected, ["--write", "--rejection-code", "E403"]);
+	// 只有人工字符串、没有日志 → manual，不写 failed。
+	const noLog = run(rejected, ["--write", "--rejection-code", "E403"]);
+	assert.equal(noLog.status, 1, noLog.stdout + noLog.stderr);
+	assert.equal(JSON.parse(noLog.stdout).conclusion, "manual");
+	assert.equal(readPolicy(rejected).intents.at(-1).status, "unknown", "缺证据不得写 failed");
+
+	const logFile = path.join(rejected.dir, "npm-publish.log");
+	fs.writeFileSync(logFile, "npm error code E403\nnpm error 403 Forbidden\n");
+	const rejectedResult = run(rejected, ["--write", "--rejection-code", "E403", "--rejection-log", logFile]);
 	assert.equal(rejectedResult.status, 0, rejectedResult.stdout + rejectedResult.stderr);
 	assert.equal(JSON.parse(rejectedResult.stdout).conclusion, "failed");
 	assert.equal(readPolicy(rejected).intents.at(-1).status, "failed");
+
+	// time 不可读时，即使有拒绝码 + 日志也不得判 failed。
+	const noTimeReject = makeRecheckFixture(t, {
+		versions: [],
+		versionTimes: {},
+		timeError: "npm view time failed",
+	});
+	const noTimeLog = path.join(noTimeReject.dir, "npm-publish.log");
+	fs.writeFileSync(noTimeLog, "npm error code E403\n");
+	const noTimeResult = run(noTimeReject, ["--write", "--rejection-code", "E403", "--rejection-log", noTimeLog]);
+	assert.equal(noTimeResult.status, 2, noTimeResult.stdout + noTimeResult.stderr);
+	assert.equal(JSON.parse(noTimeResult.stdout).conclusion, "inconclusive");
+	assert.equal(readPolicy(noTimeReject).intents.at(-1).status, "unknown");
 
 	// 中断残留的 publishing：与 unknown 同一复核语义，definitive 可见即可收敛。
 	const publishing = makeRecheckFixture(t, {

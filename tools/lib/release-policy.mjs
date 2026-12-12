@@ -796,6 +796,9 @@ export function validateReleaseIntent(intent) {
 	if (intent.integrity !== undefined && (typeof intent.integrity !== "string" || !INTEGRITY_RE.test(intent.integrity))) {
 		reasons.push(reason("release-intent-invalid", `非法 integrity: ${JSON.stringify(intent.integrity)}`));
 	}
+	if (intent.pluginIntegrity !== undefined && (typeof intent.pluginIntegrity !== "string" || !INTEGRITY_RE.test(intent.pluginIntegrity))) {
+		reasons.push(reason("release-intent-invalid", `非法 pluginIntegrity: ${JSON.stringify(intent.pluginIntegrity)}`));
+	}
 	if (intent.publishPhase !== undefined && !PUBLISH_PHASES.includes(intent.publishPhase)) {
 		reasons.push(reason("release-intent-invalid", `非法 publishPhase: ${JSON.stringify(intent.publishPhase)}`));
 	}
@@ -868,10 +871,12 @@ export function applyReleaseIntent(policy, input) {
 		carrierVersion: input?.carrierVersion,
 		build: input?.build,
 		integrity: input?.integrity,
+		pluginIntegrity: input?.pluginIntegrity,
 		status: input?.status ?? "submitted",
 		createdAt: input?.createdAt ?? new Date().toISOString(),
 	};
 	if (candidate.integrity === undefined) delete candidate.integrity;
+	if (candidate.pluginIntegrity === undefined) delete candidate.pluginIntegrity;
 	const intentValidation = validateReleaseIntent(candidate);
 	if (!intentValidation.ok) return { ok: false, policy: null, reasons: intentValidation.reasons, changed: false };
 	const intents = Array.isArray(policy.intents) ? policy.intents : [];
@@ -880,7 +885,8 @@ export function applyReleaseIntent(policy, input) {
 		const same = existing.pluginVersion === candidate.pluginVersion
 			&& existing.carrierVersion === candidate.carrierVersion
 			&& existing.build === candidate.build
-			&& (existing.integrity ?? null) === (candidate.integrity ?? null);
+			&& (existing.integrity ?? null) === (candidate.integrity ?? null)
+			&& (existing.pluginIntegrity ?? null) === (candidate.pluginIntegrity ?? null);
 		if (same) return { ok: true, policy, reasons: [], changed: false, intent: existing };
 		return {
 			ok: false,
@@ -915,6 +921,7 @@ export function markReleaseIntent(policy, {
 	updatedAt = new Date().toISOString(),
 	publishPhase = null,
 	publishRequestedAt = null,
+	pluginIntegrity = null,
 } = {}) {
 	const validation = validateBuildPolicy(policy);
 	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
@@ -927,6 +934,9 @@ export function markReleaseIntent(policy, {
 	}
 	if (publishPhase !== null && publishPhase !== undefined && !PUBLISH_PHASES.includes(publishPhase)) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 publishPhase: ${JSON.stringify(publishPhase)}`)], changed: false };
+	}
+	if (pluginIntegrity !== null && pluginIntegrity !== undefined && (typeof pluginIntegrity !== "string" || !INTEGRITY_RE.test(pluginIntegrity))) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 pluginIntegrity: ${JSON.stringify(pluginIntegrity)}`)], changed: false };
 	}
 	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
 	let index = -1;
@@ -970,6 +980,7 @@ export function markReleaseIntent(policy, {
 		note: note || current.note,
 		updatedAt,
 		...(integrity !== null && integrity !== undefined ? { integrity } : {}),
+		...(pluginIntegrity !== null && pluginIntegrity !== undefined ? { pluginIntegrity } : {}),
 		...(status === "publishing"
 			? {
 				publishPhase: resolvedPhase,
@@ -1011,8 +1022,9 @@ export const DEFINITIVE_REJECTION_CODES = Object.freeze([
  *   - 只有 carrier 可见 → `carrier-published`（半发布，可走 resume 续跑插件）。
  *   - 只有插件可见 → `manual`（插件先于载体的异常组合，不自动收敛）。
  *   - 都不可见，但 `time` 已有任一版本条目 → `inconclusive`（已接受未收敛，继续等）。
- *   - 都不可见，且记录到明确的 npm 拒绝码（DEFINITIVE_REJECTION_CODES）→ `failed`
- *     （请求到达 registry 被拒绝，版本未被接受）。
+ *   - 都不可见，记录到明确 npm 拒绝码（DEFINITIVE_REJECTION_CODES）**且有可核验证据**
+ *     （`rejectionEvidence`，如日志行/时间戳）且 `time` 可读 → `failed`；
+ *     缺证据 → `manual`；`time` 不可读 → `inconclusive`。
  *   - 都不可见、无 time、无拒绝证据 → `inconclusive`（缺席不等于未接受）。
  *   - `time` 读不到 → `inconclusive`（证据不足）。
  *
@@ -1024,6 +1036,7 @@ export const DEFINITIVE_REJECTION_CODES = Object.freeze([
  *   carrierIntegrity?: string|null,
  *   versionTimes?: Record<string,string>|null,
  *   rejectionCode?: string|null,
+ *   rejectionEvidence?: string|null,
  * }} input
  * @returns {{
  *   ok: boolean, conclusion: "published"|"carrier-published"|"failed"|"inconclusive"|"manual"|"not-unknown",
@@ -1038,6 +1051,7 @@ export function reconcileUnknownReleaseIntent({
 	carrierIntegrity = null,
 	versionTimes = null,
 	rejectionCode = null,
+	rejectionEvidence = null,
 } = {}) {
 	const empty = {
 		ok: false,
@@ -1086,7 +1100,18 @@ export function reconcileUnknownReleaseIntent({
 	};
 
 	if (pluginVisible && carrierVisible) {
-		if (expectedIntegrity !== null && observedIntegrity === null) {
+		// R3：旧 intent 未记录 expected integrity 时不能仅凭 registry 可见就判 published。
+		// 没有期望值就无法证明 registry 内容就是本次构建；一律 manual，保持 unknown/阻断。
+		if (expectedIntegrity === null) {
+			return {
+				...base,
+				ok: false,
+				conclusion: "manual",
+				markStatus: null,
+				reasons: [reason("release-intent-integrity-missing", `${intent.tag} 的 intent 未记录期望 integrity（registry observed=${JSON.stringify(observedIntegrity)}）；需人工核验后手动收敛`)],
+			};
+		}
+		if (observedIntegrity === null) {
 			return {
 				...base,
 				ok: false,
@@ -1139,13 +1164,32 @@ export function reconcileUnknownReleaseIntent({
 			reasons: [reason("release-visibility-pending", `registry time 已有版本条目（carrier=${carrierVisibility} plugin=${pluginVisibility}），继续等待而不是判未发布`)],
 		};
 	}
+	if (times === null) {
+		return {
+			...base,
+			ok: false,
+			conclusion: "inconclusive",
+			markStatus: null,
+			reasons: [reason("release-visibility-evidence-insufficient", `无法读取 registry time（carrier=${carrierVisibility} plugin=${pluginVisibility}），不得把超时/伪空 time 当作未发布`)],
+		};
+	}
 	if (rejection !== "" && DEFINITIVE_REJECTION_CODES.includes(rejection)) {
+		// R4：拒绝码必须配合可核验证据（日志匹配/时间戳），不能只凭人工字符串 + 空 time 写 failed。
+		if (typeof rejectionEvidence !== "string" || rejectionEvidence.trim() === "") {
+			return {
+				...base,
+				ok: false,
+				conclusion: "manual",
+				markStatus: null,
+				reasons: [reason("release-rejection-evidence-missing", `code=${rejection} 缺少可核验证据（npm 日志/时间戳），不得写 failed`)],
+			};
+		}
 		return {
 			...base,
 			ok: true,
 			conclusion: "failed",
 			markStatus: "failed",
-			reasons: [reason("release-visibility-authoritatively-rejected", `npm publish 明确拒绝 code=${rejection}；registry 无接受痕迹，版本未被接受`)],
+			reasons: [reason("release-visibility-authoritatively-rejected", `npm publish 明确拒绝 code=${rejection}，证据=${rejectionEvidence}；registry 无接受痕迹，版本未被接受`)],
 		};
 	}
 	if (times !== null) {

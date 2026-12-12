@@ -56,10 +56,12 @@ const USAGE = `用法:
         [--registry URL] [--adapters MODULE] [--github-env FILE]
         [--resume-unknown --resume-reason REASON] [--json]
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
-        [--integrity sha512-...] [--resume] [--root DIR] [--out FILE] [--json]
+        [--integrity sha512-...] [--plugin-integrity sha512-...] [--resume]
+        [--root DIR] [--out FILE] [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
         --status submitted|publishing|carrier-published|unknown|published|failed
-        [--note TEXT] [--integrity sha512-...] [--publish-phase carrier|plugin]
+        [--note TEXT] [--integrity sha512-...] [--plugin-integrity sha512-...]
+        [--publish-phase carrier|plugin]
         [--out FILE] [--json]
   node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
         --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE [--recovery]
@@ -103,6 +105,7 @@ function parseArgs(argv) {
 		resumeUnknown: false,
 		resumeReason: "",
 		pluginContentSha256: null,
+		pluginIntegrity: null,
 		requirePlugin: false,
 		recovery: false,
 		rejectionCode: null,
@@ -139,6 +142,7 @@ function parseArgs(argv) {
 			case "--resume-unknown": options.resumeUnknown = true; break;
 			case "--resume-reason": options.resumeReason = take(++index) ?? ""; break;
 			case "--plugin-content-sha256": options.pluginContentSha256 = take(++index) ?? null; break;
+			case "--plugin-integrity": options.pluginIntegrity = take(++index) ?? null; break;
 			case "--require-plugin": options.requirePlugin = true; break;
 			case "--recovery": options.recovery = true; break;
 			case "--rejection-code": options.rejectionCode = take(++index) ?? null; break;
@@ -540,6 +544,9 @@ export async function gateVerifyReleaseIdentity({
 	}
 
 	// 插件身份：同版本插件可能已可见但内容不是本次构建（恢复前必须核对，否则会先移动 tags）。
+	// 同时要求内容标识与 intent 记录的 tarball SRI 一致（pluginContentDigest 不含
+	// cordis.patch.yml/bundleDependencies，单靠 digest 不足以证明 tgz 身份）。
+	const expectedPluginIntegrity = typeof intent.pluginIntegrity === "string" ? intent.pluginIntegrity : null;
 	let pluginVisible = false;
 	let pluginIntegrity = null;
 	try {
@@ -549,9 +556,15 @@ export async function gateVerifyReleaseIdentity({
 	} catch (error) {
 		reasons.push(reason("npm-metadata-unavailable", `plugin: ${String(error?.message ?? error)}`));
 	}
+	if (requirePlugin && expectedPluginIntegrity === null) {
+		reasons.push(reason("release-intent-plugin-integrity-missing", `${tag} 的 intent 未记录 pluginIntegrity，无法在不稳定重打包下确认已发布插件身份；需人工核验（完整 SRI 记录见 #220）`));
+	}
 	if (requirePlugin && !pluginVisible) {
 		reasons.push(reason("plugin-version-missing", `${name}@${parsedTag.pluginVersion} 在 registry 不可见，无法验证插件身份`));
 	} else if (pluginVisible) {
+		if (expectedPluginIntegrity !== null && pluginIntegrity !== expectedPluginIntegrity) {
+			reasons.push(reason("plugin-integrity-mismatch", `${parsedTag.pluginVersion}: registry=${JSON.stringify(pluginIntegrity)} intent=${expectedPluginIntegrity}`));
+		}
 		const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "verify-release-identity-"));
 		try {
 			const downloaded = adapters.npm.downloadTarball(name, parsedTag.pluginVersion, tmp);
@@ -585,6 +598,7 @@ export async function gateVerifyReleaseIdentity({
 		pluginVersion: parsedTag.pluginVersion,
 		pluginVisible,
 		pluginIntegrity,
+		expectedPluginIntegrity,
 		expectedAppVersion,
 		expectedPluginContentSha256: expectedContent,
 		expectedIntegrity: intent.integrity,
@@ -654,6 +668,7 @@ function cmdRecordIntent(options) {
 		carrierVersion: `${parsedTag.pluginVersion}-app`,
 		build,
 		integrity: options.integrity ?? undefined,
+		pluginIntegrity: options.pluginIntegrity ?? undefined,
 		status: "submitted",
 	};
 	const validation = validateReleaseIntent(intent);
@@ -692,6 +707,7 @@ function cmdMarkIntent(options) {
 		note: options.note,
 		integrity: options.integrity ?? null,
 		publishPhase: options.publishPhase,
+		pluginIntegrity: options.pluginIntegrity ?? null,
 	});
 	if (!result.ok) return failResult(result.reasons);
 	if (result.changed) fs.writeFileSync(options.out ?? options.policy, serializeBuildPolicy(result.policy), "utf8");

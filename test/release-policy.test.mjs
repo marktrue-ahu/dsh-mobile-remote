@@ -663,6 +663,26 @@ test("late recheck: unknown converges to published/carrier-published/failed with
 	assert.equal(both.markStatus, "published");
 	assert.equal(both.integrity, carrierIntegrity);
 
+	// R3：旧 intent 没有 expected integrity 时不能仅凭「两版本可见」自动 published。
+	const legacyIntent = { ...intent };
+	delete legacyIntent.integrity;
+	const legacy = reconcileUnknownReleaseIntent({
+		intent: legacyIntent,
+		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
+		carrierIntegrity,
+		versionTimes: times,
+	});
+	assert.equal(legacy.ok, false);
+	assert.equal(legacy.conclusion, "manual", "无期望 integrity → manual，不写 published");
+	assert.ok(legacy.reasons.some((item) => item.code === "release-intent-integrity-missing"));
+	const legacyNoObserved = reconcileUnknownReleaseIntent({
+		intent: legacyIntent,
+		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
+		carrierIntegrity: null,
+		versionTimes: times,
+	});
+	assert.equal(legacyNoObserved.conclusion, "manual");
+
 	const mismatch = reconcileUnknownReleaseIntent({
 		intent,
 		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
@@ -730,10 +750,32 @@ test("late recheck: unknown converges to published/carrier-published/failed with
 		visibleVersions: [],
 		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
 		rejectionCode: "E403",
+		rejectionEvidence: "log:/tmp/npm.log:sha256:abc123",
 	});
 	assert.equal(rejected.ok, true);
-	assert.equal(rejected.conclusion, "failed", "记录到明确 npm 拒绝码 → failed");
+	assert.equal(rejected.conclusion, "failed", "拒绝码 + 可核验证据 → failed");
 	assert.ok(rejected.reasons.some((item) => item.code === "release-visibility-authoritatively-rejected"));
+
+	// R4：拒绝码不能只凭人工字符串；缺证据 → manual，不写 failed。
+	const rejectionNoEvidence = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [],
+		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
+		rejectionCode: "E403",
+	});
+	assert.equal(rejectionNoEvidence.ok, false);
+	assert.equal(rejectionNoEvidence.conclusion, "manual");
+	assert.ok(rejectionNoEvidence.reasons.some((item) => item.code === "release-rejection-evidence-missing"));
+	// time 不可读时，即使有拒绝码/证据也不得判 failed。
+	const rejectionNoTime = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [],
+		versionTimes: null,
+		rejectionCode: "E403",
+		rejectionEvidence: "log:/tmp/npm.log:sha256:abc123",
+	});
+	assert.equal(rejectionNoTime.ok, false);
+	assert.equal(rejectionNoTime.conclusion, "inconclusive");
 
 	// 中断残留的 publishing 与 unknown 同一复核语义。
 	const publishing = reconcileUnknownReleaseIntent({

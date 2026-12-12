@@ -925,7 +925,8 @@ test("release-gate CLI: plugin content identity is verified when require-plugin 
 		carrierVisible: true,
 		intents: [{
 			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-			build: 33, integrity: fixtureIntegrity("plugin-id"), status: "carrier-published",
+			build: 33, integrity: fixtureIntegrity("plugin-id"), pluginIntegrity: `sha512-${"E".repeat(86)}==`,
+			status: "carrier-published",
 		}],
 	});
 	// 插件不可见：require-plugin 必须失败；不 require 时只核 carrier。
@@ -953,7 +954,8 @@ test("release-gate CLI: plugin content identity is verified when require-plugin 
 		carrierVisible: true,
 		intents: [{
 			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-			build: 33, integrity: fixtureIntegrity("plugin-id2"), status: "carrier-published",
+			build: 33, integrity: fixtureIntegrity("plugin-id2"), pluginIntegrity: `sha512-${"E".repeat(86)}==`,
+			status: "carrier-published",
 		}],
 	});
 	const goodArtifact = addPluginArtifact(t, good, { contentDigest: "expected" });
@@ -969,6 +971,49 @@ test("release-gate CLI: plugin content identity is verified when require-plugin 
 	], { ...process.env, DSH_RELEASE_FAKE_STATE: good.stateFile });
 	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
 	assert.equal(JSON.parse(ok.stdout).pluginVisible, true);
+
+	// SRI 不同（digest 相同）→ 拒绝恢复（pluginContentDigest 不覆盖 cordis.patch/bundleDependencies）。
+	const sriFixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("plugin-sri"), pluginContentSha256: "e".repeat(64) }],
+		carrierVisible: true,
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, integrity: fixtureIntegrity("plugin-sri"), pluginIntegrity: `sha512-${"F".repeat(86)}==`,
+			status: "carrier-published",
+		}],
+	});
+	const sriArtifact = addPluginArtifact(t, sriFixture, { contentDigest: "expected" });
+	const sriState = JSON.parse(fs.readFileSync(sriFixture.stateFile, "utf8"));
+	sriState.npm.metadata["3.2.4-alpha.2-app"].pluginContentSha256 = sriArtifact.actualDigest;
+	fs.writeFileSync(sriFixture.stateFile, `${JSON.stringify(sriState, null, 2)}\n`);
+	const sriMismatch = runGateCli([
+		"verify-release-identity", "--root", sriFixture.root, "--policy", sriFixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", sriArtifact.actualDigest, "--require-plugin", "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: sriFixture.stateFile });
+	assert.equal(sriMismatch.status, 1);
+	assert.ok(JSON.parse(sriMismatch.stdout).reasons.some((item) => item.code === "plugin-integrity-mismatch"));
+
+	// intent 未记录 pluginIntegrity → manual/fail-closed（不自动恢复）。
+	const noSRI = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("plugin-nosri"), pluginContentSha256: "f".repeat(64) }],
+		carrierVisible: true,
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, integrity: fixtureIntegrity("plugin-nosri"), status: "carrier-published",
+		}],
+	});
+	const noSRIArtifact = addPluginArtifact(t, noSRI, { contentDigest: "expected" });
+	const noSRIState = JSON.parse(fs.readFileSync(noSRI.stateFile, "utf8"));
+	noSRIState.npm.metadata["3.2.4-alpha.2-app"].pluginContentSha256 = noSRIArtifact.actualDigest;
+	fs.writeFileSync(noSRI.stateFile, `${JSON.stringify(noSRIState, null, 2)}\n`);
+	const noSRICheck = runGateCli([
+		"verify-release-identity", "--root", noSRI.root, "--policy", noSRI.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", noSRIArtifact.actualDigest, "--require-plugin", "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: noSRI.stateFile });
+	assert.equal(noSRICheck.status, 1);
+	assert.ok(JSON.parse(noSRICheck.stdout).reasons.some((item) => item.code === "release-intent-plugin-integrity-missing"));
 });
 
 test("release-gate CLI: publishing requires an attempt phase", (t) => {

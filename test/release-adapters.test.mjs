@@ -155,3 +155,25 @@ test("task-19: default npm adapter builds correct `npm view` argv (fake npm on P
 	assert.deepEqual(missingAdapter.listVersions(), []);
 	assert.equal(missingAdapter.viewVersion("missing-pkg", "1.0.0"), null);
 });
+
+test("R4: versionTimes distinguishes unreadable/invalid shape (null) from a valid empty object", (t) => {
+	const bin = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-adapters-time-"));
+	t.after(() => fs.rmSync(bin, { recursive: true, force: true }));
+	const script = path.join(bin, "npm");
+	fs.writeFileSync(script, [
+		"#!/bin/sh",
+		'case "$*" in',
+		'  *" time "*) printf \'%s\' "$FAKE_TIME_JSON" ;;',
+		'  *) printf \'{}\' ;;',
+		"esac",
+	].join("\n"), "utf8");
+	fs.chmodSync(script, 0o755);
+	const adapterFor = (json) => createDefaultNpmAdapter({
+		packageName: "@marktrue/dsh-mobile-remote",
+		env: envWithBin(bin, { FAKE_TIME_JSON: json }),
+	});
+	assert.equal(adapterFor("null").versionTimes(), null, "npm 返回 null → 不可读");
+	assert.equal(adapterFor("[]").versionTimes(), null, "数组 → 非法形状");
+	assert.deepEqual(adapterFor("{}").versionTimes(), {}, "合法空对象保持 {}");
+	assert.deepEqual(adapterFor('{"1.0.0":"2026-01-01T00:00:00.000Z"}').versionTimes(), { "1.0.0": "2026-01-01T00:00:00.000Z" });
+});

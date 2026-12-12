@@ -18,7 +18,8 @@
 //   npm: {
 //     listVersions(packageName) -> string[]         半开区间：E404 → []
 //     viewVersion(packageName, version) -> object|null  E404 → null；对象含 version/appVersion/dist.integrity
-//     versionTimes(packageName) -> Record<string,string>  `npm view <pkg> time`；E404 → {}
+//     versionTimes(packageName) -> Record<string,string>|null  `npm view <pkg> time`；
+//                                   缺失/非法形状 → null（不可读，不是合法空对象）
 //     distTags(packageName) -> Record<string,string>    E404 → {}
 //     downloadTarball(packageName, version, destDir) -> {file}  npm pack（只读下载）
 //   }
@@ -48,6 +49,16 @@ export function releaseTimeouts(env = process.env) {
 
 function run(command, args, options = {}) {
 	return spawnSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
+}
+
+/**
+ * 规范化 `npm view <pkg> time` 的返回值：
+ *   - 合法对象（含空对象）→ 原样返回；
+ *   - null / 数组 / 非对象 → null（不可读，不是「合法空 time」）。
+ */
+export function normalizeVersionTimes(value) {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+	return value;
 }
 
 /** 有界运行：超时抛出带稳定 `releaseReason` 的错误，由调用方映射成 fail-closed reason。 */
@@ -212,9 +223,11 @@ export function createDefaultNpmAdapter({ packageName, registry = null, env = pr
 		versionTimes(pkg = packageName) {
 			// `npm view <pkg> time`：registry 接受发布后会出现该版本时间戳（issue #219 P0-1/P2-2），
 			// 用来区分「从未接受 / 接受未可见 / staged」，不得把超时当作确定未发布。
+			// 缺失/非法形状必须返回 null（不可读），不能伪装成合法空对象——否则
+			// `--rejection-code` 路径会把「读不到 time」误判为「确认无版本」。
 			const result = npmView({ packageName: pkg, fields: ["time"] }, { registry, env });
-			if (result.missing) return {};
-			return result.value && typeof result.value === "object" && !Array.isArray(result.value) ? result.value : {};
+			if (result.missing) return null;
+			return normalizeVersionTimes(result.value);
 		},
 		distTags(pkg = packageName) {
 			const result = npmView({ packageName: pkg, fields: ["dist-tags"] }, { registry, env });

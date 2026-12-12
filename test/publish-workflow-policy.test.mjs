@@ -51,10 +51,13 @@ test("workflow: YAML parses and keeps required triggers/permissions/concurrency"
 	assert.deepEqual(WORKFLOW.on.push, { tags: ["v*"] });
 	assert.deepEqual(Object.keys(WORKFLOW.on).sort(), ["push", "workflow_dispatch"]);
 	const dispatchInputs = WORKFLOW.on.workflow_dispatch.inputs;
-	assert.equal(dispatchInputs.tag.required, "true");
+	assert.equal(dispatchInputs.tag.required, "false", "dry_run 可留空 tag 由源码派生");
+	assert.equal(dispatchInputs.dry_run.default, "false");
+	assert.equal(dispatchInputs.dry_run.type, "boolean");
 	assert.equal(dispatchInputs.resume_unknown.default, "false", "issue #219：恢复入口默认关闭");
 	assert.equal(dispatchInputs.resume_unknown.type, "boolean");
 	assert.equal(dispatchInputs.resume_reason.required, "false");
+	assert.equal(dispatchInputs.tools_ref.required, "false");
 	assert.deepEqual(WORKFLOW.permissions, { contents: "write", "id-token": "write" });
 	assert.equal(WORKFLOW.concurrency.group, "npm-publish");
 	assert.equal(WORKFLOW.concurrency["cancel-in-progress"], "false");
@@ -426,7 +429,7 @@ test("workflow #219 P1: publish attempt marker precedes npm publish; interruptio
 	const plugin = blockByName("Publish plugin").run;
 	for (const [block, label] of [[carrier, "carrier"], [plugin, "plugin"]]) {
 		const markerIndex = block.indexOf(`release_meta_mark publishing "publish attempt: ${label}`);
-		const publishIndex = block.indexOf("npm publish");
+		const publishIndex = block.indexOf(`npm publish "${label === "carrier" ? "$carrier_file" : "$plugin_file"}"`);
 		assert.ok(markerIndex >= 0, `${label} 缺少 publishing attempt 标记`);
 		assert.ok(publishIndex > markerIndex, `${label} attempt 标记必须在 npm publish 之前`);
 		assert.match(block, new RegExp(`release_meta_mark publishing "publish attempt: ${label}[^"]*" ${label}`), `${label} attempt 必须记录产物阶段`);
@@ -507,6 +510,7 @@ test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB
 		GITHUB_REF_TYPE: "tag",
 		GITHUB_REF_NAME: "v3.4.1-alpha.3",
 		INPUT_TAG: "",
+		INPUT_DRY_RUN: "true",
 		INPUT_RESUME_UNKNOWN: "false",
 		INPUT_RESUME_REASON: "",
 	});
@@ -514,6 +518,7 @@ test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB
 	const pushEnv = readEnv();
 	assert.equal(pushEnv.TOOLS_ROOT, workspace);
 	assert.equal(pushEnv.SOURCE_ROOT, workspace);
+	assert.equal(pushEnv.DRY_RUN, "false", "tag push 不能误用 dry_run");
 	const pushDownstream = runDownstream(pushEnv);
 	assert.equal(pushDownstream.status, 0, pushDownstream.stdout + pushDownstream.stderr);
 
@@ -524,6 +529,7 @@ test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB
 		GITHUB_REF_TYPE: "branch",
 		GITHUB_REF_NAME: "develop",
 		INPUT_TAG: "v3.4.1-alpha.3",
+		INPUT_DRY_RUN: "false",
 		INPUT_RESUME_UNKNOWN: "false",
 		INPUT_RESUME_REASON: "",
 	});
@@ -535,6 +541,27 @@ test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB
 	assert.ok(fs.statSync(dispatchEnv.SOURCE_ROOT).isDirectory());
 	const dispatchDownstream = runDownstream(dispatchEnv);
 	assert.equal(dispatchDownstream.status, 0, dispatchDownstream.stdout + dispatchDownstream.stderr);
+	assert.equal(dispatchEnv.DRY_RUN, "false");
+
+	// dry_run + 空 tag：从源码版本派生 tag，仍写入跨步骤 env。
+	fs.writeFileSync(envFile, "");
+	const dry = runResolve({
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF_TYPE: "branch",
+		GITHUB_REF_NAME: "feature/release-pipeline-fixes",
+		INPUT_TAG: "",
+		INPUT_DRY_RUN: "true",
+		INPUT_RESUME_UNKNOWN: "false",
+		INPUT_RESUME_REASON: "",
+	});
+	assert.equal(dry.status, 0, dry.stdout + dry.stderr);
+	const dryEnv = readEnv();
+	assert.equal(dryEnv.DRY_RUN, "true");
+	assert.equal(dryEnv.TAG, "v3.4.1-alpha.3");
+	assert.equal(dryEnv.TOOLS_ROOT, trusted);
+	assert.equal(dryEnv.SOURCE_ROOT, workspace);
+	const dryDownstream = runDownstream(dryEnv);
+	assert.equal(dryDownstream.status, 0, dryDownstream.stdout + dryDownstream.stderr);
 
 	// 受信工具缺失：必须在写 env/进入发布前 fail-closed。
 	fs.rmSync(trusted, { recursive: true, force: true });
@@ -544,9 +571,48 @@ test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB
 		GITHUB_REF_TYPE: "branch",
 		GITHUB_REF_NAME: "develop",
 		INPUT_TAG: "v3.4.1-alpha.3",
+		INPUT_DRY_RUN: "false",
 		INPUT_RESUME_UNKNOWN: "false",
 		INPUT_RESUME_REASON: "",
 	});
 	assert.notEqual(missing.status, 0);
 	assert.match(`${missing.stdout}${missing.stderr}`, /trusted-tools-missing|trusted-tools-stale|tools-root-invalid/);
+});
+
+
+test("workflow #219 dry-run: dispatch-only, skips publish/tags/ledger, still runs prepare/attempt/identity", () => {
+	const resolve = blockByName("Resolve release tag kind and version").run;
+	// 仅 workflow_dispatch 可开启；push 永远按正式发布。
+	assert.match(resolve, /workflow_dispatch/);
+	assert.match(resolve, /INPUT_DRY_RUN/);
+	assert.match(resolve, /printf 'DRY_RUN=%s\\n' "\$dry_run" >> "\$GITHUB_ENV"/);
+	assert.match(resolve, /dry_run="false"/);
+	assert.match(resolve, /tag="v\$\(node -p "require\('\.\/package\.json'\)\.version"\)"/);
+
+	// 跳过点：publish / dist-tag / published integrity / 真实台账 push。
+	const carrier = blockByName("Publish carrier").run;
+	assert.match(carrier, /DRY_RUN[\s\S]*?would publish carrier/);
+	assert.match(carrier, /release_meta_mark publishing "dry-run publish attempt: carrier/);
+	assert.match(blockByName("Publish plugin").run, /DRY_RUN[\s\S]*?would publish plugin/);
+	assert.match(blockByName("Set and verify channel / app / latest dist-tags").run, /DRY_RUN[\s\S]*?skip npm dist-tag add\/rm and verify-tags/);
+	assert.match(blockByName("Verify published tarball integrity").run, /DRY_RUN[\s\S]*?skip published tarball integrity/);
+	const helpers = blockByName("Write release-meta helper functions").run;
+	assert.match(helpers, /DRY_RUN[\s\S]*?would push release-meta/);
+	assert.match(helpers, /DRY_RUN_POLICY/);
+
+	// 仍然执行：prepare、attempt 标记、本地产物身份、dry-run 摘要。
+	assert.match(blockByName("Decide publish state, build frontier, and dist-tag movements").run, /release-gate\.mjs" prepare/);
+	assert.match(helpers, /release_meta_mark/);
+	assert.match(blockByName("Dry run local artifact identity").run, /carrier\.pluginContentSha256 !== manifest\.plugin\.contentSha256/);
+	const summary = stepByName("Dry run summary");
+	assert.equal(summary.if, "${{ env.DRY_RUN == '1' }}");
+	assert.match(summary.run, /DRY RUN SUMMARY/);
+	assert.match(summary.run, /would publish carrier/);
+	assert.match(summary.run, /would publish plugin/);
+	// 真实 npm publish 不得在 dry 分支之前执行（用实际命令匹配，避免命中注释/echo）。
+	assert.match(carrier, /DRY_RUN[\s\S]*?exit 0[\s\S]*?npm publish "\$carrier_file"/);
+	assert.match(blockByName("Publish plugin").run, /DRY_RUN[\s\S]*?exit 0[\s\S]*?npm publish "\$plugin_file"/);
+	// plugin SRI 记录进入 intent。
+	assert.match(blockByName("Record release intent (submitted) in release-meta").run, /--plugin-integrity "\$plugin_integrity"/);
+	assert.match(blockByName("Record release intent (submitted) in release-meta").run, /plugin_integrity="sha512-/);
 });

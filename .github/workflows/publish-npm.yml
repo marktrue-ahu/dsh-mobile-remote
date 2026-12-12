@@ -53,9 +53,14 @@ on:
   # 显式恢复入口（issue #219）：默认只允许 tag 触发；dispatch 必须指定要恢复的 tag。
   workflow_dispatch:
     inputs:
+      dry_run:
+        description: '只构建/预检/身份校验；不 npm publish、不动 dist-tag、不写 release-meta（仅 workflow_dispatch）'
+        required: false
+        default: false
+        type: boolean
       tag:
-        description: '要恢复的 release tag（如 v3.4.1）'
-        required: true
+        description: '要发布/恢复的 release tag（如 v3.4.1）；dry_run 可留空，按源码版本派生'
+        required: false
         type: string
       resume_unknown:
         description: '显式授权跳过 release-intent-unknown 阻断并按半发布状态续跑（默认 false）'
@@ -126,6 +131,7 @@ jobs:
         shell: bash
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           INPUT_RESUME_UNKNOWN: ${{ inputs.resume_unknown }}
           INPUT_RESUME_REASON: ${{ inputs.resume_reason }}
         run: |
@@ -162,11 +168,21 @@ jobs:
             exit 1
           }
           printf 'TOOLS_ROOT=%s\nSOURCE_ROOT=%s\n' "$tools_root" "$source_root" >> "$GITHUB_ENV"
+          # dry_run 只允许 workflow_dispatch；tag push 永远按正式发布执行。
+          dry_run="false"
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" && "${INPUT_DRY_RUN:-false}" == "true" ]]; then
+            dry_run="true"
+          fi
+          printf 'DRY_RUN=%s\n' "$dry_run" >> "$GITHUB_ENV"
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
             tag="${INPUT_TAG:-}"
             tag="${tag#refs/tags/}"
+            if [[ -z "$tag" && "$dry_run" == "true" ]]; then
+              tag="v$(node -p "require('./package.json').version")"
+              echo "::notice::dry_run: 未提供 tag，使用源码版本派生 ${tag}"
+            fi
             [[ "$tag" == v* ]] || {
-              echo "::error::release-tag-required: workflow_dispatch 必须提供以 v 开头的 tag（实际=${tag:-<empty>}）"
+              echo "::error::release-tag-required: workflow_dispatch 必须提供以 v 开头的 tag（或 dry_run=true 由源码派生；实际=${tag:-<empty>}）"
               exit 1
             }
           else
@@ -284,6 +300,10 @@ jobs:
           set -euo pipefail
           release_sha="$(git rev-parse HEAD)"
           echo "release commit: ${release_sha} (tag=${TAG})"
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            echo "DRY RUN: skip tag ancestry (source may be a branch or a tag without release branch)"
+            exit 0
+          fi
           case "${TAG_KIND}" in
             alpha)
               git fetch origin '+refs/heads/develop:refs/remotes/origin/develop' --no-tags
@@ -403,6 +423,10 @@ jobs:
           cat > "$RUNNER_TEMP/release-meta-helpers.sh" <<'SH'
           set -euo pipefail
           RELEASE_META_WT="$RUNNER_TEMP/release-meta-wt"
+          DRY_RUN_POLICY="$RUNNER_TEMP/dry-run-build-policy.json"
+          release_meta_policy_file() {
+            if [[ "${DRY_RUN:-0}" == "1" ]]; then printf '%s' "$DRY_RUN_POLICY"; else printf '%s' "$RELEASE_META_WT/build-policy.json"; fi
+          }
           release_meta_require_token() {
             if [[ -z "${RELEASE_META_TOKEN:-}" ]]; then
               echo '::error::release-meta-write-token-missing: 未配置可写 release-meta 的 token（secret RELEASE_META_TOKEN 或允许绕过保护的 github.token）；按 fail-closed 不发布'
@@ -410,13 +434,22 @@ jobs:
             fi
           }
           release_meta_checkout() {
-            release_meta_require_token
+            # dry-run 只读台账，不需要写 token；正式发布仍 fail-closed。
+            [[ "${DRY_RUN:-0}" == "1" ]] || release_meta_require_token
             if [[ ! -e "$RELEASE_META_WT/.git" ]]; then
               git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta
+            fi
+            if [[ "${DRY_RUN:-0}" == "1" && ! -f "$DRY_RUN_POLICY" ]]; then
+              cp "$RELEASE_META_WT/build-policy.json" "$DRY_RUN_POLICY"
+              echo "DRY RUN: 使用临时台账 $DRY_RUN_POLICY（不会推送 release-meta）"
             fi
           }
           release_meta_push() {
             local action="$1"
+            if [[ "${DRY_RUN:-0}" == "1" ]]; then
+              echo "DRY RUN: would push release-meta (${action}); skipped"
+              return 0
+            fi
             cd "$RELEASE_META_WT"
             if git status --porcelain -- build-policy.json | grep -q .; then
               git config user.name "dsh-release-bot"
@@ -436,7 +469,7 @@ jobs:
             [[ -n "$phase" ]] && phase_args=(--publish-phase "$phase")
             release_meta_checkout
             node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
-              --policy "$RELEASE_META_WT/build-policy.json" \
+              --policy "$(release_meta_policy_file)" \
               --tag "$TAG" --status "$status" --note "$note" "${phase_args[@]}"
             release_meta_push "intent-${status}"
           }
@@ -462,7 +495,7 @@ jobs:
               const policy = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
               const intent = [...(policy.intents || [])].reverse().find((entry) => entry.tag === process.argv[2]);
               process.stdout.write(intent && intent.publishPhase ? String(intent.publishPhase) : "");
-            ' "$RELEASE_META_WT/build-policy.json" "$TAG"
+            ' "$(release_meta_policy_file)" "$TAG"
           }
           # 读取当前 tag 的意图状态（不改台账）；用于避免把终态台账降级。
           release_meta_intent_status() {
@@ -472,7 +505,7 @@ jobs:
               const policy = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
               const intent = [...(policy.intents || [])].reverse().find((entry) => entry.tag === process.argv[2]);
               process.stdout.write(intent ? String(intent.status) : "missing");
-            ' "$RELEASE_META_WT/build-policy.json" "$TAG"
+            ' "$(release_meta_policy_file)" "$TAG"
           }
           SH
           chmod +x "$RUNNER_TEMP/release-meta-helpers.sh"
@@ -813,6 +846,27 @@ jobs:
             --carrier-version "$CARRIER_VERSION" \
             --build "$BUILD"
 
+      # dry-run 没有真实发布，无法做 registry 身份校验；至少验证本地产物的 carrier/插件内容一致。
+      - name: Dry run local artifact identity
+        if: ${{ env.DRY_RUN == '1' && (env.STATE != 'fully-published' || env.RECOVERY == '1') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const carrier = JSON.parse(fs.readFileSync("dsh-mobile-app/dist/app-carrier.json", "utf8"));
+            const manifest = JSON.parse(fs.readFileSync("dsh-mobile-app/dist/manifest.json", "utf8"));
+            if (carrier.appVersion !== manifest.app.version) {
+              console.error(`DRY RUN identity mismatch: carrier.appVersion=${carrier.appVersion} manifest=${manifest.app.version}`);
+              process.exit(1);
+            }
+            if (carrier.pluginContentSha256 !== manifest.plugin.contentSha256) {
+              console.error(`DRY RUN identity mismatch: carrier.pluginContentSha256=${carrier.pluginContentSha256} manifest=${manifest.plugin.contentSha256}`);
+              process.exit(1);
+            }
+            console.log(`DRY RUN: local artifact identity OK (carrier=${carrier.version} app=${carrier.appVersion} pluginContent=${String(carrier.pluginContentSha256).slice(0, 12)}…)`);
+          '
+
       # issue #219 P1-B：半发布/fully-visible 恢复时，registry 里可能已有同版本但内容错误的
       # carrier。必须在任何插件 publish 或 dist-tag 移动之前完成身份校验并 fail-closed。
       - name: Verify existing release identity before any publish
@@ -838,13 +892,17 @@ jobs:
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
           integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$carrier_file")"
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
+          test -s "$plugin_file"
+          plugin_integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$plugin_file")"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
-          # “从未提交”与“提交后结果未知”。
+          # “从未提交”与“提交后结果未知”。pluginIntegrity 是恢复时插件的可信 SRI 基准。
           node "$TOOLS_ROOT/tools/release-gate.mjs" record-intent \
-            --policy "$RELEASE_META_WT/build-policy.json" \
+            --policy "$(release_meta_policy_file)" \
             --tag "$TAG" \
             --build "$BUILD" \
             --integrity "$integrity" \
+            --plugin-integrity "$plugin_integrity" \
             --resume
           release_meta_push "intent-submitted"
 
@@ -885,6 +943,14 @@ jobs:
           fi
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            # dry-run：仍走 attempt 标记与临时台账，但不发 publish、不写真实 release-meta。
+            release_meta_mark publishing "dry-run publish attempt: carrier ${CARRIER_VERSION}" carrier
+            echo "DRY RUN: would publish carrier ${CARRIER_VERSION} --tag ${CARRIER_PUBLISH_TAG}"
+            release_meta_mark carrier-published "dry-run simulated carrier visibility"
+            echo "DRY RUN: skip npm publish / visibility polling / registry identity (carrier not published)"
+            exit 0
+          fi
           # issue #219 P1：在发出 publish 请求**之前**写 attempt 标记。若 runner 在请求发出后、
           # 标记 unknown 之前中断，台账停在 publishing；重跑不会自动重发。
           release_meta_mark publishing "publish attempt: carrier ${CARRIER_VERSION}" carrier
@@ -936,7 +1002,7 @@ jobs:
       # issue #219 P1-B：刚发布的 carrier 也要在插件 publish 前做 registry 往返身份校验；
       # 半发布/恢复路径已由上一个 pre-publish 步骤覆盖。
       - name: Verify freshly published carrier identity before plugin
-        if: ${{ env.STATE != 'fully-published' && env.CARRIER_ALREADY_PUBLISHED != '1' }}
+        if: ${{ env.STATE != 'fully-published' && env.CARRIER_ALREADY_PUBLISHED != '1' && env.DRY_RUN != '1' }}
         shell: bash
         env:
           RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
@@ -961,6 +1027,12 @@ jobs:
           fi
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            release_meta_mark publishing "dry-run publish attempt: plugin ${PLUGIN_VERSION}" plugin
+            echo "DRY RUN: would publish plugin ${PLUGIN_VERSION} --tag ${PLUGIN_PUBLISH_TAG}"
+            echo "DRY RUN: skip npm publish / visibility polling"
+            exit 0
+          fi
           # issue #219 P1：插件 publish 前同样写 attempt 标记；中断后不得自动重发。
           release_meta_mark publishing "publish attempt: plugin ${PLUGIN_VERSION}" plugin
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
@@ -1000,6 +1072,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            echo "DRY RUN: would set channel=${CHANNEL_DECISION:-move} (${PLUGIN_TAG}), app=${APP_DECISION}, latest=${LATEST_DECISION}"
+            echo "DRY RUN: skip npm dist-tag add/rm and verify-tags"
+            exit 0
+          fi
           # 通道：alpha→alpha、rc→rc、stable→latest。stable 只有决策为 move 时才移动 latest；
           # 旧 stable 发布用 release-staging 发布，避免 `npm publish --tag latest` 无条件回退。
           if [[ "$TAG_KIND" == "stable" ]]; then
@@ -1080,6 +1157,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            echo "DRY RUN: skip published tarball integrity (nothing was published)"
+            exit 0
+          fi
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           for item in "${PLUGIN_VERSION}:$plugin_file" "${CARRIER_VERSION}:$carrier_file"; do
@@ -1136,11 +1217,23 @@ jobs:
             exit 1
           fi
           node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
-            --policy "$RELEASE_META_WT/build-policy.json" \
+            --policy "$(release_meta_policy_file)" \
             --tag "$TAG" --status published --note "dist-tags verified" \
             --integrity "$remote_integrity"
           release_meta_push "intent-published"
           echo "Release intent for $TAG marked published (registry integrity)."
+
+      - name: Dry run summary
+        if: ${{ env.DRY_RUN == '1' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "DRY RUN SUMMARY (no npm publish / no dist-tag / no release-meta push)"
+          echo "DRY RUN: would publish carrier ${CARRIER_VERSION} --tag ${CARRIER_PUBLISH_TAG}"
+          echo "DRY RUN: would publish plugin ${PLUGIN_VERSION} --tag ${PLUGIN_PUBLISH_TAG}"
+          echo "DRY RUN: would set channel=${CHANNEL_DECISION:-move} (${PLUGIN_TAG}), app=${APP_DECISION}, latest=${LATEST_DECISION}"
+          echo "DRY RUN: temp ledger=${RUNNER_TEMP}/dry-run-build-policy.json"
+          echo "DRY RUN: source=${SOURCE_ROOT} tools=${TOOLS_ROOT} tag=${TAG} state=${STATE} recovery=${RECOVERY:-0}"
 
       # issue #219 P2-1：失败/unknown 时保留可追溯证据（runner 销毁后仍可下载）；
       # 日志已在 emit_publish_log_tail 中脱敏，artifact 不含 token。

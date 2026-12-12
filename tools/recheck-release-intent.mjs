@@ -18,6 +18,7 @@
 //   0 结论明确（published / carrier-published / failed；无论是否 --write）
 //   1 需要人工处理（意图不是 unknown、registry 读取失败、插件先于载体可见等）
 //   2 证据不足（inconclusive：已接受未收敛 / time 不可读），稍后再跑
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -37,8 +38,8 @@ const DEFINITE_CONCLUSIONS = ["published", "carrier-published", "failed"];
 
 const USAGE = `用法:
   node tools/recheck-release-intent.mjs --policy FILE --tag vX.Y.Z[-pre]
-        [--root DIR] [--registry URL] [--adapters MODULE] [--rejection-code CODE]
-        [--write] [--out FILE] [--json]
+        [--root DIR] [--registry URL] [--adapters MODULE]
+        [--rejection-code CODE --rejection-log FILE] [--write] [--out FILE] [--json]
 
 只读复核 registry（versions + time + dist.integrity），把 --tag 的 unknown 发布意图
 收敛为 published / carrier-published / failed。默认不写台账；--write 才写回文件。
@@ -55,6 +56,7 @@ function parseArgs(argv) {
 		out: null,
 		json: false,
 		rejectionCode: null,
+		rejectionLog: null,
 	};
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
@@ -67,6 +69,7 @@ function parseArgs(argv) {
 			case "--adapters": options.adaptersPath = take(); break;
 			case "--write": options.write = true; break;
 			case "--rejection-code": options.rejectionCode = take() ?? null; break;
+			case "--rejection-log": options.rejectionLog = take() ?? null; break;
 			case "--out": options.out = path.resolve(take()); break;
 			case "--json": options.json = true; break;
 			case "--help": case "-h": options.help = true; break;
@@ -203,12 +206,31 @@ async function main(argv) {
 		}
 	}
 
+	// R4：拒绝码必须配合可核验日志证据；仅人工字符串不构成 definitive 证据。
+	let rejectionEvidence = null;
+	if (options.rejectionCode) {
+		if (!options.rejectionLog) {
+			warnings.push(reason("release-rejection-evidence-missing", `code=${options.rejectionCode} 未提供 --rejection-log`));
+		} else {
+			try {
+				const text = fs.readFileSync(path.resolve(options.rejectionLog), "utf8");
+				if (text.includes(options.rejectionCode)) {
+					rejectionEvidence = `log:${path.resolve(options.rejectionLog)}:sha256:${crypto.createHash("sha256").update(text).digest("hex").slice(0, 12)}`;
+				} else {
+					warnings.push(reason("release-rejection-evidence-mismatch", `日志中未找到 code=${options.rejectionCode}`));
+				}
+			} catch (error) {
+				warnings.push(reason("release-rejection-evidence-unreadable", String(error?.message ?? error)));
+			}
+		}
+	}
 	const reconciled = reconcileUnknownReleaseIntent({
 		intent,
 		visibleVersions: versions,
 		carrierIntegrity,
 		versionTimes,
 		rejectionCode: options.rejectionCode,
+		rejectionEvidence,
 	});
 	const result = {
 		ok: reconciled.ok,
