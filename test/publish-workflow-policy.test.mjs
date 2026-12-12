@@ -216,7 +216,7 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.doesNotMatch(intent, /--integrity "\$integrity"/);
 	// #220 S1.5：CI 不得再用「无证据 --resume」复用 open intent；恢复必须走证据出口。
 	assert.doesNotMatch(intent, /record-intent[\s\S]*?--resume/);
-	assert.match(WORKFLOW_TEXT, /--resume（续发插件）或 --abandon/);
+	assert.match(WORKFLOW_TEXT, /--resume 续发插件 \/ --abandon/);
 	assert.match(WORKFLOW_TEXT, /release-visibility-unknown/);
 	assert.match(WORKFLOW_TEXT, /release_meta_mark unknown/);
 	assert.match(WORKFLOW_TEXT, /manual recovery required \(do not republish\/delete tag\)/);
@@ -253,6 +253,81 @@ test("workflow: #220 S1-5 不 tail/cat/上传原始 npm 日志，失败只用结
 	for (const line of WORKFLOW_TEXT.split("\n").filter((entry) => entry.includes("::error::") || entry.includes("::warning::"))) {
 		assert.doesNotMatch(line, /\$publish_log|c\$publ|grep |tail |head /, line);
 	}
+});
+
+test("#220 S2-lite：每次 npm publish 之前先 arm（写不进就不发），verified 后才动标签", () => {
+	const names = STEPS.map((step) => step.name);
+	const indexOf = (name) => {
+		const index = names.indexOf(name);
+		assert.ok(index >= 0, `缺少步骤 ${name}`);
+		return index;
+	};
+	const armCarrier = indexOf("Arm carrier before publish (write-ahead ledger)");
+	const publishCarrier = indexOf("Publish carrier");
+	const verifiedCarrier = indexOf("Record carrier verified (registry SRI)");
+	const armPlugin = indexOf("Arm plugin before publish (write-ahead ledger)");
+	const publishPlugin = indexOf("Publish plugin");
+	const verifiedPlugin = indexOf("Record plugin verified (registry SRI)");
+	const seal = indexOf("Seal immutable artifacts for recovery");
+	const integrity = indexOf("Verify published tarball integrity");
+	const tags = indexOf("Set and verify channel / app / latest dist-tags");
+	const published = indexOf("Mark release intent published");
+	assert.ok(seal < publishCarrier, "双产物必须在发布前封存（恢复要原始字节）");
+	assert.ok(armCarrier < publishCarrier, "carrier arm 必须在发布之前");
+	assert.ok(publishCarrier < verifiedCarrier, "verified 必须在可见之后");
+	assert.ok(verifiedCarrier < armPlugin, "carrier 核销后才能 arm 插件");
+	assert.ok(armPlugin < publishPlugin, "插件 arm 必须在发布之前");
+	assert.ok(publishPlugin < verifiedPlugin);
+	assert.ok(verifiedPlugin < integrity, "先写 verified，再核完整性");
+	assert.ok(integrity < tags, "身份核验必须早于任何消费者通道移动（审查 P1-4）");
+	assert.ok(tags < published);
+
+	const carrierArmBlock = blockByName("Arm carrier before publish (write-ahead ledger)").run;
+	assert.match(carrierArmBlock, /record-arm[\s\S]*?--kind carrier[\s\S]*?--run-id "\$GITHUB_RUN_ID"/);
+	assert.match(carrierArmBlock, /release_meta_push "arm-carrier"/);
+	const pluginArmBlock = blockByName("Arm plugin before publish (write-ahead ledger)").run;
+	assert.match(pluginArmBlock, /record-arm[\s\S]*?--kind plugin[\s\S]*?--plugin-file/);
+	assert.ok(pluginArmBlock.includes("release_meta_push"), "arm 必须推送权威 ledger");
+	// 发布步骤不得在 arm 失败后继续（arm 是独立步骤且 set -e 失败即停）。
+	for (const block of [carrierArmBlock, pluginArmBlock]) {
+		assert.doesNotMatch(block, /npm publish/);
+	}
+});
+
+test("#220 S2-lite：resume workflow 只发原封存插件字节（不重建、不重记 carrier）", () => {
+	const file = path.join(ROOT, ".github", "workflows", "resume-release.yml");
+	assert.ok(fs.existsSync(file), "缺少恢复入口 workflow");
+	const text = fs.readFileSync(file, "utf8");
+	const workflow = parseWorkflowFile(file);
+	assert.deepEqual(workflow.on && Object.keys(workflow.on), ["workflow_dispatch"], "恢复入口必须是 workflow_dispatch");
+	assert.equal(workflow.permissions?.contents, "read", "恢复入口不需要 contents:write");
+	assert.equal(workflow.permissions?.["id-token"], "write", "npm OIDC 发布需要 id-token");
+	const steps = workflowSteps(workflow, "resume");
+	const names = steps.map((step) => step.name);
+	const indexOf = (name) => {
+		const index = names.indexOf(name);
+		assert.ok(index >= 0, `恢复 workflow 缺少步骤 ${name}`);
+		return index;
+	};
+	const download = indexOf("Download original sealed artifacts");
+	const verifyArtifact = indexOf("Verify original plugin bytes against the arm");
+	const armPlugin = indexOf("Arm plugin before publish (write-ahead ledger)");
+	const publish = indexOf("Publish original plugin bytes (once)");
+	const verified = indexOf("Record plugin verified (registry SRI)");
+	const tags = indexOf("Converge channel / app / latest");
+	const close = indexOf("Close intent as published");
+	assert.ok(download < verifyArtifact, "必须先下载原 artifact 再核 SRI");
+	assert.ok(verifyArtifact < armPlugin, "核原字节之后才 arm");
+	assert.ok(armPlugin < publish, "arm 必须早于发布");
+	assert.ok(publish < verified && verified < tags && tags < close);
+	// 不重建：不得出现构建/打包步骤（否则 SRI 必不同）。
+	assert.doesNotMatch(text, /flutter|gradle|build-app-carrier|package-release\.sh/);
+	// 不重新 record carrier：恢复只发插件。
+	assert.doesNotMatch(text, /--kind carrier[\s\S]{0,80}record-arm|record-arm[\s\S]{0,120}--kind carrier/);
+	assert.match(text, /--kind plugin/);
+	assert.match(text, /verify-artifact/);
+	assert.match(text, /gh run download/);
+	assert.match(text, /release-artifacts-/);
 });
 
 test("workflow: m8 asserts BUILD vs manifest.app.version/carrier before publish", () => {
