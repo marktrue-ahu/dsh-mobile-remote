@@ -41,6 +41,11 @@ const NPM_FAILURE_FIXTURES = {
 		"npm error 403 Forbidden - authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig",
 		"npm error x-access-token:ghs_0123456789abcdefghijklmnopqrstuvwxyz",
 	].join("\n"),
+	"windows-runner-paths": [
+		"npm error code E422",
+		"npm error A complete log of this run can be found in: C:\\Users\\runneradmin\\AppData\\Local\\npm-cache\\_logs\\2026-12-12T06_00_00_000Z-debug-0.log",
+		"npm error temp %TEMP%\\dsh-npm-9999\\carrier.tgz",
+	].join("\n"),
 	"github-token-and-paths": [
 		"npm error code E413",
 		"npm error A complete log of this run can be found in: /home/runner/.npm/_logs/2026-12-12T06_00_00_000Z-debug-0.log",
@@ -68,6 +73,9 @@ const FORBIDDEN = [
 	"/home/runner",
 	"/tmp/dsh-npm-1234",
 	".npm/_logs",
+	"C:\\Users\\runneradmin",
+	"_logs",
+	"%TEMP%",
 ];
 
 test("#220 S1-5: sanitizeReleaseText 抹掉真实 npm 输出里的凭据与 runner 路径", () => {
@@ -90,6 +98,7 @@ test("#220 S1-5: npmErrorCodeFromLog 只接受白名单形状，注入一律 unk
 	assert.equal(npmErrorCodeFromLog(NPM_FAILURE_FIXTURES["npmrc-auth-token"]), "ENEEDAUTH");
 	assert.equal(npmErrorCodeFromLog(NPM_FAILURE_FIXTURES["authorization-headers"]), "E403");
 	assert.equal(npmErrorCodeFromLog(NPM_FAILURE_FIXTURES["e409-staged"]), "E409");
+	assert.equal(npmErrorCodeFromLog(NPM_FAILURE_FIXTURES["windows-runner-paths"]), "E422");
 	// 注入与畸形码不得进入 CI 输出：同一行内的注入一律 unknown。
 	for (const evil of [
 		"npm error code E401::warning::x",

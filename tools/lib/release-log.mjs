@@ -18,6 +18,7 @@
 //   node tools/lib/release-log.mjs sanitize --log FILE     # 仅供本机调试，CI 不使用
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 /** 允许出现在 CI 输出里的 npm 错误码形状（白名单正则，而非黑名单）。 */
 export const NPM_CODE_RE = /^E[A-Z0-9]{2,9}$/;
@@ -46,8 +47,13 @@ const REDACTION_RULES = [
 	[/\bgithub_pat_[A-Za-z0-9_]{20,}\b/g, `github_pat_${PLACEHOLDER}`],
 	// runner / 临时 / npm 调试日志路径（不泄露主机布局与日志位置）
 	[/\/(?:root|home\/[^/\s]+)\/\.npm\/_logs\/\S*/g, "<npm-log-path>"],
+	// Windows 形状的 runner 路径（同一份规则表在 Windows 也能兜住，避免换 runner 就漏）：
+	// npm 在 Windows 把调试日志放在 %LOCALAPPDATA%\npm-cache\_logs\，不一定是 .npm\_logs。
+	[/[A-Za-z]:\\[^\s]*\\_logs\\[^\s]*/g, "<npm-log-path>"],
+	[/[A-Za-z]:\\Users\\[^\\\s]+/g, "<windows-user-path>"],
 	[/\/home\/runner\S*/g, `${PLACEHOLDER}/runner`],
 	[/\$\{?RUNNER_TEMP\}?\/\S+/g, `${PLACEHOLDER}/runner-temp`],
+	[/%TEMP%[\\/]\S+/gi, `${PLACEHOLDER}/runner-temp`],
 	[/\/(?:tmp|var\/tmp)\/\S+/g, `${PLACEHOLDER}/tmp`],
 ];
 
@@ -154,5 +160,7 @@ function main(argv) {
 	return 2;
 }
 
-const invoked = process.argv[1] ? path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname) : false;
+// 用 fileURLToPath 而不是 URL.pathname：后者在 Windows（/C:/...）与含空格/百分号编码的路径上
+// 会解析错，导致 CLI 静默不执行（workflow 里就成了「取不到分类」）。
+const invoked = process.argv[1] ? path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url)) : false;
 if (invoked) process.exitCode = main(process.argv.slice(2));
