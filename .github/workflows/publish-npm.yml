@@ -417,7 +417,7 @@ jobs:
       # failure/unknown 处理需要把状态写回 release-meta；脚本在发布前生成，只有真正要发布的
       # 会话才会用到。写操作需要可绕过 release-meta 保护分支的 token（未配置则 fail-closed）。
       - name: Write release-meta helper functions
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/release-meta-helpers.sh" <<'SH'
@@ -513,7 +513,7 @@ jobs:
 
       # issue #219 P0-1/P2-1：可见性轮询（指数退避 45–60 分钟）+ 三态区分 + 脱敏日志。
       - name: Write registry visibility polling helpers
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -662,7 +662,7 @@ jobs:
           echo "visibility helpers ready (window=${VISIBILITY_WINDOW_SECONDS:-3300}s)"
 
       - name: Fully-published rerun read-only verification
-        if: ${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}
+        if: ${{ env.STATE == 'fully-published' && env.RECOVERY != '1' && env.DRY_RUN != '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -681,14 +681,14 @@ jobs:
           fi
 
       - name: Set up pnpm
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         uses: pnpm/action-setup@v4
         with:
           version: '11.22.0'
           run_install: false
 
       - name: Set up Java
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -697,15 +697,15 @@ jobs:
       # 所有版本都在 CI 现场构建签名 APK（不再复用旧载体 APK）。
       # 构建机需要 Android SDK；签名材料来自 npm-publish environment 的 secrets。
       - name: Set up Android SDK
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         uses: android-actions/setup-android@v4
 
       - name: Install Android build tools
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         run: sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
 
       - name: Set up Flutter
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.1'
@@ -715,16 +715,16 @@ jobs:
       # The project has bundleDependencies (qrcode); use an npm-flat node_modules tree
       # because npm pack cannot reliably bundle from pnpm's symlinked node_modules layout.
       - name: Install root package dependencies for npm pack
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         run: npm install --no-save --package-lock=false --ignore-scripts --omit=optional --registry https://registry.npmjs.org/
 
       - name: Install Flutter dependencies
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         working-directory: dsh-mobile-app
         run: flutter pub get --enforce-lockfile
 
       - name: Cache Gradle caches
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -735,7 +735,7 @@ jobs:
             gradle-${{ runner.os }}-v1-
 
       - name: Run Node and Flutter tests in parallel
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -uo pipefail
@@ -780,7 +780,7 @@ jobs:
       # 所有 release tag（stable 与 prerelease）都使用正式 release key 现场构建 APK；
       # 早期 debug 签名的预发布线已终止，不再复用旧载体里的 debug APK。
       - name: Configure Android signing key
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -804,12 +804,12 @@ jobs:
           EOF
 
       - name: Build signed Android APK
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         working-directory: dsh-mobile-app
         run: flutter build apk --release --no-pub
 
       - name: Verify APK signing certificate
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         env:
           EXPECTED_ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 || secrets.ANDROID_CERT_SHA256 }}
         run: |
@@ -826,17 +826,17 @@ jobs:
           fi
 
       - name: Install Verdaccio for the isolated release drill
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         run: npm install --global verdaccio@6.10.6 --registry https://registry.npmjs.org/
 
       - name: Build paired artifacts and run local release drill
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         run: bash dsh-mobile-app/tools/package-release.sh --drill
 
       # m8：发布前必须显式断言 tag 的 BUILD 与打包产物一致（pubspec build ↔ manifest.app.version
       # ↔ carrier 记录/内嵌清单），避免 build 写错却发布出可安装但不可对齐的产物。
       - name: Assert BUILD matches packaged manifest and carrier
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -848,7 +848,7 @@ jobs:
 
       # dry-run 没有真实发布，无法做 registry 身份校验；至少验证本地产物的 carrier/插件内容一致。
       - name: Dry run local artifact identity
-        if: ${{ env.DRY_RUN == '1' && (env.STATE != 'fully-published' || env.RECOVERY == '1') }}
+        if: ${{ env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -881,7 +881,7 @@ jobs:
           echo "Existing release identity verified before publish: $CARRIER_VERSION / $PLUGIN_VERSION"
 
       - name: Record release intent (submitted) in release-meta
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ (env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1') && !(env.DRY_RUN == '1' && env.STATE == 'fully-published') }}
         shell: bash
         env:
           RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
@@ -1068,7 +1068,7 @@ jobs:
           echo "Plugin $PLUGIN_VERSION is published."
 
       - name: Set and verify channel / app / latest dist-tags
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1153,7 +1153,7 @@ jobs:
           fi
 
       - name: Verify published tarball integrity
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -1199,7 +1199,7 @@ jobs:
           ' "$RUNNER_TEMP/carrier-meta.json"
 
       - name: Mark release intent published
-        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}
         shell: bash
         env:
           RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
@@ -1207,6 +1207,19 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
           release_meta_checkout
+          if [[ "${DRY_RUN:-0}" == "1" ]]; then
+            current_status="$(release_meta_intent_status)"
+            if [[ "$current_status" == "missing" ]]; then
+              echo "DRY RUN: ledger 无该 tag intent，跳过 mark published"
+              exit 0
+            fi
+            node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
+              --policy "$(release_meta_policy_file)" \
+              --tag "$TAG" --status published --note "dry-run dist-tags verified"
+            release_meta_push "intent-published"
+            echo "DRY RUN: would mark release intent published (temp ledger)"
+            exit 0
+          fi
           # 意图里记录**registry 实际可见**的 carrier integrity（不是本地重建字节）：
           # 重跑/部分恢复时本地构建字节可能与首次 CI 不同，published 意图必须以
           # registry 的 dist.integrity 为准确认身份。

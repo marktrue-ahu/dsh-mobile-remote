@@ -146,7 +146,7 @@ test("workflow: publish state decided before dynamic channel guards; fully-publi
 	const prepare = stepByName("Decide publish state, build frontier, and dist-tag movements");
 	assert.match(prepare.run, /node "\$TOOLS_ROOT\/tools\/release-gate\.mjs" prepare/);
 	assert.match(prepare.run, /--github-env "\$GITHUB_ENV"/);
-	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}");
+	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' && env.DRY_RUN != '1' }}");
 	const readonlyRun = blockByName("Fully-published rerun read-only verification").run;
 	assert.match(readonlyRun, /verify-readonly/);
 	assert.match(readonlyRun, /no publish, no dist-tag changes/);
@@ -161,13 +161,17 @@ test("workflow: publish state decided before dynamic channel guards; fully-publi
 	// 构建/校验/收口步骤在「未完成会话」恢复时也要执行（不发布，只补标签与台账）。
 	for (const name of [
 		"Set and verify channel / app / latest dist-tags",
-		"Record release intent (submitted) in release-meta",
 		"Assert BUILD matches packaged manifest and carrier",
 		"Verify published tarball integrity",
 		"Mark release intent published",
 	]) {
-		assert.equal(stepByName(name).if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}", `${name} 必须支持 fully-visible 未完成会话恢复`);
+		assert.equal(stepByName(name).if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}", `${name} 必须支持恢复/dry-run`);
 	}
+	assert.match(
+		stepByName("Record release intent (submitted) in release-meta").if,
+		/DRY_RUN == '1' && env\.STATE == 'fully-published'/,
+		"dry-run fully-published 不重写临时台账",
+	);
 	assert.doesNotMatch(WORKFLOW_TEXT, /ALL_TAG_MAX|all-tag max|tag max/i, "不得使用全量 tag 最大值作 CI 判据");
 });
 
@@ -298,7 +302,7 @@ test("workflow: caches Gradle and runs Node/Flutter tests in parallel", () => {
 
 test("workflow #219: long exponential visibility window with time-based tri-state (P0-1)", () => {
 	const helpers = stepByName("Write registry visibility polling helpers");
-	assert.equal(helpers.if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}");
+	assert.equal(helpers.if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' || env.DRY_RUN == '1' }}");
 	const run = helpers.run;
 	// 45–60 分钟窗口（默认 3300s = 55 分钟）+ 指数退避；不再是固定 90×10s=15 分钟。
 	assert.match(run, /VISIBILITY_WINDOW_SECONDS:-3300/);
@@ -448,7 +452,7 @@ test("workflow #219 P1: publish attempt marker precedes npm publish; interruptio
 test("workflow #219 P1: fully-visible unfinished sessions recover dist-tags without republishing", () => {
 	assert.equal(stepByName("Publish carrier").if, "${{ env.STATE != 'fully-published' }}");
 	assert.equal(stepByName("Publish plugin").if, "${{ env.STATE != 'fully-published' }}");
-	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}");
+	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' && env.DRY_RUN != '1' }}");
 	const distTags = blockByName("Set and verify channel / app / latest dist-tags").run;
 	assert.match(distTags, /\[\[ "\$\{RECOVERY:-0\}" == "1" \]\] && verify_args\+=\(--recovery\)/);
 	assert.match(POLICY, /recovery = false/);

@@ -624,10 +624,14 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 # 结论明确时写回台账（写后仍需人工按授权提交/推送 release-meta）
 node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.json --tag "$TAG" \
   --write --out <release-meta-wt>/build-policy.json
+# 只有在记录到明确拒绝码且提供可核验日志时，才允许 failed：
+node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.json --tag "$TAG" \
+  --rejection-code E403 --rejection-log <npm-publish.log> --write
 ```
 
 判定规则：
-- 插件 + carrier 均可见且 `dist.integrity` 与意图记录一致（或意图未记录）→ `published`；
+- 插件 + carrier 均可见且 `dist.integrity` 与意图记录一致 → `published`；
+  **intent 未记录期望 integrity → `manual`**（不写 published、保持阻断；registry observed 仅作人工参考）；
 - 只有 carrier 可见且 **attempt 明确为 `publishPhase=carrier`** → `carrier-published`
   （随后用 `record-intent --resume` 续跑插件）；attempt 为 plugin/未记录 → `inconclusive`
   （carrier 可见不能证明插件请求未发出）；
@@ -639,7 +643,8 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
   一律 `inconclusive`、退出码 2、**绝不写 `failed`**；`time` 不可读同样 `inconclusive`；
 - `time` 已有版本条目但版本不可见 → `inconclusive`，继续等待；
 - 只有记录到**明确的 npm 拒绝码**（`E401/E402/E403/E404/E413/E422/EOTP/ENEEDAUTH`，`--rejection-code`）
-  且 registry 无接受痕迹时，才允许收敛为 `failed`。
+  **且提供可核验日志**（`--rejection-log`，日志含该 code）**且 `time` 可读、无接受痕迹**时，才允许收敛为 `failed`；
+  缺日志证据 → `manual`；`time` 不可读 → `inconclusive`（适配器把缺失/非法形状返回 null，不再伪装成 `{}`）。
 
 `--write` 只在结论为 `published` / `carrier-published` / `failed` 时写台账；`inconclusive`/`manual`
 一律保持 `unknown`（或中断残留的 `publishing`）并在输出 `HINT` 中提示「无法判定，需人工/等待」。
@@ -682,9 +687,12 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
   - carrier：`appVersion` = 当前 tag 源码 `<core>+<build>`、`pluginContentSha256` = 本地
     `manifest.plugin.contentSha256`、`dist.integrity` = 台账 intent 的期望 integrity；
   - 插件：已发布插件 tarball 解包后的 `pluginContentDigest`（`package.json` + `lib/**` 内容哈希）
-    = 本地 `manifest.plugin.contentSha256`（不比较 tarball 字节：重打包字节可能不同，内容标识才是发布身份）。
-  任一不符/缺证 → fail-closed（`verify-release-identity`，`release-gate` 子命令；
-  fully-visible 恢复传 `--require-plugin`）。
+    = 本地 `manifest.plugin.contentSha256`；**并且** registry 实际 tgz 的 `dist.integrity`
+    = intent 记录的 `pluginIntegrity`（record-intent 在首次发布时记录实际 SRI）。
+    只比 digest 不够：digest 不覆盖 `cordis.patch.yml` / `bundleDependencies`（qrcode），
+    完整 canonical digest / 可信 SRI 体系留 #220。
+  任一不符/缺证（含 intent 未记录 `pluginIntegrity`）→ fail-closed（`verify-release-identity`，
+  `release-gate` 子命令；fully-visible 恢复传 `--require-plugin`，缺 SRI 记录 → `manual`）。
 - `prepare` 在 partial-carrier 阶段先校验 appVersion 与台账 integrity（能提前失败就提前）；
   `pluginContentSha256` / 插件内容需要本地产物，在构建完成后、插件 publish 前由
   `verify-release-identity` 补齐。
@@ -711,6 +719,22 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
   `release-gate.mjs` 调用都走受信路径并显式 `--root <tag-checkout>`。
 - 受信工具缺少 #219 能力（`--resume-unknown` / `verify-release-identity`）时启动即 fail-closed
   （`trusted-tools-stale`），不会静默退回旧 tag 的旧工具。
+
+#### dry-run（workflow_dispatch，仅构建/预检）
+
+- 触发：`gh workflow run publish-npm.yml --ref <branch> -f dry_run=true [-f tag=vX.Y.Z]`；
+  `tag` 可留空，dry_run 时按源码 `package.json` 版本派生（`v<version>`）。
+  其余 inputs：`tools_ref`（默认仓库默认分支）、`resume_unknown`（默认 false）、
+  `resume_reason`（resume 时必填）。
+- 仅 `workflow_dispatch` 可开启；tag push 永远按正式发布执行（Resolve 忽略 input）。
+- 完整执行：Resolve（含 `$GITHUB_ENV` 跨步骤）、构建、签名、证书校验、演练、release-gate
+  prepare、`verify-package`、本地产物身份校验；已有 carrier 的恢复仍做 registry 身份校验。
+  即使 tag 已是 fully-published，dry_run 也强制走构建/预检路径（publish 仍跳过）。
+- 跳过：所有 `npm publish`、dist-tag 移动/校验、published tarball 校验、真实 release-meta 写入。
+  mark-intent/attempt 标记在临时台账 `$RUNNER_TEMP/dry-run-build-policy.json` 上真实执行（验证迁移矩阵），
+  不 push；结束输出 `DRY RUN SUMMARY`（would publish carrier/plugin、would set channel/app/latest）。
+- 边界：dry-run 不发布新版本，因此 fresh 场景没有 registry 插件身份可验；恢复场景仍完整校验
+  carrier + 插件 SRI。
 
 #### 其它恢复约定
 
