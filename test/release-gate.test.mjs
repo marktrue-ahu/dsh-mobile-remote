@@ -3,6 +3,7 @@
 // 夹具仓库 + 假 npm 适配器：覆盖已发布状态判定顺序、build 前沿、A/B 排队、
 // 部分恢复、旧 tag 重跑、app/latest 决策、release intent 与 unknown 阻断。
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -365,16 +366,22 @@ test("delayed visibility: submitted intent lets the same tag resume; after visib
 test("release-gate CLI: record-intent writes submitted intent idempotently, mark-intent closes unknown", (t) => {
 	const fixture = makeGateFixture(t);
 	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile };
+	// #220 S1-6：期望 integrity 只能由产物字节推导（--carrier-file），不再接受手填。
+	const carrierFile = path.join(fixture.dir, "app-carrier.tgz");
+	const carrierBytes = Buffer.from("fake carrier tgz bytes for S1-6");
+	fs.writeFileSync(carrierFile, carrierBytes);
+	const derivedIntegrity = `sha512-${crypto.createHash("sha512").update(carrierBytes).digest("base64")}`;
 	const args = [
 		CLI, "record-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--build", "33",
-		"--integrity", `sha512-${"A".repeat(86)}==`, "--json",
+		"--carrier-file", carrierFile, "--json",
 	];
 	const first = spawnSync(process.execPath, args, { encoding: "utf8", env });
 	assert.equal(first.status, 0, first.stderr);
 	const firstResult = JSON.parse(first.stdout);
 	assert.equal(firstResult.changed, true);
 	assert.equal(firstResult.intent.status, "submitted");
+	assert.equal(firstResult.intent.integrity, derivedIntegrity, "期望 integrity 必须等于产物字节实算值");
 	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	assert.equal(policy.intents.length, 1);
 	assert.equal(policy.intents[0].status, "submitted");
@@ -384,10 +391,12 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	assert.equal(JSON.parse(second.stdout).changed, false, "同一意图必须幂等");
 
 	// 重跑/部分恢复时重建产物字节可能不同：--resume 必须允许同一会话继续，而不是误报冲突。
+	const rebuiltFile = path.join(fixture.dir, "app-carrier-rebuilt.tgz");
+	fs.writeFileSync(rebuiltFile, Buffer.from("rebuilt carrier bytes (not byte-stable)"));
 	const resumed = spawnSync(process.execPath, [
 		CLI, "record-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--build", "33",
-		"--integrity", `sha512-${"B".repeat(86)}==`, "--resume", "--json",
+		"--carrier-file", rebuiltFile, "--resume", "--json",
 	], { encoding: "utf8", env });
 	assert.equal(resumed.status, 0, resumed.stderr);
 	const resumedResult = JSON.parse(resumed.stdout);
@@ -436,7 +445,7 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "缺证路径不得写策略文件");
 
 	// 与意图一致的双制品 registry integrity → 结算 published。
-	const publishedIntegrity = `sha512-${"A".repeat(86)}==`;
+	const publishedIntegrity = derivedIntegrity;
 	const published = spawnSync(process.execPath, [
 		CLI, "mark-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--status", "published",
@@ -447,6 +456,52 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	const publishedPolicy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	assert.equal(publishedPolicy.intents.at(-1).status, "published");
 	assert.equal(publishedPolicy.intents.at(-1).integrity, publishedIntegrity);
+});
+
+test("record-intent：期望 integrity 必须由产物字节推导，手填/不符都拒绝且写次数为 0", (t) => {
+	const fixture = makeGateFixture(t);
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile, DSH_RELEASE_FAKE_CALLS: fixture.callsFile };
+	const carrierFile = path.join(fixture.dir, "app-carrier.tgz");
+	fs.writeFileSync(carrierFile, Buffer.from("carrier bytes"));
+	const realIntegrity = `sha512-${crypto.createHash("sha512").update(fs.readFileSync(carrierFile)).digest("base64")}`;
+	const basePolicy = fs.readFileSync(fixture.policyFile, "utf8");
+
+	const handTyped = runGateCli([
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33",
+		"--integrity", `sha512-${"A".repeat(86)}==`, "--json",
+	], env);
+	assert.equal(handTyped.status, 1, "手填 expected integrity 必须拒绝");
+	assert.ok(JSON.parse(handTyped.stdout).reasons.some((item) => item.code === "expected-integrity-not-derived"));
+
+	const missing = runGateCli([
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33", "--json",
+	], env);
+	assert.equal(missing.status, 1);
+	assert.ok(JSON.parse(missing.stdout).reasons.some((item) => item.code === "expected-integrity-missing"));
+
+	const mismatched = runGateCli([
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33",
+		"--carrier-file", carrierFile, "--integrity", `sha512-${"B".repeat(86)}==`, "--json",
+	], env);
+	assert.equal(mismatched.status, 1);
+	assert.ok(JSON.parse(mismatched.stdout).reasons.some((item) => item.code === "expected-integrity-mismatch"));
+
+	const unreadable = runGateCli([
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33",
+		"--carrier-file", path.join(fixture.dir, "missing.tgz"), "--json",
+	], env);
+	assert.equal(unreadable.status, 1);
+	assert.ok(JSON.parse(unreadable.stdout).reasons.some((item) => item.code === "carrier-file-unreadable"));
+
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), basePolicy, "四条拒绝路径都不得写策略文件");
+	assert.equal(createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile }).total(), 0);
+
+	const ok = runGateCli([
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33",
+		"--carrier-file", carrierFile, "--integrity", realIntegrity, "--json",
+	], env);
+	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).intent.integrity, realIntegrity);
 });
 
 test("release-gate CLI: verify-tags verifies no rollback and channel/latest invariants", (t) => {

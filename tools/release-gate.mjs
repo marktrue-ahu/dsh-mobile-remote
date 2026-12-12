@@ -14,7 +14,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { loadAdapters, parsePubspecVersion, readPublishedCarriers } from "./lib/release-adapters.mjs";
+import { fileIntegrity, loadAdapters, parsePubspecVersion, readPublishedCarriers } from "./lib/release-adapters.mjs";
 import { exactCarrierAliasChecks, pluginPublishTag } from "../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	PUBLISH_STATES,
@@ -50,7 +50,8 @@ const USAGE = `用法:
   node tools/release-gate.mjs prepare --tag vX.Y.Z[-pre] --policy FILE [--root DIR]
         [--registry URL] [--adapters MODULE] [--github-env FILE] [--json]
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
-        [--integrity sha512-...] [--resume] [--root DIR] [--out FILE] [--json]
+        --carrier-file FILE [--integrity sha512-...（仅作交叉核对）] [--resume]
+        [--root DIR] [--out FILE] [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
         --status unknown|published|failed [--note TEXT] [--integrity sha512-...]
         [--plugin-integrity sha512-...] [--evidence FILE] [--out FILE] [--json]
@@ -83,6 +84,7 @@ function parseArgs(argv) {
 		note: "",
 		evidence: null,
 		pluginIntegrity: null,
+		carrierFile: null,
 		pluginVersion: null,
 		carrierVersion: null,
 		pluginTag: null,
@@ -114,6 +116,7 @@ function parseArgs(argv) {
 			case "--note": options.note = take(++index); break;
 			case "--evidence": options.evidence = path.resolve(take(++index)); break;
 			case "--plugin-integrity": options.pluginIntegrity = take(++index); break;
+			case "--carrier-file": options.carrierFile = path.resolve(take(++index)); break;
 			case "--plugin-version": options.pluginVersion = take(++index); break;
 			case "--carrier-version": options.carrierVersion = take(++index); break;
 			case "--plugin-tag": options.pluginTag = take(++index); break;
@@ -543,12 +546,30 @@ function cmdRecordIntent(options) {
 		build = pubspec?.build ?? null;
 	}
 	if (!Number.isSafeInteger(build) || build <= 0) return failResult([reason("build-invalid", String(build))]);
+	// #220 S1-6：期望 integrity 必须由**产物字节**推导，不接受手填字符串。
+	// 手填 expected 等于允许把「另一次构建/别人给的哈希」写进账本，后续一切身份校验都会
+	// 顺着错期望做判断。--integrity 仅在同时给 --carrier-file 时作为交叉核对。
+	if (!options.carrierFile) {
+		if (options.integrity) {
+			return failResult([reason("expected-integrity-not-derived", "拒绝手填 --integrity：期望 integrity 必须由 --carrier-file 的字节实算")]);
+		}
+		return failResult([reason("expected-integrity-missing", "record-intent 必须提供 --carrier-file（期望 integrity 由产物字节推导）")]);
+	}
+	let derivedIntegrity;
+	try {
+		derivedIntegrity = fileIntegrity(options.carrierFile);
+	} catch (error) {
+		return failResult([reason("carrier-file-unreadable", `${options.carrierFile}: ${String(error?.message ?? error)}`)]);
+	}
+	if (options.integrity && options.integrity !== derivedIntegrity) {
+		return failResult([reason("expected-integrity-mismatch", `--integrity=${options.integrity} 与 ${options.carrierFile} 实算=${derivedIntegrity} 不符`)]);
+	}
 	const intent = {
 		tag: options.tag,
 		pluginVersion: parsedTag.pluginVersion,
 		carrierVersion: `${parsedTag.pluginVersion}-app`,
 		build,
-		integrity: options.integrity ?? undefined,
+		integrity: derivedIntegrity,
 		status: "submitted",
 	};
 	const validation = validateReleaseIntent(intent);

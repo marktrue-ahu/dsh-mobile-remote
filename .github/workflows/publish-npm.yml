@@ -522,14 +522,14 @@ jobs:
           release_meta_checkout
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
-          integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$carrier_file")"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
-          # “从未提交”与“提交后结果未知”。
+          # “从未提交”与“提交后结果未知”。#220 S1-6：期望 integrity 由**产物字节**推导
+          #（--carrier-file），不接受手填字符串或别处抄来的哈希。
           node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" \
             --build "$BUILD" \
-            --integrity "$integrity" \
+            --carrier-file "$carrier_file" \
             --resume
           release_meta_push "intent-submitted"
 
