@@ -467,7 +467,7 @@ NODE
 4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 已随第 2 步发布到 npm `app` tag、主插件 tarball 随第 3 步发布到对应 channel；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
 5. **记录结果**：两次发布各自的耗时/结果/公开 URL；失败与部分成功按 §10 处理。
 
-> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ...`），发布后标记 published/failed；无法确认可见性时标记 unknown 并停止。
+> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（或带证据 failed）；无法确认可见性时标记 unknown 并停止。
 
 ### 8.2 发布窗口注意事项
 
@@ -538,20 +538,65 @@ NODE
 
 - 每次发布在提交 npm publish **之前**，先把发布意图（tag、插件/carrier 版本、build、期望 integrity、状态 `submitted`）写入 `release-meta`。确认可见后标记 `published` 并清除未关闭状态。
 - 以下情况必须进入 `unknown` 并**阻断后续发布/通道移动**：E409/staged、可见性轮询超时、publish 响应丢失或其它无法确认最终状态的情况。不得把超时当作“确定未发布”，不得删除 tag 重新分配，也不得自动重发。
-- 人工恢复：
-  1. 只读查询 registry 的最终状态（版本是否可见、`dist.integrity` 是否符合意图）；
-  2. 已确认可见 → 用 registry 实际 integrity 标记 published：
+- 人工恢复（#220 S1：恢复能力保留，但**每个终态都必须绑定证据**）：
+  1. 只读诊断（零写入；不发布、不动 dist-tag、不写 release-meta）：
      ```bash
-     REMOTE_INTEGRITY="$(npm view "@marktrue/dsh-mobile-remote@${CARRIER_VERSION}" dist.integrity --json \
-       --registry=https://registry.npmjs.org --@marktrue:registry=https://registry.npmjs.org | jq -r '.')"
-     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
-       --tag "$TAG" --status published --integrity "$REMOTE_INTEGRITY"
+     node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
+       --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
+       --registry=https://registry.npmjs.org --json
      ```
-     确认未接受 → `--status failed`（该 tag 才可按 §10.2 授权后重新分配）；
-  3. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
-- 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑；CI 使用“排除自身 carrier 后的发布前沿”校验 build。若期间已有更高版本发布，恢复必须被拒绝（不能借恢复把通道回退），只能重新分配。
-- **残留 submitted 意图**：若插件与 carrier 都已可见但发布意图仍是 `submitted`（例如上次 job 在 publish 后、mark-published 前退出），fully-published 重跑会**只读成功**并在输出中报告 `leftover-intent`。按本节人工恢复：用 registry 实际 integrity 执行 `mark-intent --status published` 并推送 release-meta；不要重新发布、不要删 tag。
-- tag 已创建但 CI 失败且**从未提交 publish 请求**（无发布意图/unknown）时，才可在授权后删除 tag 重新分配；已部分发布或状态未知时必须走恢复流程。
+     进程码 `0`=可证结论（`verdict=historical-readonly`，不等于「发布成功」）、`2`=manual/inconclusive
+     （`intent-open-needs-resume` / `channel-not-converged` / `artifact-identity-*` / `plugin-integrity-mismatch`）、
+     `1`=调用或基础设施错误。报告里的 `diagnosis` 给出双端可见性、intent 状态、app 指针与通道收敛情况。
+  2. 双端都可见且身份与期望一致 → 用 **registry 实测的双制品 integrity** 标记 published
+     （carrier/plugin 缺任一个都会被拒绝；与意图记录的期望不符也会被拒绝，不得用另一份 integrity 覆盖期望）：
+     ```bash
+     REGISTRY=https://registry.npmjs.org
+     CARRIER_INTEGRITY="$(npm view "@marktrue/dsh-mobile-remote@${CARRIER_VERSION}" dist.integrity --json \
+       --registry="$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
+     PLUGIN_INTEGRITY="$(npm view "@marktrue/dsh-mobile-remote@${PLUGIN_VERSION}" dist.integrity --json \
+       --registry="$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
+     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
+       --tag "$TAG" --status published \
+       --integrity "$CARRIER_INTEGRITY" --plugin-integrity "$PLUGIN_INTEGRITY"
+     ```
+  3. 确认**两端都未被接受**（或从未发出）→ 只能带**人工核销证据**标记 failed，否则命令拒绝并提示
+     走人工核销（该 tag 才可按 §10.2 授权后重新分配）：
+     ```bash
+     cat > /tmp/release-failed-evidence.json <<'JSON'
+     {
+       "schema": 1,
+       "kind": "no-dispatch",
+       "observedAt": "2026-12-12T06:00:00.000Z",
+       "operator": "release-operator",
+       "authority": "npm registry + CI run 12345 job logs",
+       "registry": { "carrierVisible": false, "pluginVisible": false }
+     }
+     JSON
+     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
+       --tag "$TAG" --status failed --evidence /tmp/release-failed-evidence.json
+     ```
+     `kind` 只接受 `no-dispatch`（受信执行器证明未发出）或 `not-accepted`（registry 权威拒绝）；
+     `registry` 里任一版本**可见**时一律拒绝写 failed（有正证据就不能用 failed 解阻断）。
+     证据只以 sha256 摘要 + 结构化字段（kind/observedAt/operator/authority/registry）落在
+     `intents[].failedEvidence`，原文与未知字段不写入 release-meta。
+  4. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
+- 期望值的来源：`record-intent` 的期望 integrity 只能由产物字节实算（`--carrier-file`），
+  传入手填 `--integrity` 一律拒绝；`--integrity` 仅在同时给 `--carrier-file` 时作交叉核对。
+- 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑，但 `prepare` 会先判插件：
+  npm `time` 视图不可用/形状非法、`time` 已有本次插件条目（accepted-not-visible）、没有本 tag 的
+  未结意图（arm 证据）、或已发布 carrier 的实测 integrity 与意图期望不符时**一律阻断**
+  （`plugin-time-unavailable` / `release-visibility-unknown` / `plugin-arm-evidence-missing` /
+  `artifact-identity-mismatch`），不得降级为「可续发插件」。CI 使用“排除自身 carrier 后的发布前沿”
+  校验 build；若期间已有更高版本发布，恢复必须被拒绝（不能借恢复把通道回退），只能重新分配。
+- **残留 submitted 意图**：若插件与 carrier 都已可见但发布意图仍是 `submitted`/`unknown`（例如上次
+  job 在 publish 后、mark-published 前退出），fully-published 重跑**不再只读成功**：`prepare` 报
+  `intent-open-needs-resume`，CI 的只读步骤以退出码 `2` 失败并打印本节恢复指引。按上面的第 1→2 步
+  诊断并用 registry 实测 integrity 关闭意图；不要重新发布、不要删 tag。
+- tag 已创建但 CI 失败且**从未提交 publish 请求**（无发布意图/unknown）时，才可在授权后删除 tag 重新分配；已部分发布或状态未知时必须走恢复流程（failed 需上面的证据文件）。
+- 发布日志：CI 只输出白名单 npm 错误码与结构化字段（`rejected` / `conflict` / `unknown`），
+  不 tail、不上传原始 npm 日志；本机排查时用 `node tools/lib/release-log.mjs sanitize --log <file>`
+  脱敏后查看，不要把原文贴进 issue/PR。
 - 迟到可见的版本不得覆盖已分配/已发布的更高 build；release-meta 的恢复记录保留。
 
 > 应急手工兜底：从受信发布源/维护者取得**同一次发布**的 APK + 完整清单，放入人工区（宿主不自动改写人工区），由宿主**读取时校验**后服务——校验发生在 `/update/manifest` 的清单结构校验与 `/update/plugin` 的 sha256 比对，人工区没有导入动作；不要用其他版本的 APK 顶替。
