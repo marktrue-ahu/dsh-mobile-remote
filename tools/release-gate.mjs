@@ -235,12 +235,14 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	// 但重跑必须**报告**残留的未关闭意图（m7）：发布已完成而意图没关闭时，需人工按
 	// docs/10-release.md §10.3 用 registry integrity 标记 published 并推送 release-meta。
 	let leftoverIntent = null;
+	const tagIntent = latestReleaseIntent(buildPolicy, tag);
+	const openTagIntent = tagIntent && OPEN_INTENT_STATUSES.includes(tagIntent.status) ? tagIntent : null;
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 		// #220 S1：双可见但意图未结时**不得**再走「已完成重跑」捷径（旧实现只打 warning 就
 		// 只读成功，于是关闭意图的步骤被永久跳过、后续发布被静默卡住）。这里必须显式阻断，
 		// 把恢复动作交给 docs/10-release.md §10.3（带证据的 mark-intent + 推送 release-meta）。
-		const lastIntent = latestReleaseIntent(buildPolicy, tag);
-		if (lastIntent && OPEN_INTENT_STATUSES.includes(lastIntent.status)) {
+		if (openTagIntent) {
+			const lastIntent = openTagIntent;
 			leftoverIntent = lastIntent;
 			return failResult(
 				[reason("intent-open-needs-resume", `${tag} 的插件与载体都已可见，但发布意图仍是 ${lastIntent.status}；不得按「已完成重跑」跳过关闭步骤`)],
@@ -256,6 +258,67 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	} else {
 		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag });
 		if (!intents.ok) return failResult(intents.reasons);
+	}
+
+	// ── #220 S1-2：给出 carrier-published 之前**必须先判 plugin** ────────────────────
+	// 顺序不可交换：carrier 可见只说明载体落地，插件可能已被接受但尚未可见（v3.4.1 的
+	// 迟到可见事故）。因此这里先读严格 time 视图，再允许任何「续发插件」的结论。
+	let timeView = { k: "unavailable", reason: "missing" };
+	try {
+		timeView = typeof adapters.npm.versionTimes === "function"
+			? adapters.npm.versionTimes(name)
+			: { k: "unavailable", reason: "missing" };
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	const timeHas = (version) => timeView.k === "valid" && timeView.value instanceof Map && timeView.value.has(version);
+	const timeDetail = timeView.k === "valid" ? "valid" : `unavailable:${timeView.reason}`;
+	const timeReport = { k: timeView.k, ...(timeView.k === "valid" ? { entries: [...timeView.value.keys()] } : { reason: timeView.reason }) };
+
+	// 状态=carrier 已可见、插件未可见：这正是「可续发插件」的分支，必须先证明插件未被接受。
+	if (state === PUBLISH_STATES.PARTIAL_CARRIER) {
+		if (timeView.k !== "valid") {
+			return failResult(
+				[reason("plugin-time-unavailable", `plugin ${pluginVersion} 的 npm time 视图不可用（${timeDetail}）：无法证明插件未被接受，禁止续发插件`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		if (timeHas(pluginVersion)) {
+			return failResult(
+				[reason("release-visibility-unknown", `plugin ${pluginVersion} 在 npm time 中已有条目但 versions 尚不可见：accepted-not-visible，禁止重发/禁止续发插件`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		// 没有 arm 证据（本 tag 的未结意图）→ 无法证明「插件从未被本次会话 arm」，不得降级续发。
+		if (!openTagIntent) {
+			return failResult(
+				[reason("plugin-arm-evidence-missing", `${tag} 没有对应的未结发布意图：无法证明插件 arm 属于本次会话，禁止续发插件`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		if (openTagIntent.pluginVersion !== pluginVersion || openTagIntent.carrierVersion !== carrierVersion) {
+			return failResult(
+				[reason("plugin-arm-evidence-mismatch", `${tag} 的意图是 ${openTagIntent.pluginVersion}/${openTagIntent.carrierVersion}，与本次 ${pluginVersion}/${carrierVersion} 不一致`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+	}
+
+	// 状态=两端都不可见：time 若已有本次坐标的正信号（accepted-not-visible），不得当作全新发布；
+	// 同 tag 有未结意图但 time 不可读时同样不能重发（无法证明上次请求未被接受）。
+	if (state === PUBLISH_STATES.FRESH) {
+		if (timeHas(pluginVersion) || timeHas(carrierVersion)) {
+			return failResult(
+				[reason("release-visibility-unknown", `本次 ${pluginVersion}/${carrierVersion} 在 npm time 中已有条目但 versions 不可见：accepted-not-visible，禁止重发`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		if (openTagIntent && timeView.k !== "valid") {
+			return failResult(
+				[reason("release-visibility-unknown", `同 tag 存在未结意图（${openTagIntent.status}）但 npm time 视图不可用（${timeDetail}）：无法证明上次请求未被接受，禁止重发`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
 	}
 
 	const published = readPublishedCarriers({ npm: adapters.npm, packageName: name });
@@ -373,6 +436,8 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		channelDecision: channelDecision.action,
 		channelDecisionReason: channelDecision.reason,
 		channelConverged: state === PUBLISH_STATES.FULLY_PUBLISHED,
+		timeView: timeReport,
+		pluginEvidence: state === PUBLISH_STATES.PARTIAL_CARRIER ? "clear-to-resume-plugin" : "not-applicable",
 		leftoverIntent,
 		policy,
 	};

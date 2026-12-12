@@ -35,6 +35,8 @@ function makeGateFixture(t, {
 	distTags = { latest: "3.2.3-rc.1", alpha: "3.2.3-alpha.1", app: "3.2.3-rc.1-app" },
 	intents = [],
 	policy = null,
+	// #220 S1：默认给「合法空 time 视图」（包存在、本视图无条目）；需要测缺失/非法/正信号时显式覆盖。
+	times = { k: "valid", value: {} },
 } = {}) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-release-gate-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -78,7 +80,7 @@ function makeGateFixture(t, {
 		tags: [],
 		tagFiles: {},
 		remoteTags: {},
-		npm: { versions, metadata, distTags, tarballs: {} },
+		npm: { versions, metadata, distTags, tarballs: {}, times },
 	};
 	const stateFile = writeFakeState(dir, state);
 	const callsFile = path.join(dir, "fake-calls.jsonl");
@@ -146,7 +148,13 @@ test("gate prepare: fully-published old tag rerun is idempotent read-only (no ch
 
 test("gate prepare: partial carrier recovery excludes own carrier; newer published version rejects recovery", async (t) => {
 	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("own") };
-	const partial = makeGateFixture(t, { carriers: [own], carrierVisible: true });
+	// #220 S1：partial-carrier 续发插件必须有 arm 证据（本 tag 的未结意图）——真实流程在
+	// publish 之前一定写过 submitted 意图，没有它说明 carrier 是被流程外发出去的。
+	const armEvidence = [{
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+		build: 33, status: "submitted",
+	}];
+	const partial = makeGateFixture(t, { carriers: [own], carrierVisible: true, intents: armEvidence });
 	const result = await prepare(partial, "v3.2.4-alpha.2");
 	assert.equal(result.ok, true, JSON.stringify(result.reasons));
 	assert.equal(result.state, "partial-carrier");
@@ -156,6 +164,7 @@ test("gate prepare: partial carrier recovery excludes own carrier; newer publish
 	const expired = makeGateFixture(t, {
 		carriers: [own, { version: "3.2.4-alpha.3-app", appVersion: "3.2.4+34", integrity: fixtureIntegrity("newer") }],
 		carrierVisible: true,
+		intents: armEvidence,
 	});
 	const expiredResult = await prepare(expired, "v3.2.4-alpha.2");
 	assert.equal(expiredResult.ok, false);
@@ -451,6 +460,10 @@ test("gate prepare: alpha channel anti-rollback — candidate older than current
 		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("own-alpha2") }],
 		carrierVisible: true,
 		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.3", app: "3.2.4-alpha.3-app" },
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, status: "submitted",
+		}],
 	});
 	const partialResult = await prepare(partial, "v3.2.4-alpha.2");
 	assert.equal(partialResult.ok, true, JSON.stringify(partialResult.reasons));
@@ -524,6 +537,111 @@ test("gate prepare: 双可见但意图未结（submitted/unknown）→ intent-op
 		assert.equal(result.leftoverIntent?.status, status);
 		assert.equal(sink.total(), 0, `${status}: 阻断路径的 npm publish / dist-tag / release-meta 写次数必须为 0`);
 	}
+});
+
+// ── #220 S1-2：carrier 可见不得掩盖 plugin（顺序：先判 plugin 再给 carrier-published）──
+
+test("gate prepare: partial-carrier 续发插件前先判 plugin —— time 正信号/不可用/无 arm 证据都阻断", async (t) => {
+	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("own") };
+	const intent = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+		build: 33, status: "submitted",
+	};
+	const base = { carriers: [own], carrierVisible: true, intents: [intent] };
+
+	// 插件在 time 中已有条目（accepted-not-visible）→ 禁止续发插件（绝不降级为「可续发」）。
+	const acceptedNotVisible = makeGateFixture(t, {
+		...base,
+		times: { k: "valid", value: { "3.2.4-alpha.2": "2026-12-12T06:00:00.000Z" } },
+	});
+	const sink1 = createWriteSink({ policyFile: acceptedNotVisible.policyFile, callsFile: acceptedNotVisible.callsFile });
+	const blocked = await prepare(acceptedNotVisible, "v3.2.4-alpha.2");
+	assert.equal(blocked.ok, false);
+	assert.ok(codes(blocked).includes("release-visibility-unknown"));
+	assert.equal(sink1.total(), 0, "阻断路径写次数必须为 0");
+
+	// time 不可用（缺失/非法）→ 无法证明插件未被接受 → 禁止续发插件。
+	for (const times of [null, "not-an-object", { k: "unavailable", reason: "timeout" }]) {
+		const fixture = makeGateFixture(t, { ...base, times });
+		const result = await prepare(fixture, "v3.2.4-alpha.2");
+		assert.equal(result.ok, false, JSON.stringify(times));
+		assert.ok(codes(result).includes("plugin-time-unavailable"), JSON.stringify(times));
+	}
+
+	// 没有 arm 证据（本 tag 无未结意图）→ 不得续发插件。
+	const noArm = makeGateFixture(t, { carriers: [own], carrierVisible: true, intents: [] });
+	const noArmResult = await prepare(noArm, "v3.2.4-alpha.2");
+	assert.equal(noArmResult.ok, false);
+	assert.ok(codes(noArmResult).includes("plugin-arm-evidence-missing"));
+
+	// 意图与本次坐标不一致 → 也不是本次会话的 arm 证据。
+	const mismatched = makeGateFixture(t, {
+		carriers: [own],
+		carrierVisible: true,
+		intents: [{ ...intent, pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app" }],
+	});
+	const mismatchResult = await prepare(mismatched, "v3.2.4-alpha.2");
+	assert.equal(mismatchResult.ok, false);
+	assert.ok(codes(mismatchResult).includes("plugin-arm-evidence-mismatch"));
+
+	// 证据齐备（time 合法且无插件条目 + arm 证据匹配）→ 允许续发插件。
+	const clear = makeGateFixture(t, base);
+	const clearResult = await prepare(clear, "v3.2.4-alpha.2");
+	assert.equal(clearResult.ok, true, JSON.stringify(clearResult.reasons));
+	assert.equal(clearResult.state, "partial-carrier");
+	assert.equal(clearResult.pluginEvidence, "clear-to-resume-plugin");
+});
+
+test("v3.4.1 事故序列重放：carrier 迟到可见 40 分钟，任何阶段都不得重发", async (t) => {
+	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("v341") };
+	const intent = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+		build: 33, status: "submitted",
+	};
+
+	// 阶段 1：提交前（carrier 请求已发）——时间视图里还没有条目。
+	const before = makeGateFixture(t, { times: { k: "valid", value: {} } });
+	assert.equal((await prepare(before, "v3.2.4-alpha.2")).state, "fresh");
+
+	// 阶段 2：carrier 请求被接受但 versions 尚不可见（time 已有 carrier 条目）→ 阻断，写 0。
+	const accepted = makeGateFixture(t, {
+		intents: [intent],
+		times: { k: "valid", value: { "3.2.4-alpha.2-app": "2026-12-12T06:00:00.000Z" } },
+	});
+	const sink = createWriteSink({ policyFile: accepted.policyFile, callsFile: accepted.callsFile });
+	const lateWindow = await prepare(accepted, "v3.2.4-alpha.2");
+	assert.equal(lateWindow.ok, false);
+	assert.ok(codes(lateWindow).includes("release-visibility-unknown"));
+	assert.equal(lateWindow.state, "fresh", "versions 未更新 → 仍视为 fresh，但已被时间证据阻断");
+	assert.equal(sink.total(), 0, "迟到可见窗口内不得有任何发布/标签/账本写");
+
+	// 阶段 3：40 分钟后 carrier 可见、plugin 未发 → 允许续发插件（先判 plugin：time 无插件条目）。
+	const carrierVisible = makeGateFixture(t, {
+		carriers: [own],
+		carrierVisible: true,
+		intents: [intent],
+		times: { k: "valid", value: { "3.2.4-alpha.2-app": "2026-12-12T06:40:00.000Z" } },
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.1", app: "3.2.4-alpha.1-app" },
+	});
+	const resume = await prepare(carrierVisible, "v3.2.4-alpha.2");
+	assert.equal(resume.ok, true, JSON.stringify(resume.reasons));
+	assert.equal(resume.state, "partial-carrier");
+	assert.equal(resume.pluginEvidence, "clear-to-resume-plugin");
+
+	// 阶段 4：两端都可见、意图仍未关闭（job 在 mark-published 前被杀）→ 只读重跑必须阻断。
+	const bothVisible = makeGateFixture(t, {
+		carriers: [own],
+		pluginVisible: true,
+		carrierVisible: true,
+		intents: [intent],
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+	});
+	const sink2 = createWriteSink({ policyFile: bothVisible.policyFile, callsFile: bothVisible.callsFile });
+	const residual = await prepare(bothVisible, "v3.2.4-alpha.2");
+	assert.equal(residual.state, "fully-published");
+	assert.equal(residual.ok, false);
+	assert.ok(codes(residual).includes("intent-open-needs-resume"));
+	assert.equal(sink2.total(), 0);
 });
 
 test("gate prepare: fully-published 只读重跑把通道收敛纳入判定（通道落后 → channel-not-converged）", async (t) => {

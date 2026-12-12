@@ -4,6 +4,7 @@
 // 所有 git / npm 访问都从 state.json 读取，零网络、零真实仓库写入。
 // 需要记录副作用的测试可设置 DSH_RELEASE_FAKE_CALLS=<jsonl>，createBranchWithFile 会追加一行。
 import fs from "node:fs";
+import { normalizeVersionTimes } from "../../tools/lib/release-adapters.mjs";
 
 function readState(env) {
 	const file = env.DSH_RELEASE_FAKE_STATE;
@@ -89,12 +90,20 @@ export function createAdapters({ env = process.env, packageName = null } = {}) {
 			recordCall(env, { kind: "npm.distTagRemove", args: args.map(String) });
 			throw new Error("fake npm: dist-tag rm 是写操作（S1 危险路径不得触达）");
 		},
+		// `state.npm.times` 支持三种写法（测试按需选）：
+		//   1. 省略 → unavailable/missing（最严格：读不到）；
+		//   2. 显式 View `{k:"valid", value:{版本:时间戳}}` / `{k:"unavailable", reason}`；
+		//   3. 原始 npm `time` 形状（普通对象）→ 交给真实 normalizeVersionTimes 归类。
 		versionTimes(pkg = packageName) {
 			recordCall(env, { kind: "npm.versionTimes", pkg: String(pkg) });
 			if (state.npm?.timesError) throw new Error(state.npm.timesError);
 			const times = state.npm?.times;
 			if (times === undefined) return { k: "unavailable", reason: "missing" };
-			return times;
+			if (times !== null && typeof times === "object" && !Array.isArray(times) && typeof times.k === "string") {
+				if (times.k === "valid") return { k: "valid", value: new Map(Object.entries(times.value ?? {})) };
+				return { k: "unavailable", reason: times.reason ?? "malformed" };
+			}
+			return normalizeVersionTimes(times);
 		},
 	};
 	return { git, npm };
