@@ -26,10 +26,12 @@ import {
 	compareSemver,
 	assertNoOpenReleaseIntents,
 	assertPublishStateSupported,
+	channelConvergence,
 	classifyPublishState,
 	computePublishedFrontier,
 	frontierInputFromCarriers,
 	latestDistTagDecision,
+	latestReleaseIntent,
 	markReleaseIntent,
 	parseAppVersion,
 	parseBuildPolicy,
@@ -234,7 +236,23 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	// docs/10-release.md §10.3 用 registry integrity 标记 published 并推送 release-meta。
 	let leftoverIntent = null;
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
-		leftoverIntent = [...(buildPolicy.intents ?? [])].reverse().find((intent) => intent.tag === tag && OPEN_INTENT_STATUSES.includes(intent.status)) ?? null;
+		// #220 S1：双可见但意图未结时**不得**再走「已完成重跑」捷径（旧实现只打 warning 就
+		// 只读成功，于是关闭意图的步骤被永久跳过、后续发布被静默卡住）。这里必须显式阻断，
+		// 把恢复动作交给 docs/10-release.md §10.3（带证据的 mark-intent + 推送 release-meta）。
+		const lastIntent = latestReleaseIntent(buildPolicy, tag);
+		if (lastIntent && OPEN_INTENT_STATUSES.includes(lastIntent.status)) {
+			leftoverIntent = lastIntent;
+			return failResult(
+				[reason("intent-open-needs-resume", `${tag} 的插件与载体都已可见，但发布意图仍是 ${lastIntent.status}；不得按「已完成重跑」跳过关闭步骤`)],
+				{
+					state,
+					pluginVisible,
+					carrierVisible,
+					leftoverIntent,
+					nextAction: "按 docs/10-release.md §10.3 用 registry 实测 integrity 执行 mark-intent --status published（或带证据 --status failed）并推送 release-meta；禁止重新发布/删 tag",
+				},
+			);
+		}
 	} else {
 		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag });
 		if (!intents.ok) return failResult(intents.reasons);
@@ -314,6 +332,21 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		}
 	}
 
+	// #220 S1：只读重跑必须把「通道是否收敛」纳入判定。双可见 + 意图已结但消费者通道
+	// 落后于本次候选时不得报成功——否则通道失败会被只读 PASS 掩盖（R5）。
+	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
+		const convergence = channelConvergence({
+			tagKind: parsedTag.kind,
+			pluginVersion,
+			channelTag: pluginTag,
+			channelCurrent,
+			latestCurrent: latestBefore,
+		});
+		if (!convergence.ok) {
+			return failResult(convergence.reasons, { state, pluginVisible, carrierVisible, convergence });
+		}
+	}
+
 	return {
 		ok: true,
 		reasons: [],
@@ -339,6 +372,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		channelCurrent,
 		channelDecision: channelDecision.action,
 		channelDecisionReason: channelDecision.reason,
+		channelConverged: state === PUBLISH_STATES.FULLY_PUBLISHED,
 		leftoverIntent,
 		policy,
 	};
@@ -492,6 +526,17 @@ async function cmdVerifyTags(options) {
 	return { ...result, distTags };
 }
 
+/** 「人工/不确定」类 reason：对应设计 §5 的 manual/inconclusive 语义（CLI 进程码 2）。 */
+const MANUAL_REASON_CODES = new Set([
+	"intent-open-needs-resume",
+	"channel-not-converged",
+	"channel-invalid",
+	"artifact-identity-missing",
+	"carrier-integrity-mismatch",
+	"app-pointer-not-carrier",
+	"app-pointer-rolled-back",
+]);
+
 async function cmdVerifyReadonly(options) {
 	const policyResult = loadPolicyFile(options.policy);
 	if (!policyResult.ok) return failResult(policyResult.reasons);
@@ -514,23 +559,33 @@ async function cmdVerifyReadonly(options) {
 		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
 	}
 	const reasons = [];
-	if (!versions.includes(pluginVersion)) reasons.push(reason("plugin-version-missing", `${packageName}@${pluginVersion}`));
-	if (!versions.includes(carrierVersion)) reasons.push(reason("carrier-version-missing", `${packageName}@${carrierVersion}`));
+	const pluginVisible = versions.includes(pluginVersion);
+	const carrierVisible = versions.includes(carrierVersion);
+	if (!pluginVisible) reasons.push(reason("plugin-version-missing", `${packageName}@${pluginVersion}`));
+	if (!carrierVisible) reasons.push(reason("carrier-version-missing", `${packageName}@${carrierVersion}`));
 	let carrierMetadata = null;
 	try {
 		carrierMetadata = adapters.npm.viewVersion(packageName, carrierVersion);
 	} catch (error) {
 		reasons.push(reason("npm-metadata-unavailable", String(error?.message ?? error)));
 	}
-	const publishedIntent = [...(policy.intents ?? [])]
-		.reverse()
-		.find((intent) => intent.tag === options.tag && intent.status === "published");
-	if (publishedIntent?.integrity && carrierMetadata) {
-		const observed = carrierMetadata?.dist?.integrity;
-		if (typeof observed === "string" && observed !== publishedIntent.integrity) {
-			reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observed} intent=${publishedIntent.integrity}`));
-		}
+
+	// #220 S1：只读诊断不得把「双可见但意图未结」报成成功（旧实现会只读 PASS，于是关闭
+	// 意图的步骤永远没人做）。这里显式给出 stable reason，同时继续输出完整诊断。
+	const tagIntent = latestReleaseIntent(policy, options.tag);
+	const openIntent = tagIntent && OPEN_INTENT_STATUSES.includes(tagIntent.status) ? tagIntent : null;
+	if (openIntent) {
+		reasons.push(reason("intent-open-needs-resume", `${options.tag} 的发布意图仍是 ${openIntent.status}：可见 ≠ 已结，需按 §10.3 带证据关闭`));
 	}
+	const publishedIntent = tagIntent?.status === "published" ? tagIntent : null;
+	// 缺证一律不结算：published 意图声称的 integrity 无法从 registry 观测时按身份缺失阻断。
+	const observedIntegrity = typeof carrierMetadata?.dist?.integrity === "string" ? carrierMetadata.dist.integrity : null;
+	if (publishedIntent?.integrity && observedIntegrity === null) {
+		reasons.push(reason("artifact-identity-missing", `${carrierVersion}: registry 未给出 dist.integrity，无法核验已发布身份`));
+	} else if (publishedIntent?.integrity && observedIntegrity !== publishedIntent.integrity) {
+		reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observedIntegrity} intent=${publishedIntent.integrity}`));
+	}
+
 	const distTags = await (async () => {
 		try {
 			return adapters.npm.distTags(packageName);
@@ -549,7 +604,44 @@ async function cmdVerifyReadonly(options) {
 			reasons.push(reason("app-pointer-rolled-back", `app=${appCurrent} 早于 ${candidatePlugin}`));
 		}
 	}
-	return { ok: reasons.length === 0, reasons, distTags, pluginVisible: true, carrierVisible: versions.includes(carrierVersion) };
+
+	// 通道收敛（docs §10.3 / R5）：只读判定也要看消费者通道是否至少追平本次候选。
+	const convergence = channelConvergence({
+		tagKind: parsedTag.kind,
+		pluginVersion,
+		channelTag: parsedTag.kind,
+		channelCurrent: distTags?.[parsedTag.kind] ?? null,
+		latestCurrent: distTags?.latest ?? null,
+	});
+	if (!convergence.ok) reasons.push(...convergence.reasons);
+
+	const blockers = reasons.map((item) => item.code);
+	const verdict = blockers.length === 0
+		? "historical-readonly"
+		: blockers.some((code) => MANUAL_REASON_CODES.has(code)) ? "manual" : "inconclusive";
+	return {
+		ok: reasons.length === 0,
+		reasons,
+		manual: verdict === "manual",
+		verdict,
+		readonly: true,
+		nextAction: verdict === "manual"
+			? "只读诊断到此为止（本命令零写入）：按 docs/10-release.md §10.3 关闭意图/修复通道后再重跑；禁止重新发布、禁止删 tag"
+			: null,
+		diagnosis: {
+			tag: options.tag,
+			pluginVersion,
+			carrierVersion,
+			pluginVisible,
+			carrierVisible,
+			observedIntegrity,
+			intentStatus: tagIntent?.status ?? null,
+			appCurrent,
+			channel: convergence.channel,
+			channelCurrent: convergence.current,
+		},
+		distTags,
+	};
 }
 
 /**
@@ -616,7 +708,9 @@ function printHuman(command, result) {
 	if (!result.ok) {
 		for (const item of result.reasons ?? []) console.log(`FAIL ${item.code} (${item.detail})`);
 		console.log(`REASONS: ${(result.reasons ?? []).map((item) => item.code).join(",")}`);
-		console.log("RESULT: FAIL");
+		if (result.verdict) console.log(`VERDICT: ${result.verdict}`);
+		if (result.nextAction) console.log(`NEXT: ${result.nextAction}`);
+		console.log(`RESULT: ${result.manual ? "MANUAL" : "FAIL"}`);
 		return;
 	}
 	if (command === "prepare") {
@@ -633,7 +727,7 @@ function printHuman(command, result) {
 	} else if (command === "verify-tags") {
 		console.log(`dist-tags=${JSON.stringify(result.distTags ?? {})}`);
 	} else if (command === "verify-readonly") {
-		console.log(`read-only verification ok; dist-tags=${JSON.stringify(result.distTags ?? {})}`);
+		console.log(`read-only verification ok; verdict=${result.verdict ?? "historical-readonly"}; dist-tags=${JSON.stringify(result.distTags ?? {})}`);
 	} else {
 		console.log(`${command}: changed=${result.changed ?? false}`);
 	}
@@ -667,7 +761,8 @@ async function main(argv) {
 	}
 	if (options.json) process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
 	else printHuman(options.command, result);
-	return result.ok ? 0 : 1;
+	// 设计 §5 的建议进程码：0=可证结论（不等于发布成功）、2=manual/inconclusive、1=调用/基础设施错误。
+	return result.ok ? 0 : (result.manual ? 2 : 1);
 }
 
 const invoked = process.argv[1] ? path.resolve(process.argv[1]) === fileURLToPath(import.meta.url) : false;

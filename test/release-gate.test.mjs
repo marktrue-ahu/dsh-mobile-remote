@@ -18,6 +18,7 @@ import {
 	writeFakeState,
 } from "./helpers/release-fixtures.mjs";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
+import { createWriteSink } from "./helpers/release-write-sink.mjs";
 import { gatePrepare } from "../tools/release-gate.mjs";
 import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
 
@@ -80,8 +81,11 @@ function makeGateFixture(t, {
 		npm: { versions, metadata, distTags, tarballs: {} },
 	};
 	const stateFile = writeFakeState(dir, state);
-	const adapters = createAdapters({ env: { ...process.env, DSH_RELEASE_FAKE_STATE: stateFile } });
-	return { dir, root, policyFile, stateFile, adapters, policy: policySeed };
+	const callsFile = path.join(dir, "fake-calls.jsonl");
+	const adapters = createAdapters({
+		env: { ...process.env, DSH_RELEASE_FAKE_STATE: stateFile, DSH_RELEASE_FAKE_CALLS: callsFile },
+	});
+	return { dir, root, policyFile, stateFile, callsFile, adapters, policy: policySeed };
 }
 
 function prepare(fixture, tag, extra = {}) {
@@ -277,8 +281,9 @@ test("gate prepare: unknown/unclosed intent blocks publish; same tag submitted a
 	assert.equal(sameTag.ok, false, "unknown 必须先人工恢复，连同一 tag 重跑也阻断");
 	assert.ok(codes(sameTag).includes("release-intent-unknown"));
 
-	// 已完全发布的旧 tag 只读重跑不受其它 unknown 意图影响（阻断的是后续发布/通道移动）。
-	const publishedRerun = makeGateFixture(t, {
+	// #220 S1（原期望固化了不安全前提）：旧实现里「已完全发布的旧 tag + 本 tag 意图未结」只读
+	// 成功、只打 warning，于是关闭意图的步骤永远没人做。现在必须 fail-closed 并给出 stable reason。
+	const publishedRerunSameTag = makeGateFixture(t, {
 		pluginVersion: "3.2.4-alpha.1",
 		carriers: [{ version: "3.2.4-alpha.1-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("alpha1") }],
 		pluginVisible: true,
@@ -286,9 +291,24 @@ test("gate prepare: unknown/unclosed intent blocks publish; same tag submitted a
 		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
 		intents: [unknownIntent],
 	});
-	const readOnly = await prepare(publishedRerun, "v3.2.4-alpha.1");
-	assert.equal(readOnly.ok, true, JSON.stringify(readOnly.reasons));
-	assert.equal(readOnly.state, "fully-published");
+	const readOnlySameTag = await prepare(publishedRerunSameTag, "v3.2.4-alpha.1");
+	assert.equal(readOnlySameTag.ok, false, "双可见但本 tag 意图未结不得报成功");
+	assert.equal(readOnlySameTag.state, "fully-published", "状态判定仍要输出，供人按 §10.3 恢复");
+	assert.ok(codes(readOnlySameTag).includes("intent-open-needs-resume"));
+	assert.equal(readOnlySameTag.leftoverIntent?.status, "unknown");
+
+	// 其它 tag 的 unknown 意图不阻断「历史 tag 只读重跑」（它阻断的是新发布/通道移动）。
+	const publishedRerunOtherTag = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.1",
+		carriers: [{ version: "3.2.4-alpha.1-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("alpha1") }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+		intents: [{ ...unknownIntent, tag: "v3.2.4-alpha.9", pluginVersion: "3.2.4-alpha.9", carrierVersion: "3.2.4-alpha.9-app" }],
+	});
+	const readOnlyOtherTag = await prepare(publishedRerunOtherTag, "v3.2.4-alpha.1");
+	assert.equal(readOnlyOtherTag.ok, true, JSON.stringify(readOnlyOtherTag.reasons));
+	assert.equal(readOnlyOtherTag.state, "fully-published");
 
 	const submitted = makeGateFixture(t, {
 		intents: [{ ...unknownIntent, tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", status: "submitted" }],
@@ -316,7 +336,8 @@ test("delayed visibility: submitted intent lets the same tag resume; after visib
 	assert.equal(resume.ok, true, JSON.stringify(resume.reasons));
 	assert.equal(resume.state, "fresh");
 
-	// 迟到可见：下一次运行看到 plugin+carrier，进入 fully-published 只读幂等。
+	// 迟到可见（v3.4.1 事故序列）：下一次运行看到 plugin+carrier，但意图仍是 submitted →
+	// #220 S1 要求显式阻断（intent-open-needs-resume），不能只读 PASS 把未结会话留成绿色。
 	const visible = makeGateFixture(t, {
 		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("late") }],
 		pluginVisible: true,
@@ -324,8 +345,10 @@ test("delayed visibility: submitted intent lets the same tag resume; after visib
 		intents: [intent],
 	});
 	const late = await prepare(visible, "v3.2.4-alpha.2");
-	assert.equal(late.ok, true, JSON.stringify(late.reasons));
 	assert.equal(late.state, "fully-published");
+	assert.equal(late.ok, false, "双可见 + 意图未结不得只读成功");
+	assert.ok(codes(late).includes("intent-open-needs-resume"));
+	assert.match(String(late.nextAction ?? ""), /§10\.3/);
 });
 
 // ── record / mark intent + verify CLI ─────────────────────────────────────────────
@@ -479,7 +502,9 @@ test("verify-tags CLI: channel staging accepts unchanged channel and rejects a m
 	assert.ok(JSON.parse(moved.stdout).reasons.some((item) => item.code === "channel-not-preserved"));
 });
 
-test("gate prepare: fully-published rerun reports leftover submitted/unknown intent (m7) without failing read-only", async (t) => {
+test("gate prepare: 双可见但意图未结（submitted/unknown）→ intent-open-needs-resume 且写次数为 0", async (t) => {
+	// 原期望「fully-published 重跑只读成功 + warning」固化了不安全前提：绿色重跑把未结会话
+	// 永久留在账本里，后续发布被静默阻断。现在必须阻断并指向 §10.3 的证据化恢复。
 	for (const status of ["submitted", "unknown"]) {
 		const fixture = makeGateFixture(t, {
 			pluginVersion: "3.2.4-alpha.1",
@@ -491,11 +516,121 @@ test("gate prepare: fully-published rerun reports leftover submitted/unknown int
 				tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app", build: 33, status,
 			}],
 		});
+		const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
 		const result = await prepare(fixture, "v3.2.4-alpha.1");
-		assert.equal(result.ok, true, JSON.stringify(result.reasons));
+		assert.equal(result.ok, false, `${status}: 双可见未结不得报成功`);
+		assert.ok(codes(result).includes("intent-open-needs-resume"), `${status}: 必须给出明确 reason`);
 		assert.equal(result.state, "fully-published");
 		assert.equal(result.leftoverIntent?.status, status);
+		assert.equal(sink.total(), 0, `${status}: 阻断路径的 npm publish / dist-tag / release-meta 写次数必须为 0`);
 	}
+});
+
+test("gate prepare: fully-published 只读重跑把通道收敛纳入判定（通道落后 → channel-not-converged）", async (t) => {
+	const publishedIntent = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+		build: 33, status: "published", integrity: fixtureIntegrity("converged"),
+	};
+	const lagging = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.2",
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("converged") }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.1", app: "3.2.4-alpha.2-app" },
+		intents: [publishedIntent],
+	});
+	const sink = createWriteSink({ policyFile: lagging.policyFile, callsFile: lagging.callsFile });
+	const blocked = await prepare(lagging, "v3.2.4-alpha.2");
+	assert.equal(blocked.ok, false, "通道落后于候选时不得只读成功");
+	assert.ok(codes(blocked).includes("channel-not-converged"));
+	assert.equal(blocked.convergence?.channel, "alpha");
+	assert.equal(blocked.convergence?.current, "3.2.4-alpha.1");
+	assert.equal(sink.total(), 0, "阻断路径写次数必须为 0");
+
+	// 通道追平后同一输入只读成功（历史候选不要求相等，只要求不落后）。
+	const converged = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.2",
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("converged") }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.3", app: "3.2.4-alpha.3-app" },
+		intents: [publishedIntent],
+	});
+	const ok = await prepare(converged, "v3.2.4-alpha.2");
+	assert.equal(ok.ok, true, JSON.stringify(ok.reasons));
+	assert.equal(ok.state, "fully-published");
+	assert.equal(ok.leftoverIntent, null);
+});
+
+test("verify-readonly：残留 submitted 意图 → manual（exit 2）+ 完整诊断 + 写次数为 0", (t) => {
+	const fixture = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.2",
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("residual") }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, status: "submitted",
+		}],
+	});
+	const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile, DSH_RELEASE_FAKE_CALLS: fixture.callsFile };
+	const result = runGateCli([
+		"verify-readonly", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	], env);
+	assert.equal(result.status, 2, result.stdout + result.stderr);
+	const report = JSON.parse(result.stdout);
+	assert.equal(report.ok, false);
+	assert.equal(report.manual, true);
+	assert.equal(report.verdict, "manual");
+	assert.ok(report.reasons.some((item) => item.code === "intent-open-needs-resume"));
+	// 仍可只读诊断（§10.3 要求）：双端可见性、意图状态、通道、app 指针都在报告里。
+	assert.equal(report.diagnosis.pluginVisible, true);
+	assert.equal(report.diagnosis.carrierVisible, true);
+	assert.equal(report.diagnosis.intentStatus, "submitted");
+	assert.equal(report.diagnosis.channel, "alpha");
+	assert.equal(report.diagnosis.channelCurrent, "3.2.4-alpha.2");
+	assert.equal(sink.total(), 0, "只读诊断不得有任何写（npm/dist-tag/release-meta/策略文件）");
+});
+
+test("verify-readonly：已结意图 + registry integrity 不符/不可得 → manual，不结算为成功", (t) => {
+	const baseIntent = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+		build: 33, status: "published", integrity: fixtureIntegrity("expected"),
+	};
+	const drift = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.2",
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("observed") }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+		intents: [baseIntent],
+	});
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: drift.stateFile };
+	const mismatch = runGateCli([
+		"verify-readonly", "--policy", drift.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--root", drift.root, "--adapters", FAKE_ADAPTERS, "--json",
+	], env);
+	assert.equal(mismatch.status, 2, mismatch.stdout + mismatch.stderr);
+	assert.ok(JSON.parse(mismatch.stdout).reasons.some((item) => item.code === "carrier-integrity-mismatch"));
+
+	// 已结意图 + 一致 integrity → 只读结论（exit 0），verdict=historical-readonly。
+	const consistent = makeGateFixture(t, {
+		pluginVersion: "3.2.4-alpha.2",
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: baseIntent.integrity }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+		intents: [baseIntent],
+	});
+	const ok = runGateCli([
+		"verify-readonly", "--policy", consistent.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--root", consistent.root, "--adapters", FAKE_ADAPTERS, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: consistent.stateFile });
+	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).verdict, "historical-readonly");
 });
 
 test("release-gate CLI: verify-package asserts BUILD vs manifest.app.version and carrier identity (m8)", (t) => {

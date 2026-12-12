@@ -16,7 +16,7 @@ function recordCall(env, entry) {
 	fs.appendFileSync(env.DSH_RELEASE_FAKE_CALLS, `${JSON.stringify(entry)}\n`, "utf8");
 }
 
-export function createAdapters({ env = process.env } = {}) {
+export function createAdapters({ env = process.env, packageName = null } = {}) {
 	const state = readState(env);
 	const git = {
 		fetch({ remotes = ["origin", "github"] } = {}) {
@@ -52,6 +52,7 @@ export function createAdapters({ env = process.env } = {}) {
 		},
 		createBranchWithFile(args) {
 			recordCall(env, { kind: "git.createBranchWithFile", ...args });
+			if (state.forbidWrites) throw new Error("fake git: createBranchWithFile 是写操作（S1 危险路径不得触达）");
 			return { branch: args.branch, commit: "f".repeat(40), base: "e".repeat(40), path: args.path };
 		},
 	};
@@ -73,6 +74,27 @@ export function createAdapters({ env = process.env } = {}) {
 			const file = state.npm?.tarballs?.[version];
 			if (!file) throw new Error(`fake tarball missing: ${version}`);
 			return { file, filename: file.split("/").pop() };
+		},
+		// #220 S1：发布端写操作只用于**计数**（test/helpers/release-write-sink.mjs 断言为 0）。
+		// 假夹具一被调用就记录并抛错：危险路径若真的走到发布/移动 tag，测试会以写次数 > 0 失败。
+		publish(...args) {
+			recordCall(env, { kind: "npm.publish", args: args.map(String) });
+			throw new Error("fake npm: publish 是写操作（S1 危险路径不得触达）");
+		},
+		distTagAdd(...args) {
+			recordCall(env, { kind: "npm.distTagAdd", args: args.map(String) });
+			throw new Error("fake npm: dist-tag add 是写操作（S1 危险路径不得触达）");
+		},
+		distTagRemove(...args) {
+			recordCall(env, { kind: "npm.distTagRemove", args: args.map(String) });
+			throw new Error("fake npm: dist-tag rm 是写操作（S1 危险路径不得触达）");
+		},
+		versionTimes(pkg = packageName) {
+			recordCall(env, { kind: "npm.versionTimes", pkg: String(pkg) });
+			if (state.npm?.timesError) throw new Error(state.npm.timesError);
+			const times = state.npm?.times;
+			if (times === undefined) return { k: "unavailable", reason: "missing" };
+			return times;
 		},
 	};
 	return { git, npm };

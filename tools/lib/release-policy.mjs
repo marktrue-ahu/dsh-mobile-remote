@@ -849,3 +849,74 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 export function hasOpenReleaseIntents(policy) {
 	return openReleaseIntents(policy).length > 0;
 }
+
+/** 同一 tag 的最近一条意图（没有则 null）。用于判定「已可见但意图未关闭」。 */
+export function latestReleaseIntent(policy, tag) {
+	const intents = Array.isArray(policy?.intents) ? policy.intents : [];
+	for (let index = intents.length - 1; index >= 0; index -= 1) {
+		if (intents[index]?.tag === tag) return intents[index];
+	}
+	return null;
+}
+
+/**
+ * 只读通道收敛判定（docs/10-release.md §10.3、设计 §5 的 R5）。
+ *
+ * 已发布旧 tag 重跑**不要求** channel 等于该旧候选（历史候选可以落后），但消费者通道
+ * 不得落后于本次候选，且指针必须是合法插件版本；否则「只读成功」就是假的（双可见但
+ * 通道没跟上）。只判本次发布自己的目标通道：alpha/rc 看自己的 channel，stable 看 latest。
+ *
+ * @param {{tagKind?:string, pluginVersion:string, channelTag?:string|null,
+ *   channelCurrent?:string|null, latestCurrent?:string|null}} input
+ * @returns {{ok:boolean, reasons:object[], verdict:"converged"|"behind"|"invalid"|"unset"|"not-applicable",
+ *   channel:string|null, current:string|null, candidate:string}}
+ */
+export function channelConvergence({ tagKind, pluginVersion, channelTag = null, channelCurrent = null, latestCurrent = null } = {}) {
+	const candidate = String(pluginVersion ?? "");
+	const channel = tagKind === "stable"
+		? "latest"
+		: (channelTag ?? (tagKind === "alpha" || tagKind === "rc" ? tagKind : null));
+	const base = { channel, current: null, candidate };
+	if (channel === null) return { ok: true, reasons: [], verdict: "not-applicable", ...base };
+	const raw = channel === "latest" ? latestCurrent : channelCurrent;
+	const current = raw === null || raw === undefined ? "" : String(raw);
+	if (current === "") {
+		return {
+			ok: false,
+			reasons: [reason("channel-not-converged", `${channel} 未设置：无法证明通道已收敛到 ${candidate} 或更高`)],
+			verdict: "unset",
+			...base,
+		};
+	}
+	if (!isPluginVersion(current)) {
+		return {
+			ok: false,
+			reasons: [reason("channel-invalid", `${channel}=${JSON.stringify(current)} 不是合法插件版本`)],
+			verdict: "invalid",
+			channel,
+			current,
+			candidate,
+		};
+	}
+	if (!isPluginVersion(candidate)) {
+		return {
+			ok: false,
+			reasons: [reason("candidate-plugin-version-invalid", JSON.stringify(candidate))],
+			verdict: "invalid",
+			channel,
+			current,
+			candidate,
+		};
+	}
+	if (compareSemver(current, candidate) < 0) {
+		return {
+			ok: false,
+			reasons: [reason("channel-not-converged", `${channel}=${current} 落后于本次候选 ${candidate}`)],
+			verdict: "behind",
+			channel,
+			current,
+			candidate,
+		};
+	}
+	return { ok: true, reasons: [], verdict: "converged", channel, current, candidate };
+}

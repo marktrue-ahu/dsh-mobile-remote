@@ -202,6 +202,9 @@ test("workflow: latest only advances for stable; prerelease publishes never move
 });
 
 test("workflow: release intent before publish; unknown blocks; m7 leftover-intent recovery is reported", () => {
+	// #220 S1 更新：残留未结意图不再只打 warning 就放行——verify-readonly 以 exit 2（manual）
+	// 阻断并给出 §10.3 的证据化恢复指引；workflow 只提示，不自动关闭意图（写 release-meta
+	// 需要独立授权）。
 	const intentIndex = STEPS.indexOf(stepByName("Record release intent (submitted) in release-meta"));
 	const carrierIndex = STEPS.indexOf(stepByName("Publish carrier"));
 	assert.ok(intentIndex < carrierIndex, "发布意图必须在 npm publish 之前写入 release-meta");
@@ -214,14 +217,19 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.match(WORKFLOW_TEXT, /--tag "\$TAG" --status published --note "dist-tags verified"/);
 	assert.match(WORKFLOW_TEXT, /--integrity "\$remote_integrity"/);
 	assert.match(WORKFLOW_TEXT, /release-meta-write-token-missing/);
-	// m7：fully-published 重跑必须检测/报告残留 submitted 意图，并给出精确人工恢复指引。
+	// m7 + #220 S1：fully-published 重跑必须检测残留未结意图，并以 manual 阻断（不再只读 PASS）。
 	const readonly = blockByName("Fully-published rerun read-only verification").run;
-	assert.match(readonly, /LEFTOVER_INTENT_STATUS/);
-	assert.match(readonly, /leftover-intent/);
+	assert.match(readonly, /verify-readonly/);
+	assert.match(readonly, /readonly_rc/);
+	assert.match(readonly, /intent-open-needs-resume/);
+	assert.match(readonly, /channel-not-converged/);
 	assert.match(readonly, /mark-intent --status published/);
 	assert.match(readonly, /docs\/10-release\.md §10\.3/);
+	// 只读步骤不得自动写：不调用 helper、不推送 release-meta。
+	assert.doesNotMatch(readonly, /release_meta_(mark|push|checkout)/);
 	assert.match(GATE, /leftoverIntent/);
-	assert.match(GATE, /LEFTOVER_INTENT_STATUS/);
+	assert.match(GATE, /intent-open-needs-resume/);
+	assert.match(GATE, /channelConvergence/);
 });
 
 test("workflow: m8 asserts BUILD vs manifest.app.version/carrier before publish", () => {

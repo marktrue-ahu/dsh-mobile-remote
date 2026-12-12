@@ -14,8 +14,10 @@ import {
 	assertWatermarkNotRegressed,
 	classifyPublishState,
 	compareSemver,
+	channelConvergence,
 	computePublishedFrontier,
 	frontierInputFromCarriers,
+	latestReleaseIntent,
 	latestDistTagDecision,
 	markReleaseIntent,
 	openReleaseIntents,
@@ -445,4 +447,39 @@ test("m6: markReleaseIntent refuses to create an intent for an unknown tag", () 
 	const result = markReleaseIntent(policyWith(), { tag: "v3.2.4-alpha.9", status: "published" });
 	assert.equal(result.ok, false);
 	assert.ok(result.reasons.some((item) => item.code === "release-intent-missing"));
+});
+
+// ── #220 S1：通道收敛与未结意图（只读判定）─────────────────────────────────────────
+
+test("channelConvergence：通道不得落后于候选；历史候选可落后但不算未收敛", () => {
+	// 通道已前移（历史候选旧、通道新）→ 收敛。
+	assert.deepEqual(
+		channelConvergence({ tagKind: "alpha", pluginVersion: "3.2.4-alpha.1", channelCurrent: "3.2.4-alpha.2" }),
+		{ ok: true, reasons: [], verdict: "converged", channel: "alpha", current: "3.2.4-alpha.2", candidate: "3.2.4-alpha.1" },
+	);
+	// 通道落后于候选 → 未收敛（不得报只读成功）。
+	const behind = channelConvergence({ tagKind: "alpha", pluginVersion: "3.2.4-alpha.2", channelCurrent: "3.2.4-alpha.1" });
+	assert.equal(behind.ok, false);
+	assert.equal(behind.verdict, "behind");
+	assert.equal(behind.reasons[0].code, "channel-not-converged");
+	// 未设置 / 非法指针 → 明确阻断，而不是当成「无需比较」。
+	assert.equal(channelConvergence({ tagKind: "rc", pluginVersion: "3.2.4-rc.1", channelCurrent: null }).reasons[0].code, "channel-not-converged");
+	assert.equal(channelConvergence({ tagKind: "rc", pluginVersion: "3.2.4-rc.1", channelCurrent: "not-a-version" }).reasons[0].code, "channel-invalid");
+	// stable 看 latest：latest 落后 → 未收敛；latest 更新 → 收敛。
+	assert.equal(channelConvergence({ tagKind: "stable", pluginVersion: "3.2.4", latestCurrent: "3.2.3" }).reasons[0].code, "channel-not-converged");
+	assert.equal(channelConvergence({ tagKind: "stable", pluginVersion: "3.2.4", latestCurrent: "3.2.5" }).ok, true);
+	// 不支持的 kind：不做通道判定（由 tag 校验先行拒绝）。
+	assert.equal(channelConvergence({ tagKind: "prerelease-other", pluginVersion: "3.2.4-beta.1" }).verdict, "not-applicable");
+});
+
+test("latestReleaseIntent：按先后取同 tag 最近一条；没有则 null", () => {
+	const policy = policyWith({
+		intents: [
+			{ tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app", build: 33, status: "submitted" },
+			{ tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app", build: 33, status: "unknown" },
+		],
+	});
+	assert.equal(latestReleaseIntent(policy, "v3.2.4-alpha.1").status, "unknown");
+	assert.equal(latestReleaseIntent(policy, "v3.2.4-alpha.2"), null);
+	assert.equal(latestReleaseIntent(null, "v3.2.4-alpha.1"), null);
 });

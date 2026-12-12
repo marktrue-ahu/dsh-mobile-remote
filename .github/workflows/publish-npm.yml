@@ -320,19 +320,23 @@ jobs:
         if: ${{ env.STATE == 'fully-published' }}
         shell: bash
         run: |
-          set -euo pipefail
-          # 只读：不发布、不移动 channel/app/latest。旧 tag 重跑不得要求当前 channel 等于旧版本，
-          # 但 app 指针不得被回退（verify-readonly 断言）。
+          set -uo pipefail
+          # 只读：不发布、不移动 channel/app/latest，也不在这里关闭意图（写 release-meta 需要
+          # 独立授权）。旧 tag 重跑不得要求当前 channel 等于旧版本，但两种「假绿」会以
+          # exit 2（manual）阻断：#220 S1 —— 双可见但意图未结（intent-open-needs-resume）、
+          # 消费者通道落后于本次候选（channel-not-converged），以及身份证据缺失/不符。
+          readonly_rc=0
           node tools/release-gate.mjs verify-readonly \
             --policy "$RUNNER_TEMP/build-policy.json" \
             --tag "$GITHUB_REF_NAME" \
             --plugin-version "$PLUGIN_VERSION" \
             --carrier-version "$CARRIER_VERSION" \
-            --registry "$REGISTRY"
-          echo "fully-published read-only verification PASSED for $GITHUB_REF_NAME; no publish, no dist-tag changes."
-          if [[ -n "${LEFTOVER_INTENT_STATUS:-}" ]]; then
-            echo "::warning::leftover-intent: tag=${TAG} status=${LEFTOVER_INTENT_STATUS}。版本已发布但发布意图未关闭；按 docs/10-release.md §10.3 用 registry integrity 执行 mark-intent --status published 并推送 release-meta（禁止重新发布）。"
+            --registry "$REGISTRY" || readonly_rc=$?
+          if [[ "$readonly_rc" -ne 0 ]]; then
+            echo "::error::read-only-blocked ($readonly_rc): 版本已可见但发布未收敛（intent-open-needs-resume / channel-not-converged / artifact-identity-missing|mismatch）。按 docs/10-release.md §10.3 用 registry 实测 integrity 执行 mark-intent --status published（或带证据 --status failed）并推送 release-meta；禁止重新发布、禁止删 tag。"
+            exit "$readonly_rc"
           fi
+          echo "fully-published read-only verification PASSED for $GITHUB_REF_NAME; no publish, no dist-tag changes."
 
       - name: Set up pnpm
         if: ${{ env.STATE != 'fully-published' }}
