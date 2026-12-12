@@ -10,7 +10,9 @@
 // 顺序与 fail-closed 语义编排。
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import {
@@ -383,31 +385,34 @@ test("workflow #219 P1: trusted tooling is separated from the tagged source chec
 	assert.match(resolve, /source_root="\$GITHUB_WORKSPACE"/);
 	assert.match(resolve, /trusted-tools-stale/);
 	assert.match(resolve, /--resume-unknown/);
-	assert.match(resolve, /verify-carrier/);
+	assert.match(resolve, /verify-release-identity/);
 	// 所有 release-gate 调用都走受信路径；源码通过 --root 显式传入。
 	assert.doesNotMatch(WORKFLOW_TEXT, /node tools\/release-gate\.mjs/);
 	const commands = [...WORKFLOW_TEXT.matchAll(/node "\$TOOLS_ROOT\/tools\/release-gate\.mjs"\s+([a-z-]+)/g)].map((match) => match[1]);
 	assert.deepEqual(
 		[...new Set(commands)].sort(),
-		["mark-intent", "prepare", "record-intent", "verify-carrier", "verify-package", "verify-readonly", "verify-tags"],
+		["mark-intent", "prepare", "record-intent", "verify-package", "verify-readonly", "verify-release-identity", "verify-tags"],
 	);
 	assert.match(blockByName("Decide publish state, build frontier, and dist-tag movements").run, /--root "\$SOURCE_ROOT"/);
 	assert.match(blockByName("Assert BUILD matches packaged manifest and carrier").run, /--root "\$SOURCE_ROOT"/);
 	assert.match(blockByName("Set and verify channel / app / latest dist-tags").run, /--root "\$SOURCE_ROOT"/);
 	const helper = blockByName("Write release-meta helper functions").run;
-	assert.match(helper, /node "\$TOOLS_ROOT\/tools\/release-gate\.mjs" verify-carrier[\s\S]*?--root "\$SOURCE_ROOT"/);
+	assert.match(helper, /identity_args=\([\s\S]*?--root "\$SOURCE_ROOT"[\s\S]*?\)/);
+	assert.match(helper, /node "\$TOOLS_ROOT\/tools\/release-gate\.mjs" verify-release-identity "\$\{identity_args\[@\]\}"/);
+	assert.match(helper, /--require-plugin/);
 });
 
 test("workflow #219 P1: existing carrier identity is verified before plugin publish and dist-tag moves", () => {
 	const indexOf = (name) => STEPS.indexOf(stepByName(name));
-	assert.ok(indexOf("Verify existing carrier identity before any publish") < indexOf("Record release intent (submitted) in release-meta"));
-	assert.ok(indexOf("Verify existing carrier identity before any publish") < indexOf("Publish plugin"));
+	assert.ok(indexOf("Verify existing release identity before any publish") < indexOf("Record release intent (submitted) in release-meta"));
+	assert.ok(indexOf("Verify existing release identity before any publish") < indexOf("Publish plugin"));
 	assert.ok(indexOf("Verify freshly published carrier identity before plugin") > indexOf("Publish carrier"));
 	assert.ok(indexOf("Verify freshly published carrier identity before plugin") < indexOf("Publish plugin"));
 	assert.ok(indexOf("Verify freshly published carrier identity before plugin") < indexOf("Set and verify channel / app / latest dist-tags"));
 
-	assert.match(stepByName("Verify existing carrier identity before any publish").if, /CARRIER_ALREADY_PUBLISHED == '1'/);
-	assert.match(stepByName("Verify existing carrier identity before any publish").if, /RECOVERY == '1'/);
+	assert.match(stepByName("Verify existing release identity before any publish").if, /CARRIER_ALREADY_PUBLISHED == '1'/);
+	assert.match(stepByName("Verify existing release identity before any publish").if, /RECOVERY == '1'/);
+	assert.match(blockByName("Verify existing release identity before any publish").run, /release_meta_verify_release_identity "\$\{RECOVERY:-0\}"/);
 	assert.match(stepByName("Verify freshly published carrier identity before plugin").if, /CARRIER_ALREADY_PUBLISHED != '1'/);
 	assert.match(GATE, /carrier-app-version-mismatch/);
 	assert.match(GATE, /carrier-plugin-content-mismatch/);
@@ -424,12 +429,17 @@ test("workflow #219 P1: publish attempt marker precedes npm publish; interruptio
 		const publishIndex = block.indexOf("npm publish");
 		assert.ok(markerIndex >= 0, `${label} 缺少 publishing attempt 标记`);
 		assert.ok(publishIndex > markerIndex, `${label} attempt 标记必须在 npm publish 之前`);
+		assert.match(block, new RegExp(`release_meta_mark publishing "publish attempt: ${label}[^"]*" ${label}`), `${label} attempt 必须记录产物阶段`);
 	}
 	assert.match(carrier, /release_meta_mark submitted "carrier publish rejected before acceptance/);
 	assert.match(plugin, /release_meta_mark carrier-published "plugin publish rejected before acceptance/);
 	assert.match(POLICY, /"publishing"/);
 	assert.match(POLICY, /release-intent-publishing/);
 	assert.match(POLICY, /publishing: Object\.freeze\(\["submitted"/);
+	// carrier 可见不得抹掉 plugin attempt：只有 phase=carrier 才允许降级。
+	assert.match(carrier, /current_phase="\$\(release_meta_intent_phase\)"/);
+	assert.match(carrier, /release-intent-phase-unresolved/);
+	assert.match(carrier, /if \[\[ "\$current_phase" == "carrier" \]\]/);
 });
 
 test("workflow #219 P1: fully-visible unfinished sessions recover dist-tags without republishing", () => {
@@ -443,4 +453,100 @@ test("workflow #219 P1: fully-visible unfinished sessions recover dist-tags with
 	assert.match(GATE, /unfinishedSession/);
 	assert.match(GATE, /RECOVERY: result\.unfinishedSession \? "1" : "0"/);
 	assert.match(GATE, /needsRecovery/);
+});
+
+test("workflow #219 P1: Resolve writes absolute TOOLS_ROOT/SOURCE_ROOT to GITHUB_ENV (push + dispatch)", (t) => {
+	const resolveRun = blockByName("Resolve release tag kind and version").run;
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-resolve-env-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const workspace = path.join(dir, "workspace");
+	const copyInto = (root, relative) => {
+		const target = path.join(root, relative);
+		fs.mkdirSync(path.dirname(target), { recursive: true });
+		fs.copyFileSync(path.join(ROOT, relative), target);
+	};
+	copyInto(workspace, "tools/lib/release-policy.mjs");
+	copyInto(workspace, "dsh-mobile-app/tools/lib/release-checks.mjs");
+	fs.writeFileSync(path.join(workspace, "package.json"), `${JSON.stringify({ name: "@marktrue/dsh-mobile-remote", version: "3.4.1-alpha.3" })}\n`);
+	const trusted = path.join(workspace, ".trusted-tools");
+	copyInto(trusted, "tools/lib/release-policy.mjs");
+	copyInto(trusted, "dsh-mobile-app/tools/lib/release-checks.mjs");
+	fs.mkdirSync(path.join(trusted, "tools"), { recursive: true });
+	fs.writeFileSync(path.join(trusted, "tools", "release-gate.mjs"), "// --resume-unknown verify-carrier verify-release-identity\n");
+
+	const envFile = path.join(dir, "github-env");
+	const runResolve = (env) => spawnSync("bash", ["-c", resolveRun], {
+		cwd: workspace,
+		encoding: "utf8",
+		env: { ...process.env, GITHUB_WORKSPACE: workspace, GITHUB_ENV: envFile, ...env },
+	});
+	const readEnv = () => Object.fromEntries(
+		fs.readFileSync(envFile, "utf8").trim().split("\n").filter(Boolean).map((line) => {
+			const index = line.indexOf("=");
+			return [line.slice(0, index), line.slice(index + 1)];
+		}),
+	);
+	// 模拟下一步（Validate tag pairing / 所有 shell）：只从 GITHUB_ENV 读取 TOOLS_ROOT/SOURCE_ROOT。
+	const downstreamCode = [
+		"const toolsRoot = process.env.TOOLS_ROOT;",
+		"if (!toolsRoot || !process.env.SOURCE_ROOT) process.exit(3);",
+		"const { parseReleaseTag } = await import(toolsRoot + '/tools/lib/release-policy.mjs');",
+		"const { pluginPublishTag } = await import(toolsRoot + '/dsh-mobile-app/tools/lib/release-checks.mjs');",
+		"if (!parseReleaseTag(process.env.TAG) || !pluginPublishTag(process.env.PLUGIN_VERSION)) process.exit(4);",
+	].join("\n");
+	const runDownstream = (envMap) => spawnSync(process.execPath, ["--input-type=module", "-e", downstreamCode], {
+		cwd: workspace,
+		encoding: "utf8",
+		env: { ...process.env, ...envMap },
+	});
+
+	// push：工具与源码同一棵树。
+	fs.writeFileSync(envFile, "");
+	const push = runResolve({
+		GITHUB_EVENT_NAME: "push",
+		GITHUB_REF_TYPE: "tag",
+		GITHUB_REF_NAME: "v3.4.1-alpha.3",
+		INPUT_TAG: "",
+		INPUT_RESUME_UNKNOWN: "false",
+		INPUT_RESUME_REASON: "",
+	});
+	assert.equal(push.status, 0, push.stdout + push.stderr);
+	const pushEnv = readEnv();
+	assert.equal(pushEnv.TOOLS_ROOT, workspace);
+	assert.equal(pushEnv.SOURCE_ROOT, workspace);
+	const pushDownstream = runDownstream(pushEnv);
+	assert.equal(pushDownstream.status, 0, pushDownstream.stdout + pushDownstream.stderr);
+
+	// dispatch：源码=目标 tag 树，工具=.trusted-tools。
+	fs.writeFileSync(envFile, "");
+	const dispatch = runResolve({
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF_TYPE: "branch",
+		GITHUB_REF_NAME: "develop",
+		INPUT_TAG: "v3.4.1-alpha.3",
+		INPUT_RESUME_UNKNOWN: "false",
+		INPUT_RESUME_REASON: "",
+	});
+	assert.equal(dispatch.status, 0, dispatch.stdout + dispatch.stderr);
+	const dispatchEnv = readEnv();
+	assert.equal(dispatchEnv.TOOLS_ROOT, trusted);
+	assert.equal(dispatchEnv.SOURCE_ROOT, workspace);
+	assert.ok(fs.statSync(dispatchEnv.TOOLS_ROOT).isDirectory());
+	assert.ok(fs.statSync(dispatchEnv.SOURCE_ROOT).isDirectory());
+	const dispatchDownstream = runDownstream(dispatchEnv);
+	assert.equal(dispatchDownstream.status, 0, dispatchDownstream.stdout + dispatchDownstream.stderr);
+
+	// 受信工具缺失：必须在写 env/进入发布前 fail-closed。
+	fs.rmSync(trusted, { recursive: true, force: true });
+	fs.writeFileSync(envFile, "");
+	const missing = runResolve({
+		GITHUB_EVENT_NAME: "workflow_dispatch",
+		GITHUB_REF_TYPE: "branch",
+		GITHUB_REF_NAME: "develop",
+		INPUT_TAG: "v3.4.1-alpha.3",
+		INPUT_RESUME_UNKNOWN: "false",
+		INPUT_RESUME_REASON: "",
+	});
+	assert.notEqual(missing.status, 0);
+	assert.match(`${missing.stdout}${missing.stderr}`, /trusted-tools-missing|trusted-tools-stale|tools-root-invalid/);
 });

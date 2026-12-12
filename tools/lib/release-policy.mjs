@@ -46,6 +46,11 @@ export const OPEN_INTENT_STATUSES = Object.freeze(["submitted", "publishing", "c
 /** 终态：只能写入，不能再迁移。 */
 export const TERMINAL_INTENT_STATUSES = Object.freeze(["published", "failed"]);
 /**
+ * `publishing` attempt 的产物阶段（issue #219 复审）：carrier 与 plugin 是两次独立请求，
+ * 只记录笼统的 publishing 会在「插件请求已发出但不可见」时被 carrier 可见性误降级。
+ */
+export const PUBLISH_PHASES = Object.freeze(["carrier", "plugin"]);
+/**
  * 发布意图状态迁移矩阵（`mark-intent` 只允许下列迁移；同状态是幂等 no-op）。
  * 旧台账（submitted/unknown/published/failed 四条状态）仍按原语义可读：
  * submitted → unknown/published/failed 与 unknown → published/failed 保持兼容；
@@ -791,6 +796,12 @@ export function validateReleaseIntent(intent) {
 	if (intent.integrity !== undefined && (typeof intent.integrity !== "string" || !INTEGRITY_RE.test(intent.integrity))) {
 		reasons.push(reason("release-intent-invalid", `非法 integrity: ${JSON.stringify(intent.integrity)}`));
 	}
+	if (intent.publishPhase !== undefined && !PUBLISH_PHASES.includes(intent.publishPhase)) {
+		reasons.push(reason("release-intent-invalid", `非法 publishPhase: ${JSON.stringify(intent.publishPhase)}`));
+	}
+	if (intent.publishRequestedAt !== undefined && typeof intent.publishRequestedAt !== "string") {
+		reasons.push(reason("release-intent-invalid", `非法 publishRequestedAt: ${JSON.stringify(intent.publishRequestedAt)}`));
+	}
 	if (!INTENT_STATUSES.includes(intent.status)) reasons.push(reason("release-intent-status-invalid", JSON.stringify(intent.status)));
 	return { ok: reasons.length === 0, reasons };
 }
@@ -810,12 +821,15 @@ export function openReleaseIntents(policy) {
  *     **同一 tag**。两者都表示「请求结果未确认」，恢复前必须有 registry 复核或人工证据；
  *   - `submitted`（请求从未发出）与 `carrier-published`（半发布）允许同一 tag 无条件续跑；
  *   - 其它 tag 的未关闭意图阻断新发布会话。
+ * `excludeTag` 用于「fully-visible 未完成会话恢复」：恢复自身 tag 的 open intent 可以存在，
+ * 但**其它 tag** 的未决意图仍必须阻断（恢复会写 dist-tag/台账，不能绕过全局未决阻断）。
  * @param {object|null} policy
- * @param {{tag?:string|null, resumeUnknown?:boolean}} [options]
+ * @param {{tag?:string|null, resumeUnknown?:boolean, excludeTag?:string|null}} [options]
  */
-export function assertNoOpenReleaseIntents(policy, { tag = null, resumeUnknown = false } = {}) {
+export function assertNoOpenReleaseIntents(policy, { tag = null, resumeUnknown = false, excludeTag = null } = {}) {
 	const reasons = [];
 	for (const intent of openReleaseIntents(policy)) {
+		if (excludeTag !== null && intent.tag === excludeTag) continue;
 		const sameTag = tag !== null && intent.tag === tag;
 		if (intent.status === "unknown" || intent.status === "publishing") {
 			if (resumeUnknown && sameTag) continue;
@@ -893,7 +907,15 @@ export function applyReleaseIntent(policy, input) {
  * 迁移只允许 `INTENT_STATUS_TRANSITIONS` 中的路径（同状态幂等）；终态不可再迁移。
  * @returns {{ok:boolean, policy:object|null, reasons:object[], changed:boolean}}
  */
-export function markReleaseIntent(policy, { tag, status, note = "", integrity = null, updatedAt = new Date().toISOString() } = {}) {
+export function markReleaseIntent(policy, {
+	tag,
+	status,
+	note = "",
+	integrity = null,
+	updatedAt = new Date().toISOString(),
+	publishPhase = null,
+	publishRequestedAt = null,
+} = {}) {
 	const validation = validateBuildPolicy(policy);
 	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
 	const markable = INTENT_STATUSES;
@@ -902,6 +924,9 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 	}
 	if (integrity !== null && integrity !== undefined && (typeof integrity !== "string" || !INTEGRITY_RE.test(integrity))) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 integrity: ${JSON.stringify(integrity)}`)], changed: false };
+	}
+	if (publishPhase !== null && publishPhase !== undefined && !PUBLISH_PHASES.includes(publishPhase)) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 publishPhase: ${JSON.stringify(publishPhase)}`)], changed: false };
 	}
 	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
 	let index = -1;
@@ -913,6 +938,18 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 		return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
 	}
 	const current = intents[index];
+	// `publishing` 必须记录产物阶段；否则无法区分「carrier 请求未确认」与「插件请求未确认」。
+	let resolvedPhase = publishPhase ?? current.publishPhase ?? null;
+	if (status === "publishing") {
+		if (resolvedPhase === null) {
+			return {
+				ok: false,
+				policy: null,
+				reasons: [reason("release-intent-publish-phase-required", `${tag} 写入 publishing 必须带 publishPhase（carrier/plugin）`)],
+				changed: false,
+			};
+		}
+	}
 	if (current.status === status) {
 		return { ok: true, policy, reasons: [], changed: false };
 	}
@@ -933,6 +970,12 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 		note: note || current.note,
 		updatedAt,
 		...(integrity !== null && integrity !== undefined ? { integrity } : {}),
+		...(status === "publishing"
+			? {
+				publishPhase: resolvedPhase,
+				publishRequestedAt: publishRequestedAt ?? new Date().toISOString(),
+			}
+			: {}),
 	};
 	const nextPolicy = { ...policy, intents };
 	return { ok: true, policy: nextPolicy, reasons: [], changed: true };
@@ -1053,17 +1096,29 @@ export function reconcileUnknownReleaseIntent({
 			};
 		}
 		if (expectedIntegrity !== null && observedIntegrity !== expectedIntegrity) {
+			// 不得自动写 failed：failed 允许同 tag 新建意图，会解除全局阻断并复用同一 tag。
+			// 内容冲突只能人工审计（版本不可变 → 需新版本），保持 unknown/阻断。
 			return {
 				...base,
-				ok: true,
-				conclusion: "failed",
-				markStatus: "failed",
-				reasons: [reason("carrier-integrity-mismatch", `${intent.carrierVersion}: registry=${observedIntegrity} intent=${expectedIntegrity}（npm 版本不可变；该版本内容不是本次构建，必须重新分配版本）`)],
+				ok: false,
+				conclusion: "manual",
+				markStatus: null,
+				reasons: [reason("carrier-integrity-mismatch", `${intent.carrierVersion}: registry=${observedIntegrity} intent=${expectedIntegrity}（npm 版本不可变，已发布内容不是本次构建；不得写 failed/复用该 tag，需人工审计并重新分配版本）`)],
 			};
 		}
 		return { ...base, ok: true, conclusion: "published", markStatus: "published", reasons: [] };
 	}
 	if (carrierVisible) {
+		// 只有 carrier 可见不能证明「插件请求未发出」：attempt 必须明确是 carrier 阶段。
+		if (intent.publishPhase !== "carrier") {
+			return {
+				...base,
+				ok: false,
+				conclusion: "inconclusive",
+				markStatus: null,
+				reasons: [reason("release-attempt-phase-unresolved", `只有 carrier 可见，但 attempt=${intent.status}/${intent.publishPhase ?? "未记录"} 不能证明插件请求未发出；保持阻断，需人工证据`)],
+			};
+		}
 		return { ...base, ok: true, conclusion: "carrier-published", markStatus: "carrier-published", reasons: [] };
 	}
 	if (pluginVisible) {

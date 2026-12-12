@@ -628,10 +628,13 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 
 判定规则：
 - 插件 + carrier 均可见且 `dist.integrity` 与意图记录一致（或意图未记录）→ `published`；
-- 只有 carrier 可见 → `carrier-published`（随后用 `record-intent --resume` 续跑插件）；
+- 只有 carrier 可见且 **attempt 明确为 `publishPhase=carrier`** → `carrier-published`
+  （随后用 `record-intent --resume` 续跑插件）；attempt 为 plugin/未记录 → `inconclusive`
+  （carrier 可见不能证明插件请求未发出）；
 - 插件先于载体可见 → 退出码 1，人工处理；
-- **integrity 不符** → `failed`：npm 版本不可变，说明该版本承载的内容不是意图记录的那份构建，
-  本 tag 不可能再以原内容发布；必须重新分配版本（继续留 unknown 只会永久阻断且无出路）。
+- **integrity 不符** → `manual`（**不写 `failed`**）：npm 版本不可变，说明该版本承载的内容不是
+  意图记录的那份构建；`failed` 允许同 tag 新建意图并解除全局阻断，因此必须人工审计后重新分配版本，
+  复核脚本拒绝写台账。
 - **absence ≠ 未接受**：`versions` 与 `time` 都没有条目只是负面快照（事故已证明可见性可迟到 40 分钟），
   一律 `inconclusive`、退出码 2、**绝不写 `failed`**；`time` 不可读同样 `inconclusive`；
 - `time` 已有版本条目但版本不可见 → `inconclusive`，继续等待；
@@ -657,11 +660,14 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 
 #### 中断窗口与 attempt 标记（issue #219 复审 P1）
 
-- 在发出 `npm publish` **之前**把意图写成 `publishing`（note 记录 carrier/plugin 与版本）；
+- 在发出 `npm publish` **之前**把意图写成 `publishing`，并记录**产物阶段**：
+  `publishPhase=carrier|plugin` + `publishRequestedAt`（note 也写版本）。
   只有确认可见（→ `carrier-published` / `published`）或记录 `unknown` 后才离开该状态。
-- runner 在「请求已发出、标记前」被取消/超时/崩溃时，台账停在 `publishing`（或插件阶段的
-  `carrier-published`）。这类状态**不得自动 resume 重发**：`prepare` 会以
-  `release-intent-publishing` 阻断同一 tag。
+- runner 在「请求已发出、标记前」被取消/超时/崩溃时，台账停在 `publishing`。这类状态
+  **不得自动 resume 重发**：`prepare` 会以 `release-intent-publishing` 阻断同一 tag。
+- **carrier 可见不能抹掉插件 attempt**：只有 `publishPhase=carrier` 时，carrier 可见才允许
+  收敛为 `carrier-published`；phase=plugin/未记录时保持阻断（`release-intent-phase-unresolved`），
+  否则下一次中断后普通重跑会直接重发插件。
 - 恢复前提（满足其一）：
   1. 先跑 `tools/recheck-release-intent.mjs` 得到 definitive 结论（published/carrier-published/failed）；
   2. `workflow_dispatch` 提供 `resume_unknown=true` + `resume_reason` + 人工核对证据（registry 查询/日志）。
@@ -671,13 +677,17 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 
 #### 半发布/fully-visible 恢复必须先做 carrier 身份校验（issue #219 复审 P1）
 
-- 恢复不是「看到版本就继续」：registry 里可能已有同版本但内容错误/陈旧的 carrier（旧构建残留、
-  冲突、误人工恢复）。在**任何插件 publish 或 dist-tag 移动之前**必须校验：
-  `carrier.appVersion` = 当前 tag 源码 `<core>+<build>`、`carrier.pluginContentSha256` = 本地
-  `manifest.plugin.contentSha256`、`carrier.dist.integrity` = 台账 intent 的期望 integrity；
-  任一不符 → fail-closed（`verify-carrier`，`release-gate` 子命令）。
+- 恢复不是「看到版本就继续」：registry 里可能已有同版本但内容错误/陈旧的 carrier **或插件**
+  （旧构建残留、冲突、误人工恢复）。在**任何插件 publish 或 dist-tag 移动之前**必须校验：
+  - carrier：`appVersion` = 当前 tag 源码 `<core>+<build>`、`pluginContentSha256` = 本地
+    `manifest.plugin.contentSha256`、`dist.integrity` = 台账 intent 的期望 integrity；
+  - 插件：已发布插件 tarball 解包后的 `pluginContentDigest`（`package.json` + `lib/**` 内容哈希）
+    = 本地 `manifest.plugin.contentSha256`（不比较 tarball 字节：重打包字节可能不同，内容标识才是发布身份）。
+  任一不符/缺证 → fail-closed（`verify-release-identity`，`release-gate` 子命令；
+  fully-visible 恢复传 `--require-plugin`）。
 - `prepare` 在 partial-carrier 阶段先校验 appVersion 与台账 integrity（能提前失败就提前）；
-  `pluginContentSha256` 需要本地产物，在构建完成后、插件 publish 前由 `verify-carrier` 补齐。
+  `pluginContentSha256` / 插件内容需要本地产物，在构建完成后、插件 publish 前由
+  `verify-release-identity` 补齐。
 - 恢复会重新构建产物用于身份比对，但 **publish 步骤在 fully-visible/恢复模式下不执行**，
   只补 app/channel/latest 与台账收口。
 
@@ -688,7 +698,10 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
   - 仍有未闭合 intent（`submitted`/`publishing`/`carrier-published`/`unknown`）→ **未完成会话**：
     允许在身份校验后恢复 dist-tags 并收口台账，但**绝不重复 publish**。
 - `prepare` 对该情形返回 `RECOVERY=1`（`unfinishedSession`）并计算真实的 app/channel/latest 决策；
-  CI 重新构建以完成身份校验 → `verify-carrier` → 移动缺失的标签 → 写 `published`。
+  **恢复会写 dist-tag/台账，因此必须先确认其它 tag 没有未决意图**（unknown/publishing/
+  submitted/carrier-published），否则以 `release-intent-global-block` fail-closed（零写）。
+- CI 重新构建以完成身份校验 → `verify-release-identity`（恢复时 `--require-plugin`）
+  → 移动缺失的标签 → 写 `published`。
 - 有未闭合 intent 时 `verify-readonly` 会输出 `RECOVERY:` 明确指令，而不是只告警。
 
 #### 恢复使用受信工具，源码仍取目标 tag（issue #219 复审 P1）
@@ -696,7 +709,7 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 - `workflow_dispatch` 恢复旧 tag 时，**源码/产物签出目标 tag**；`tools/`、`release-policy.mjs`
   等策略工具签出**受信 ref**（`tools_ref`，默认仓库默认分支）到独立目录，所有
   `release-gate.mjs` 调用都走受信路径并显式 `--root <tag-checkout>`。
-- 受信工具缺少 #219 能力（`--resume-unknown` / `verify-carrier`）时启动即 fail-closed
+- 受信工具缺少 #219 能力（`--resume-unknown` / `verify-release-identity`）时启动即 fail-closed
   （`trusted-tools-stale`），不会静默退回旧 tag 的旧工具。
 
 #### 其它恢复约定

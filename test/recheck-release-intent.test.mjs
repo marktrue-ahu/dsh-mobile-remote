@@ -19,7 +19,7 @@ const PLUGIN_VERSION = "3.2.4-alpha.2";
 const CARRIER_VERSION = "3.2.4-alpha.2-app";
 const CARRIER_INTEGRITY = fixtureIntegrity("recheck-carrier");
 
-function makeRecheckFixture(t, { status = "unknown", versions = [], carrierIntegrity = CARRIER_INTEGRITY, versionTimes = {}, timeError = null } = {}) {
+function makeRecheckFixture(t, { status = "unknown", publishPhase = undefined, versions = [], carrierIntegrity = CARRIER_INTEGRITY, versionTimes = {}, timeError = null } = {}) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-recheck-intent-"));
 	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 	const root = path.join(dir, "repo");
@@ -33,6 +33,7 @@ function makeRecheckFixture(t, { status = "unknown", versions = [], carrierInteg
 			build: 33,
 			integrity: CARRIER_INTEGRITY,
 			status,
+			...(publishPhase ? { publishPhase } : {}),
 		}],
 	});
 	const policyFile = path.join(dir, "build-policy.json");
@@ -83,6 +84,7 @@ test("recheck: both artifacts visible with matching integrity → published, rea
 
 test("recheck: only carrier visible → carrier-published（半发布，可 resume 续跑插件）", (t) => {
 	const fixture = makeRecheckFixture(t, {
+		publishPhase: "carrier",
 		versions: [CARRIER_VERSION],
 		versionTimes: { [CARRIER_VERSION]: "2026-12-10T15:12:00.000Z" },
 	});
@@ -129,17 +131,35 @@ test("recheck: time unavailable or integrity mismatch fail closed", (t) => {
 	assert.equal(JSON.parse(insufficient.stdout).conclusion, "inconclusive");
 	assert.equal(readPolicy(noTime).intents.at(-1).status, "unknown");
 
+	// integrity 不符：人工处置，不写 failed（failed 可复用同 tag、会解除全局阻断）。
 	const mismatch = makeRecheckFixture(t, {
 		versions: [PLUGIN_VERSION, CARRIER_VERSION],
 		carrierIntegrity: fixtureIntegrity("other"),
 		versionTimes: { [CARRIER_VERSION]: "2026-12-10T15:12:00.000Z" },
 	});
 	const mismatched = run(mismatch, ["--write"]);
-	assert.equal(mismatched.status, 0, mismatched.stdout + mismatched.stderr);
+	assert.equal(mismatched.status, 1, mismatched.stdout + mismatched.stderr);
 	const parsed = JSON.parse(mismatched.stdout);
-	assert.equal(parsed.conclusion, "failed");
+	assert.equal(parsed.conclusion, "manual");
+	assert.equal(parsed.markStatus, null);
 	assert.ok(parsed.reasons.some((item) => item.code === "carrier-integrity-mismatch"));
-	assert.equal(readPolicy(mismatch).intents.at(-1).status, "failed");
+	assert.match(parsed.hint, /人工/);
+	assert.equal(readPolicy(mismatch).intents.at(-1).status, "unknown", "mismatch 不得写 failed");
+});
+
+test("recheck: plugin-phase attempt + only carrier visible is inconclusive (no downgrade)", (t) => {
+	const fixture = makeRecheckFixture(t, {
+		status: "publishing",
+		publishPhase: "plugin",
+		versions: [CARRIER_VERSION],
+		versionTimes: { [CARRIER_VERSION]: "2026-12-10T15:12:00.000Z" },
+	});
+	const result = run(fixture, ["--write"]);
+	assert.equal(result.status, 2, result.stdout + result.stderr);
+	const parsed = JSON.parse(result.stdout);
+	assert.equal(parsed.conclusion, "inconclusive");
+	assert.ok(parsed.reasons.some((item) => item.code === "release-attempt-phase-unresolved"));
+	assert.equal(readPolicy(fixture).intents.at(-1).status, "publishing", "不得降级为 carrier-published");
 });
 
 test("recheck: authoritative rejection code converges to failed; publishing intents are recheckable", (t) => {

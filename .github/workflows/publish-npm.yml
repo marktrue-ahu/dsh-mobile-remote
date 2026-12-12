@@ -143,14 +143,25 @@ jobs:
               echo '::error::trusted-tools-stale: 受信工具缺少 --resume-unknown（#219 修复），不能用于恢复旧 tag'
               exit 1
             }
-            grep -q -- "verify-carrier" "$tools_root/tools/release-gate.mjs" || {
-              echo '::error::trusted-tools-stale: 受信工具缺少 verify-carrier（#219 P1），不能用于恢复旧 tag'
+            grep -q -- "verify-release-identity" "$tools_root/tools/release-gate.mjs" || {
+              echo '::error::trusted-tools-stale: 受信工具缺少 verify-release-identity（#219 P1），不能用于恢复旧 tag'
               exit 1
             }
           else
             tools_root="$GITHUB_WORKSPACE"
           fi
           source_root="$GITHUB_WORKSPACE"
+          # 两个绝对路径必须写入 $GITHUB_ENV，后续步骤（node/shell）才能解析；
+          # 同时断言目录真实存在，避免把空值/相对路径传给下游。
+          [[ -n "$tools_root" && "$tools_root" == /* && -d "$tools_root" ]] || {
+            echo "::error::tools-root-invalid: TOOLS_ROOT=${tools_root:-<empty>} 必须是非空绝对目录"
+            exit 1
+          }
+          [[ -n "$source_root" && "$source_root" == /* && -d "$source_root" ]] || {
+            echo "::error::source-root-invalid: SOURCE_ROOT=${source_root:-<empty>} 必须是非空绝对目录"
+            exit 1
+          }
+          printf 'TOOLS_ROOT=%s\nSOURCE_ROOT=%s\n' "$tools_root" "$source_root" >> "$GITHUB_ENV"
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
             tag="${INPUT_TAG:-}"
             tag="${tag#refs/tags/}"
@@ -178,10 +189,10 @@ jobs:
             echo "::notice::workflow_dispatch resume_unknown authorized for ${tag}: ${resume_reason}"
           fi
           RESUME_UNKNOWN_INPUT="$resume_unknown" RESUME_REASON_INPUT="$resume_reason" \
-          TOOLS_ROOT_INPUT="$tools_root" SOURCE_ROOT_INPUT="$source_root" \
+          RESOLVE_TOOLS_ROOT="$tools_root" RESOLVE_SOURCE_ROOT="$source_root" \
           node --input-type=module -e '
             import { readFileSync, writeFileSync } from "node:fs";
-            const toolsRoot = process.env.TOOLS_ROOT_INPUT;
+            const toolsRoot = process.env.RESOLVE_TOOLS_ROOT;
             const { pluginPublishTag } = await import(`${toolsRoot}/dsh-mobile-app/tools/lib/release-checks.mjs`);
             const { parseReleaseTag } = await import(`${toolsRoot}/tools/lib/release-policy.mjs`);
             const pkg = JSON.parse(readFileSync("./package.json", "utf8"));
@@ -420,20 +431,38 @@ jobs:
           release_meta_mark() {
             local status="$1"
             local note="${2:-}"
+            local phase="${3:-}"
+            local phase_args=()
+            [[ -n "$phase" ]] && phase_args=(--publish-phase "$phase")
             release_meta_checkout
             node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
-              --tag "$TAG" --status "$status" --note "$note"
+              --tag "$TAG" --status "$status" --note "$note" "${phase_args[@]}"
             release_meta_push "intent-${status}"
           }
-          # issue #219 P1-B：插件 publish / dist-tag 前的 carrier 身份校验（受信工具）。
-          release_meta_verify_carrier_identity() {
-            release_meta_checkout
-            node "$TOOLS_ROOT/tools/release-gate.mjs" verify-carrier \
-              --root "$SOURCE_ROOT" \
-              --policy "$RELEASE_META_WT/build-policy.json" \
-              --tag "$TAG" \
+          # issue #219 P1-B/复审：插件 publish / dist-tag 前的 release 身份校验（受信工具）。
+          # fully-visible 恢复时 `--require-plugin` 还要核对已发布插件的内容标识。
+          release_meta_verify_release_identity() {
+            local require_plugin="${1:-0}"
+            local identity_args=(
+              --root "$SOURCE_ROOT"
+              --policy "$RELEASE_META_WT/build-policy.json"
+              --tag "$TAG"
               --registry "$REGISTRY"
+            )
+            [[ "$require_plugin" == "1" ]] && identity_args+=(--require-plugin)
+            release_meta_checkout
+            node "$TOOLS_ROOT/tools/release-gate.mjs" verify-release-identity "${identity_args[@]}"
+          }
+          # 读取当前 tag 的 attempt 产物阶段（carrier/plugin；空=未记录）。
+          release_meta_intent_phase() {
+            release_meta_checkout
+            node -e '
+              const fs = require("fs");
+              const policy = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+              const intent = [...(policy.intents || [])].reverse().find((entry) => entry.tag === process.argv[2]);
+              process.stdout.write(intent && intent.publishPhase ? String(intent.publishPhase) : "");
+            ' "$RELEASE_META_WT/build-policy.json" "$TAG"
           }
           # 读取当前 tag 的意图状态（不改台账）；用于避免把终态台账降级。
           release_meta_intent_status() {
@@ -786,7 +815,7 @@ jobs:
 
       # issue #219 P1-B：半发布/fully-visible 恢复时，registry 里可能已有同版本但内容错误的
       # carrier。必须在任何插件 publish 或 dist-tag 移动之前完成身份校验并 fail-closed。
-      - name: Verify existing carrier identity before any publish
+      - name: Verify existing release identity before any publish
         if: ${{ (env.STATE != 'fully-published' && env.CARRIER_ALREADY_PUBLISHED == '1') || env.RECOVERY == '1' }}
         shell: bash
         env:
@@ -794,8 +823,8 @@ jobs:
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
-          release_meta_verify_carrier_identity
-          echo "Existing carrier identity verified before publish: $CARRIER_VERSION"
+          release_meta_verify_release_identity "${RECOVERY:-0}"
+          echo "Existing release identity verified before publish: $CARRIER_VERSION / $PLUGIN_VERSION"
 
       - name: Record release intent (submitted) in release-meta
         if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
@@ -833,9 +862,20 @@ jobs:
             # 半发布/恢复：载体已可见时把意图推进到 carrier-published（已是该状态则幂等），
             # 插件发布成功后才会标 published。
             current_status="$(release_meta_intent_status)"
+            current_phase="$(release_meta_intent_phase)"
             case "$current_status" in
-              submitted|publishing|unknown|carrier-published)
+              submitted|carrier-published)
                 release_meta_mark carrier-published "carrier already published before this session"
+                ;;
+              publishing|unknown)
+                # 只有 attempt 明确是 carrier 阶段，carrier 可见才能证明「插件请求未发出」。
+                # phase=plugin/未记录时，插件请求可能已发出但不可见，禁止降级/自动重发。
+                if [[ "$current_phase" == "carrier" ]]; then
+                  release_meta_mark carrier-published "carrier already published before this session (attempt=carrier)"
+                else
+                  echo "::error::release-intent-phase-unresolved: carrier 可见但 intent=${current_status} phase=${current_phase:-<none>}；插件请求可能已发出，保持阻断（先复核或人工证据）"
+                  exit 1
+                fi
                 ;;
               *)
                 echo "::warning::carrier already published but intent status=${current_status}；不降级终态台账，继续插件发布。"
@@ -847,7 +887,7 @@ jobs:
           test -s "$carrier_file"
           # issue #219 P1：在发出 publish 请求**之前**写 attempt 标记。若 runner 在请求发出后、
           # 标记 unknown 之前中断，台账停在 publishing；重跑不会自动重发。
-          release_meta_mark publishing "publish attempt: carrier ${CARRIER_VERSION}"
+          release_meta_mark publishing "publish attempt: carrier ${CARRIER_VERSION}" carrier
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
           publish_status=0
           set +e
@@ -903,7 +943,7 @@ jobs:
         run: |
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
-          release_meta_verify_carrier_identity
+          release_meta_verify_release_identity 0
           echo "Freshly published carrier identity verified before plugin publish: $CARRIER_VERSION"
 
       - name: Publish plugin
@@ -922,7 +962,7 @@ jobs:
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
           # issue #219 P1：插件 publish 前同样写 attempt 标记；中断后不得自动重发。
-          release_meta_mark publishing "publish attempt: plugin ${PLUGIN_VERSION}"
+          release_meta_mark publishing "publish attempt: plugin ${PLUGIN_VERSION}" plugin
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
           publish_status=0
           set +e

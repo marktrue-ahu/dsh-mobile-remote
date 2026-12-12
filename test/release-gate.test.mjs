@@ -19,6 +19,7 @@ import {
 } from "./helpers/release-fixtures.mjs";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { gatePrepare } from "../tools/release-gate.mjs";
+import { pluginContentDigest } from "../lib/plugin-content-digest.js";
 import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -714,7 +715,7 @@ test("release-gate CLI: verify-carrier requires appVersion + pluginContentSha256
 		}],
 	});
 	const runVerify = (fixture) => runGateCli([
-		"verify-carrier", "--root", fixture.root, "--policy", fixture.policyFile,
+		"verify-release-identity", "--root", fixture.root, "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
 		"--plugin-content-sha256", expectedContent, "--json",
 	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
@@ -845,4 +846,143 @@ test("release-gate CLI: verify-readonly on fully-visible unfinished session emit
 	assert.equal(parsed.needsRecovery, true);
 	assert.equal(parsed.openIntentStatus, "carrier-published");
 	assert.match(parsed.recoveryHint, /不要重发/);
+});
+
+
+// ── issue #219 复审（本轮）：全局阻断 / attempt 阶段 / 插件身份 / env 跨步骤 ─────────────
+
+function addPluginArtifact(t, fixture, { contentDigest, integrity = `sha512-${"E".repeat(86)}==` }) {
+	const state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	state.npm.metadata = state.npm.metadata ?? {};
+	state.npm.metadata["3.2.4-alpha.2"] = { version: "3.2.4-alpha.2", dist: { integrity } };
+	state.npm.versions = [...new Set([...(state.npm.versions ?? []), "3.2.4-alpha.2"])];
+	state.npm.tarballs = state.npm.tarballs ?? {};
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-plugin-tgz-"));
+	t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+	const pkgDir = path.join(dir, "package");
+	fs.mkdirSync(path.join(pkgDir, "lib"), { recursive: true });
+	fs.writeFileSync(path.join(pkgDir, "package.json"), `${JSON.stringify({ name: "@marktrue/dsh-mobile-remote", version: "3.2.4-alpha.2" })}\n`);
+	fs.writeFileSync(path.join(pkgDir, "lib", "a.js"), `export default ${JSON.stringify(contentDigest)};\n`);
+	const tgz = path.join(dir, "plugin.tgz");
+	const tar = spawnSync("tar", ["-czf", tgz, "-C", dir, "package"], { encoding: "utf8" });
+	assert.equal(tar.status, 0, tar.stderr);
+	const actualDigest = pluginContentDigest(pkgDir);
+	state.npm.tarballs["3.2.4-alpha.2"] = tgz;
+	fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
+	return { tgz, actualDigest, integrity };
+}
+
+test("gate prepare: recovery writes fail closed when another tag has an unresolved intent", async (t) => {
+	const own = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33,
+		integrity: fixtureIntegrity("own"), status: "carrier-published",
+	};
+	const other = {
+		tag: "v3.2.4-alpha.3", pluginVersion: "3.2.4-alpha.3", carrierVersion: "3.2.4-alpha.3-app", build: 34,
+		integrity: fixtureIntegrity("other"), status: "unknown",
+	};
+	const fixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: own.integrity, pluginContentSha256: "a".repeat(64) }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.1", app: "3.2.4-alpha.1-app" },
+		intents: [own, other],
+	});
+	const policyBefore = fs.readFileSync(fixture.policyFile, "utf8");
+	const stateBefore = fs.readFileSync(fixture.stateFile, "utf8");
+	const result = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(result.ok, false, "恢复不得绕过其它 tag 的未决意图");
+	assert.ok(codes(result).includes("release-intent-global-block"));
+	assert.ok(codes(result).includes("release-intent-unknown"));
+	// 零写：prepare 只读，且失败后 workflow 不会进入 dist-tag/台账写入步骤。
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), policyBefore);
+	assert.equal(fs.readFileSync(fixture.stateFile, "utf8"), stateBefore);
+});
+
+test("gate prepare: plugin-phase publishing stays blocked after explicit resume until evidence resolves", async (t) => {
+	const intent = {
+		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33,
+		integrity: fixtureIntegrity("phase"), status: "publishing", publishPhase: "plugin",
+	};
+	const fixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: intent.integrity, pluginContentSha256: "b".repeat(64) }],
+		carrierVisible: true,
+		intents: [intent],
+	});
+	// 普通重跑必须阻断（不得自动 publish）。
+	const blocked = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(blocked.ok, false);
+	assert.ok(codes(blocked).includes("release-intent-publishing"));
+	// 显式 resume 只解除 gate；workflow 的 carrier 分支仍会因 phase=plugin fail-closed（契约测试覆盖）。
+	const resumed = await prepare(fixture, "v3.2.4-alpha.2", { resumeUnknown: true, resumeReason: "#219 phase" });
+	assert.equal(resumed.ok, true, JSON.stringify(resumed.reasons));
+});
+
+test("release-gate CLI: plugin content identity is verified when require-plugin is set", (t) => {
+	const content = "c".repeat(64);
+	const fixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("plugin-id"), pluginContentSha256: content }],
+		carrierVisible: true,
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, integrity: fixtureIntegrity("plugin-id"), status: "carrier-published",
+		}],
+	});
+	// 插件不可见：require-plugin 必须失败；不 require 时只核 carrier。
+	const missing = runGateCli([
+		"verify-release-identity", "--root", fixture.root, "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", content, "--require-plugin", "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(missing.status, 1);
+	assert.ok(JSON.parse(missing.stdout).reasons.some((item) => item.code === "plugin-version-missing"));
+
+	// 插件可见但内容不符：恢复必须被拒。
+	const artifact = addPluginArtifact(t, fixture, { contentDigest: "not-the-expected-content" });
+	const mismatch = runGateCli([
+		"verify-release-identity", "--root", fixture.root, "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", content, "--require-plugin", "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(mismatch.status, 1);
+	assert.ok(JSON.parse(mismatch.stdout).reasons.some((item) => item.code === "plugin-content-mismatch"));
+
+	// 内容一致：通过。
+	const good = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("plugin-id2"), pluginContentSha256: "d".repeat(64) }],
+		carrierVisible: true,
+		intents: [{
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
+			build: 33, integrity: fixtureIntegrity("plugin-id2"), status: "carrier-published",
+		}],
+	});
+	const goodArtifact = addPluginArtifact(t, good, { contentDigest: "expected" });
+	// carrier 内嵌的 pluginContentSha256 与本地 manifest 必须指向同一内容。
+	const goodState = JSON.parse(fs.readFileSync(good.stateFile, "utf8"));
+	goodState.npm.metadata["3.2.4-alpha.2-app"].pluginContentSha256 = goodArtifact.actualDigest;
+	fs.writeFileSync(good.stateFile, `${JSON.stringify(goodState, null, 2)}\n`);
+	// 用实际内容摘要作为期望（模拟本地 manifest）。
+	const ok = runGateCli([
+		"verify-release-identity", "--root", good.root, "--policy", good.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", goodArtifact.actualDigest, "--require-plugin", "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: good.stateFile });
+	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).pluginVisible, true);
+});
+
+test("release-gate CLI: publishing requires an attempt phase", (t) => {
+	const fixture = makeGateFixture(t);
+	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile };
+	// 先建 submitted。
+	const record = runGateCli(["record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--build", "33", "--json"], env);
+	assert.equal(record.status, 0, record.stdout + record.stderr);
+	const missingPhase = runGateCli(["mark-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--status", "publishing", "--json"], env);
+	assert.equal(missingPhase.status, 1);
+	assert.ok(JSON.parse(missingPhase.stdout).reasons.some((item) => item.code === "release-intent-publish-phase-required"));
+	const withPhase = runGateCli(["mark-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--status", "publishing", "--publish-phase", "carrier", "--json"], env);
+	assert.equal(withPhase.status, 0, withPhase.stdout + withPhase.stderr);
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	assert.equal(policy.intents.at(-1).publishPhase, "carrier");
+	assert.match(policy.intents.at(-1).publishRequestedAt, /^\d{4}-\d{2}-\d{2}T/);
 });

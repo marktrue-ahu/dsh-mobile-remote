@@ -579,6 +579,44 @@ test("resumeUnknown is explicit, reason-bound and only unlocks the same tag", ()
 	assert.equal(assertNoOpenReleaseIntents(publishingPolicy, { tag: HALF_TAG, resumeUnknown: true }).ok, true);
 });
 
+test("publish attempt phases: publishing requires carrier/plugin phase; carrier visibility cannot erase plugin uncertainty", () => {
+	const submittedPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "submitted" }] });
+	// 缺阶段必须 fail-closed，避免产生无法区分产物的 publishing。
+	const noPhase = markReleaseIntent(submittedPolicy, { tag: HALF_TAG, status: "publishing" });
+	assert.equal(noPhase.ok, false);
+	assert.ok(noPhase.reasons.some((item) => item.code === "release-intent-publish-phase-required"));
+
+	const carrierAttempt = markReleaseIntent(submittedPolicy, { tag: HALF_TAG, status: "publishing", publishPhase: "carrier" });
+	assert.equal(carrierAttempt.ok, true, JSON.stringify(carrierAttempt.reasons));
+	assert.equal(carrierAttempt.policy.intents.at(-1).publishPhase, "carrier");
+	assert.match(carrierAttempt.policy.intents.at(-1).publishRequestedAt, /^\d{4}-\d{2}-\d{2}T/);
+	// carrier 可见 → carrier-published（阶段=carrier，插件请求确定未发出）。
+	const half = markReleaseIntent(carrierAttempt.policy, { tag: HALF_TAG, status: "carrier-published" });
+	assert.equal(half.ok, true);
+	// 插件 publish attempt 记录 plugin 阶段。
+	const pluginAttempt = markReleaseIntent(half.policy, { tag: HALF_TAG, status: "publishing", publishPhase: "plugin" });
+	assert.equal(pluginAttempt.ok, true);
+	assert.equal(pluginAttempt.policy.intents.at(-1).publishPhase, "plugin");
+	// 插件 attempt 未确认时，不得凭 carrier 可见降级为 carrier-published（由 workflow/gating 保证）。
+	assert.equal(assertNoOpenReleaseIntents(pluginAttempt.policy, { tag: HALF_TAG }).ok, false);
+	assert.equal(assertNoOpenReleaseIntents(pluginAttempt.policy, { tag: HALF_TAG, resumeUnknown: true }).ok, true);
+});
+
+test("global open-intent block: recovery writes must not bypass other tags' unresolved intents", () => {
+	const policy = policyWith({
+		intents: [
+			{ ...HALF_INTENT, status: "carrier-published" },
+			{ ...HALF_INTENT, tag: "v3.2.4-alpha.3", pluginVersion: "3.2.4-alpha.3", carrierVersion: "3.2.4-alpha.3-app", status: "unknown" },
+		],
+	});
+	// 恢复自身 tag：排除自身后，其它 tag 的 unknown 仍阻断。
+	const others = assertNoOpenReleaseIntents(policy, { excludeTag: HALF_TAG });
+	assert.equal(others.ok, false);
+	assert.ok(others.reasons.some((item) => item.code === "release-intent-unknown"));
+	// 只读历史 tag（无未闭合 intent）不调用该检查；直接检查全局也能看出阻断。
+	assert.equal(assertNoOpenReleaseIntents(policy).ok, false);
+});
+
 // ── registry 可见性三态与迟到复核（issue #219 P0-1/P2-2）────────────────────────────
 
 test("registry visibility classification distinguishes never-accepted / accepted-not-visible / staged", () => {
@@ -631,17 +669,32 @@ test("late recheck: unknown converges to published/carrier-published/failed with
 		carrierIntegrity: integrity("othercarrier"),
 		versionTimes: times,
 	});
-	assert.equal(mismatch.ok, true);
-	assert.equal(mismatch.conclusion, "failed", "同版本内容与意图 integrity 不符 → failed 交人工调查");
+	assert.equal(mismatch.ok, false);
+	assert.equal(mismatch.conclusion, "manual", "integrity 不符不得自动写 failed（failed 可复用 tag、会解除全局阻断）");
+	assert.equal(mismatch.markStatus, null);
+	assert.ok(mismatch.reasons.some((item) => item.code === "carrier-integrity-mismatch"));
 
 	const carrierOnly = reconcileUnknownReleaseIntent({
-		intent,
+		intent: { ...intent, publishPhase: "carrier" },
 		visibleVersions: [HALF_INTENT.carrierVersion],
 		carrierIntegrity,
 		versionTimes: times,
 	});
 	assert.equal(carrierOnly.ok, true);
-	assert.equal(carrierOnly.conclusion, "carrier-published", "半发布收敛，可走 resume 续跑");
+	assert.equal(carrierOnly.conclusion, "carrier-published", "attempt=carrier 时 carrier 可见可收敛半发布");
+
+	// attempt 阶段不是 carrier（plugin/未记录）：carrier 可见不能证明插件请求未发出。
+	for (const publishPhase of ["plugin", undefined]) {
+		const unsafe = reconcileUnknownReleaseIntent({
+			intent: { ...intent, publishPhase },
+			visibleVersions: [HALF_INTENT.carrierVersion],
+			carrierIntegrity,
+			versionTimes: times,
+		});
+		assert.equal(unsafe.ok, false, `phase=${publishPhase ?? "none"} 不得降级`);
+		assert.equal(unsafe.conclusion, "inconclusive");
+		assert.ok(unsafe.reasons.some((item) => item.code === "release-attempt-phase-unresolved"));
+	}
 
 	const pluginOnly = reconcileUnknownReleaseIntent({
 		intent,
