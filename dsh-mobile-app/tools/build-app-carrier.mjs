@@ -11,8 +11,10 @@
 //   同包名，version = `<插件版本>-app`；内容 = APK + 完整清单 + README + LICENSE；
 //   `dsh.appCarrier: true`；无 os/cpu/libc、无 bin/main/exports、无 dsh.bundle、无安装期脚本。
 //
-// ── npm 发布元数据（issue #36 P3-A：载体发布到 npm，dist-tag 固定 app）─────────────
-//   载体 package.json 同时写好 `private: false`、`publishConfig: { access: "public", tag: "app" }`，
+// ── npm 发布元数据（issue #36 P3-A；#220 S1-6：包内默认 app-staging，app 通道只由显式 --tag 移动）──
+//   载体 package.json 同时写好 `private: false`、`publishConfig: { access: "public", tag: "app-staging" }`，
+//   #220 S1-6：包内 tag 是 **app-staging**——裸 `npm publish <carrier.tgz>` 只落 staging，绝不移动
+//   消费者 `app` 通道；只有显式 `--tag app`（CI 的发布方案）才会移动。
 //   并继承主包的 license/description/repository；本工具只**生成元数据**，绝不发布。
 //
 // ── 硬约束 ─────────────────────────────────────────────────────────────────────
@@ -345,7 +347,8 @@ function main() {
 				// dist-tag；`latest` 永远留给主插件，绝不能用 latest 发布载体。
 				private: false,
 				license: typeof rootPkg.license === "string" && rootPkg.license !== "" ? rootPkg.license : "MIT",
-				publishConfig: { access: "public", tag: "app" },
+				// #220 S1-6：默认落地 app-staging，防止「不显式 --tag 直接 npm publish」移动 app 通道。
+				publishConfig: { access: "public", tag: "app-staging" },
 				// 发布来源可追溯：license/repository 继承主包（没有 repository 时省略，避免伪造）。
 				...(repositoryMetaOf(rootPkg) ? { repository: repositoryMetaOf(rootPkg) } : {}),
 			};
@@ -447,6 +450,7 @@ function main() {
 			console.log(`  版本配对 : ${pluginName}@${pluginVersion} ↔ @${appCarrierVersion}（App core=${pluginCore}）`);
 			console.log(`  插件期望 tag : ${pluginTag}   # 由 CI 按 tag 发布；本机不手工 publish`);
 			console.log(`  载体期望 tag : app              # 由 CI 配对发布；本机不手工 publish`);
+			console.log(`  裸发布落地   : app-staging      # 包内 publishConfig.tag，无 --tag 不会移动 app`);
 			info("未向任何 registry 发布（仅 npm pack 本地打包）；公共 npm 发布由版本 tag 触发 CI");
 			info("发布前预检：node dsh-mobile-app/tools/publish-carrier-check.mjs <dist目录>（离线，不发布）");
 		} finally {

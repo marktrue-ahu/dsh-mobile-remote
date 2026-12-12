@@ -303,9 +303,16 @@ jobs:
               echo "release-meta unchanged (${action}); no commit"
             fi
           }
+          # 只允许 CI 自动写 unknown（fail-closed）。published/failed 需要证据（registry 实测
+          # integrity / 人工核销证据文件），不由自动步骤调用；failed 由 docs/10-release.md §10.3
+          # 人工执行（mark-intent 会拒绝缺证据的 failed）。
           release_meta_mark() {
             local status="$1"
             local note="${2:-}"
+            if [[ "$status" != "unknown" ]]; then
+              echo "::error::release_meta_mark 只允许 unknown（${status} 需要证据，见 docs/10-release.md §10.3）"
+              exit 1
+            fi
             release_meta_checkout
             node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
@@ -320,19 +327,23 @@ jobs:
         if: ${{ env.STATE == 'fully-published' }}
         shell: bash
         run: |
-          set -euo pipefail
-          # 只读：不发布、不移动 channel/app/latest。旧 tag 重跑不得要求当前 channel 等于旧版本，
-          # 但 app 指针不得被回退（verify-readonly 断言）。
+          set -uo pipefail
+          # 只读：不发布、不移动 channel/app/latest，也不在这里关闭意图（写 release-meta 需要
+          # 独立授权）。旧 tag 重跑不得要求当前 channel 等于旧版本，但两种「假绿」会以
+          # exit 2（manual）阻断：#220 S1 —— 双可见但意图未结（intent-open-needs-resume）、
+          # 消费者通道落后于本次候选（channel-not-converged），以及身份证据缺失/不符。
+          readonly_rc=0
           node tools/release-gate.mjs verify-readonly \
             --policy "$RUNNER_TEMP/build-policy.json" \
             --tag "$GITHUB_REF_NAME" \
             --plugin-version "$PLUGIN_VERSION" \
             --carrier-version "$CARRIER_VERSION" \
-            --registry "$REGISTRY"
-          echo "fully-published read-only verification PASSED for $GITHUB_REF_NAME; no publish, no dist-tag changes."
-          if [[ -n "${LEFTOVER_INTENT_STATUS:-}" ]]; then
-            echo "::warning::leftover-intent: tag=${TAG} status=${LEFTOVER_INTENT_STATUS}。版本已发布但发布意图未关闭；按 docs/10-release.md §10.3 用 registry integrity 执行 mark-intent --status published 并推送 release-meta（禁止重新发布）。"
+            --registry "$REGISTRY" || readonly_rc=$?
+          if [[ "$readonly_rc" -ne 0 ]]; then
+            echo "::error::read-only-blocked ($readonly_rc): 版本已可见但发布未收敛（intent-open-needs-resume / channel-not-converged / artifact-identity-missing|mismatch）。按 docs/10-release.md §10.3 用 registry 实测 integrity 执行 mark-intent --status published（或带证据 --status failed）并推送 release-meta；禁止重新发布、禁止删 tag。"
+            exit "$readonly_rc"
           fi
+          echo "fully-published read-only verification PASSED for $GITHUB_REF_NAME; no publish, no dist-tag changes."
 
       - name: Set up pnpm
         if: ${{ env.STATE != 'fully-published' }}
@@ -500,6 +511,32 @@ jobs:
             --carrier-version "$CARRIER_VERSION" \
             --build "$BUILD"
 
+      # #220 S2-lite：恢复必须发送**原始封存字节**（构建非确定，重建 SRI 必不同）。
+      # 首发即把双产物 + 清单封存成本次 run 的不可变 artifact；恢复 run 用
+      # `gh run download <runId> --name release-artifacts-<tag>-<runId>` 取回，
+      # 再用 `release-gate.mjs verify-artifact` 对照 arm.sri 后才发布。
+      - name: Seal immutable artifacts for recovery
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
+          test -s "$carrier_file"
+          test -s "$plugin_file"
+          ls -l "$carrier_file" "$plugin_file" dsh-mobile-app/dist/manifest.json
+
+      - name: Upload immutable release artifacts
+        uses: actions/upload-artifact@v4
+        if: ${{ env.STATE != 'fully-published' }}
+        with:
+          name: release-artifacts-${{ github.ref_name }}-${{ github.run_id }}
+          if-no-files-found: error
+          retention-days: 90
+          path: |
+            dsh-mobile-app/dist/*.tgz
+            dsh-mobile-app/dist/manifest.json
+
       - name: Record release intent (submitted) in release-meta
         if: ${{ env.STATE != 'fully-published' }}
         shell: bash
@@ -510,17 +547,48 @@ jobs:
           source "$RUNNER_TEMP/release-meta-helpers.sh"
           release_meta_checkout
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$carrier_file"
-          integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$carrier_file")"
+          test -s "$plugin_file"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
-          # “从未提交”与“提交后结果未知”。
+          # “从未提交”与“提交后结果未知”。#220 S1-6：期望 integrity 由**产物字节**推导
+          #（--carrier-file），不接受手填字符串或别处抄来的哈希；--manifest 同时封存
+          # pluginContentSha256/appVersion，供恢复出口核「可见字节 == 当初封存」。
+          # #220 S2-lite：不再有「无证据 --resume 复用 open 意图」的捷径。同 tag 重跑只有在
+          # 坐标与封存字节完全一致时才幂等；否则以 release-intent-conflict /
+          # release-intent-tag-consumed 失败，由维护者按 docs/10-release.md §10.3 的
+          # arm 账本流程处理（--resume 续发插件 / --abandon 关闭后改发新版本）。
           node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" \
             --build "$BUILD" \
-            --integrity "$integrity" \
-            --resume
+            --carrier-file "$carrier_file" \
+            --plugin-file "$plugin_file" \
+            --manifest dsh-mobile-app/dist/manifest.json \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
           release_meta_push "intent-submitted"
+
+      # #220 S2-lite 必做 1：arm 是发布的前置条件。写不进 / CAS 冲突 / push 不确定 → 退出，
+      # 绝不进入 npm publish（不得「先发后记」）。
+      - name: Arm carrier before publish (write-ahead ledger)
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
+          test -s "$carrier_file"
+          node tools/release-gate.mjs record-arm \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind carrier \
+            --carrier-file "$carrier_file" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --tools-commit "$GITHUB_SHA"
+          release_meta_push "arm-carrier"
 
       - name: Publish carrier
         if: ${{ env.STATE != 'fully-published' }}
@@ -536,6 +604,8 @@ jobs:
           fi
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
+          # #220 收口：npm publish 只允许 staging；消费者通道由核验后的 dist-tag 步骤移动。
+          node tools/release-gate.mjs assert-staging --publish-tag "$CARRIER_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
           set +e
           npm publish "$carrier_file" \
@@ -545,18 +615,22 @@ jobs:
           publish_status=$?
           set -e
           if [[ "$publish_status" -ne 0 ]]; then
-            code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
-            case "$code" in
-              E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
-                echo "::error::Carrier publish rejected (npm code=${code}); no publish request was accepted."
+            # #220 S1-5：只取白名单错误码 + 结构化分类，绝不 cat/tail/上传原始 npm 日志。
+            classification="$(node tools/lib/release-log.mjs classify --log "$publish_log" --format env)"
+            npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
+            category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
+            case "$category" in
+              rejected)
+                echo "::error::Carrier publish rejected (npm code=${npm_code:-unknown}); no publish request was accepted."
                 exit "$publish_status"
                 ;;
-              E409)
-                echo '::warning::npm reports a staged/conflicting carrier version; polling visibility without republishing.'
+              conflict)
+                echo "::warning::npm reports a staged/conflicting carrier version (npm code=${npm_code:-unknown}); polling visibility without republishing."
                 ;;
               *)
-                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "carrier publish unknown (code=${code:-unknown})" || true
+                npm_code="unknown"
+                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
+                release_meta_mark unknown "carrier publish unknown (code=${npm_code})" || true
                 exit "$publish_status"
                 ;;
             esac
@@ -575,6 +649,41 @@ jobs:
           release_meta_mark unknown "carrier visibility timeout" || true
           exit 1
 
+      - name: Record carrier verified (registry SRI)
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          # verified 只接受「registry 实测 SRI == arm.sri」；写失败即停（不得继续发插件）。
+          node tools/release-gate.mjs record-verified \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind carrier --run-id "$GITHUB_RUN_ID" \
+            --root . --registry "$REGISTRY"
+          release_meta_push "verified-carrier"
+
+      - name: Arm plugin before publish (write-ahead ledger)
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
+          test -s "$plugin_file"
+          node tools/release-gate.mjs record-arm \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind plugin \
+            --plugin-file "$plugin_file" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --tools-commit "$GITHUB_SHA"
+          release_meta_push "arm-plugin"
+
       - name: Publish plugin
         if: ${{ env.STATE != 'fully-published' }}
         shell: bash
@@ -589,6 +698,7 @@ jobs:
           fi
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
+          node tools/release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
           set +e
           npm publish "$plugin_file" \
@@ -598,18 +708,22 @@ jobs:
           publish_status=$?
           set -e
           if [[ "$publish_status" -ne 0 ]]; then
-            code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
-            case "$code" in
-              E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
-                echo "::error::Plugin publish rejected (npm code=${code}); no publish request was accepted."
+            # #220 S1-5：同 carrier，只取白名单错误码 + 结构化分类，不接触日志原文。
+            classification="$(node tools/lib/release-log.mjs classify --log "$publish_log" --format env)"
+            npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
+            category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
+            case "$category" in
+              rejected)
+                echo "::error::Plugin publish rejected (npm code=${npm_code:-unknown}); no publish request was accepted."
                 exit "$publish_status"
                 ;;
-              E409)
-                echo '::warning::npm reports a staged/conflicting plugin version; polling visibility without republishing.'
+              conflict)
+                echo "::warning::npm reports a staged/conflicting plugin version (npm code=${npm_code:-unknown}); polling visibility without republishing."
                 ;;
               *)
-                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "plugin publish unknown (code=${code:-unknown})" || true
+                npm_code="unknown"
+                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
+                release_meta_mark unknown "plugin publish unknown (code=${npm_code})" || true
                 exit "$publish_status"
                 ;;
             esac
@@ -626,6 +740,63 @@ jobs:
           echo '::error::release-visibility-unknown: Plugin is not visible after 15 minutes; recorded as unknown, manual recovery required (do not republish/delete tag).'
           release_meta_mark unknown "plugin visibility timeout" || true
           exit 1
+
+      - name: Record plugin verified (registry SRI)
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          node tools/release-gate.mjs record-verified \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind plugin --run-id "$GITHUB_RUN_ID" \
+            --root . --registry "$REGISTRY"
+          release_meta_push "verified-plugin"
+
+      - name: Verify published tarball integrity
+        if: ${{ env.STATE != 'fully-published' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
+          carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
+          for item in "${PLUGIN_VERSION}:$plugin_file" "${CARRIER_VERSION}:$carrier_file"; do
+            version="${item%%:*}"
+            file="${item#*:}"
+            local_integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$file")"
+            remote_integrity="$(npm view "$PACKAGE_NAME@$version" dist.integrity --json --prefer-online \
+              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
+            if [[ "$local_integrity" != "$remote_integrity" ]]; then
+              already=0
+              [[ "$version" == "$PLUGIN_VERSION" && "${PLUGIN_ALREADY_PUBLISHED:-0}" == "1" ]] && already=1
+              [[ "$version" == "$CARRIER_VERSION" && "${CARRIER_ALREADY_PUBLISHED:-0}" == "1" ]] && already=1
+              if [[ "$already" == "0" ]]; then
+                echo "::error::Integrity mismatch for $version"
+                exit 1
+              fi
+              echo "::warning::$version was published by an earlier CI build; byte difference is expected, checking package identity metadata instead."
+            fi
+          done
+
+          # 对已发布版本核对轻量身份元数据（本地 dist 清单一致）。
+          npm view "$PACKAGE_NAME@$CARRIER_VERSION" appVersion pluginContentSha256 --json --prefer-online \
+            --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" > "$RUNNER_TEMP/carrier-meta.json"
+          node -e '
+            const fs = require("fs");
+            const carrier = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+            const manifest = JSON.parse(fs.readFileSync("dsh-mobile-app/dist/manifest.json", "utf8"));
+            if (carrier.appVersion !== manifest.app.version) {
+              console.error(`carrier appVersion mismatch: ${carrier.appVersion} != ${manifest.app.version}`); process.exit(1);
+            }
+            if (carrier.pluginContentSha256 !== manifest.plugin.contentSha256) {
+              console.error(`carrier pluginContentSha256 mismatch: ${carrier.pluginContentSha256} != ${manifest.plugin.contentSha256}`);
+              process.exit(1);
+            }
+            console.log("Published carrier identity metadata matches local dist manifest.");
+          ' "$RUNNER_TEMP/carrier-meta.json"
 
       - name: Set and verify channel / app / latest dist-tags
         if: ${{ env.STATE != 'fully-published' }}
@@ -702,48 +873,6 @@ jobs:
             exit 1
           fi
 
-      - name: Verify published tarball integrity
-        if: ${{ env.STATE != 'fully-published' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
-          carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
-          for item in "${PLUGIN_VERSION}:$plugin_file" "${CARRIER_VERSION}:$carrier_file"; do
-            version="${item%%:*}"
-            file="${item#*:}"
-            local_integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$file")"
-            remote_integrity="$(npm view "$PACKAGE_NAME@$version" dist.integrity --json --prefer-online \
-              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
-            if [[ "$local_integrity" != "$remote_integrity" ]]; then
-              already=0
-              [[ "$version" == "$PLUGIN_VERSION" && "${PLUGIN_ALREADY_PUBLISHED:-0}" == "1" ]] && already=1
-              [[ "$version" == "$CARRIER_VERSION" && "${CARRIER_ALREADY_PUBLISHED:-0}" == "1" ]] && already=1
-              if [[ "$already" == "0" ]]; then
-                echo "::error::Integrity mismatch for $version"
-                exit 1
-              fi
-              echo "::warning::$version was published by an earlier CI build; byte difference is expected, checking package identity metadata instead."
-            fi
-          done
-
-          # 对已发布版本核对轻量身份元数据（本地 dist 清单一致）。
-          npm view "$PACKAGE_NAME@$CARRIER_VERSION" appVersion pluginContentSha256 --json --prefer-online \
-            --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" > "$RUNNER_TEMP/carrier-meta.json"
-          node -e '
-            const fs = require("fs");
-            const carrier = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
-            const manifest = JSON.parse(fs.readFileSync("dsh-mobile-app/dist/manifest.json", "utf8"));
-            if (carrier.appVersion !== manifest.app.version) {
-              console.error(`carrier appVersion mismatch: ${carrier.appVersion} != ${manifest.app.version}`); process.exit(1);
-            }
-            if (carrier.pluginContentSha256 !== manifest.plugin.contentSha256) {
-              console.error(`carrier pluginContentSha256 mismatch: ${carrier.pluginContentSha256} != ${manifest.plugin.contentSha256}`);
-              process.exit(1);
-            }
-            console.log("Published carrier identity metadata matches local dist manifest.");
-          ' "$RUNNER_TEMP/carrier-meta.json"
-
       - name: Mark release intent published
         if: ${{ env.STATE != 'fully-published' }}
         shell: bash
@@ -753,18 +882,26 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
           release_meta_checkout
-          # 意图里记录**registry 实际可见**的 carrier integrity（不是本地重建字节）：
+          # 意图里记录**registry 实际可见**的双制品 integrity（不是本地重建字节）：
           # 重跑/部分恢复时本地构建字节可能与首次 CI 不同，published 意图必须以
-          # registry 的 dist.integrity 为准确认身份。
+          # registry 的 dist.integrity 为准确认身份；只核 carrier 不能证明双制品完成
+          #（#220 S1-3：plugin 身份未核不得结算）。
           remote_integrity="$(npm view "$PACKAGE_NAME@$CARRIER_VERSION" dist.integrity --json --prefer-online \
             --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
           if [[ -z "$remote_integrity" || "$remote_integrity" == "null" ]]; then
             echo '::error::release-intent-integrity-missing: 无法读取已发布 carrier 的 dist.integrity'
             exit 1
           fi
+          remote_plugin_integrity="$(npm view "$PACKAGE_NAME@$PLUGIN_VERSION" dist.integrity --json --prefer-online \
+            --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
+          if [[ -z "$remote_plugin_integrity" || "$remote_plugin_integrity" == "null" ]]; then
+            echo '::error::plugin-identity-missing: 无法读取已发布插件的 dist.integrity（不得只凭 carrier 结算 published）'
+            exit 1
+          fi
           node tools/release-gate.mjs mark-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --status published --note "dist-tags verified" \
-            --integrity "$remote_integrity"
+            --integrity "$remote_integrity" \
+            --plugin-integrity "$remote_plugin_integrity"
           release_meta_push "intent-published"
-          echo "Release intent for $TAG marked published (registry integrity)."
+          echo "Release intent for $TAG marked published (registry integrity, both artifacts)."

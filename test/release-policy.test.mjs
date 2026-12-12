@@ -14,9 +14,13 @@ import {
 	assertWatermarkNotRegressed,
 	classifyPublishState,
 	compareSemver,
+	channelConvergence,
 	computePublishedFrontier,
 	frontierInputFromCarriers,
+	latestReleaseIntent,
 	latestDistTagDecision,
+	manualEvidenceDigest,
+	validateManualEvidence,
 	markReleaseIntent,
 	openReleaseIntents,
 	parseBuildPolicy,
@@ -357,7 +361,13 @@ test("release intents: submitted blocks other tags, allows resuming same tag; un
 	const unknown = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "unknown" });
 	assert.equal(unknown.ok, true);
 	assert.equal(assertNoOpenReleaseIntents(unknown.policy, { tag: "v3.2.4-alpha.1" }).ok, false, "unknown 连自身重跑也阻断，必须人工恢复");
-	const published = markReleaseIntent(unknown.policy, { tag: "v3.2.4-alpha.1", status: "published" });
+	// #220 S1-3：published 必须带 registry 实测 integrity（缺证不得结算）。
+	const missingIntegrity = markReleaseIntent(unknown.policy, { tag: "v3.2.4-alpha.1", status: "published" });
+	assert.equal(missingIntegrity.ok, false);
+	assert.equal(missingIntegrity.reasons[0].code, "release-intent-integrity-missing");
+	const published = markReleaseIntent(unknown.policy, {
+		tag: "v3.2.4-alpha.1", status: "published", integrity: integrity("published"), pluginIntegrity: integrity("pluginBytes"),
+	});
 	assert.equal(published.ok, true);
 	assert.equal(openReleaseIntents(published.policy).length, 0);
 	const duplicate = applyReleaseIntent(published.policy, {
@@ -442,7 +452,146 @@ test("post-publish channel check: staging keeps channel unchanged; keep/move req
 });
 
 test("m6: markReleaseIntent refuses to create an intent for an unknown tag", () => {
-	const result = markReleaseIntent(policyWith(), { tag: "v3.2.4-alpha.9", status: "published" });
+	// 证据齐备时才能走到「意图不存在」这一步（先校验证据，避免用缺证绕过）。
+	const result = markReleaseIntent(policyWith(), {
+		tag: "v3.2.4-alpha.9", status: "published", integrity: integrity("known"), pluginIntegrity: integrity("knownPlugin"),
+	});
 	assert.equal(result.ok, false);
 	assert.ok(result.reasons.some((item) => item.code === "release-intent-missing"));
+});
+
+// ── #220 S1：通道收敛与未结意图（只读判定）─────────────────────────────────────────
+
+test("channelConvergence：通道不得落后于候选；历史候选可落后但不算未收敛", () => {
+	// 通道已前移（历史候选旧、通道新）→ 收敛。
+	assert.deepEqual(
+		channelConvergence({ tagKind: "alpha", pluginVersion: "3.2.4-alpha.1", channelCurrent: "3.2.4-alpha.2" }),
+		{ ok: true, reasons: [], verdict: "converged", channel: "alpha", current: "3.2.4-alpha.2", candidate: "3.2.4-alpha.1" },
+	);
+	// 通道落后于候选 → 未收敛（不得报只读成功）。
+	const behind = channelConvergence({ tagKind: "alpha", pluginVersion: "3.2.4-alpha.2", channelCurrent: "3.2.4-alpha.1" });
+	assert.equal(behind.ok, false);
+	assert.equal(behind.verdict, "behind");
+	assert.equal(behind.reasons[0].code, "channel-not-converged");
+	// 未设置 / 非法指针 → 明确阻断，而不是当成「无需比较」。
+	assert.equal(channelConvergence({ tagKind: "rc", pluginVersion: "3.2.4-rc.1", channelCurrent: null }).reasons[0].code, "channel-not-converged");
+	assert.equal(channelConvergence({ tagKind: "rc", pluginVersion: "3.2.4-rc.1", channelCurrent: "not-a-version" }).reasons[0].code, "channel-invalid");
+	// stable 看 latest：latest 落后 → 未收敛；latest 更新 → 收敛。
+	assert.equal(channelConvergence({ tagKind: "stable", pluginVersion: "3.2.4", latestCurrent: "3.2.3" }).reasons[0].code, "channel-not-converged");
+	assert.equal(channelConvergence({ tagKind: "stable", pluginVersion: "3.2.4", latestCurrent: "3.2.5" }).ok, true);
+	// 不支持的 kind：不做通道判定（由 tag 校验先行拒绝）。
+	assert.equal(channelConvergence({ tagKind: "prerelease-other", pluginVersion: "3.2.4-beta.1" }).verdict, "not-applicable");
+});
+
+test("latestReleaseIntent：按先后取同 tag 最近一条；没有则 null", () => {
+	const policy = policyWith({
+		intents: [
+			{ tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app", build: 33, status: "submitted" },
+			{ tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app", build: 33, status: "unknown" },
+		],
+	});
+	assert.equal(latestReleaseIntent(policy, "v3.2.4-alpha.1").status, "unknown");
+	assert.equal(latestReleaseIntent(policy, "v3.2.4-alpha.2"), null);
+	assert.equal(latestReleaseIntent(null, "v3.2.4-alpha.1"), null);
+});
+
+// ── #220 S1-3：缺证一律阻断（published/failed 结算必须绑证据）──────────────────────
+
+function submittedPolicy() {
+	const applied = applyReleaseIntent(policyWith(), {
+		tag: "v3.2.4-alpha.1", pluginVersion: "3.2.4-alpha.1", carrierVersion: "3.2.4-alpha.1-app",
+		build: 33, integrity: integrity("expected"),
+	});
+	assert.equal(applied.ok, true, JSON.stringify(applied.reasons));
+	return applied.policy;
+}
+
+function evidenceDoc(overrides = {}) {
+	return {
+		schema: 1,
+		kind: "no-dispatch",
+		observedAt: "2026-12-12T06:00:00.000Z",
+		operator: "release-operator",
+		authority: "npm registry + CI run 12345",
+		registry: { carrierVisible: false, pluginVisible: false },
+		...overrides,
+	};
+}
+
+test("markReleaseIntent published：integrity 缺失/不符一律不结算", () => {
+	const policy = submittedPolicy();
+	const missing = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "published" });
+	assert.equal(missing.ok, false);
+	assert.equal(missing.reasons[0].code, "release-intent-integrity-missing");
+
+	// 只有 carrier integrity 不能证明双制品完成。
+	const missingPlugin = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "published", integrity: integrity("observed") });
+	assert.equal(missingPlugin.ok, false);
+	assert.equal(missingPlugin.reasons[0].code, "plugin-identity-missing");
+
+	const mismatch = markReleaseIntent(policy, {
+		tag: "v3.2.4-alpha.1", status: "published", integrity: integrity("observed"), pluginIntegrity: integrity("pluginBytes"),
+	});
+	assert.equal(mismatch.ok, false);
+	assert.equal(mismatch.reasons[0].code, "artifact-identity-mismatch");
+
+	// 与期望一致才结算，并保留双制品的观测值。
+	const expected = policy.intents.at(-1).integrity;
+	const pluginObserved = integrity("pluginObserved");
+	const ok = markReleaseIntent(policy, {
+		tag: "v3.2.4-alpha.1", status: "published", integrity: expected, pluginIntegrity: pluginObserved,
+	});
+	assert.equal(ok.ok, true);
+	assert.equal(ok.policy.intents.at(-1).status, "published");
+	assert.equal(ok.policy.intents.at(-1).pluginIntegrity, pluginObserved);
+});
+
+test("markReleaseIntent failed：必须有证据，且证据不得与可见性冲突", () => {
+	const policy = submittedPolicy();
+	const missing = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "failed" });
+	assert.equal(missing.ok, false);
+	assert.equal(missing.reasons[0].code, "manual-evidence-missing");
+
+	// 有正证据（任一版本可见）时不得写 failed 解阻断。
+	const conflict = markReleaseIntent(policy, {
+		tag: "v3.2.4-alpha.1", status: "failed",
+		evidence: evidenceDoc({ registry: { carrierVisible: true, pluginVisible: false } }),
+	});
+	assert.equal(conflict.ok, false);
+	assert.equal(conflict.reasons[0].code, "manual-evidence-conflict");
+
+	// 形状非法：kind/时间/操作者/权威渠道/schema。
+	for (const overrides of [
+		{ schema: 2 },
+		{ kind: "trust-me" },
+		{ observedAt: "2026-02-31T00:00:00Z" },
+		{ observedAt: "yesterday" },
+		{ operator: "" },
+		{ authority: "" },
+		{ registry: null },
+	]) {
+		const invalid = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "failed", evidence: evidenceDoc(overrides) });
+		assert.equal(invalid.ok, false, JSON.stringify(overrides));
+		assert.ok(invalid.reasons.some((item) => item.code === "manual-evidence-invalid"), JSON.stringify(overrides));
+	}
+
+	// 证据齐备 → failed，只落摘要 + 结构化字段（原文/未知字段不落账）。
+	const evidence = evidenceDoc({ token: "npm_secret_should_not_be_recorded", note: "x".repeat(10) });
+	const result = markReleaseIntent(policy, { tag: "v3.2.4-alpha.1", status: "failed", evidence });
+	assert.equal(result.ok, true, JSON.stringify(result.reasons));
+	const settled = result.policy.intents.at(-1);
+	assert.equal(settled.status, "failed");
+	assert.equal(settled.failedEvidence.kind, "no-dispatch");
+	assert.equal(settled.failedEvidence.digest, manualEvidenceDigest(validateManualEvidence(evidence).evidence));
+	assert.equal(JSON.stringify(settled).includes("npm_secret_should_not_be_recorded"), false, "证据原文与未知字段不得落账");
+});
+
+test("validateManualEvidence：键序无关的摘要与规范化输出", () => {
+	const a = validateManualEvidence(evidenceDoc());
+	const b = validateManualEvidence({ registry: { pluginVisible: false, carrierVisible: false }, authority: "npm registry + CI run 12345", operator: "release-operator", observedAt: "2026-12-12T06:00:00.000Z", kind: "no-dispatch", schema: 1 });
+	assert.equal(a.ok, true);
+	assert.equal(b.ok, true);
+	assert.equal(a.digest, b.digest, "摘要必须与键顺序无关");
+	assert.deepEqual(a.evidence, b.evidence);
+	assert.equal(validateManualEvidence(null).reasons[0].code, "manual-evidence-missing");
 });

@@ -1,0 +1,347 @@
+name: Resume npm release (arm-ledger recovery)
+# #220 S2-lite 收口版：受控恢复入口（workflow_dispatch）。
+#
+# 只做三件事：核销已有 carrier → 发送**原封存插件字节**（不重建）→ 通道收敛并关账。
+# 绝不：重新 record carrier、重建任何产物、重发 carrier、在 arm 写入前发布。
+#
+# 安全约束（复审 P1-1/P1-2 的收口）：
+#   - 工具必须从**固定 SHA** 的受信 ref 取（inputs.tools_ref，40 hex；不 pin 直接失败）；
+#   - 用户输入先做白名单校验并写入 env，`run:` 里只引用 env（不直接插值 inputs，防注入）；
+#   - 不提供 registry override（固定官方 npm registry）；
+#   - 台账一律读 release-meta worktree 的**最新**文件（不再用启动时的旧快照）；
+#   - 顺序：verify-artifact（对照首次发布封存的期望）→ record-arm → 发布 → verified。
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要恢复的发布 tag（vX.Y.Z[-pre]）
+        required: true
+        type: string
+      run_id:
+        description: 原发布 run 的 id（用于下载原封存产物）
+        required: true
+        type: string
+      reason:
+        description: 恢复理由（审计记录，不进入脚本）
+        required: true
+        type: string
+      operator:
+        description: 操作者（审计用，需与 GitHub actor 一致）
+        required: true
+        type: string
+      tools_ref:
+        description: 受信工具所在提交（必须 40 位 SHA）
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: npm-release-resume-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  REGISTRY: https://registry.npmjs.org
+
+jobs:
+  resume:
+    runs-on: ubuntu-24.04
+    environment: npm-publish
+    timeout-minutes: 90
+    steps:
+      - name: Validate dispatch inputs (whitelist, no shell interpolation)
+        shell: bash
+        env:
+          IN_TAG: ${{ inputs.tag }}
+          IN_RUN_ID: ${{ inputs.run_id }}
+          IN_REASON: ${{ inputs.reason }}
+          IN_OPERATOR: ${{ inputs.operator }}
+          IN_TOOLS_REF: ${{ inputs.tools_ref }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          [[ "$IN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "invalid-tag: $IN_TAG"
+          [[ "$IN_RUN_ID" =~ ^[0-9]{1,20}$ ]] || fail "invalid-run-id: $IN_RUN_ID"
+          [[ "$IN_TOOLS_REF" =~ ^[0-9a-f]{40}$ ]] || fail "invalid-tools-ref: 必须固定 40 位提交 SHA（不允许分支/标签）"
+          [[ "$IN_OPERATOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || fail "invalid-operator: $IN_OPERATOR"
+          [[ "$IN_OPERATOR" == "$ACTOR" ]] || fail "operator-mismatch: operator 必须是本次 dispatch 的 actor"
+          [[ "${#IN_REASON}" -ge 4 && "${#IN_REASON}" -le 200 ]] || fail "invalid-reason: 4-200 字符"
+          [[ "$IN_REASON" != *$'\n'* ]] || fail "invalid-reason: 不得包含换行"
+          {
+            echo "TAG=$IN_TAG"
+            echo "ORIGINAL_RUN_ID=$IN_RUN_ID"
+            echo "RESUME_OPERATOR=$IN_OPERATOR"
+            echo "TOOLS_REF=$IN_TOOLS_REF"
+          } >> "$GITHUB_ENV"
+
+      - name: Checkout trusted tools (pinned SHA)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tools_ref }}
+          path: tools
+          persist-credentials: false
+
+      - name: Checkout tag data (read-only, for prepare identity)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+          path: release
+          persist-credentials: false
+
+      - name: Set up Node (for OIDC publishing)
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+
+      - name: Pin npm CLI
+        shell: bash
+        run: npm install --global npm@11.21.0
+
+      - name: Fetch and validate release-meta authority
+        working-directory: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          git fetch origin '+refs/heads/release-meta:refs/remotes/origin/release-meta' --no-tags
+          git show refs/remotes/origin/release-meta:build-policy.json > "$RUNNER_TEMP/build-policy.json"
+          node --input-type=module -e '
+            import { readFileSync } from "node:fs";
+            import { parseBuildPolicy } from "./lib/release-policy.mjs";
+            const parsed = parseBuildPolicy(readFileSync(process.argv[1], "utf8"));
+            if (!parsed.ok) {
+              for (const item of parsed.reasons) console.error(`::error::${item.code}: ${item.detail}`);
+              process.exit(1);
+            }
+          ' "$RUNNER_TEMP/build-policy.json"
+
+      - name: Prepare release-meta helper functions
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${RELEASE_META_TOKEN:-}" ]]; then
+            echo '::error::release-meta-write-token-missing'
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/release-meta-helpers.sh" <<'SH'
+          set -euo pipefail
+          RELEASE_META_WT="$RUNNER_TEMP/release-meta-wt"
+          release_meta_checkout() {
+            if [[ ! -e "$RELEASE_META_WT/.git" ]]; then
+              git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta
+            fi
+            # 每次使用前同步到权威 ref：台账读的永远是**最新**同源快照（修复陈旧快照缺陷）。
+            git -C "$RELEASE_META_WT" fetch origin '+refs/heads/release-meta:refs/remotes/origin/release-meta' --no-tags
+            git -C "$RELEASE_META_WT" reset --hard refs/remotes/origin/release-meta
+          }
+          release_meta_push() {
+            local action="$1"
+            cd "$RELEASE_META_WT"
+            if git status --porcelain -- build-policy.json | grep -q .; then
+              git config user.name "dsh-release-bot"
+              git config user.email "release-bot@users.noreply.github.com"
+              git add build-policy.json
+              git commit -m "release: resume ${action} ${TAG:-unknown}"
+              if ! git push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta; then
+                echo '::error::release-meta-cas-conflict: 权威 release-meta 已前进；重读后重跑，不得强推'
+                exit 1
+              fi
+            else
+              echo "release-meta unchanged (${action}); no commit"
+            fi
+          }
+          SH
+          chmod +x "$RUNNER_TEMP/release-meta-helpers.sh"
+
+      - name: Resolve package name and tag coordinates
+        working-directory: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "PACKAGE_NAME=$(node -p "require('../release/package.json').name")" >> "$GITHUB_ENV"
+          # 插件版本由 tag 推导（verify-artifact 在 prepare 之前执行，此时还没有 PLUGIN_VERSION）。
+          echo "PLUGIN_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Verify original plugin bytes against the sealed expectation (before arm)
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          mkdir -p "$RUNNER_TEMP/recovery-artifacts"
+          gh run download "$ORIGINAL_RUN_ID" \
+            --repo "${{ github.repository }}" \
+            --name "release-artifacts-${TAG}-${ORIGINAL_RUN_ID}" \
+            --dir "$RUNNER_TEMP/recovery-artifacts"
+          plugin_file="$(find "$RUNNER_TEMP/recovery-artifacts" -name "dsh-mobile-remote-v${PLUGIN_VERSION}.tgz" -print -quit)"
+          test -s "$plugin_file"
+          # 恢复不得重建：只接受与**首次发布封存期望**完全一致的原始字节。
+          node release-gate.mjs verify-artifact \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind plugin --plugin-file "$plugin_file"
+          echo "RECOVERY_PLUGIN_FILE=$plugin_file" >> "$GITHUB_ENV"
+
+      - name: Verify carrier arm (no rebuild, no re-record)
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          # 若原 run 在 carrier verified 前被杀，这里先按 arm.sri 核销 carrier（registry 实测）。
+          node release-gate.mjs record-verified \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind carrier --run-id "$ORIGINAL_RUN_ID" \
+            --root ../release --registry "$REGISTRY" \
+            || echo 'carrier already verified or not yet visible; resume guard will decide'
+
+      - name: Authorize recovery from the arm ledger
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          node release-gate.mjs record-intent \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --resume --operator "$RESUME_OPERATOR" \
+            --root ../release --registry "$REGISTRY"
+          release_meta_push "resume-authorized"
+
+      - name: Decide publish state (read latest policy from worktree)
+        working-directory: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          # 关键：prepare 必须读**核销/授权之后**的最新台账（worktree），不能读启动时的旧快照。
+          node release-gate.mjs prepare \
+            --tag "$TAG" \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --root ../release \
+            --registry "$REGISTRY" \
+            --github-env "$GITHUB_ENV"
+
+      - name: Arm plugin before publish (write-ahead ledger)
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          node release-gate.mjs record-arm \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind plugin \
+            --plugin-file "$RECOVERY_PLUGIN_FILE" \
+            --run-id "$GITHUB_RUN_ID" --run-attempt "$GITHUB_RUN_ATTEMPT" \
+            --tools-commit "$TOOLS_REF"
+          release_meta_push "arm-plugin"
+
+      - name: Publish original plugin bytes (staging only, once)
+        working-directory: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          node release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
+          publish_log="$RUNNER_TEMP/npm-publish-resume.log"
+          set +e
+          npm publish "$RECOVERY_PLUGIN_FILE" \
+            --tag "$PLUGIN_PUBLISH_TAG" --access public \
+            --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" > "$publish_log" 2>&1
+          publish_status=$?
+          set -e
+          if [[ "$publish_status" -ne 0 ]]; then
+            classification="$(node lib/release-log.mjs classify --log "$publish_log" --format env)"
+            npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
+            category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
+            case "$category" in
+              rejected) echo "::error::plugin publish rejected (npm code=${npm_code:-unknown}); no request accepted" ;;
+              conflict) echo "::warning::staged/conflicting plugin (npm code=${npm_code:-unknown}); polling visibility without republishing" ;;
+              *) echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${npm_code:-unknown}); do not republish/delete tag" ;;
+            esac
+            exit "$publish_status"
+          fi
+          for attempt in $(seq 1 90); do
+            if npm view "$PACKAGE_NAME@$PLUGIN_VERSION" version --json --prefer-online \
+              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
+              echo "Plugin $PLUGIN_VERSION visible (attempt $attempt)."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo '::error::release-visibility-unknown: 插件发布后 15 分钟不可见；记录 unknown，禁止重发'
+          exit 1
+
+      - name: Record plugin verified (registry SRI)
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          node release-gate.mjs record-verified \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --kind plugin --run-id "$GITHUB_RUN_ID" \
+            --root ../release --registry "$REGISTRY"
+          release_meta_push "verified-plugin"
+
+      - name: Converge channel / app / latest (after identity verification)
+        working-directory: tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$TAG_KIND" == "stable" ]]; then
+            if [[ "$LATEST_DECISION" == "move" ]]; then
+              npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" latest --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
+            fi
+          else
+            case "${CHANNEL_DECISION:-move}" in
+              move) npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" "$PLUGIN_TAG" --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" ;;
+              keep|staging) echo "channel $PLUGIN_TAG kept (${CHANNEL_DECISION})" ;;
+              *) echo "::error::channel-decision-invalid: ${CHANNEL_DECISION}"; exit 1 ;;
+            esac
+          fi
+          if [[ "$APP_DECISION" == "move" ]]; then
+            npm dist-tag add "$PACKAGE_NAME@$CARRIER_VERSION" app --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
+          fi
+          node release-gate.mjs verify-tags \
+            --root . --registry "$REGISTRY" --state "$STATE" \
+            --plugin-tag "$PLUGIN_TAG" --plugin-version "$PLUGIN_VERSION" \
+            --carrier-version "$CARRIER_VERSION" \
+            --app-decision "$APP_DECISION" --app-before "${APP_CURRENT:-}" \
+            --latest-before "${LATEST_BEFORE:-}" --latest-decision "$LATEST_DECISION" \
+            --channel-decision "${CHANNEL_DECISION:-move}" --channel-before "${CHANNEL_CURRENT:-}"
+
+      - name: Close intent as published (channel convergence required)
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_checkout
+          node release-gate.mjs mark-intent \
+            --policy "$RELEASE_META_WT/build-policy.json" \
+            --tag "$TAG" --status published \
+            --note "resumed from run $ORIGINAL_RUN_ID"
+          release_meta_push "intent-published"

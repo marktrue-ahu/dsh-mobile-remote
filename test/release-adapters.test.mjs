@@ -11,6 +11,8 @@ import { test } from "node:test";
 import {
 	createDefaultGitAdapter,
 	createDefaultNpmAdapter,
+	isRfc3339Utc,
+	normalizeVersionTimes,
 	releaseTimeouts,
 } from "../tools/lib/release-adapters.mjs";
 
@@ -154,4 +156,79 @@ test("task-19: default npm adapter builds correct `npm view` argv (fake npm on P
 	const missingAdapter = createDefaultNpmAdapter({ packageName: "missing-pkg", env });
 	assert.deepEqual(missingAdapter.listVersions(), []);
 	assert.equal(missingAdapter.viewVersion("missing-pkg", "1.0.0"), null);
+});
+
+// ── #220 S1：严格 `time` 视图（区分「非法」与「缺席」）─────────────────────────────
+
+test("#220 S1: normalizeVersionTimes 区分合法空视图 / 缺席 / 非法形状", () => {
+	// 合法空对象：唯一表示「本视图无条目」。
+	const empty = normalizeVersionTimes({});
+	assert.equal(empty.k, "valid");
+	assert.equal(empty.value.size, 0);
+	// 缺失 / null → missing（不是「没有条目」）。
+	assert.deepEqual(normalizeVersionTimes(null), { k: "unavailable", reason: "missing" });
+	assert.deepEqual(normalizeVersionTimes(undefined), { k: "unavailable", reason: "missing" });
+	// 数组 / 标量 / 非对象 → malformed。
+	for (const value of [[], "2026-12-01T00:00:00Z", 42, true]) {
+		assert.deepEqual(normalizeVersionTimes(value), { k: "unavailable", reason: "malformed" }, JSON.stringify(value));
+	}
+	// 合法条目：插件版本与 carrier 版本（X.Y.Z-app）都是合法时间键。
+	const valid = normalizeVersionTimes({
+		created: "2026-11-02T00:00:00.000Z",
+		modified: "2026-12-01T12:00:00.000Z",
+		"3.2.4-alpha.1": "2026-12-01T12:00:00.000Z",
+		"3.2.4-alpha.1-app": "2026-12-01T12:00:00.500Z",
+	});
+	assert.equal(valid.k, "valid");
+	assert.equal(valid.value.get("3.2.4-alpha.1"), "2026-12-01T12:00:00.000Z");
+	assert.equal(valid.value.get("3.2.4-alpha.1-app"), "2026-12-01T12:00:00.500Z");
+	// 坏日期 / 非版本键 / 非对象条目 → malformed（绝不伪装成 {}）。
+	assert.deepEqual(normalizeVersionTimes({ "3.2.4-alpha.1": "not-a-date" }), { k: "unavailable", reason: "malformed" });
+	assert.deepEqual(normalizeVersionTimes({ "3.2.4-alpha.1": "2026-02-31T00:00:00Z" }), { k: "unavailable", reason: "malformed" });
+	assert.deepEqual(normalizeVersionTimes({ "3.2.4-alpha.1": "2026-12-01T00:00:00+08:00" }), { k: "unavailable", reason: "malformed" });
+	assert.deepEqual(normalizeVersionTimes({ "not-a-version": "2026-12-01T00:00:00Z" }), { k: "unavailable", reason: "malformed" });
+	assert.deepEqual(normalizeVersionTimes({ "3.2.4-alpha.1": null }), { k: "unavailable", reason: "malformed" });
+	assert.deepEqual(normalizeVersionTimes({ created: "yesterday" }), { k: "unavailable", reason: "malformed" });
+	// npm 的 unpublish 特殊对象：保留但绝不当负证明（不作为条目进入 Map）。
+	const unpublished = normalizeVersionTimes({ unpublished: { time: "2026-12-01T00:00:00Z", versions: ["3.2.4-alpha.1"] } });
+	assert.equal(unpublished.k, "valid");
+	assert.equal(unpublished.value.size, 0);
+});
+
+test("#220 S1: isRfc3339Utc 只接受真实存在的 UTC 时间戳", () => {
+	assert.equal(isRfc3339Utc("2026-12-01T00:00:00Z"), true);
+	assert.equal(isRfc3339Utc("2026-12-01T00:00:00.123Z"), true);
+	assert.equal(isRfc3339Utc("2026-12-01T00:00:00+00:00"), false, "带偏移必须先归一化成 Z");
+	assert.equal(isRfc3339Utc("2026-13-01T00:00:00Z"), false);
+	assert.equal(isRfc3339Utc("2026-02-30T00:00:00Z"), false);
+	assert.equal(isRfc3339Utc("2026-12-01 00:00:00Z"), false);
+	assert.equal(isRfc3339Utc(""), false);
+	assert.equal(isRfc3339Utc(null), false);
+});
+
+test("#220 S1: 默认 npm 适配器 versionTimes 读不到时返回 unavailable（不伪造空视图）", (t) => {
+	const missing = makeFakeBin(t, { npmBody: 'echo "npm error code E404" >&2\nexit 1' });
+	const missingAdapter = createDefaultNpmAdapter({
+		packageName: "@marktrue/dsh-mobile-remote",
+		env: envWithBin(missing, { DSH_RELEASE_NPM_VIEW_TIMEOUT_MS: "5000" }),
+	});
+	assert.deepEqual(missingAdapter.versionTimes(), { k: "unavailable", reason: "missing" });
+
+	const malformed = makeFakeBin(t, { npmBody: "echo '\"2026-12-01T00:00:00Z\"'\nexit 0" });
+	const malformedAdapter = createDefaultNpmAdapter({
+		packageName: "@marktrue/dsh-mobile-remote",
+		env: envWithBin(malformed, { DSH_RELEASE_NPM_VIEW_TIMEOUT_MS: "5000" }),
+	});
+	assert.deepEqual(malformedAdapter.versionTimes(), { k: "unavailable", reason: "malformed" });
+
+	const valid = makeFakeBin(t, {
+		npmBody: "echo '{\"3.2.4-alpha.1\":\"2026-12-01T00:00:00.000Z\",\"created\":\"2026-11-01T00:00:00.000Z\"}'\nexit 0",
+	});
+	const validAdapter = createDefaultNpmAdapter({
+		packageName: "@marktrue/dsh-mobile-remote",
+		env: envWithBin(valid, { DSH_RELEASE_NPM_VIEW_TIMEOUT_MS: "5000" }),
+	});
+	const view = validAdapter.versionTimes();
+	assert.equal(view.k, "valid");
+	assert.equal(view.value.get("3.2.4-alpha.1"), "2026-12-01T00:00:00.000Z");
 });

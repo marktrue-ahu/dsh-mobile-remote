@@ -19,13 +19,14 @@
 //     listVersions(packageName) -> string[]         半开区间：E404 → []
 //     viewVersion(packageName, version) -> object|null  E404 → null；对象含 version/appVersion/dist.integrity
 //     distTags(packageName) -> Record<string,string>    E404 → {}
+//     versionTimes(packageName) -> {k:"valid",value:Map} | {k:"unavailable",reason}  严格 time（#220）
 //     downloadTarball(packageName, version, destDir) -> {file}  npm pack（只读下载）
 //   }
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { RELEASE_META_BRANCH, RELEASE_META_PATH, reason } from "./release-policy.mjs";
+import { RELEASE_META_BRANCH, RELEASE_META_PATH, isRfc3339Utc, parseSemver, reason } from "./release-policy.mjs";
 
 const TAG_PATTERN = "refs/tags/v*";
 
@@ -47,6 +48,47 @@ export function releaseTimeouts(env = process.env) {
 
 function run(command, args, options = {}) {
 	return spawnSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
+}
+
+// RFC3339 UTC 校验与「人工核销证据」共用同一实现（release-policy.isRfc3339Utc），
+// 避免两份校验器随时间漂移（其中一份放宽 = 另一条路径的证据校验被绕过）。
+export { isRfc3339Utc };
+
+/**
+ * 规范化 `npm view <pkg> time` 的返回值（#220 S1 / 设计 §3「严格 time」）。
+ *
+ * **区分「非法」与「缺席」**：
+ *   - 缺失 / null → `{k:"unavailable", reason:"missing"}`（不是「本视图无条目」）；
+ *   - 数组 / 标量 / 非对象 → `{k:"unavailable", reason:"malformed"}`；
+ *   - 顶层对象合法，但版本键或 `created`/`modified` 的时间戳不是真实 RFC3339 UTC →
+ *     `{k:"unavailable", reason:"malformed"}`（旧实现把这类值当 `{}`，等于把「读不出」
+ *     伪装成「没有条目」，从而把未确认发布判成未发生）；
+ *   - 合法 `{}` → `{k:"valid", value: Map(0)}`：唯一表示「本视图确实没有条目」的形状；
+ *   - npm 的 `unpublished` 特殊对象只保留类型诊断，绝不作为负证明（设计 §3）。
+ *
+ * @param {unknown} value
+ * @returns {{k:"valid", value:Map<string,string>} | {k:"unavailable", reason:"missing"|"malformed"}}
+ */
+export function normalizeVersionTimes(value) {
+	if (value === null || value === undefined) return { k: "unavailable", reason: "missing" };
+	if (typeof value !== "object" || Array.isArray(value)) return { k: "unavailable", reason: "malformed" };
+	const entries = new Map();
+	for (const [key, entry] of Object.entries(value)) {
+		if (key === "created" || key === "modified") {
+			if (!isRfc3339Utc(entry)) return { k: "unavailable", reason: "malformed" };
+			continue;
+		}
+		if (key === "unpublished") {
+			if (entry === null || typeof entry !== "object" || Array.isArray(entry)) {
+				return { k: "unavailable", reason: "malformed" };
+			}
+			continue;
+		}
+		if (parseSemver(key) === null) return { k: "unavailable", reason: "malformed" };
+		if (!isRfc3339Utc(entry)) return { k: "unavailable", reason: "malformed" };
+		entries.set(key, entry);
+	}
+	return { k: "valid", value: entries };
 }
 
 /** 有界运行：超时抛出带稳定 `releaseReason` 的错误，由调用方映射成 fail-closed reason。 */
@@ -212,6 +254,15 @@ export function createDefaultNpmAdapter({ packageName, registry = null, env = pr
 			const result = npmView({ packageName: pkg, fields: ["dist-tags"] }, { registry, env });
 			if (result.missing) return {};
 			return result.value && typeof result.value === "object" ? result.value : {};
+		},
+		/**
+		 * 严格 `time` 视图（#220 S1）：读不到就是 `unavailable`，绝不退化成 `{}`。
+		 * 传入非法/不可读的值时由 normalizeVersionTimes 归类为 malformed。
+		 */
+		versionTimes(pkg = packageName) {
+			const result = npmView({ packageName: pkg, fields: ["time"] }, { registry, env });
+			if (result.missing) return { k: "unavailable", reason: "missing" };
+			return normalizeVersionTimes(result.value);
 		},
 		downloadTarball(pkg = packageName, version, destDir) {
 			fs.mkdirSync(destDir, { recursive: true });
