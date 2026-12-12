@@ -560,8 +560,9 @@ NODE
        --tag "$TAG" --status published \
        --integrity "$CARRIER_INTEGRITY" --plugin-integrity "$PLUGIN_INTEGRITY"
      ```
-  3. 确认**两端都未被接受**（或从未发出）→ 只能带**人工核销证据**标记 failed，否则命令拒绝并提示
-     走人工核销（该 tag 才可按 §10.2 授权后重新分配）：
+  3. 确认**两端都未被接受**（或从未发出）→ 只能带**人工核销证据**标记 failed（部分发布的
+     「插件未发」用上面的 `--abandon` run 证据，不需要人工核销文件），否则命令拒绝并提示
+     走人工核销（该 tag 才可按 §10.2 授权后重新分配；**同一 tag 仍不可复用**）：
      ```bash
      cat > /tmp/release-failed-evidence.json <<'JSON'
      {
@@ -583,6 +584,35 @@ NODE
   4. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
 - 期望值的来源：`record-intent` 的期望 integrity 只能由产物字节实算（`--carrier-file`），
   传入手填 `--integrity` 一律拒绝；`--integrity` 仅在同时给 `--carrier-file` 时作交叉核对。
+- **部分发布（carrier 已见、插件未发）的受控出口（#220 S1.5）**：这是 v3.4.1 的形态——carrier 已可见、插件
+  请求是否发出未知，`published` 要双 integrity（插件还没有）、`failed` 要证两端未发（carrier 已发），
+  两个终态都走不通。此时**必须先用发布 run 的步骤证据**把「插件是否已发出」变成可判定事实，再走一次性出口：
+  ```bash
+  # 1) 只读采集该次发布 run 的证据（只调 gh api 的 GET；绝不 rerun/dispatch）
+  node tools/release-run-evidence.mjs collect \
+    --repo 201222-L/dsh-mobile-remote --run-id <RUN_ID> --tag "$TAG" \
+    --out /tmp/release-run-evidence.json
+  # 2) 复核 verdict：0=plugin-not-dispatched；2=maybe-dispatched/indeterminate（两条出口都会拒绝）
+  node tools/release-run-evidence.mjs verify --file /tmp/release-run-evidence.json
+  # 3a) 续发插件（carrier 不重发）：要求 carrier 已可见且字节/appVersion/pluginContentSha256
+  #     与意图里封存的期望一致、registry 无插件正信号
+  node tools/release-gate.mjs record-intent --policy <release-meta-wt>/build-policy.json \
+    --tag "$TAG" --resume --evidence /tmp/release-run-evidence.json --operator "$OPERATOR"
+  # 3b) 或者放弃该 tag、改发新版本：关闭为 failed（带 run 证据），后续用新版本重新分配
+  node tools/release-gate.mjs record-intent --policy <release-meta-wt>/build-policy.json \
+    --tag "$TAG" --abandon --evidence /tmp/release-run-evidence.json --operator "$OPERATOR"
+  ```
+  - 两条出口的共同前置：证据 bundle 的 `verdict=plugin-not-dispatched`、`run.headSha` 等于 tag 指向的
+    提交、坐标与意图一致、证据来源是 `gh-api`。**任一不满足都拒绝**（无证据/`maybe-dispatched`/
+    `indeterminate`/`fixture` 来源/坐标不符/身份不符/插件已有正信号）。
+  - 一次性：同一份证据（bundle sha256）只能消费一次，第二次报 `recovery-already-consumed`；
+    消耗记录（`bundleDigest`/`runId`/`verdict`/`collectedAt`/`operator`）写进 intent 的 `recovery.history`。
+  - `--resume` 通过后意图归位 `submitted`，CI 重跑即可只发插件；`--abandon` 直接关闭为 `failed`
+    （`failedEvidence.kind=run-plugin-not-dispatched`）。**同一 tag 一旦进入终态就不可再建意图**
+    （npm 版本不可复用，`release-intent-tag-consumed`）；继续发布必须分配新版本。
+  - `--allow-fixture-evidence` 只用于事故复盘/测试；生产出口只接受 gh 权威接口采集的 bundle。
+  - 证据强度：bundle 记录采集命令与每次 gh 调用的退出码、stdout/stderr 的 sha256（不落原文），
+    可事后用同一命令重放并比对；但 bundle 本身可被本机伪造，**不可伪造的签名证据属 S3**。
 - 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑，但 `prepare` 会先判插件：
   npm `time` 视图不可用/形状非法、`time` 已有本次插件条目（accepted-not-visible）、没有本 tag 的
   未结意图（arm 证据）、或已发布 carrier 的实测 integrity 与意图期望不符时**一律阻断**

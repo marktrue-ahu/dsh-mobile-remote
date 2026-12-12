@@ -757,8 +757,10 @@ export function validateManualEvidence(evidence) {
 	if (evidence.schema !== MANUAL_EVIDENCE_SCHEMA) {
 		reasons.push(reason("manual-evidence-invalid", `schema=${JSON.stringify(evidence.schema)} 期望=${MANUAL_EVIDENCE_SCHEMA}`));
 	}
-	if (!["no-dispatch", "not-accepted"].includes(evidence.kind)) {
-		reasons.push(reason("manual-evidence-invalid", `kind=${JSON.stringify(evidence.kind)} 只接受 no-dispatch/not-accepted`));
+	// #220 S1.5：第三种证据是「发布 run 证明插件步骤从未开始」——carrier 可以已经可见，
+	// 所以不能沿用「两端都不可见」的规则；但插件必须不可见，且 run 证据字段齐全。
+	if (!["no-dispatch", "not-accepted", "run-plugin-not-dispatched"].includes(evidence.kind)) {
+		reasons.push(reason("manual-evidence-invalid", `kind=${JSON.stringify(evidence.kind)} 只接受 no-dispatch/not-accepted/run-plugin-not-dispatched`));
 	}
 	if (!isRfc3339Utc(evidence.observedAt)) {
 		reasons.push(reason("manual-evidence-invalid", `observedAt=${JSON.stringify(evidence.observedAt)} 必须是 RFC3339 UTC`));
@@ -766,15 +768,51 @@ export function validateManualEvidence(evidence) {
 	if (!boundedText(evidence.operator)) reasons.push(reason("manual-evidence-invalid", "operator 必填（≤200 字符）"));
 	if (!boundedText(evidence.authority)) reasons.push(reason("manual-evidence-invalid", "authority 必填（依据的权威渠道，≤200 字符）"));
 	const registry = evidence.registry;
+	const runKind = evidence.kind === "run-plugin-not-dispatched";
 	if (registry === null || typeof registry !== "object" || Array.isArray(registry)) {
-		reasons.push(reason("manual-evidence-invalid", "registry 必须是 {carrierVisible:false, pluginVisible:false}"));
-	} else {
-		if (registry.carrierVisible !== false || registry.pluginVisible !== false) {
+		reasons.push(reason("manual-evidence-invalid", "registry 必须是 {carrierVisible, pluginVisible}"));
+	} else if (runKind) {
+		// run 证据形态只要求插件不可见（carrier 已发是正常形态）。
+		if (registry.pluginVisible !== false) {
 			reasons.push(reason(
 				"manual-evidence-conflict",
-				`registry 观测到可见版本（carrier=${JSON.stringify(registry.carrierVisible)} plugin=${JSON.stringify(registry.pluginVisible)}）：有正证据时不得写 failed，只能按 §10.3 走 published 或人工核销`,
+				`registry 观测到插件可见（pluginVisible=${JSON.stringify(registry.pluginVisible)}）：插件已发就不存在「未发」证据，只能走 published`,
 			));
 		}
+		if (typeof registry.carrierVisible !== "boolean") {
+			reasons.push(reason("manual-evidence-invalid", "registry.carrierVisible 必须是布尔值"));
+		}
+		const run = evidence.runEvidence;
+		if (run === null || typeof run !== "object" || Array.isArray(run)) {
+			reasons.push(reason("manual-evidence-invalid", "run-plugin-not-dispatched 必须带 runEvidence"));
+		} else {
+			if (typeof run.bundleDigest !== "string" || !/^[0-9a-f]{64}$/.test(run.bundleDigest)) {
+				reasons.push(reason("manual-evidence-invalid", `runEvidence.bundleDigest 非法: ${JSON.stringify(run.bundleDigest)}`));
+			}
+			if (run.verdict !== "plugin-not-dispatched") {
+				reasons.push(reason("manual-evidence-invalid", `runEvidence.verdict=${JSON.stringify(run.verdict)} 必须是 plugin-not-dispatched`));
+			}
+			if (!isPositiveInteger(run.runId)) reasons.push(reason("manual-evidence-invalid", `runEvidence.runId 非法: ${JSON.stringify(run.runId)}`));
+			if (typeof run.repo !== "string" || !/^[^/\s]+\/[^/\s]+$/.test(run.repo)) {
+				reasons.push(reason("manual-evidence-invalid", `runEvidence.repo 非法: ${JSON.stringify(run.repo)}`));
+			}
+			if (typeof run.headSha !== "string" || !/^[0-9a-f]{40,64}$/.test(run.headSha)) {
+				reasons.push(reason("manual-evidence-invalid", `runEvidence.headSha 非法: ${JSON.stringify(run.headSha)}`));
+			}
+			if (typeof run.tagCommitOid !== "string" || run.tagCommitOid !== run.headSha) {
+				reasons.push(reason("manual-evidence-invalid", "runEvidence.headSha 必须等于 tagCommitOid"));
+			}
+			// 「生产只认 gh-api」由出口 CLI 判定（--allow-fixture-evidence 仅供复盘/测试）；
+			// 这里只要求来源字段存在且是本模块认识的两种，避免记录无出处的证据。
+			if (run.evidenceSource !== "gh-api" && run.evidenceSource !== "fixture") {
+				reasons.push(reason("manual-evidence-invalid", `runEvidence.evidenceSource=${JSON.stringify(run.evidenceSource)} 非法`));
+			}
+		}
+	} else if (registry.carrierVisible !== false || registry.pluginVisible !== false) {
+		reasons.push(reason(
+			"manual-evidence-conflict",
+			`registry 观测到可见版本（carrier=${JSON.stringify(registry.carrierVisible)} plugin=${JSON.stringify(registry.pluginVisible)}）：有正证据时不得写 failed，只能按 §10.3 走 published 或人工核销`,
+		));
 	}
 	if (reasons.length > 0) return { ok: false, reasons, evidence: null, digest: null };
 	const normalized = {
@@ -783,7 +821,22 @@ export function validateManualEvidence(evidence) {
 		observedAt: evidence.observedAt,
 		operator: evidence.operator,
 		authority: evidence.authority,
-		registry: { carrierVisible: false, pluginVisible: false },
+		registry: {
+			carrierVisible: evidence.registry.carrierVisible === true,
+			pluginVisible: false,
+		},
+		...(runKind ? {
+			runEvidence: {
+				bundleDigest: evidence.runEvidence.bundleDigest,
+				verdict: evidence.runEvidence.verdict,
+				runId: evidence.runEvidence.runId,
+				repo: evidence.runEvidence.repo,
+				headSha: evidence.runEvidence.headSha,
+				tagCommitOid: evidence.runEvidence.tagCommitOid,
+				evidenceSource: evidence.runEvidence.evidenceSource,
+				collectedAt: evidence.runEvidence.collectedAt ?? "",
+			},
+		} : {}),
 	};
 	return { ok: true, reasons: [], evidence: normalized, digest: manualEvidenceDigest(normalized) };
 }
@@ -803,6 +856,31 @@ export function validateReleaseIntent(intent) {
 		reasons.push(reason("release-intent-invalid", `非法 integrity: ${JSON.stringify(intent.integrity)}`));
 	}
 	if (!INTENT_STATUSES.includes(intent.status)) reasons.push(reason("release-intent-status-invalid", JSON.stringify(intent.status)));
+	// #220 S1.5 新增可选字段（schema 1 兼容：旧读者忽略未知字段，新读者据此做身份/审计）：
+	// - pluginContentSha256：发布前封存的插件内容标识（来自 dist/manifest.json）；
+	// - appVersion：封存的 App 版本（X.Y.Z+N）；
+	// - runId/runAttempt：写入意图的 CI run 坐标（审计用，不参与安全判定）；
+	// - recovery：恢复出口的消耗记录（一次性判定，见 attachRecovery）。
+	if (intent.pluginContentSha256 !== undefined && (typeof intent.pluginContentSha256 !== "string" || !/^[0-9a-f]{64}$/.test(intent.pluginContentSha256))) {
+		reasons.push(reason("release-intent-invalid", `非法 pluginContentSha256: ${JSON.stringify(intent.pluginContentSha256)}`));
+	}
+	if (intent.appVersion !== undefined && parseAppVersion(intent.appVersion)?.build == null) {
+		reasons.push(reason("release-intent-invalid", `非法 appVersion: ${JSON.stringify(intent.appVersion)}`));
+	}
+	if (intent.runId !== undefined && !isPositiveInteger(intent.runId)) {
+		reasons.push(reason("release-intent-invalid", `非法 runId: ${JSON.stringify(intent.runId)}`));
+	}
+	if (intent.runAttempt !== undefined && !isPositiveInteger(intent.runAttempt)) {
+		reasons.push(reason("release-intent-invalid", `非法 runAttempt: ${JSON.stringify(intent.runAttempt)}`));
+	}
+	if (intent.recovery !== undefined) {
+		const recovery = intent.recovery;
+		if (recovery === null || typeof recovery !== "object" || Array.isArray(recovery)
+			|| !Array.isArray(recovery.history)
+			|| recovery.history.some((entry) => entry === null || typeof entry !== "object" || typeof entry.bundleDigest !== "string")) {
+			reasons.push(reason("release-intent-invalid", "recovery 必须是 {history:[{bundleDigest,...}]}"));
+		}
+	}
 	return { ok: reasons.length === 0, reasons };
 }
 
@@ -857,6 +935,11 @@ export function applyReleaseIntent(policy, input) {
 		status: input?.status ?? "submitted",
 		createdAt: input?.createdAt ?? new Date().toISOString(),
 	};
+	// #220 S1.5：发布前封存的坐标（manifest 内容标识 / App 版本）与 CI run 坐标必须随意图保存，
+	// 否则恢复出口无法核「已发布 carrier 的字节与内容标识是否就是当初封存的那一份」。
+	for (const key of ["pluginContentSha256", "appVersion", "runId", "runAttempt"]) {
+		if (input?.[key] !== undefined) candidate[key] = input[key];
+	}
 	if (candidate.integrity === undefined) delete candidate.integrity;
 	const intentValidation = validateReleaseIntent(candidate);
 	if (!intentValidation.ok) return { ok: false, policy: null, reasons: intentValidation.reasons, changed: false };
@@ -866,7 +949,9 @@ export function applyReleaseIntent(policy, input) {
 		const same = existing.pluginVersion === candidate.pluginVersion
 			&& existing.carrierVersion === candidate.carrierVersion
 			&& existing.build === candidate.build
-			&& (existing.integrity ?? null) === (candidate.integrity ?? null);
+			&& (existing.integrity ?? null) === (candidate.integrity ?? null)
+			&& (existing.pluginContentSha256 ?? null) === (candidate.pluginContentSha256 ?? null)
+			&& (existing.appVersion ?? null) === (candidate.appVersion ?? null);
 		if (same) return { ok: true, policy, reasons: [], changed: false, intent: existing };
 		return {
 			ok: false,
@@ -875,11 +960,14 @@ export function applyReleaseIntent(policy, input) {
 			changed: false,
 		};
 	}
-	if (existing && existing.status === "published") {
+	if (existing && (existing.status === "published" || existing.status === "failed")) {
+		// #220 S1.5：npm 版本不可复用——同一 tag 一旦进入终态（published/failed），
+		// 就不允许再建新意图。原实现允许 failed 之后为同 tag 追加意图，等于给
+		// 「换字节重发同一版本」留了后门。继续发布请用新版本/新 tag。
 		return {
 			ok: false,
 			policy: null,
-			reasons: [reason("release-intent-conflict", `${candidate.tag} 已标记 published，禁止重复发布会话`)],
+			reasons: [reason("release-intent-tag-consumed", `${candidate.tag} 已有终态意图（${existing.status}）：同一 tag/版本不得复用，请分配新版本`)],
 			changed: false,
 		};
 	}
@@ -988,12 +1076,82 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 			operator: evidenceResult.evidence.operator,
 			authority: evidenceResult.evidence.authority,
 			registry: evidenceResult.evidence.registry,
+			...(evidenceResult.evidence.runEvidence ? { runEvidence: evidenceResult.evidence.runEvidence } : {}),
 			digest: evidenceResult.digest,
 		};
 	}
 	intents[index] = next;
 	const nextPolicy = { ...policy, intents };
 	return { ok: true, policy: nextPolicy, reasons: [], changed: true };
+}
+
+/**
+ * 记录一次「恢复出口」的消耗（#220 S1.5）。
+ *
+ * 一次性语义按**证据 bundle 摘要**判定：同一份证据不能被消费两次（第二次报
+ * `recovery-already-consumed`）；新一次事故会带来新的 run/新 bundle，可以继续处理。
+ * 记录只进 release-meta 的 intent.recovery.history（不含原始证据内容，只含
+ * bundleDigest/runId/verdict/collectedAt/headSha/operator/consumedAt）。
+ *
+ * @param {object} policy
+ * @param {{tag:string, action:"resume"|"abandon", evidence:object, allowTerminal?:boolean,
+ *   nextStatus?:"submitted"|"unknown"|"published"|"failed", updatedAt?:string}} input
+ * @returns {{ok:boolean, policy:object|null, reasons:object[], changed:boolean, recovery:object|null}}
+ */
+export function attachRecovery(policy, { tag, action, evidence, allowTerminal = false, nextStatus = null, updatedAt = new Date().toISOString() } = {}) {
+	const validation = validateBuildPolicy(policy);
+	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false, recovery: null };
+	if (action !== "resume" && action !== "abandon") {
+		return { ok: false, policy: null, reasons: [reason("recovery-action-invalid", String(action))], changed: false, recovery: null };
+	}
+	if (evidence === null || typeof evidence !== "object" || Array.isArray(evidence)
+		|| typeof evidence.bundleDigest !== "string" || !/^[0-9a-f]{64}$/.test(evidence.bundleDigest)) {
+		return { ok: false, policy: null, reasons: [reason("recovery-evidence-invalid", "缺少合法的 bundleDigest")], changed: false, recovery: null };
+	}
+	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
+	let index = -1;
+	for (let cursor = intents.length - 1; cursor >= 0; cursor -= 1) {
+		if (intents[cursor].tag === tag) { index = cursor; break; }
+	}
+	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false, recovery: null };
+	const current = intents[index];
+	const terminal = current.status === "published" || current.status === "failed";
+	if (terminal && !allowTerminal) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false, recovery: null };
+	}
+	const history = Array.isArray(current.recovery?.history) ? current.recovery.history : [];
+	if (history.some((entry) => entry?.bundleDigest === evidence.bundleDigest)) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("recovery-already-consumed", `${tag} 的恢复证据 ${evidence.bundleDigest.slice(0, 12)}… 已被消费过（一次性）`)],
+			changed: false,
+			recovery: null,
+		};
+	}
+	const entry = {
+		action,
+		bundleDigest: evidence.bundleDigest,
+		runId: evidence.runId ?? null,
+		verdict: evidence.verdict ?? null,
+		collectedAt: evidence.collectedAt ?? null,
+		headSha: evidence.headSha ?? null,
+		operator: evidence.operator ?? null,
+		evidenceSource: evidence.evidenceSource ?? null,
+		consumedAt: updatedAt,
+	};
+	if (nextStatus !== null && !["submitted", "unknown", "published", "failed"].includes(nextStatus)) {
+		return { ok: false, policy: null, reasons: [reason("recovery-status-invalid", String(nextStatus))], changed: false, recovery: null };
+	}
+	if (nextStatus !== null && current.status !== nextStatus && (current.status === "published" || current.status === "failed")) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false, recovery: null };
+	}
+	intents[index] = {
+		...current,
+		...(nextStatus !== null ? { status: nextStatus, updatedAt } : {}),
+		recovery: { history: [...history, entry] },
+	};
+	return { ok: true, policy: { ...policy, intents }, reasons: [], changed: true, recovery: entry };
 }
 
 /** 是否有任何未关闭意图（CI 发布前置门禁用）。 */

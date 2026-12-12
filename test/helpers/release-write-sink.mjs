@@ -50,6 +50,9 @@ function readCalls(callsFile) {
 export function createWriteSink({ policyFile = null, callsFile = null, files = [] } = {}) {
 	const tracked = [policyFile, ...files].filter(Boolean);
 	const before = new Map(tracked.map((file) => [file, fileDigest(file)]));
+	// 只统计**快照之后**新增的写调用：端到端演练里此前已经发生过合法的 publish，
+	// 不能把历史写算到当前危险路径头上。
+	const initialCalls = readCalls(callsFile).length;
 	const snapshot = () => ({
 		policyWrites: policyFile && fileDigest(policyFile) !== before.get(policyFile) ? 1 : 0,
 		fileWrites: tracked.filter((file) => fileDigest(file) !== before.get(file)).length,
@@ -57,9 +60,9 @@ export function createWriteSink({ policyFile = null, callsFile = null, files = [
 		writes: readCalls(callsFile).filter((call) => WRITE_CALL_KINDS.includes(call?.kind)),
 	});
 	return {
-		/** 写类调用清单（npm.publish / dist-tag / release-meta 提交）。 */
+		/** 快照之后新增的写类调用（npm.publish / dist-tag / release-meta 提交）。 */
 		writes() {
-			return readCalls(callsFile).filter((call) => WRITE_CALL_KINDS.includes(call?.kind));
+			return readCalls(callsFile).slice(initialCalls).filter((call) => WRITE_CALL_KINDS.includes(call?.kind));
 		},
 		/** 文件类写次数（策略文件内容变化即 1 次）。 */
 		policyWrites() {

@@ -210,8 +210,13 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.ok(intentIndex < carrierIndex, "发布意图必须在 npm publish 之前写入 release-meta");
 	const intent = blockByName("Record release intent (submitted) in release-meta").run;
 	// #220 S1-6：期望 integrity 由产物字节推导（--carrier-file），不允许手填字符串。
-	assert.match(intent, /record-intent[\s\S]*?--tag "\$TAG"[\s\S]*?--carrier-file "\$carrier_file"[\s\S]*?--resume/);
+	assert.match(intent, /record-intent[\s\S]*?--tag "\$TAG"[\s\S]*?--carrier-file "\$carrier_file"/);
+	assert.match(intent, /--manifest dsh-mobile-app\/dist\/manifest\.json/);
+	assert.match(intent, /--run-id "\$GITHUB_RUN_ID"/);
 	assert.doesNotMatch(intent, /--integrity "\$integrity"/);
+	// #220 S1.5：CI 不得再用「无证据 --resume」复用 open intent；恢复必须走证据出口。
+	assert.doesNotMatch(intent, /record-intent[\s\S]*?--resume/);
+	assert.match(WORKFLOW_TEXT, /--resume（续发插件）或 --abandon/);
 	assert.match(WORKFLOW_TEXT, /release-visibility-unknown/);
 	assert.match(WORKFLOW_TEXT, /release_meta_mark unknown/);
 	assert.match(WORKFLOW_TEXT, /manual recovery required \(do not republish\/delete tag\)/);

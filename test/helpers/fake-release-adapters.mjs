@@ -78,16 +78,21 @@ export function createAdapters({ env = process.env, packageName = null } = {}) {
 		},
 		// #220 S1：发布端写操作只用于**计数**（test/helpers/release-write-sink.mjs 断言为 0）。
 		// 假夹具一被调用就记录并抛错：危险路径若真的走到发布/移动 tag，测试会以写次数 > 0 失败。
+		// 默认一被调用就记录并抛错（危险路径写次数 > 0 即测试失败）；只有显式
+		// `state.allowWrites=true` 的端到端演练才允许执行并返回成功。
 		publish(...args) {
 			recordCall(env, { kind: "npm.publish", args: args.map(String) });
+			if (state.allowWrites) return { ok: true, published: args.map(String) };
 			throw new Error("fake npm: publish 是写操作（S1 危险路径不得触达）");
 		},
 		distTagAdd(...args) {
 			recordCall(env, { kind: "npm.distTagAdd", args: args.map(String) });
+			if (state.allowWrites) return { ok: true };
 			throw new Error("fake npm: dist-tag add 是写操作（S1 危险路径不得触达）");
 		},
 		distTagRemove(...args) {
 			recordCall(env, { kind: "npm.distTagRemove", args: args.map(String) });
+			if (state.allowWrites) return { ok: true };
 			throw new Error("fake npm: dist-tag rm 是写操作（S1 危险路径不得触达）");
 		},
 		// `state.npm.times` 支持三种写法（测试按需选）：

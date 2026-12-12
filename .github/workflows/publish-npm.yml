@@ -524,13 +524,20 @@ jobs:
           test -s "$carrier_file"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
           # “从未提交”与“提交后结果未知”。#220 S1-6：期望 integrity 由**产物字节**推导
-          #（--carrier-file），不接受手填字符串或别处抄来的哈希。
+          #（--carrier-file），不接受手填字符串或别处抄来的哈希；--manifest 同时封存
+          # pluginContentSha256/appVersion，供恢复出口核「可见字节 == 当初封存」。
+          # #220 S1.5：不再有「无证据 --resume 复用 open 意图」的捷径。同 tag 重跑只有在
+          # 坐标与封存字节完全一致时才幂等；否则以 release-intent-conflict /
+          # release-intent-tag-consumed 失败，由维护者按 docs/10-release.md §10.3 用
+          # run 证据执行 --resume（续发插件）或 --abandon（关闭后改发新版本）。
           node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" \
             --build "$BUILD" \
             --carrier-file "$carrier_file" \
-            --resume
+            --manifest dsh-mobile-app/dist/manifest.json \
+            --run-id "$GITHUB_RUN_ID" \
+            --run-attempt "$GITHUB_RUN_ATTEMPT"
           release_meta_push "intent-submitted"
 
       - name: Publish carrier
