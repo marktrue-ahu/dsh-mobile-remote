@@ -27,6 +27,14 @@ name: Publish npm release
 #     只有显式授权才放行同一 tag 的 unknown 意图。
 #   - npm publish 失败/unknown 时输出脱敏日志 tail，并上传脱敏日志 artifact（不含 token）。
 #
+# issue #219 复审补充：
+#   - publish 前写 `publishing` attempt 标记：中断窗口不会被自动 resume 重发。
+#   - 半发布/恢复在插件 publish 与 dist-tag 移动前用 `verify-carrier` 校验 carrier 身份
+#     （appVersion / pluginContentSha256 / 台账 integrity），不符 fail-closed。
+#   - fully-visible 但仍有未闭合 intent = 未完成会话：允许补 dist-tags 与收口，绝不重发。
+#   - dispatch 恢复旧 tag 时，源码签出目标 tag，策略工具签出受信 ref（TOOLS_ROOT），
+#     所有 release-gate 调用带 --root SOURCE_ROOT。
+#
 # 需要的仓库设置（fail-closed）：
 #   - 受保护分支 release-meta（内容 build-policy.json）。
 #   - secret RELEASE_META_TOKEN（或允许 GitHub Actions 绕过分支保护的 github.token），
@@ -56,6 +64,10 @@ on:
         type: boolean
       resume_reason:
         description: '恢复理由（resume_unknown=true 时必填，写入发布意图 note/日志）'
+        required: false
+        type: string
+      tools_ref:
+        description: '可选：受信工具所在 ref（默认仓库默认分支；恢复旧 tag 时必须包含 #219 修复）'
         required: false
         type: string
 
@@ -88,6 +100,17 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
+      # issue #219 P1：dispatch 恢复旧 tag 时，tag 里的 tools/ 是**旧工具**（没有 --resume-unknown /
+      # carrier-published / verify-carrier）。恢复逻辑必须来自受信 ref；源码/产物仍取目标 tag。
+      - name: Check out trusted release tooling
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.tools_ref || github.event.repository.default_branch }}
+          path: .trusted-tools
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Set up Node for npm Trusted Publishing
         uses: actions/setup-node@v6
         with:
@@ -107,6 +130,27 @@ jobs:
           INPUT_RESUME_REASON: ${{ inputs.resume_reason }}
         run: |
           set -euo pipefail
+          # 受信工具与待发布源码分离（issue #219 P1）：dispatch 的源码是目标旧 tag，
+          # 工具必须来自受信 ref；push 的 tag 本身包含当前 workflow/工具，两者同路径。
+          if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
+            tools_root="$GITHUB_WORKSPACE/.trusted-tools"
+            [[ -f "$tools_root/tools/release-gate.mjs" ]] || {
+              echo "::error::trusted-tools-missing: $tools_root/tools/release-gate.mjs 不存在（检查 tools_ref）"
+              exit 1
+            }
+            # 恢复旧 tag 时，受信工具必须已包含 #219 的恢复能力；否则 fail-closed。
+            grep -q -- "--resume-unknown" "$tools_root/tools/release-gate.mjs" || {
+              echo '::error::trusted-tools-stale: 受信工具缺少 --resume-unknown（#219 修复），不能用于恢复旧 tag'
+              exit 1
+            }
+            grep -q -- "verify-carrier" "$tools_root/tools/release-gate.mjs" || {
+              echo '::error::trusted-tools-stale: 受信工具缺少 verify-carrier（#219 P1），不能用于恢复旧 tag'
+              exit 1
+            }
+          else
+            tools_root="$GITHUB_WORKSPACE"
+          fi
+          source_root="$GITHUB_WORKSPACE"
           if [[ "${GITHUB_EVENT_NAME:-}" == "workflow_dispatch" ]]; then
             tag="${INPUT_TAG:-}"
             tag="${tag#refs/tags/}"
@@ -134,10 +178,12 @@ jobs:
             echo "::notice::workflow_dispatch resume_unknown authorized for ${tag}: ${resume_reason}"
           fi
           RESUME_UNKNOWN_INPUT="$resume_unknown" RESUME_REASON_INPUT="$resume_reason" \
+          TOOLS_ROOT_INPUT="$tools_root" SOURCE_ROOT_INPUT="$source_root" \
           node --input-type=module -e '
             import { readFileSync, writeFileSync } from "node:fs";
-            import { pluginPublishTag } from "./dsh-mobile-app/tools/lib/release-checks.mjs";
-            import { parseReleaseTag } from "./tools/lib/release-policy.mjs";
+            const toolsRoot = process.env.TOOLS_ROOT_INPUT;
+            const { pluginPublishTag } = await import(`${toolsRoot}/dsh-mobile-app/tools/lib/release-checks.mjs`);
+            const { parseReleaseTag } = await import(`${toolsRoot}/tools/lib/release-policy.mjs`);
             const pkg = JSON.parse(readFileSync("./package.json", "utf8"));
             if (typeof pkg.name !== "string" || pkg.name === "") {
               console.error("::error::package-name-missing: package.json 缺少 name");
@@ -179,8 +225,9 @@ jobs:
           set -euo pipefail
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            import { exactCarrierAliasChecks } from "./dsh-mobile-app/tools/lib/release-checks.mjs";
-            import { isPluginVersion, parseAppVersion } from "./tools/lib/release-policy.mjs";
+            const toolsRoot = process.env.TOOLS_ROOT;
+            const { exactCarrierAliasChecks } = await import(`${toolsRoot}/dsh-mobile-app/tools/lib/release-checks.mjs`);
+            const { isPluginVersion, parseAppVersion } = await import(`${toolsRoot}/tools/lib/release-policy.mjs`);
 
             const pluginVersion = process.env.PLUGIN_VERSION;
             const tagVersion = process.env.TAG.replace(/^v/, "");
@@ -309,7 +356,7 @@ jobs:
           fi
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            import { parseBuildPolicy } from "./tools/lib/release-policy.mjs";
+            const { parseBuildPolicy } = await import(`${process.env.TOOLS_ROOT}/tools/lib/release-policy.mjs`);
             const parsed = parseBuildPolicy(readFileSync(process.argv[1], "utf8"));
             if (!parsed.ok) {
               for (const item of parsed.reasons) console.error(`::error::${item.code}: ${item.detail}`);
@@ -334,12 +381,12 @@ jobs:
           if [[ "${RESUME_UNKNOWN:-false}" == "true" ]]; then
             prepare_args+=(--resume-unknown --resume-reason "${RESUME_REASON:?resume_unknown 需要理由}")
           fi
-          node tools/release-gate.mjs prepare "${prepare_args[@]}"
+          node "$TOOLS_ROOT/tools/release-gate.mjs" prepare "${prepare_args[@]}" --root "$SOURCE_ROOT"
 
       # failure/unknown 处理需要把状态写回 release-meta；脚本在发布前生成，只有真正要发布的
       # 会话才会用到。写操作需要可绕过 release-meta 保护分支的 token（未配置则 fail-closed）。
       - name: Write release-meta helper functions
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/release-meta-helpers.sh" <<'SH'
@@ -374,10 +421,19 @@ jobs:
             local status="$1"
             local note="${2:-}"
             release_meta_checkout
-            node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
+            node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
               --tag "$TAG" --status "$status" --note "$note"
             release_meta_push "intent-${status}"
+          }
+          # issue #219 P1-B：插件 publish / dist-tag 前的 carrier 身份校验（受信工具）。
+          release_meta_verify_carrier_identity() {
+            release_meta_checkout
+            node "$TOOLS_ROOT/tools/release-gate.mjs" verify-carrier \
+              --root "$SOURCE_ROOT" \
+              --policy "$RELEASE_META_WT/build-policy.json" \
+              --tag "$TAG" \
+              --registry "$REGISTRY"
           }
           # 读取当前 tag 的意图状态（不改台账）；用于避免把终态台账降级。
           release_meta_intent_status() {
@@ -395,7 +451,7 @@ jobs:
 
       # issue #219 P0-1/P2-1：可见性轮询（指数退避 45–60 分钟）+ 三态区分 + 脱敏日志。
       - name: Write registry visibility polling helpers
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -544,13 +600,14 @@ jobs:
           echo "visibility helpers ready (window=${VISIBILITY_WINDOW_SECONDS:-3300}s)"
 
       - name: Fully-published rerun read-only verification
-        if: ${{ env.STATE == 'fully-published' }}
+        if: ${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}
         shell: bash
         run: |
           set -euo pipefail
           # 只读：不发布、不移动 channel/app/latest。旧 tag 重跑不得要求当前 channel 等于旧版本，
           # 但 app 指针不得被回退（verify-readonly 断言）。
-          node tools/release-gate.mjs verify-readonly \
+          node "$TOOLS_ROOT/tools/release-gate.mjs" verify-readonly \
+            --root "$SOURCE_ROOT" \
             --policy "$RUNNER_TEMP/build-policy.json" \
             --tag "$TAG" \
             --plugin-version "$PLUGIN_VERSION" \
@@ -562,14 +619,14 @@ jobs:
           fi
 
       - name: Set up pnpm
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         uses: pnpm/action-setup@v4
         with:
           version: '11.22.0'
           run_install: false
 
       - name: Set up Java
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -578,15 +635,15 @@ jobs:
       # 所有版本都在 CI 现场构建签名 APK（不再复用旧载体 APK）。
       # 构建机需要 Android SDK；签名材料来自 npm-publish environment 的 secrets。
       - name: Set up Android SDK
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         uses: android-actions/setup-android@v4
 
       - name: Install Android build tools
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         run: sdkmanager 'platform-tools' 'platforms;android-36' 'build-tools;36.0.0'
 
       - name: Set up Flutter
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.1'
@@ -596,16 +653,16 @@ jobs:
       # The project has bundleDependencies (qrcode); use an npm-flat node_modules tree
       # because npm pack cannot reliably bundle from pnpm's symlinked node_modules layout.
       - name: Install root package dependencies for npm pack
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         run: npm install --no-save --package-lock=false --ignore-scripts --omit=optional --registry https://registry.npmjs.org/
 
       - name: Install Flutter dependencies
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         working-directory: dsh-mobile-app
         run: flutter pub get --enforce-lockfile
 
       - name: Cache Gradle caches
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         uses: actions/cache@v4
         with:
           path: |
@@ -616,7 +673,7 @@ jobs:
             gradle-${{ runner.os }}-v1-
 
       - name: Run Node and Flutter tests in parallel
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           set -uo pipefail
@@ -661,7 +718,7 @@ jobs:
       # 所有 release tag（stable 与 prerelease）都使用正式 release key 现场构建 APK；
       # 早期 debug 签名的预发布线已终止，不再复用旧载体里的 debug APK。
       - name: Configure Android signing key
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -685,12 +742,12 @@ jobs:
           EOF
 
       - name: Build signed Android APK
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         working-directory: dsh-mobile-app
         run: flutter build apk --release --no-pub
 
       - name: Verify APK signing certificate
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         env:
           EXPECTED_ANDROID_CERT_SHA256: ${{ vars.ANDROID_CERT_SHA256 || secrets.ANDROID_CERT_SHA256 }}
         run: |
@@ -707,28 +764,41 @@ jobs:
           fi
 
       - name: Install Verdaccio for the isolated release drill
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         run: npm install --global verdaccio@6.10.6 --registry https://registry.npmjs.org/
 
       - name: Build paired artifacts and run local release drill
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         run: bash dsh-mobile-app/tools/package-release.sh --drill
 
       # m8：发布前必须显式断言 tag 的 BUILD 与打包产物一致（pubspec build ↔ manifest.app.version
       # ↔ carrier 记录/内嵌清单），避免 build 写错却发布出可安装但不可对齐的产物。
       - name: Assert BUILD matches packaged manifest and carrier
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           set -euo pipefail
-          node tools/release-gate.mjs verify-package \
-            --root . \
+          node "$TOOLS_ROOT/tools/release-gate.mjs" verify-package \
+            --root "$SOURCE_ROOT" \
             --plugin-version "$PLUGIN_VERSION" \
             --carrier-version "$CARRIER_VERSION" \
             --build "$BUILD"
 
+      # issue #219 P1-B：半发布/fully-visible 恢复时，registry 里可能已有同版本但内容错误的
+      # carrier。必须在任何插件 publish 或 dist-tag 移动之前完成身份校验并 fail-closed。
+      - name: Verify existing carrier identity before any publish
+        if: ${{ (env.STATE != 'fully-published' && env.CARRIER_ALREADY_PUBLISHED == '1') || env.RECOVERY == '1' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_verify_carrier_identity
+          echo "Existing carrier identity verified before publish: $CARRIER_VERSION"
+
       - name: Record release intent (submitted) in release-meta
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         env:
           RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
@@ -741,7 +811,7 @@ jobs:
           integrity="sha512-$(node -e 'const fs=require("fs"),c=require("crypto");process.stdout.write(c.createHash("sha512").update(fs.readFileSync(process.argv[1])).digest("base64"))' "$carrier_file")"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
           # “从未提交”与“提交后结果未知”。
-          node tools/release-gate.mjs record-intent \
+          node "$TOOLS_ROOT/tools/release-gate.mjs" record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" \
             --build "$BUILD" \
@@ -764,7 +834,7 @@ jobs:
             # 插件发布成功后才会标 published。
             current_status="$(release_meta_intent_status)"
             case "$current_status" in
-              submitted|unknown|carrier-published)
+              submitted|publishing|unknown|carrier-published)
                 release_meta_mark carrier-published "carrier already published before this session"
                 ;;
               *)
@@ -775,6 +845,9 @@ jobs:
           fi
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
+          # issue #219 P1：在发出 publish 请求**之前**写 attempt 标记。若 runner 在请求发出后、
+          # 标记 unknown 之前中断，台账停在 publishing；重跑不会自动重发。
+          release_meta_mark publishing "publish attempt: carrier ${CARRIER_VERSION}"
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
           publish_status=0
           set +e
@@ -791,6 +864,8 @@ jobs:
               E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
                 echo "::error::Carrier publish rejected (npm code=${code}); no publish request was accepted."
                 emit_publish_log_tail "$publish_log" carrier
+                # 明确拒绝 = 版本未被接受：回到「请求未发出」语义，允许修复后重试同一 tag。
+                release_meta_mark submitted "carrier publish rejected before acceptance (code=${code})" || true
                 exit "$publish_status"
                 ;;
               E409)
@@ -808,7 +883,7 @@ jobs:
           # 载体可见、插件尚未发布：写入半发布状态；同一 tag 可直接续跑（无需 revert 台账）。
           current_status="$(release_meta_intent_status)"
           case "$current_status" in
-            submitted|unknown|carrier-published)
+            submitted|publishing|unknown|carrier-published)
               release_meta_mark carrier-published "carrier visible on registry (${CARRIER_VERSION})"
               ;;
             *)
@@ -817,6 +892,19 @@ jobs:
           esac
           # app dist-tag 保持原值（carrier 以 app-staging 发布），插件成功后才前移。
           echo "Carrier $CARRIER_VERSION is published; app dist-tag stays at ${APP_CURRENT:-<unset>} until plugin succeeds."
+
+      # issue #219 P1-B：刚发布的 carrier 也要在插件 publish 前做 registry 往返身份校验；
+      # 半发布/恢复路径已由上一个 pre-publish 步骤覆盖。
+      - name: Verify freshly published carrier identity before plugin
+        if: ${{ env.STATE != 'fully-published' && env.CARRIER_ALREADY_PUBLISHED != '1' }}
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/release-meta-helpers.sh"
+          release_meta_verify_carrier_identity
+          echo "Freshly published carrier identity verified before plugin publish: $CARRIER_VERSION"
 
       - name: Publish plugin
         if: ${{ env.STATE != 'fully-published' }}
@@ -833,6 +921,8 @@ jobs:
           fi
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
+          # issue #219 P1：插件 publish 前同样写 attempt 标记；中断后不得自动重发。
+          release_meta_mark publishing "publish attempt: plugin ${PLUGIN_VERSION}"
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
           publish_status=0
           set +e
@@ -849,6 +939,8 @@ jobs:
               E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
                 echo "::error::Plugin publish rejected (npm code=${code}); no publish request was accepted."
                 emit_publish_log_tail "$publish_log" plugin
+                # 载体已发布、插件被明确拒绝：退回半发布状态，修复后可续跑（不算请求结果未知）。
+                release_meta_mark carrier-published "plugin publish rejected before acceptance (code=${code})" || true
                 exit "$publish_status"
                 ;;
               E409)
@@ -864,7 +956,7 @@ jobs:
           echo "Plugin $PLUGIN_VERSION is published."
 
       - name: Set and verify channel / app / latest dist-tags
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -914,21 +1006,24 @@ jobs:
           npm dist-tag rm "$PACKAGE_NAME" release-staging >/dev/null 2>&1 || true
           npm dist-tag rm "$PACKAGE_NAME" "$PLUGIN_STAGING_TAG" >/dev/null 2>&1 || true
 
+          verify_args=(
+            --root "$SOURCE_ROOT"
+            --registry "$REGISTRY"
+            --state "$STATE"
+            --plugin-tag "$PLUGIN_TAG"
+            --plugin-version "$PLUGIN_VERSION"
+            --carrier-version "$CARRIER_VERSION"
+            --app-decision "$APP_DECISION"
+            --app-before "${APP_CURRENT:-}"
+            --latest-before "${LATEST_BEFORE:-}"
+            --latest-decision "$LATEST_DECISION"
+            --channel-decision "${CHANNEL_DECISION:-move}"
+            --channel-before "${CHANNEL_CURRENT:-}"
+          )
+          [[ "${RECOVERY:-0}" == "1" ]] && verify_args+=(--recovery)
           verified=0
           for attempt in $(seq 1 24); do
-            if node tools/release-gate.mjs verify-tags \
-              --root . \
-              --registry "$REGISTRY" \
-              --state "$STATE" \
-              --plugin-tag "$PLUGIN_TAG" \
-              --plugin-version "$PLUGIN_VERSION" \
-              --carrier-version "$CARRIER_VERSION" \
-              --app-decision "$APP_DECISION" \
-              --app-before "${APP_CURRENT:-}" \
-              --latest-before "${LATEST_BEFORE:-}" \
-              --latest-decision "$LATEST_DECISION" \
-              --channel-decision "${CHANNEL_DECISION:-move}" \
-              --channel-before "${CHANNEL_CURRENT:-}"; then
+            if node "$TOOLS_ROOT/tools/release-gate.mjs" verify-tags "${verify_args[@]}"; then
               verified=1
               break
             fi
@@ -941,7 +1036,7 @@ jobs:
           fi
 
       - name: Verify published tarball integrity
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -983,7 +1078,7 @@ jobs:
           ' "$RUNNER_TEMP/carrier-meta.json"
 
       - name: Mark release intent published
-        if: ${{ env.STATE != 'fully-published' }}
+        if: ${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}
         shell: bash
         env:
           RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
@@ -1000,7 +1095,7 @@ jobs:
             echo '::error::release-intent-integrity-missing: 无法读取已发布 carrier 的 dist.integrity'
             exit 1
           fi
-          node tools/release-gate.mjs mark-intent \
+          node "$TOOLS_ROOT/tools/release-gate.mjs" mark-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --status published --note "dist-tags verified" \
             --integrity "$remote_integrity"

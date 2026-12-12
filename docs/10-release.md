@@ -426,7 +426,10 @@ NODE
 5. 现场构建签名 APK、校验证书、跑完整发版演练，并断言 BUILD = `manifest.app.version` = carrier 记录/内嵌清单（`verify-package`）；
 6. 在 release-meta 记录发布意图（`submitted`）；
 7. 先载体后插件发布：carrier 以 `app-staging` 发布（**不移动 `app`**）；可见性用指数退避轮询 45–60 分钟，并读 `npm view <pkg> time` 区分「从未接受 / 已接受未可见 / staged」——已接受未可见继续等待而不是判 `unknown`；carrier 确认可见后意图写 `carrier-published`（半发布），插件成功后才进入下一步；E409/staged/窗口超时 → `unknown` 并阻断（见 §10.3）。失败/unknown 时输出并上传**脱敏** npm publish 日志（不含 token）；
-8. **插件确认可见后**才按决策移动 channel/app/latest（`app` 只前进；channel 决策为 staging 时插件留在 staging tag、channel 不动；latest 仅 stable），发布后校验指针不回退；
+8. 插件 publish 前先用 `release-gate verify-carrier` 校验已存在/刚发布的 carrier 身份（appVersion /
+   pluginContentSha256 / 台账 integrity）；**插件确认可见后**才按决策移动 channel/app/latest
+   （`app` 只前进；channel 决策为 staging 时插件留在 staging tag、channel 不动；latest 仅 stable），
+   发布后校验指针不回退；
 9. 关闭发布意图（`published`），校验 tarball integrity 与 carrier 身份元数据。
 
 > 旧 tag 重跑（插件与 carrier 均已发布）是**只读幂等成功**：不要求当前 channel 仍指向旧版本，也不会把 app/latest 指回旧版。
@@ -523,6 +526,8 @@ NODE
 | build 不大于已发布前沿（过期发布） | 排队期间更高 build 已发布 | 不发布；确认从未提交 publish 请求且获授权后才可删 tag 重新分配；绝不覆盖已发布版本 |
 | 部分发布（carrier 已发、插件未发） | 恢复会话（`carrier-published`） | 用同一 tag 重跑；CI 排除自身 carrier 后校验 build；若已有更高版本发布则拒绝恢复，重新分配 |
 | 提交后可见性未知（E409/staged/可见性窗口耗尽/响应丢失） | 发布意图 `unknown` | 阻断后续发布；按 §10.3 用 `tools/recheck-release-intent.mjs` 复核（`time`+`integrity`）或显式 `resume_unknown` 恢复；不得删除 tag 重新分配 |
+| publish 请求已发出但 runner 中断/取消（未及标记 unknown） | 发布意图 `publishing` | 不得自动重发；先复核 registry 得 definitive 结论，或显式 `resume_unknown` + 理由恢复（§10.3「中断窗口」） |
+| fully-visible 但 intent 未闭合（dist-tag 步骤前中断） | 未完成会话 | 不重发；身份校验后补 app/channel/latest 并收口台账（§10.3） |
 | release-meta 缺失/schema 非法（或显式配置的第二远端不一致） | 政策记录不可用 | fail-closed：先按 §12 修复 release-meta，不得跳过或改用分支内副本 |
 | 历史 legacy carrier 缺 `appVersion` 且未登记 | 无发布前沿证据 | 按 §12 下载核验并登记后才可参与前沿；不得静默跳过 |
 | app 指针指向非 carrier / 异常历史 | 无法自动比较 | 不自动移动；记录稳定 reason，人工确认后再发布或修指针 |
@@ -543,13 +548,15 @@ NODE
 
 | 状态 | 含义 | 允许迁移到（`mark-intent`） |
 |---|---|---|
-| `submitted` | 已写意图，尚未确认任何产物可见 | `carrier-published` / `unknown` / `published` / `failed` |
-| `carrier-published` | **半发布**：carrier 已确认可见、插件未确认 | `unknown` / `published` / `failed` |
-| `unknown` | 提交后可见性无法确认，必须复核或显式授权恢复 | `carrier-published` / `published` / `failed` |
+| `submitted` | 已写意图，**publish 请求尚未发出** | `publishing` / `carrier-published` / `unknown` / `published` / `failed` |
+| `publishing` | **publish 请求已发出、结果未确认**（runner 中断/取消窗口） | `submitted`（明确拒绝后重试）/ `carrier-published` / `unknown` / `published` / `failed` |
+| `carrier-published` | **半发布**：carrier 已确认可见、插件未确认 | `publishing` / `unknown` / `published` / `failed` |
+| `unknown` | 提交后可见性无法确认，必须复核或显式授权恢复 | `publishing` / `carrier-published` / `published` / `failed` |
 | `published` / `failed` | 终态 | 不可再迁移 |
 
-- `submitted` / `carrier-published` / `unknown` 都是**未关闭**意图，阻断其它 tag 的发布与通道移动；
-  `submitted` 与 `carrier-published` 允许**同一 tag** 直接续跑，**不需要 revert 台账**。
+- `submitted` / `publishing` / `carrier-published` / `unknown` 都是**未关闭**意图，阻断其它 tag 的发布与通道移动；
+  `submitted`（请求未发出）与 `carrier-published`（插件请求未发出）允许**同一 tag** 直接续跑，
+  **不需要 revert 台账**；`publishing` / `unknown` 的恢复见下文「中断窗口」。
 - 旧台账（只有 submitted/unknown/published/failed）仍按原语义读取：`submitted → published/failed`、
   `unknown → published/failed` 保持兼容；非法迁移（如 `published → failed`、`carrier-published → submitted`）
   fail-closed，返回 `release-intent-transition-invalid`。
@@ -622,9 +629,17 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 判定规则：
 - 插件 + carrier 均可见且 `dist.integrity` 与意图记录一致（或意图未记录）→ `published`；
 - 只有 carrier 可见 → `carrier-published`（随后用 `record-intent --resume` 续跑插件）；
-- 都不可见且 `time` 可读、无对应条目 → `failed`（确认从未接受）；
-- `time` 已有版本条目但不可见 / `time` 不可读 → `inconclusive`，**稍后重试，不写 failed**；
-- 插件先于载体可见 → 退出码 1，人工处理；integrity 不符 → 写 `failed` 并要求人工调查。
+- 插件先于载体可见 → 退出码 1，人工处理；
+- **integrity 不符** → `failed`：npm 版本不可变，说明该版本承载的内容不是意图记录的那份构建，
+  本 tag 不可能再以原内容发布；必须重新分配版本（继续留 unknown 只会永久阻断且无出路）。
+- **absence ≠ 未接受**：`versions` 与 `time` 都没有条目只是负面快照（事故已证明可见性可迟到 40 分钟），
+  一律 `inconclusive`、退出码 2、**绝不写 `failed`**；`time` 不可读同样 `inconclusive`；
+- `time` 已有版本条目但版本不可见 → `inconclusive`，继续等待；
+- 只有记录到**明确的 npm 拒绝码**（`E401/E402/E403/E404/E413/E422/EOTP/ENEEDAUTH`，`--rejection-code`）
+  且 registry 无接受痕迹时，才允许收敛为 `failed`。
+
+`--write` 只在结论为 `published` / `carrier-published` / `failed` 时写台账；`inconclusive`/`manual`
+一律保持 `unknown`（或中断残留的 `publishing`）并在输出 `HINT` 中提示「无法判定，需人工/等待」。
 
 退出码：`0` 结论明确（published/carrier-published/failed）；`1` 需要人工处理；`2` 证据不足。
 
@@ -639,6 +654,50 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 - carrier 一律以 `app-staging` 发布；`app` dist-tag **只在插件确认可见后**由 dist-tag 步骤前移，
   插件失败时不得单独前移，避免「app 指新载体、插件仍旧版」的配对窗口。
 - 旧 tag 全发布重跑仍是只读幂等：不改任何 dist-tag。
+
+#### 中断窗口与 attempt 标记（issue #219 复审 P1）
+
+- 在发出 `npm publish` **之前**把意图写成 `publishing`（note 记录 carrier/plugin 与版本）；
+  只有确认可见（→ `carrier-published` / `published`）或记录 `unknown` 后才离开该状态。
+- runner 在「请求已发出、标记前」被取消/超时/崩溃时，台账停在 `publishing`（或插件阶段的
+  `carrier-published`）。这类状态**不得自动 resume 重发**：`prepare` 会以
+  `release-intent-publishing` 阻断同一 tag。
+- 恢复前提（满足其一）：
+  1. 先跑 `tools/recheck-release-intent.mjs` 得到 definitive 结论（published/carrier-published/failed）；
+  2. `workflow_dispatch` 提供 `resume_unknown=true` + `resume_reason` + 人工核对证据（registry 查询/日志）。
+- 明确的 npm 拒绝（E401/E403/E413/E422 等，请求到达 registry 但被拒绝）属于「请求未接受」，
+  CI 会把意图退回 `submitted`（carrier）或 `carrier-published`（插件）后退出；这不是重发未知。
+- 只有 `submitted`（请求从未发出）允许无条件续跑。
+
+#### 半发布/fully-visible 恢复必须先做 carrier 身份校验（issue #219 复审 P1）
+
+- 恢复不是「看到版本就继续」：registry 里可能已有同版本但内容错误/陈旧的 carrier（旧构建残留、
+  冲突、误人工恢复）。在**任何插件 publish 或 dist-tag 移动之前**必须校验：
+  `carrier.appVersion` = 当前 tag 源码 `<core>+<build>`、`carrier.pluginContentSha256` = 本地
+  `manifest.plugin.contentSha256`、`carrier.dist.integrity` = 台账 intent 的期望 integrity；
+  任一不符 → fail-closed（`verify-carrier`，`release-gate` 子命令）。
+- `prepare` 在 partial-carrier 阶段先校验 appVersion 与台账 integrity（能提前失败就提前）；
+  `pluginContentSha256` 需要本地产物，在构建完成后、插件 publish 前由 `verify-carrier` 补齐。
+- 恢复会重新构建产物用于身份比对，但 **publish 步骤在 fully-visible/恢复模式下不执行**，
+  只补 app/channel/latest 与台账收口。
+
+#### fully-visible 但有未闭合 intent（issue #219 复审 P1）
+
+- 两种 fully-visible 必须区分：
+  - 历史已 `published` → **只读**重跑（不改 dist-tags，`leftover-intent` 只告警）；
+  - 仍有未闭合 intent（`submitted`/`publishing`/`carrier-published`/`unknown`）→ **未完成会话**：
+    允许在身份校验后恢复 dist-tags 并收口台账，但**绝不重复 publish**。
+- `prepare` 对该情形返回 `RECOVERY=1`（`unfinishedSession`）并计算真实的 app/channel/latest 决策；
+  CI 重新构建以完成身份校验 → `verify-carrier` → 移动缺失的标签 → 写 `published`。
+- 有未闭合 intent 时 `verify-readonly` 会输出 `RECOVERY:` 明确指令，而不是只告警。
+
+#### 恢复使用受信工具，源码仍取目标 tag（issue #219 复审 P1）
+
+- `workflow_dispatch` 恢复旧 tag 时，**源码/产物签出目标 tag**；`tools/`、`release-policy.mjs`
+  等策略工具签出**受信 ref**（`tools_ref`，默认仓库默认分支）到独立目录，所有
+  `release-gate.mjs` 调用都走受信路径并显式 `--root <tag-checkout>`。
+- 受信工具缺少 #219 能力（`--resume-unknown` / `verify-carrier`）时启动即 fail-closed
+  （`trusted-tools-stale`），不会静默退回旧 tag 的旧工具。
 
 #### 其它恢复约定
 
@@ -664,7 +723,7 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 - 演练结果：`run.json` 路径、`RESULT`、耗时、失败 reason（如有）。
 - 试发布（如有）：包名、版本、dist-tag、unpublish 窗口、镜像核验结果。
 - 正式发布：两次 `npm publish` 的结果与 registry 核验输出、部分成功状态。**当前发布链不创建 GitHub Release**；若本次为人工兜底发布，另记录所发布的 tarball 文件名与本地 `<dist>` 路径以便追溯。
-- 发布政策：release-meta 的 commit、全局 build 分配依据（watermark/历史 tag/发布前沿/next）、发布意图状态（submitted/carrier-published/unknown/published/failed）、发布前/后 channel/app/latest 指针。
+- 发布政策：release-meta 的 commit、全局 build 分配依据（watermark/历史 tag/发布前沿/next）、发布意图状态（submitted/publishing/carrier-published/unknown/published/failed）、发布前/后 channel/app/latest 指针。
 - 可见性证据（issue #219）：轮询窗口与退避结果、`npm view <pkg> time` 分类（从未接受/接受未可见/staged）、退避/失败时的脱敏 publish 日志 artifact 名称。
 - 发布状态：`fresh` / `partial-carrier` / `fully-published`（旧 tag 重跑为只读幂等），以及 tag 可达性证据（alpha→develop、rc/stable→release/v<core>）。
 - 回滚（如有）：原因、时间、恢复版本、验证结果。

@@ -34,14 +34,15 @@ export const MIGRATION_WATERMARK = 32;
 
 /**
  * 发布意图状态（issue #219）：
- *   submitted         已写入意图，尚未确认任何产物可见；
+ *   submitted         已写入意图，**publish 请求尚未发出**（可无条件续跑）；
+ *   publishing        publish 请求已发出、结果未确认（runner 中断/取消的窗口；恢复必须显式授权）；
  *   carrier-published 半发布：carrier 已确认可见、插件未确认（可续跑同一 tag，无需 revert 台账）；
  *   unknown           提交后可见性无法确认，必须人工复核/显式 resume；
  *   published/failed  已确认终态（不可再迁移）。
  */
-export const INTENT_STATUSES = Object.freeze(["submitted", "carrier-published", "unknown", "published", "failed"]);
+export const INTENT_STATUSES = Object.freeze(["submitted", "publishing", "carrier-published", "unknown", "published", "failed"]);
 /** 未关闭（阻断后续发布）的状态。 */
-export const OPEN_INTENT_STATUSES = Object.freeze(["submitted", "carrier-published", "unknown"]);
+export const OPEN_INTENT_STATUSES = Object.freeze(["submitted", "publishing", "carrier-published", "unknown"]);
 /** 终态：只能写入，不能再迁移。 */
 export const TERMINAL_INTENT_STATUSES = Object.freeze(["published", "failed"]);
 /**
@@ -51,9 +52,15 @@ export const TERMINAL_INTENT_STATUSES = Object.freeze(["published", "failed"]);
  * carrier-published 只新增半发布恢复路径，不改变成功路径的对外语义。
  */
 export const INTENT_STATUS_TRANSITIONS = Object.freeze({
-	submitted: Object.freeze(["carrier-published", "unknown", "published", "failed"]),
-	"carrier-published": Object.freeze(["unknown", "published", "failed"]),
-	unknown: Object.freeze(["carrier-published", "published", "failed"]),
+	// `publishing` 在 npm publish 之前写入，覆盖「请求已发出、标记前中断」的窗口。
+	submitted: Object.freeze(["publishing", "carrier-published", "unknown", "published", "failed"]),
+	// 明确的 publish 拒绝（请求到达 registry 但被拒绝）回到「请求未发出」语义的 submitted，
+	// 只有这一个方向允许 publishing → submitted；其它状态不能借此重置。
+	publishing: Object.freeze(["submitted", "carrier-published", "unknown", "published", "failed"]),
+	// 半发布恢复重新尝试插件发布时也要先写 publishing。
+	"carrier-published": Object.freeze(["publishing", "unknown", "published", "failed"]),
+	// unknown 经显式 resume 才允许重新进入 publishing 重试。
+	unknown: Object.freeze(["publishing", "carrier-published", "published", "failed"]),
 	published: Object.freeze([]),
 	failed: Object.freeze([]),
 });
@@ -696,6 +703,9 @@ export function channelDistTagDecision(candidatePluginVersion, currentChannelVer
 export function verifyDistTagsAfterPublish(input = {}) {
 	const {
 		state = PUBLISH_STATES.FRESH,
+		// issue #219 P1：fully-visible 但存在未闭合 intent 的「恢复」不是只读重跑，
+		// 必须像正常发布一样校验 channel/latest/app 的目标值。
+		recovery = false,
 		pluginTag,
 		pluginVersion,
 		channelCurrent = null,
@@ -710,7 +720,7 @@ export function verifyDistTagsAfterPublish(input = {}) {
 		latestNow = null,
 	} = input;
 	const reasons = [];
-	const fullyPublished = state === PUBLISH_STATES.FULLY_PUBLISHED;
+	const fullyPublished = state === PUBLISH_STATES.FULLY_PUBLISHED && !recovery;
 	const candidatePlugin = parseCarrierVersion(candidateCarrierVersion)?.pluginVersion ?? null;
 
 	if (!fullyPublished && pluginTag && pluginTag !== "latest") {
@@ -795,11 +805,11 @@ export function openReleaseIntents(policy) {
 
 /**
  * 阻断后续分配/发布规则（设计稿 §5.4/§5.5，issue #219 扩展）：
- *   - unknown 意图默认阻断（连同一 tag 重跑也阻断）；只有调用方显式 `resumeUnknown: true`
- *     （对应 workflow_dispatch 的 `resume_unknown` + 必填理由）才放行**同一 tag**；
- *   - carrier-published（半发布）允许同一 tag 续跑，其它 tag 仍阻断；
- *   - 其它 tag 的 submitted 意图阻断新发布会话；
- *   - 当前 tag 自己的 submitted 意图允许续跑同一次会话（不是“后续发布”）。
+ *   - `unknown` / `publishing` 默认阻断（连同一 tag 重跑也阻断）；只有调用方显式
+ *     `resumeUnknown: true`（对应 workflow_dispatch 的 `resume_unknown` + 必填理由）才放行
+ *     **同一 tag**。两者都表示「请求结果未确认」，恢复前必须有 registry 复核或人工证据；
+ *   - `submitted`（请求从未发出）与 `carrier-published`（半发布）允许同一 tag 无条件续跑；
+ *   - 其它 tag 的未关闭意图阻断新发布会话。
  * @param {object|null} policy
  * @param {{tag?:string|null, resumeUnknown?:boolean}} [options]
  */
@@ -807,9 +817,13 @@ export function assertNoOpenReleaseIntents(policy, { tag = null, resumeUnknown =
 	const reasons = [];
 	for (const intent of openReleaseIntents(policy)) {
 		const sameTag = tag !== null && intent.tag === tag;
-		if (intent.status === "unknown") {
+		if (intent.status === "unknown" || intent.status === "publishing") {
 			if (resumeUnknown && sameTag) continue;
-			reasons.push(reason("release-intent-unknown", `${intent.tag}（${intent.pluginVersion}/${intent.carrierVersion}）等待人工确认`));
+			const code = intent.status === "publishing" ? "release-intent-publishing" : "release-intent-unknown";
+			const detail = intent.status === "publishing"
+				? `${intent.tag}（${intent.pluginVersion}/${intent.carrierVersion}）上次 publish 请求结果未确认（publishing）；需显式 resume_unknown 或先完成 registry 复核`
+				: `${intent.tag}（${intent.pluginVersion}/${intent.carrierVersion}）等待人工确认`;
+			reasons.push(reason(code, detail));
 			continue;
 		}
 		if (!sameTag) {
@@ -882,7 +896,7 @@ export function applyReleaseIntent(policy, input) {
 export function markReleaseIntent(policy, { tag, status, note = "", integrity = null, updatedAt = new Date().toISOString() } = {}) {
 	const validation = validateBuildPolicy(policy);
 	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
-	const markable = INTENT_STATUSES.filter((entry) => entry !== "submitted");
+	const markable = INTENT_STATUSES;
 	if (!markable.includes(status)) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-status-invalid", String(status))], changed: false };
 	}
@@ -929,19 +943,35 @@ export function hasOpenReleaseIntents(policy) {
 	return openReleaseIntents(policy).length > 0;
 }
 
-// ── unknown 的迟到复核（P2-2）──────────────────────────────────────────────────────
+// ── 迟到复核 / 中断恢复的纯判定（P2-2 + issue #219 P1）────────────────────────────
 
 /**
- * 用只读 registry 证据把一条 `unknown` 发布意图收敛为确定结论（issue #219 P2-2）：
+ * 可作为「明确拒绝」的外部证据（npm publish 错误码）。
+ * 只在这些码被记录、且 registry 没有任何接受痕迹时才允许收敛为 `failed`。
+ */
+export const DEFINITIVE_REJECTION_CODES = Object.freeze([
+	"E401", "E402", "E403", "E404", "E413", "E422", "EOTP", "ENEEDAUTH",
+]);
+
+/**
+ * 用只读 registry 证据把一条 `unknown`（或中断残留的 `publishing`）发布意图收敛为确定结论：
  *
- *   - 插件 + carrier 均可见：integrity 与意图记录一致（或未记录）→ `published`；
- *     不一致 → `failed`（同版本内容不是本次构建，必须人工调查）；未记录但 registry
- *     读不到 integrity → `manual`；
- *   - 只有 carrier 可见 → `carrier-published`（半发布，可走 resume 续跑插件）；
- *   - 只有插件可见 → `manual`（插件先于载体的异常组合，不自动收敛）；
- *   - 都不可见但 `time` 已有任一版本条目 → `inconclusive`（已接受未收敛，继续等）；
- *   - 都不可见且 `time` 可读、无对应条目 → `failed`（确认从未接受）；
- *   - `time` 读不到 → `inconclusive`（证据不足，不得当作未发布）。
+ * **缺席不是证据**：`versions` 与 `time` 都没有版本条目只是「当前看到的负面快照」，
+ * 事故已证明 accepted-not-visible 可以持续 40 分钟，因此 absence 一律 `inconclusive`，
+ * 绝不写 `failed`（终态会解除全局阻断并允许重发，正是要避免的）。
+ *
+ * 只有可核验的 definitive 证据才允许收敛：
+ *   - 插件 + carrier 均可见：`dist.integrity` 与意图记录一致（或意图未记录）→ `published`；
+ *     integrity **不一致** → `failed`：npm 版本不可变，说明该版本承载的内容不是本次意图
+ *     记录的那份构建，本 tag 不可能再以原内容发布（继续保留 unknown 只会永久阻断且无出路；
+ *     标记 failed 后必须重新分配版本，不能复用该版本）。
+ *   - 只有 carrier 可见 → `carrier-published`（半发布，可走 resume 续跑插件）。
+ *   - 只有插件可见 → `manual`（插件先于载体的异常组合，不自动收敛）。
+ *   - 都不可见，但 `time` 已有任一版本条目 → `inconclusive`（已接受未收敛，继续等）。
+ *   - 都不可见，且记录到明确的 npm 拒绝码（DEFINITIVE_REJECTION_CODES）→ `failed`
+ *     （请求到达 registry 被拒绝，版本未被接受）。
+ *   - 都不可见、无 time、无拒绝证据 → `inconclusive`（缺席不等于未接受）。
+ *   - `time` 读不到 → `inconclusive`（证据不足）。
  *
  * 本函数零网络、零写入；调用方（tools/recheck-release-intent.mjs）决定是否写台账。
  *
@@ -950,6 +980,7 @@ export function hasOpenReleaseIntents(policy) {
  *   visibleVersions?: string[],
  *   carrierIntegrity?: string|null,
  *   versionTimes?: Record<string,string>|null,
+ *   rejectionCode?: string|null,
  * }} input
  * @returns {{
  *   ok: boolean, conclusion: "published"|"carrier-published"|"failed"|"inconclusive"|"manual"|"not-unknown",
@@ -963,6 +994,7 @@ export function reconcileUnknownReleaseIntent({
 	visibleVersions = [],
 	carrierIntegrity = null,
 	versionTimes = null,
+	rejectionCode = null,
 } = {}) {
 	const empty = {
 		ok: false,
@@ -978,11 +1010,11 @@ export function reconcileUnknownReleaseIntent({
 	}
 	const validation = validateReleaseIntent(intent);
 	if (!validation.ok) return { ...empty, reasons: validation.reasons };
-	if (intent.status !== "unknown") {
+	if (intent.status !== "unknown" && intent.status !== "publishing") {
 		return {
 			...empty,
 			conclusion: "not-unknown",
-			reasons: [reason("release-intent-not-unknown", `${intent.tag} 当前状态 ${String(intent.status)}，只有 unknown 需要迟到复核`)],
+			reasons: [reason("release-intent-not-unknown", `${intent.tag} 当前状态 ${String(intent.status)}，只有 unknown/publishing 需要迟到复核`)],
 		};
 	}
 	const versions = Array.isArray(visibleVersions) ? visibleVersions.map(String) : [];
@@ -991,6 +1023,7 @@ export function reconcileUnknownReleaseIntent({
 	const expectedIntegrity = typeof intent.integrity === "string" ? intent.integrity : null;
 	const observedIntegrity = typeof carrierIntegrity === "string" && carrierIntegrity !== "" ? carrierIntegrity : null;
 	const times = versionTimes !== null && typeof versionTimes === "object" && !Array.isArray(versionTimes) ? versionTimes : null;
+	const rejection = typeof rejectionCode === "string" ? rejectionCode.trim().toUpperCase() : "";
 	const carrierVisibility = classifyRegistryVisibility({
 		visible: carrierVisible,
 		versionTime: times?.[intent.carrierVersion] ?? null,
@@ -1006,6 +1039,7 @@ export function reconcileUnknownReleaseIntent({
 		carrierVisible,
 		visibility: { carrier: carrierVisibility, plugin: pluginVisibility },
 		integrity: observedIntegrity,
+		rejectionCode: rejection || null,
 	};
 
 	if (pluginVisible && carrierVisible) {
@@ -1024,7 +1058,7 @@ export function reconcileUnknownReleaseIntent({
 				ok: true,
 				conclusion: "failed",
 				markStatus: "failed",
-				reasons: [reason("carrier-integrity-mismatch", `${intent.carrierVersion}: registry=${observedIntegrity} intent=${expectedIntegrity}（同版本内容不是本次构建）`)],
+				reasons: [reason("carrier-integrity-mismatch", `${intent.carrierVersion}: registry=${observedIntegrity} intent=${expectedIntegrity}（npm 版本不可变；该版本内容不是本次构建，必须重新分配版本）`)],
 			};
 		}
 		return { ...base, ok: true, conclusion: "published", markStatus: "published", reasons: [] };
@@ -1050,13 +1084,23 @@ export function reconcileUnknownReleaseIntent({
 			reasons: [reason("release-visibility-pending", `registry time 已有版本条目（carrier=${carrierVisibility} plugin=${pluginVisibility}），继续等待而不是判未发布`)],
 		};
 	}
-	if (carrierVisibility === VISIBILITY_STATES.NOT_ACCEPTED && pluginVisibility === VISIBILITY_STATES.NOT_ACCEPTED) {
+	if (rejection !== "" && DEFINITIVE_REJECTION_CODES.includes(rejection)) {
 		return {
 			...base,
 			ok: true,
 			conclusion: "failed",
 			markStatus: "failed",
-			reasons: [reason("release-visibility-never-accepted", "registry 既无版本也无 time 记录：确认发布请求从未被接受")],
+			reasons: [reason("release-visibility-authoritatively-rejected", `npm publish 明确拒绝 code=${rejection}；registry 无接受痕迹，版本未被接受`)],
+		};
+	}
+	if (times !== null) {
+		// versions 与 time 均无条目只是**负面快照**，不是「确认未接受」：保持 unknown 等人工复核。
+		return {
+			...base,
+			ok: false,
+			conclusion: "inconclusive",
+			markStatus: null,
+			reasons: [reason("release-visibility-absence-inconclusive", "registry versions/time 均无该版本条目：缺席只是负面快照，不等于未接受；保持 unknown，需人工/等待复核")],
 		};
 	}
 	return {

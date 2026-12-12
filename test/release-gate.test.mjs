@@ -70,6 +70,7 @@ function makeGateFixture(t, {
 			version: carrier.version,
 			appVersion: carrier.appVersion ?? undefined,
 			dist: { integrity: carrier.integrity },
+			...(carrier.pluginContentSha256 ? { pluginContentSha256: carrier.pluginContentSha256 } : {}),
 		};
 	}
 	const state = {
@@ -665,4 +666,183 @@ test("gate prepare: resume_unknown requires a reason and only unlocks the explic
 	const envText = fs.readFileSync(envFile, "utf8");
 	assert.match(envText, /^RESUME_UNKNOWN=1$/m);
 	assert.match(envText, /^RESUME_REASON=#219 恢复$/m);
+});
+
+
+// ── issue #219 复审 P1：publishing / verify-carrier / fully-visible 恢复 / 受信工具 ─────────
+
+test("gate prepare: publishing attempt marker blocks auto-resume; explicit resume unlocks", async (t) => {
+	const publishingIntent = {
+		tag: "v3.2.4-alpha.2",
+		pluginVersion: "3.2.4-alpha.2",
+		carrierVersion: "3.2.4-alpha.2-app",
+		build: 33,
+		integrity: fixtureIntegrity("publishing"),
+		status: "publishing",
+	};
+	const fixture = makeGateFixture(t, { intents: [publishingIntent] });
+
+	// 请求已发出、结果未确认：同 tag 也不得自动 resume 重发。
+	const blocked = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(blocked.ok, false);
+	assert.ok(codes(blocked).includes("release-intent-publishing"));
+
+	// 显式授权 + 理由才放行。
+	const allowed = await prepare(fixture, "v3.2.4-alpha.2", { resumeUnknown: true, resumeReason: "#219 中断恢复" });
+	assert.equal(allowed.ok, true, JSON.stringify(allowed.reasons));
+});
+
+test("release-gate CLI: verify-carrier requires appVersion + pluginContentSha256 + intent integrity to match", (t) => {
+	const expectedIntegrity = fixtureIntegrity("carrier-identity");
+	const expectedContent = "a".repeat(64);
+	const makeFixture = (carrierOverrides = {}) => makeGateFixture(t, {
+		carriers: [{
+			version: "3.2.4-alpha.2-app",
+			appVersion: "3.2.4+33",
+			integrity: expectedIntegrity,
+			pluginContentSha256: expectedContent,
+			...carrierOverrides,
+		}],
+		carrierVisible: true,
+		intents: [{
+			tag: "v3.2.4-alpha.2",
+			pluginVersion: "3.2.4-alpha.2",
+			carrierVersion: "3.2.4-alpha.2-app",
+			build: 33,
+			integrity: expectedIntegrity,
+			status: "carrier-published",
+		}],
+	});
+	const runVerify = (fixture) => runGateCli([
+		"verify-carrier", "--root", fixture.root, "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--adapters", FAKE_ADAPTERS,
+		"--plugin-content-sha256", expectedContent, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+
+	const ok = runVerify(makeFixture());
+	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).ok, true);
+
+	const badApp = runVerify(makeFixture({ appVersion: "3.2.4+34" }));
+	assert.equal(badApp.status, 1);
+	assert.ok(JSON.parse(badApp.stdout).reasons.some((item) => item.code === "carrier-app-version-mismatch"));
+
+	const badContent = runVerify(makeFixture({ pluginContentSha256: "b".repeat(64) }));
+	assert.equal(badContent.status, 1);
+	assert.ok(JSON.parse(badContent.stdout).reasons.some((item) => item.code === "carrier-plugin-content-mismatch"));
+
+	const badIntegrity = runVerify(makeFixture({ integrity: fixtureIntegrity("other-carrier") }));
+	assert.equal(badIntegrity.status, 1);
+	assert.ok(JSON.parse(badIntegrity.stdout).reasons.some((item) => item.code === "carrier-integrity-mismatch"));
+
+	// intent 缺少 integrity → fail-closed（不能在没有期望 identity 时恢复半发布）。
+	const noIntegrity = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: expectedIntegrity, pluginContentSha256: expectedContent }],
+		carrierVisible: true,
+		intents: [{ tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33, status: "carrier-published" }],
+	});
+	const missing = runVerify(noIntegrity);
+	assert.equal(missing.status, 1);
+	assert.ok(JSON.parse(missing.stdout).reasons.some((item) => item.code === "release-intent-integrity-missing"));
+});
+
+test("gate prepare: fully-visible with open intent is an unfinished session that can recover dist-tags", async (t) => {
+	const fixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("recover"), pluginContentSha256: "c".repeat(64) }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.1", app: "3.2.4-alpha.1-app" },
+		intents: [{
+			tag: "v3.2.4-alpha.2",
+			pluginVersion: "3.2.4-alpha.2",
+			carrierVersion: "3.2.4-alpha.2-app",
+			build: 33,
+			integrity: fixtureIntegrity("recover"),
+			status: "carrier-published",
+		}],
+	});
+	const result = await prepare(fixture, "v3.2.4-alpha.2");
+	assert.equal(result.ok, true, JSON.stringify(result.reasons));
+	assert.equal(result.state, "fully-published");
+	assert.equal(result.unfinishedSession, true);
+	assert.equal(result.recovery, true);
+	assert.equal(result.appDecision, "move", "未完成会话必须补 app 指针");
+	assert.equal(result.channelDecision, "move", "未完成会话必须补 channel 指针");
+
+	// 恢复模式校验 dist-tags：channel 未移动必须失败，移动后通过（只补标签，不重发）。
+	const envFile = path.join(fixture.dir, "github-env-recovery");
+	const cli = runGateCli([
+		"prepare", "--root", fixture.root, "--tag", "v3.2.4-alpha.2",
+		"--policy", fixture.policyFile, "--adapters", FAKE_ADAPTERS,
+		"--github-env", envFile, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(cli.status, 0, cli.stdout + cli.stderr);
+	const envText = fs.readFileSync(envFile, "utf8");
+	assert.match(envText, /^RECOVERY=1$/m);
+	assert.match(envText, /^UNFINISHED_INTENT_STATUS=carrier-published$/m);
+
+	const verifyTags = (stateFile, extra = []) => runGateCli([
+		"verify-tags", "--root", fixture.root, "--adapters", FAKE_ADAPTERS,
+		"--state", "fully-published", "--plugin-tag", "alpha",
+		"--plugin-version", "3.2.4-alpha.2", "--carrier-version", "3.2.4-alpha.2-app",
+		"--app-decision", "move", "--app-before", "3.2.4-alpha.1-app",
+		"--latest-decision", "keep", "--latest-before", "3.2.3-rc.1",
+		"--channel-decision", "move", "--channel-before", "3.2.4-alpha.1", "--json", ...extra,
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: stateFile });
+
+	const notMoved = verifyTags(fixture.stateFile, ["--recovery"]);
+	assert.equal(notMoved.status, 1, "恢复模式必须校验 channel 已前移");
+	assert.ok(JSON.parse(notMoved.stdout).reasons.some((item) => item.code === "channel-tag-mismatch"));
+
+	const movedState = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	movedState.npm.distTags.alpha = "3.2.4-alpha.2";
+	movedState.npm.distTags.app = "3.2.4-alpha.2-app";
+	const movedFile = writeFakeState(fixture.dir, movedState);
+	const moved = verifyTags(movedFile, ["--recovery"]);
+	assert.equal(moved.status, 0, moved.stdout + moved.stderr);
+});
+
+test("trusted tooling: a stale source tree's release-gate is not used when --root points at it", (t) => {
+	const fixture = makeGateFixture(t);
+	// 模拟旧 tag：源码树里的 release-gate 是旧实现（被调用即失败并留下标记）。
+	const marker = path.join(fixture.dir, "source-tool-invoked");
+	const stub = path.join(fixture.root, "tools", "release-gate.mjs");
+	fs.mkdirSync(path.dirname(stub), { recursive: true });
+	fs.writeFileSync(stub, `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(marker)}, "invoked");\nprocess.exit(97);\n`);
+	const envFile = path.join(fixture.dir, "github-env-trusted");
+	const trusted = runGateCli([
+		"prepare", "--root", fixture.root, "--tag", "v3.2.4-alpha.2",
+		"--policy", fixture.policyFile, "--adapters", FAKE_ADAPTERS,
+		"--github-env", envFile, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(trusted.status, 0, trusted.stdout + trusted.stderr);
+	assert.equal(fs.existsSync(marker), false, "必须由受信工具执行，而不是源码树内的旧工具");
+});
+
+
+test("release-gate CLI: verify-readonly on fully-visible unfinished session emits recovery instructions", (t) => {
+	const fixture = makeGateFixture(t, {
+		carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("vro"), pluginContentSha256: "d".repeat(64) }],
+		pluginVisible: true,
+		carrierVisible: true,
+		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.2", app: "3.2.4-alpha.2-app" },
+		intents: [{
+			tag: "v3.2.4-alpha.2",
+			pluginVersion: "3.2.4-alpha.2",
+			carrierVersion: "3.2.4-alpha.2-app",
+			build: 33,
+			integrity: fixtureIntegrity("vro"),
+			status: "carrier-published",
+		}],
+	});
+	const result = runGateCli([
+		"verify-readonly", "--root", fixture.root, "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--plugin-version", "3.2.4-alpha.2",
+		"--carrier-version", "3.2.4-alpha.2-app", "--adapters", FAKE_ADAPTERS, "--json",
+	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile });
+	assert.equal(result.status, 0, result.stdout + result.stderr);
+	const parsed = JSON.parse(result.stdout);
+	assert.equal(parsed.needsRecovery, true);
+	assert.equal(parsed.openIntentStatus, "carrier-published");
+	assert.match(parsed.recoveryHint, /不要重发/);
 });

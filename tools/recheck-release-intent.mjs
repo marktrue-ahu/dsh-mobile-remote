@@ -37,7 +37,8 @@ const DEFINITE_CONCLUSIONS = ["published", "carrier-published", "failed"];
 
 const USAGE = `用法:
   node tools/recheck-release-intent.mjs --policy FILE --tag vX.Y.Z[-pre]
-        [--root DIR] [--registry URL] [--adapters MODULE] [--write] [--out FILE] [--json]
+        [--root DIR] [--registry URL] [--adapters MODULE] [--rejection-code CODE]
+        [--write] [--out FILE] [--json]
 
 只读复核 registry（versions + time + dist.integrity），把 --tag 的 unknown 发布意图
 收敛为 published / carrier-published / failed。默认不写台账；--write 才写回文件。
@@ -53,6 +54,7 @@ function parseArgs(argv) {
 		write: false,
 		out: null,
 		json: false,
+		rejectionCode: null,
 	};
 	for (let index = 0; index < argv.length; index += 1) {
 		const arg = argv[index];
@@ -64,6 +66,7 @@ function parseArgs(argv) {
 			case "--registry": options.registry = take(); break;
 			case "--adapters": options.adaptersPath = take(); break;
 			case "--write": options.write = true; break;
+			case "--rejection-code": options.rejectionCode = take() ?? null; break;
 			case "--out": options.out = path.resolve(take()); break;
 			case "--json": options.json = true; break;
 			case "--help": case "-h": options.help = true; break;
@@ -112,6 +115,7 @@ function printHuman(result) {
 	console.log(`conclusion=${result.conclusion}${result.markStatus ? ` mark-status=${result.markStatus}` : ""}`);
 	for (const item of result.reasons ?? []) console.log(`NOTE ${item.code}: ${item.detail}`);
 	console.log(`WROTE=${result.wrote ? result.out : "no"}`);
+	if (result.hint) console.log(`HINT: ${result.hint}`);
 	console.log(`RESULT: ${String(result.conclusion).toUpperCase()}`);
 }
 
@@ -204,6 +208,7 @@ async function main(argv) {
 		visibleVersions: versions,
 		carrierIntegrity,
 		versionTimes,
+		rejectionCode: options.rejectionCode,
 	});
 	const result = {
 		ok: reconciled.ok,
@@ -221,6 +226,11 @@ async function main(argv) {
 		out: null,
 		reasons: [...reconciled.reasons, ...warnings],
 	};
+	if (!DEFINITE_CONCLUSIONS.includes(result.conclusion)) {
+		result.hint = result.conclusion === "inconclusive"
+			? "无法判定：保持 unknown（不写台账），请等待 registry 收敛后重试，或由人工核对后按 §10.3 显式恢复。"
+			: "需要人工处理：保持 unknown（不写台账），先核对 registry/发布日志。";
+	}
 
 	if (DEFINITE_CONCLUSIONS.includes(result.conclusion) && options.write) {
 		const noteCodes = (result.reasons ?? []).map((item) => item.code).join(",");

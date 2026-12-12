@@ -470,8 +470,8 @@ function intentInput(overrides = {}) {
 
 test("intent status matrix: submitted→carrier-published→published, half state resumes same tag", () => {
 	let policy = policyWith();
-	assert.deepEqual([...OPEN_INTENT_STATUSES].sort(), ["carrier-published", "submitted", "unknown"]);
-	assert.deepEqual([...INTENT_STATUSES].sort(), ["carrier-published", "failed", "published", "submitted", "unknown"]);
+	assert.deepEqual([...OPEN_INTENT_STATUSES].sort(), ["carrier-published", "publishing", "submitted", "unknown"]);
+	assert.deepEqual([...INTENT_STATUSES].sort(), ["carrier-published", "failed", "published", "publishing", "submitted", "unknown"]);
 
 	const submitted = applyReleaseIntent(policy, intentInput());
 	assert.equal(submitted.ok, true, JSON.stringify(submitted.reasons));
@@ -513,12 +513,24 @@ test("intent status matrix: illegal transitions rejected; terminal states are fi
 	assert.equal(markReleaseIntent(failedPolicy, { tag: HALF_TAG, status: "published" }).ok, false, "failed -> published 必须拒绝");
 	assert.equal(markReleaseIntent(failedPolicy, { tag: HALF_TAG, status: "carrier-published" }).ok, false, "failed -> carrier-published 必须拒绝");
 
-	// 未关闭状态也不能回退到 submitted；`mark-intent` 不接受 submitted。
+	// 只有 publishing（明确的 publish 拒绝/未接受）允许回到 submitted；其它状态不能借此重置。
 	const halfPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "carrier-published" }] });
 	const backToSubmitted = markReleaseIntent(halfPolicy, { tag: HALF_TAG, status: "submitted" });
 	assert.equal(backToSubmitted.ok, false);
-	assert.ok(backToSubmitted.reasons.some((item) => item.code === "release-intent-status-invalid"), JSON.stringify(backToSubmitted.reasons));
+	assert.ok(backToSubmitted.reasons.some((item) => item.code === "release-intent-transition-invalid"), JSON.stringify(backToSubmitted.reasons));
 	assert.equal(intentStatusTransitionAllowed("carrier-published", "submitted"), false);
+	assert.equal(intentStatusTransitionAllowed("publishing", "submitted"), true, "明确拒绝后允许重试");
+
+	// issue #219 P1：attempt 标记 publishing 的迁移路径。
+	assert.equal(intentStatusTransitionAllowed("submitted", "publishing"), true);
+	assert.equal(intentStatusTransitionAllowed("publishing", "carrier-published"), true);
+	assert.equal(intentStatusTransitionAllowed("publishing", "unknown"), true);
+	assert.equal(intentStatusTransitionAllowed("publishing", "published"), true);
+	assert.equal(intentStatusTransitionAllowed("carrier-published", "publishing"), true, "插件 publish 前也写 attempt 标记");
+	const publishingPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "publishing" }] });
+	assert.equal(markReleaseIntent(publishingPolicy, { tag: HALF_TAG, status: "submitted" }).ok, true, "publishing → submitted（明确拒绝）");
+	assert.equal(markReleaseIntent(publishingPolicy, { tag: HALF_TAG, status: "carrier-published" }).ok, true, "publishing → carrier-published");
+	assert.equal(markReleaseIntent(publishingPolicy, { tag: HALF_TAG, status: "published" }).ok, true, "publishing → published（fully-visible 恢复）");
 	assert.equal(intentStatusTransitionAllowed("carrier-published", "published"), true);
 	assert.equal(intentStatusTransitionAllowed("carrier-published", "failed"), true);
 	assert.equal(intentStatusTransitionAllowed("unknown", "carrier-published"), true, "显式 resume 的半发布路径");
@@ -559,6 +571,12 @@ test("resumeUnknown is explicit, reason-bound and only unlocks the same tag", ()
 	// 半发布不需要 resume_unknown；它本身允许同 tag 续跑。
 	const halfPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "carrier-published" }] });
 	assert.equal(assertNoOpenReleaseIntents(halfPolicy, { tag: HALF_TAG }).ok, true);
+	// publishing 等同 unknown：同 tag 也不得自动 resume 重发。
+	const publishingPolicy = policyWith({ intents: [{ ...HALF_INTENT, status: "publishing" }] });
+	const blocked = assertNoOpenReleaseIntents(publishingPolicy, { tag: HALF_TAG });
+	assert.equal(blocked.ok, false);
+	assert.ok(blocked.reasons.some((item) => item.code === "release-intent-publishing"));
+	assert.equal(assertNoOpenReleaseIntents(publishingPolicy, { tag: HALF_TAG, resumeUnknown: true }).ok, true);
 });
 
 // ── registry 可见性三态与迟到复核（issue #219 P0-1/P2-2）────────────────────────────
@@ -643,13 +661,36 @@ test("late recheck: unknown converges to published/carrier-published/failed with
 	assert.equal(acceptedPending.conclusion, "inconclusive", "已接受未可见：继续等，不得判未发布");
 	assert.equal(acceptedPending.visibility.carrier, VISIBILITY_STATES.ACCEPTED_NOT_VISIBLE);
 
-	const neverAccepted = reconcileUnknownReleaseIntent({
+	// 缺席只是负面快照：versions 与 time 都无条目时绝不判 failed（终态会解除全局阻断）。
+	const absent = reconcileUnknownReleaseIntent({
 		intent,
 		visibleVersions: [],
 		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
 	});
-	assert.equal(neverAccepted.ok, true);
-	assert.equal(neverAccepted.conclusion, "failed", "time 可读且无版本条目 → 确认从未接受");
+	assert.equal(absent.ok, false);
+	assert.equal(absent.conclusion, "inconclusive", "versions/time 均缺 → inconclusive，不写终态");
+	assert.ok(absent.reasons.some((item) => item.code === "release-visibility-absence-inconclusive"));
+
+	// 明确的 npm 拒绝码（请求到达 registry 被拒绝）才可作为 failed。
+	const rejected = reconcileUnknownReleaseIntent({
+		intent,
+		visibleVersions: [],
+		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
+		rejectionCode: "E403",
+	});
+	assert.equal(rejected.ok, true);
+	assert.equal(rejected.conclusion, "failed", "记录到明确 npm 拒绝码 → failed");
+	assert.ok(rejected.reasons.some((item) => item.code === "release-visibility-authoritatively-rejected"));
+
+	// 中断残留的 publishing 与 unknown 同一复核语义。
+	const publishing = reconcileUnknownReleaseIntent({
+		intent: { ...intent, status: "publishing" },
+		visibleVersions: [HALF_INTENT.pluginVersion, HALF_INTENT.carrierVersion],
+		carrierIntegrity,
+		versionTimes: times,
+	});
+	assert.equal(publishing.ok, true);
+	assert.equal(publishing.conclusion, "published", "publishing + fully visible + integrity 一致 → published");
 
 	const noEvidence = reconcileUnknownReleaseIntent({ intent, visibleVersions: [], versionTimes: null });
 	assert.equal(noEvidence.ok, false);

@@ -94,15 +94,20 @@ test("recheck: only carrier visible → carrier-published（半发布，可 resu
 	assert.equal(readPolicy(fixture).intents.at(-1).status, "carrier-published");
 });
 
-test("recheck: never accepted (time readable, no version entry) → failed; accepted-not-visible → inconclusive", (t) => {
-	const neverAccepted = makeRecheckFixture(t, {
+test("recheck: absence is a negative snapshot → inconclusive (never failed); accepted-not-visible → inconclusive", (t) => {
+	// versions 与 time 都没有条目：只是「当前没看到」，不是「确认未接受」。
+	// 终态 failed 会解除全局阻断并允许重发，必须保持 unknown。
+	const absent = makeRecheckFixture(t, {
 		versions: [],
 		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
 	});
-	const failed = run(neverAccepted, ["--write"]);
-	assert.equal(failed.status, 0, failed.stdout + failed.stderr);
-	assert.equal(JSON.parse(failed.stdout).conclusion, "failed");
-	assert.equal(readPolicy(neverAccepted).intents.at(-1).status, "failed");
+	const absentResult = run(absent, ["--write"]);
+	assert.equal(absentResult.status, 2, absentResult.stdout + absentResult.stderr);
+	const absentParsed = JSON.parse(absentResult.stdout);
+	assert.equal(absentParsed.conclusion, "inconclusive");
+	assert.ok(absentParsed.reasons.some((item) => item.code === "release-visibility-absence-inconclusive"));
+	assert.match(absentParsed.hint, /保持 unknown/);
+	assert.equal(readPolicy(absent).intents.at(-1).status, "unknown", "absence 不得写 failed");
 
 	// 已接受但尚未收敛：必须继续等待，不得写 failed。
 	const pending = makeRecheckFixture(t, {
@@ -137,7 +142,30 @@ test("recheck: time unavailable or integrity mismatch fail closed", (t) => {
 	assert.equal(readPolicy(mismatch).intents.at(-1).status, "failed");
 });
 
-test("recheck: only unknown intents are rechecked; missing intent fails closed", (t) => {
+test("recheck: authoritative rejection code converges to failed; publishing intents are recheckable", (t) => {
+	// 请求到达 registry 被明确拒绝（无接受痕迹）→ 唯一由「拒绝证据」允许的 failed。
+	const rejected = makeRecheckFixture(t, {
+		versions: [],
+		versionTimes: { created: "2026-01-01T00:00:00.000Z" },
+	});
+	const rejectedResult = run(rejected, ["--write", "--rejection-code", "E403"]);
+	assert.equal(rejectedResult.status, 0, rejectedResult.stdout + rejectedResult.stderr);
+	assert.equal(JSON.parse(rejectedResult.stdout).conclusion, "failed");
+	assert.equal(readPolicy(rejected).intents.at(-1).status, "failed");
+
+	// 中断残留的 publishing：与 unknown 同一复核语义，definitive 可见即可收敛。
+	const publishing = makeRecheckFixture(t, {
+		status: "publishing",
+		versions: [PLUGIN_VERSION, CARRIER_VERSION],
+		versionTimes: { [PLUGIN_VERSION]: "2026-12-10T15:12:00.000Z", [CARRIER_VERSION]: "2026-12-10T15:12:00.000Z" },
+	});
+	const publishingResult = run(publishing, ["--write"]);
+	assert.equal(publishingResult.status, 0, publishingResult.stdout + publishingResult.stderr);
+	assert.equal(JSON.parse(publishingResult.stdout).conclusion, "published");
+	assert.equal(readPolicy(publishing).intents.at(-1).status, "published");
+});
+
+test("recheck: only unknown/publishing intents are rechecked; missing intent fails closed", (t) => {
 	const published = makeRecheckFixture(t, { status: "published", versions: [PLUGIN_VERSION, CARRIER_VERSION] });
 	const notUnknown = run(published);
 	assert.equal(notUnknown.status, 1);

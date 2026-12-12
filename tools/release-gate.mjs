@@ -55,15 +55,18 @@ const USAGE = `用法:
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         [--integrity sha512-...] [--resume] [--root DIR] [--out FILE] [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
-        --status carrier-published|unknown|published|failed [--note TEXT] [--integrity sha512-...] [--out FILE] [--json]
+        --status submitted|publishing|carrier-published|unknown|published|failed
+        [--note TEXT] [--integrity sha512-...] [--out FILE] [--json]
   node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
-        --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE
+        --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE [--recovery]
         [--app-decision move|keep] [--app-before V] [--latest-before V] [--latest-decision move|keep]
         [--channel-decision move|keep|staging] [--channel-before V]
   node tools/release-gate.mjs verify-package --root DIR [--dist DIR] --plugin-version V
         --carrier-version V-app --build N [--json]
   node tools/release-gate.mjs verify-readonly --policy FILE --tag v... --plugin-version V
-        --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]`;
+        --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]
+  node tools/release-gate.mjs verify-carrier --policy FILE --tag vX.Y.Z[-pre]
+        [--root DIR] [--plugin-content-sha256 HEX] [--registry URL] [--adapters MODULE] [--json]`;
 
 function parseArgs(argv) {
 	const options = {
@@ -94,6 +97,9 @@ function parseArgs(argv) {
 		resume: false,
 		resumeUnknown: false,
 		resumeReason: "",
+		pluginContentSha256: null,
+		recovery: false,
+		rejectionCode: null,
 	};
 	const take = (index) => argv[index];
 	for (let index = 1; index < argv.length; index += 1) {
@@ -125,6 +131,9 @@ function parseArgs(argv) {
 			case "--resume": options.resume = true; break;
 			case "--resume-unknown": options.resumeUnknown = true; break;
 			case "--resume-reason": options.resumeReason = take(++index) ?? ""; break;
+			case "--plugin-content-sha256": options.pluginContentSha256 = take(++index) ?? null; break;
+			case "--recovery": options.recovery = true; break;
+			case "--rejection-code": options.rejectionCode = take(++index) ?? null; break;
 			case "--help": case "-h": options.help = true; break;
 			default: throw new Error(`未知参数: ${arg}`);
 		}
@@ -256,6 +265,10 @@ export async function gatePrepare({
 	// unknown/未关闭意图阻断的是**后续发布与通道移动**；已完全发布的旧 tag 只读重跑不受影响。
 	// 但重跑必须**报告**残留的未关闭意图（m7）：发布已完成而意图没关闭时，需人工按
 	// docs/10-release.md §10.3 用 registry integrity 标记 published 并推送 release-meta。
+	// fully-visible 有两种语义（issue #219 P1）：
+	//   - 历史已 published 的旧 tag 重跑 → 只读幂等；
+	//   - 仍有未闭合 intent（submitted/publishing/carrier-published/unknown）→ 未完成会话，
+	//     允许在身份校验后恢复 dist-tags 与收口台账，但**绝不重复 publish**。
 	let leftoverIntent = null;
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 		leftoverIntent = [...(buildPolicy.intents ?? [])].reverse().find((intent) => intent.tag === tag && OPEN_INTENT_STATUSES.includes(intent.status)) ?? null;
@@ -263,6 +276,7 @@ export async function gatePrepare({
 		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag, resumeUnknown });
 		if (!intents.ok) return failResult(intents.reasons);
 	}
+	const unfinishedSession = state === PUBLISH_STATES.FULLY_PUBLISHED && leftoverIntent !== null;
 
 	const published = readPublishedCarriers({ npm: adapters.npm, packageName: name });
 	if (!published.ok) return failResult(published.reasons);
@@ -281,6 +295,18 @@ export async function gatePrepare({
 		const ownParsed = typeof ownAppVersion === "string" ? parseAppVersion(ownAppVersion) : null;
 		if (ownParsed === null || ownParsed.build === null) {
 			return failResult([reason("carrier-app-version-missing", `${carrierVersion}: ${JSON.stringify(ownAppVersion)}`)]);
+		}
+		// issue #219 P1：半发布恢复必须在发布插件前确认「registry 上的 carrier 就是本次 tag 的构建」。
+		// prepare 阶段先做能做的（appVersion + 台账 integrity）；pluginContentSha256 需要本地产物，
+		// 由后续 verify-carrier 步骤在构建完成后、插件 publish 之前补齐。
+		const expectedAppVersion = `${parsedTag.core}+${build}`;
+		if (ownAppVersion !== expectedAppVersion) {
+			return failResult([reason("carrier-app-version-mismatch", `${carrierVersion}: registry=${JSON.stringify(ownAppVersion)} 期望=${expectedAppVersion}`)]);
+		}
+		const intentForTag = [...(buildPolicy.intents ?? [])].reverse().find((intent) => intent.tag === tag) ?? null;
+		const observedCarrierIntegrity = ownMetadata?.dist?.integrity;
+		if (typeof intentForTag?.integrity === "string" && typeof observedCarrierIntegrity === "string" && observedCarrierIntegrity !== intentForTag.integrity) {
+			return failResult([reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observedCarrierIntegrity} intent=${intentForTag.integrity}`)]);
 		}
 		partialOwnCarrierBuild = ownParsed.build;
 		const excluded = {
@@ -329,7 +355,8 @@ export async function gatePrepare({
 	let channelDecision;
 	if (parsedTag.kind === "stable") {
 		channelDecision = { action: latestDecision.action === "move" ? "move" : "keep", reason: `stable-${latestDecision.action}` };
-	} else if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
+	} else if (state === PUBLISH_STATES.FULLY_PUBLISHED && !unfinishedSession) {
+		// 历史已 published 的旧 tag 重跑：只读，不动 channel/latest。
 		channelDecision = { action: "keep", reason: "fully-published-readonly" };
 	} else {
 		channelDecision = channelDistTagDecision(pluginVersion, channelCurrent);
@@ -364,6 +391,8 @@ export async function gatePrepare({
 		channelDecision: channelDecision.action,
 		channelDecisionReason: channelDecision.reason,
 		leftoverIntent,
+		unfinishedSession,
+		recovery: unfinishedSession,
 		resumeUnknown: resumeUnknown === true,
 		resumeReason: resumeUnknown === true ? resumeReasonText : "",
 		policy,
@@ -391,6 +420,10 @@ function gatePrepareEnv(result) {
 		CHANNEL_DECISION_REASON: result.channelDecisionReason,
 		LEFTOVER_INTENT_STATUS: result.leftoverIntent?.status ?? null,
 		LEFTOVER_INTENT_TAG: result.leftoverIntent?.tag ?? null,
+		// issue #219 P1：fully-visible 但有未闭合 intent = 未完成会话，允许恢复 dist-tags/收口，
+		// 但 publish 步骤仍只在 STATE != fully-published 时运行（恢复绝不重复 publish）。
+		RECOVERY: result.unfinishedSession ? "1" : "0",
+		UNFINISHED_INTENT_STATUS: result.leftoverIntent?.status ?? null,
 		APP_VERSION: `${result.core}+${result.build}`,
 		BUILD: result.build,
 		CARRIER_VERSION: result.carrierVersion,
@@ -409,6 +442,89 @@ function gatePrepareEnv(result) {
 		RESUME_UNKNOWN: result.resumeUnknown ? "1" : "0",
 		// GITHUB_ENV 值不得含换行；理由只用于审计/日志，折叠成单行。
 		RESUME_REASON: result.resumeReason ? String(result.resumeReason).replace(/[\r\n]+/g, " ") : null,
+	};
+}
+
+/**
+ * issue #219 P1-B：在**发布插件或移动 dist-tag 之前**校验「已存在的 carrier」身份。
+ *
+ * 半发布恢复时 registry 里可能已有同版本但内容错误/陈旧的 carrier；若先发布插件再发现，
+ * 已无法撤销对外标签。本函数要求三件事全部一致，任一不符 fail-closed：
+ *   - carrier.appVersion === <core>+<build>（当前 tag 源码）；
+ *   - carrier.pluginContentSha256 === 本地产物 manifest.plugin.contentSha256；
+ *   - carrier.dist.integrity === release-meta intent 记录的期望 integrity。
+ *
+ * `test/helpers/fake-release-adapters.mjs` 的 `viewVersion` 可直接提供这些字段。
+ */
+export async function gateVerifyCarrier({
+	adapters,
+	root = REPO_ROOT,
+	tag,
+	policy,
+	packageName = null,
+	pluginContentSha256 = null,
+} = {}) {
+	const identity = readLocalIdentity(root);
+	if (!identity.ok) return failResult(identity.reasons);
+	const parsedTag = parseReleaseTag(tag);
+	if (parsedTag === null) return failResult([reason("tag-version-invalid", String(tag))]);
+	if (identity.pubspec === null) return failResult([reason("pubspec-version-invalid", "pubspec.yaml 需要 X.Y.Z+N")]);
+	const build = identity.pubspec.build;
+	const name = packageName ?? identity.packageJson.name;
+	const carrierVersion = `${parsedTag.pluginVersion}-app`;
+	const policyResult = loadPolicyFile(policy);
+	if (!policyResult.ok) return failResult(policyResult.reasons);
+	const intent = [...(policyResult.policy.intents ?? [])].reverse().find((entry) => entry.tag === tag) ?? null;
+	if (intent === null) {
+		return failResult([reason("release-intent-missing", `${tag} 缺少发布意图；不能在没有期望 identity 的情况下恢复半发布`)]);
+	}
+	if (typeof intent.integrity !== "string" || intent.integrity === "") {
+		return failResult([reason("release-intent-integrity-missing", `${tag} 的发布意图未记录 integrity，无法在恢复前确认 carrier 身份`)]);
+	}
+	let expectedContent = pluginContentSha256;
+	if (expectedContent === null || expectedContent === undefined || expectedContent === "") {
+		try {
+			const manifest = readJson(path.join(root, "dsh-mobile-app", "dist", "manifest.json"));
+			expectedContent = typeof manifest?.plugin?.contentSha256 === "string" ? manifest.plugin.contentSha256 : null;
+		} catch {
+			expectedContent = null;
+		}
+	}
+	if (typeof expectedContent !== "string" || !/^[0-9a-f]{64}$/.test(expectedContent)) {
+		return failResult([reason("plugin-content-sha256-missing", "缺少本地 plugin.contentSha256（先运行 package-release.sh 或传 --plugin-content-sha256）")]);
+	}
+	let metadata;
+	try {
+		metadata = adapters.npm.viewVersion(name, carrierVersion);
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	if (metadata === null || typeof metadata !== "object" || Array.isArray(metadata)) {
+		return failResult([reason("carrier-version-missing", `${name}@${carrierVersion} 在 registry 不可见`)]);
+	}
+	const reasons = [];
+	const expectedAppVersion = `${parsedTag.core}+${build}`;
+	if (metadata.appVersion !== expectedAppVersion) {
+		reasons.push(reason("carrier-app-version-mismatch", `${carrierVersion}: registry=${JSON.stringify(metadata.appVersion)} 期望=${expectedAppVersion}`));
+	}
+	if (metadata.pluginContentSha256 !== expectedContent) {
+		reasons.push(reason("carrier-plugin-content-mismatch", `${carrierVersion}: registry=${JSON.stringify(metadata.pluginContentSha256)} 本地=${expectedContent}`));
+	}
+	const observedIntegrity = metadata?.dist?.integrity;
+	if (observedIntegrity !== intent.integrity) {
+		reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${JSON.stringify(observedIntegrity)} intent=${intent.integrity}`));
+	}
+	return {
+		ok: reasons.length === 0,
+		reasons,
+		tag,
+		carrierVersion,
+		expectedAppVersion,
+		expectedPluginContentSha256: expectedContent,
+		expectedIntegrity: intent.integrity,
+		observedAppVersion: metadata.appVersion ?? null,
+		observedPluginContentSha256: metadata.pluginContentSha256 ?? null,
+		observedIntegrity: typeof observedIntegrity === "string" ? observedIntegrity : null,
 	};
 }
 
@@ -433,6 +549,25 @@ async function cmdPrepare(options) {
 	});
 	if (result.ok) appendGitHubEnv(options.githubEnv, gatePrepareEnv(result));
 	return result;
+}
+
+async function cmdVerifyCarrier(options) {
+	const identity = readLocalIdentity(options.root);
+	const packageName = identity.ok ? identity.packageJson.name : null;
+	const adapters = await loadAdapters({
+		adaptersPath: options.adaptersPath,
+		repoRoot: options.root,
+		packageName,
+		registry: options.registry,
+	});
+	return gateVerifyCarrier({
+		adapters,
+		root: options.root,
+		tag: options.tag,
+		policy: options.policy,
+		packageName,
+		pluginContentSha256: options.pluginContentSha256,
+	});
 }
 
 function cmdRecordIntent(options) {
@@ -510,6 +645,7 @@ async function cmdVerifyTags(options) {
 	}
 	const result = verifyDistTagsAfterPublish({
 		state: options.state,
+		recovery: options.recovery === true,
 		pluginTag: options.pluginTag,
 		pluginVersion: options.pluginVersion,
 		channelCurrent: distTags?.[options.pluginTag] ?? null,
@@ -556,13 +692,14 @@ async function cmdVerifyReadonly(options) {
 	} catch (error) {
 		reasons.push(reason("npm-metadata-unavailable", String(error?.message ?? error)));
 	}
-	const publishedIntent = [...(policy.intents ?? [])]
+	const latestIntent = [...(policy.intents ?? [])]
 		.reverse()
-		.find((intent) => intent.tag === options.tag && intent.status === "published");
-	if (publishedIntent?.integrity && carrierMetadata) {
+		.find((intent) => intent.tag === options.tag) ?? null;
+	const openIntent = latestIntent !== null && OPEN_INTENT_STATUSES.includes(latestIntent.status) ? latestIntent : null;
+	if (latestIntent?.integrity && carrierMetadata) {
 		const observed = carrierMetadata?.dist?.integrity;
-		if (typeof observed === "string" && observed !== publishedIntent.integrity) {
-			reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observed} intent=${publishedIntent.integrity}`));
+		if (typeof observed === "string" && observed !== latestIntent.integrity) {
+			reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observed} intent=${latestIntent.integrity}`));
 		}
 	}
 	const distTags = await (async () => {
@@ -583,7 +720,18 @@ async function cmdVerifyReadonly(options) {
 			reasons.push(reason("app-pointer-rolled-back", `app=${appCurrent} 早于 ${candidatePlugin}`));
 		}
 	}
-	return { ok: reasons.length === 0, reasons, distTags, pluginVisible: true, carrierVisible: versions.includes(carrierVersion) };
+	return {
+		ok: reasons.length === 0,
+		reasons,
+		distTags,
+		pluginVisible: true,
+		carrierVisible: versions.includes(carrierVersion),
+		openIntentStatus: openIntent?.status ?? null,
+		needsRecovery: openIntent !== null,
+		recoveryHint: openIntent === null
+			? null
+			: `fully-visible 但 intent=${openIntent.status} 未闭合：不要重发；用受信工具的 workflow_dispatch 恢复路径（先 verify-carrier 校验身份，再补 app/channel/latest 并 mark-intent published）。`,
+	};
 }
 
 /**
@@ -671,6 +819,11 @@ function printHuman(command, result) {
 		console.log(`dist-tags=${JSON.stringify(result.distTags ?? {})}`);
 	} else if (command === "verify-readonly") {
 		console.log(`read-only verification ok; dist-tags=${JSON.stringify(result.distTags ?? {})}`);
+		if (result.needsRecovery) {
+			console.log(`RECOVERY: open-intent=${result.openIntentStatus}; ${result.recoveryHint}`);
+		}
+	} else if (command === "verify-carrier") {
+		console.log(`carrier identity OK: ${result.carrierVersion} app=${result.expectedAppVersion} content=${String(result.expectedPluginContentSha256).slice(0, 12)}… integrity=${String(result.expectedIntegrity).slice(0, 16)}…`);
 	} else {
 		console.log(`${command}: changed=${result.changed ?? false}`);
 	}
@@ -696,6 +849,7 @@ async function main(argv) {
 			case "mark-intent": result = cmdMarkIntent(options); break;
 			case "verify-tags": result = await cmdVerifyTags(options); break;
 			case "verify-readonly": result = await cmdVerifyReadonly(options); break;
+			case "verify-carrier": result = await cmdVerifyCarrier(options); break;
 			case "verify-package": result = await cmdVerifyPackage(options); break;
 			default: throw new Error(`未知子命令: ${options.command}`);
 		}

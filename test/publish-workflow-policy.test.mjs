@@ -139,9 +139,9 @@ test("workflow: release-meta is the only authority; missing/diverged fails close
 
 test("workflow: publish state decided before dynamic channel guards; fully-published rerun is read-only", () => {
 	const prepare = stepByName("Decide publish state, build frontier, and dist-tag movements");
-	assert.match(prepare.run, /node tools\/release-gate\.mjs prepare/);
+	assert.match(prepare.run, /node "\$TOOLS_ROOT\/tools\/release-gate\.mjs" prepare/);
 	assert.match(prepare.run, /--github-env "\$GITHUB_ENV"/);
-	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' }}");
+	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}");
 	const readonlyRun = blockByName("Fully-published rerun read-only verification").run;
 	assert.match(readonlyRun, /verify-readonly/);
 	assert.match(readonlyRun, /no publish, no dist-tag changes/);
@@ -149,17 +149,19 @@ test("workflow: publish state decided before dynamic channel guards; fully-publi
 	const buildIndex = STEPS.indexOf(stepByName("Build signed Android APK"));
 	assert.ok(readonlyIndex < buildIndex, "只读成功路径必须先于重构建步骤");
 
-	const publishSteps = [
-		"Publish carrier",
-		"Publish plugin",
+	// 真正会写 registry 的步骤：fully-visible（含恢复模式）一律不发布。
+	for (const name of ["Publish carrier", "Publish plugin"]) {
+		assert.equal(stepByName(name).if, "${{ env.STATE != 'fully-published' }}", `${name} 不得在 fully-visible 时执行`);
+	}
+	// 构建/校验/收口步骤在「未完成会话」恢复时也要执行（不发布，只补标签与台账）。
+	for (const name of [
 		"Set and verify channel / app / latest dist-tags",
 		"Record release intent (submitted) in release-meta",
 		"Assert BUILD matches packaged manifest and carrier",
 		"Verify published tarball integrity",
 		"Mark release intent published",
-	];
-	for (const name of publishSteps) {
-		assert.equal(stepByName(name).if, "${{ env.STATE != 'fully-published' }}", `${name} 必须跳过 fully-published 重跑`);
+	]) {
+		assert.equal(stepByName(name).if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}", `${name} 必须支持 fully-visible 未完成会话恢复`);
 	}
 	assert.doesNotMatch(WORKFLOW_TEXT, /ALL_TAG_MAX|all-tag max|tag max/i, "不得使用全量 tag 最大值作 CI 判据");
 });
@@ -291,7 +293,7 @@ test("workflow: caches Gradle and runs Node/Flutter tests in parallel", () => {
 
 test("workflow #219: long exponential visibility window with time-based tri-state (P0-1)", () => {
 	const helpers = stepByName("Write registry visibility polling helpers");
-	assert.equal(helpers.if, "${{ env.STATE != 'fully-published' }}");
+	assert.equal(helpers.if, "${{ env.STATE != 'fully-published' || env.RECOVERY == '1' }}");
 	const run = helpers.run;
 	// 45–60 分钟窗口（默认 3300s = 55 分钟）+ 指数退避；不再是固定 90×10s=15 分钟。
 	assert.match(run, /VISIBILITY_WINDOW_SECONDS:-3300/);
@@ -367,4 +369,78 @@ test("workflow #219: late recheck script exists and is documented (P2-2)", () =>
 	assert.match(docs, /resume_unknown/);
 	assert.match(docs, /app-staging/);
 	assert.match(docs, /VISIBILITY_WINDOW_SECONDS|45–60 分钟/);
+});
+
+// ── issue #219 复审：五个 P1 的 workflow 契约 ────────────────────────────────────────
+
+test("workflow #219 P1: trusted tooling is separated from the tagged source checkout", () => {
+	const trusted = stepByName("Check out trusted release tooling");
+	assert.equal(trusted.if, "${{ github.event_name == 'workflow_dispatch' }}");
+	assert.equal(trusted.with.path, ".trusted-tools");
+	assert.match(trusted.with.ref, /inputs\.tools_ref \|\| github\.event\.repository\.default_branch/);
+	const resolve = blockByName("Resolve release tag kind and version").run;
+	assert.match(resolve, /tools_root="\$GITHUB_WORKSPACE\/\.trusted-tools"/);
+	assert.match(resolve, /source_root="\$GITHUB_WORKSPACE"/);
+	assert.match(resolve, /trusted-tools-stale/);
+	assert.match(resolve, /--resume-unknown/);
+	assert.match(resolve, /verify-carrier/);
+	// 所有 release-gate 调用都走受信路径；源码通过 --root 显式传入。
+	assert.doesNotMatch(WORKFLOW_TEXT, /node tools\/release-gate\.mjs/);
+	const commands = [...WORKFLOW_TEXT.matchAll(/node "\$TOOLS_ROOT\/tools\/release-gate\.mjs"\s+([a-z-]+)/g)].map((match) => match[1]);
+	assert.deepEqual(
+		[...new Set(commands)].sort(),
+		["mark-intent", "prepare", "record-intent", "verify-carrier", "verify-package", "verify-readonly", "verify-tags"],
+	);
+	assert.match(blockByName("Decide publish state, build frontier, and dist-tag movements").run, /--root "\$SOURCE_ROOT"/);
+	assert.match(blockByName("Assert BUILD matches packaged manifest and carrier").run, /--root "\$SOURCE_ROOT"/);
+	assert.match(blockByName("Set and verify channel / app / latest dist-tags").run, /--root "\$SOURCE_ROOT"/);
+	const helper = blockByName("Write release-meta helper functions").run;
+	assert.match(helper, /node "\$TOOLS_ROOT\/tools\/release-gate\.mjs" verify-carrier[\s\S]*?--root "\$SOURCE_ROOT"/);
+});
+
+test("workflow #219 P1: existing carrier identity is verified before plugin publish and dist-tag moves", () => {
+	const indexOf = (name) => STEPS.indexOf(stepByName(name));
+	assert.ok(indexOf("Verify existing carrier identity before any publish") < indexOf("Record release intent (submitted) in release-meta"));
+	assert.ok(indexOf("Verify existing carrier identity before any publish") < indexOf("Publish plugin"));
+	assert.ok(indexOf("Verify freshly published carrier identity before plugin") > indexOf("Publish carrier"));
+	assert.ok(indexOf("Verify freshly published carrier identity before plugin") < indexOf("Publish plugin"));
+	assert.ok(indexOf("Verify freshly published carrier identity before plugin") < indexOf("Set and verify channel / app / latest dist-tags"));
+
+	assert.match(stepByName("Verify existing carrier identity before any publish").if, /CARRIER_ALREADY_PUBLISHED == '1'/);
+	assert.match(stepByName("Verify existing carrier identity before any publish").if, /RECOVERY == '1'/);
+	assert.match(stepByName("Verify freshly published carrier identity before plugin").if, /CARRIER_ALREADY_PUBLISHED != '1'/);
+	assert.match(GATE, /carrier-app-version-mismatch/);
+	assert.match(GATE, /carrier-plugin-content-mismatch/);
+	assert.match(GATE, /carrier-integrity-mismatch/);
+	// prepare 阶段提前做 appVersion + 台账 integrity 校验。
+	assert.match(GATE, /carrier-app-version-mismatch[\s\S]*?partialOwnCarrierBuild/);
+});
+
+test("workflow #219 P1: publish attempt marker precedes npm publish; interruptions block auto-resume", () => {
+	const carrier = blockByName("Publish carrier").run;
+	const plugin = blockByName("Publish plugin").run;
+	for (const [block, label] of [[carrier, "carrier"], [plugin, "plugin"]]) {
+		const markerIndex = block.indexOf(`release_meta_mark publishing "publish attempt: ${label}`);
+		const publishIndex = block.indexOf("npm publish");
+		assert.ok(markerIndex >= 0, `${label} 缺少 publishing attempt 标记`);
+		assert.ok(publishIndex > markerIndex, `${label} attempt 标记必须在 npm publish 之前`);
+	}
+	assert.match(carrier, /release_meta_mark submitted "carrier publish rejected before acceptance/);
+	assert.match(plugin, /release_meta_mark carrier-published "plugin publish rejected before acceptance/);
+	assert.match(POLICY, /"publishing"/);
+	assert.match(POLICY, /release-intent-publishing/);
+	assert.match(POLICY, /publishing: Object\.freeze\(\["submitted"/);
+});
+
+test("workflow #219 P1: fully-visible unfinished sessions recover dist-tags without republishing", () => {
+	assert.equal(stepByName("Publish carrier").if, "${{ env.STATE != 'fully-published' }}");
+	assert.equal(stepByName("Publish plugin").if, "${{ env.STATE != 'fully-published' }}");
+	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' && env.RECOVERY != '1' }}");
+	const distTags = blockByName("Set and verify channel / app / latest dist-tags").run;
+	assert.match(distTags, /\[\[ "\$\{RECOVERY:-0\}" == "1" \]\] && verify_args\+=\(--recovery\)/);
+	assert.match(POLICY, /recovery = false/);
+	assert.match(POLICY, /state === PUBLISH_STATES\.FULLY_PUBLISHED && !recovery/);
+	assert.match(GATE, /unfinishedSession/);
+	assert.match(GATE, /RECOVERY: result\.unfinishedSession \? "1" : "0"/);
+	assert.match(GATE, /needsRecovery/);
 });
