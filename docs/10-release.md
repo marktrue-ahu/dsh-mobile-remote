@@ -584,35 +584,67 @@ NODE
   4. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
 - 期望值的来源：`record-intent` 的期望 integrity 只能由产物字节实算（`--carrier-file`），
   传入手填 `--integrity` 一律拒绝；`--integrity` 仅在同时给 `--carrier-file` 时作交叉核对。
-- **部分发布（carrier 已见、插件未发）的受控出口（#220 S1.5）**：这是 v3.4.1 的形态——carrier 已可见、插件
-  请求是否发出未知，`published` 要双 integrity（插件还没有）、`failed` 要证两端未发（carrier 已发），
-  两个终态都走不通。此时**必须先用发布 run 的步骤证据**把「插件是否已发出」变成可判定事实，再走一次性出口：
-  ```bash
-  # 1) 只读采集该次发布 run 的证据（只调 gh api 的 GET；绝不 rerun/dispatch）
-  node tools/release-run-evidence.mjs collect \
-    --repo 201222-L/dsh-mobile-remote --run-id <RUN_ID> --tag "$TAG" \
-    --out /tmp/release-run-evidence.json
-  # 2) 复核 verdict：0=plugin-not-dispatched；2=maybe-dispatched/indeterminate（两条出口都会拒绝）
-  node tools/release-run-evidence.mjs verify --file /tmp/release-run-evidence.json
-  # 3a) 续发插件（carrier 不重发）：要求 carrier 已可见且字节/appVersion/pluginContentSha256
-  #     与意图里封存的期望一致、registry 无插件正信号
-  node tools/release-gate.mjs record-intent --policy <release-meta-wt>/build-policy.json \
-    --tag "$TAG" --resume --evidence /tmp/release-run-evidence.json --operator "$OPERATOR"
-  # 3b) 或者放弃该 tag、改发新版本：关闭为 failed（带 run 证据），后续用新版本重新分配
-  node tools/release-gate.mjs record-intent --policy <release-meta-wt>/build-policy.json \
-    --tag "$TAG" --abandon --evidence /tmp/release-run-evidence.json --operator "$OPERATOR"
+- **部分发布（carrier 已见、插件未发）的受控出口（#220 S2-lite，以 arm 账本为准）**：
+  这是 v3.4.1 的形态——carrier 已可见、插件请求是否发出未知。**不要再用 GitHub UI 的 job/step
+  元数据推断「插件是否已派发」**（真实 API 的 job 显示名与 skipped 步骤时间都不可靠，采集器只能
+  给出 `indeterminate`）。唯一可信来源是我们自己的写路径：**每次 `npm publish` 之前**由 CI 往权威
+  `release-meta` 的意图追加一条 arm 并推送成功，才允许发布；arm 写不进就不发（不得「先发后记」）。
+  因此「插件 arm 不存在」= 由本账本保证的「插件请求从未发出」。arm 记录形状：
+  ```json
+  {
+    "eventId": "48563212819-2-plugin",
+    "attemptId": "48563212819-2-plugin",
+    "kind": "plugin",
+    "sri": "sha512-…（产物字节的 sha512-base64，发布前实算）",
+    "sha256": "…（64 hex）",
+    "bytes": 4202489,
+    "armedAt": "2026-12-12T09:00:00.000Z",
+    "runId": 48563212819,
+    "runAttempt": 2,
+    "tag": "v3.4.1",
+    "build": 80,
+    "toolsCommit": "…（发布工具所在提交）"
+  }
   ```
-  - 两条出口的共同前置：证据 bundle 的 `verdict=plugin-not-dispatched`、`run.headSha` 等于 tag 指向的
-    提交、坐标与意图一致、证据来源是 `gh-api`。**任一不满足都拒绝**（无证据/`maybe-dispatched`/
-    `indeterminate`/`fixture` 来源/坐标不符/身份不符/插件已有正信号）。
-  - 一次性：同一份证据（bundle sha256）只能消费一次，第二次报 `recovery-already-consumed`；
-    消耗记录（`bundleDigest`/`runId`/`verdict`/`collectedAt`/`operator`）写进 intent 的 `recovery.history`。
-  - `--resume` 通过后意图归位 `submitted`，CI 重跑即可只发插件；`--abandon` 直接关闭为 `failed`
-    （`failedEvidence.kind=run-plugin-not-dispatched`）。**同一 tag 一旦进入终态就不可再建意图**
-    （npm 版本不可复用，`release-intent-tag-consumed`）；继续发布必须分配新版本。
-  - `--allow-fixture-evidence` 只用于事故复盘/测试；生产出口只接受 gh 权威接口采集的 bundle。
-  - 证据强度：bundle 记录采集命令与每次 gh 调用的退出码、stdout/stderr 的 sha256（不落原文），
-    可事后用同一命令重放并比对；但 bundle 本身可被本机伪造，**不可伪造的签名证据属 S3**。
+  同 kind 只允许一条**未 verified** 的 arm（同一制品一次发布许可）；同 `eventId` 同内容重试幂等，
+  同 `eventId` 异内容拒绝（`arm-event-conflict`）。发布可见后追加 verified（`verified[].sri`
+  必须等于 arm.sri）。
+  恢复步骤（carrier 已见、插件未发）：
+  ```bash
+  # 1) 只读诊断（零写入）：确认 carrier 可见、插件无正信号、意图仍未关闭
+  node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
+    --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
+    --registry https://registry.npmjs.org --json
+  # 2) 若 carrier 的 arm 还没 verified（原 run 在核销前被杀）：按 registry 实测核销
+  node tools/release-gate.mjs record-verified \
+    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --kind carrier \
+    --run-id <ORIGINAL_RUN_ID> --root . --registry https://registry.npmjs.org
+  # 3) 以 arm 账本授权恢复（carrier verified + plugin arm 不存在 + time 可读）
+  node tools/release-gate.mjs record-intent \
+    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --resume --operator "$OPERATOR"
+  # 4) 取回**原封存字节**（不得重建）并核对 arm.sri → 交给 resume-release.yml 发布
+  gh run download <ORIGINAL_RUN_ID> --repo <owner/repo> \
+    --name "release-artifacts-$TAG-<ORIGINAL_RUN_ID>" --dir /tmp/recovery-artifacts
+  node tools/release-gate.mjs verify-artifact \
+    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --kind plugin \
+    --plugin-file /tmp/recovery-artifacts/dsh-mobile-remote-v<PLUGIN_VERSION>.tgz
+  ```
+  随后用 **Resume npm release (arm-ledger recovery)** workflow（`workflow_dispatch`，输入
+  `tag/run_id/reason/operator`）执行：record-verified carrier → resume → 下载原 artifact →
+  verify-artifact → record-arm plugin → **只发插件**（不重建、不重发 carrier）→ record-verified
+  plugin → 通道收敛 → published。或改用 `--abandon`（carrier 已 verified、插件 arm 不存在、
+  time 可读）把意图关闭为 failed，之后**用新版本**重新分配；同 tag 永久不可复用。
+- **释放型动作的拒绝码**（全部写次数为 0）：`arm-unsettled`（有未核销 arm/在途写）、
+  `arm-already-open`（同 kind 第二次许可）、`arm-event-conflict`（同 eventId 异数据）、
+  `arm-kind-closed`（已 verified 再 arm）、`arm-missing`/`arm-sri-mismatch`（verified 无 arm/不符）、
+  `carrier-not-verified`、`carrier-not-visible`、`plugin-positive-signal`、`plugin-already-published`、
+  `time-unavailable`、`artifact-identity-missing|mismatch`、`carrier-app-version-mismatch`、
+  `carrier-content-sha256-mismatch`、`artifact-sri-mismatch|artifact-sha256-mismatch|artifact-size-mismatch`
+  （恢复时重建字节）、`release-state-needs-recovery`（部分发布不能直接 failed）、
+  `release-intent-tag-consumed`（同 tag 终态复用）、`recovery-already-consumed`。
+- **`mark-intent failed` 不能绕过**：它和 resume/abandon 同等强度——双端 arm 都不存在且 registry
+  无任何正信号，或双端都已 verified 才允许；手写证据文件入口与 `--allow-fixture-evidence`
+  已从生产 CLI 移除（fixture 只存在于测试进程内）。
 - 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑，但 `prepare` 会先判插件：
   npm `time` 视图不可用/形状非法、`time` 已有本次插件条目（accepted-not-visible）、没有本 tag 的
   未结意图（arm 证据）、或已发布 carrier 的实测 integrity 与意图期望不符时**一律阻断**
