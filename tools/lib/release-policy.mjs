@@ -706,7 +706,7 @@ export const MANUAL_EVIDENCE_SCHEMA = 1;
 const MANUAL_EVIDENCE_TEXT_MAX = 200;
 const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
-function isRfc3339Utc(value) {
+export function isRfc3339Utc(value) {
 	if (typeof value !== "string" || !RFC3339_UTC_RE.test(value)) return false;
 	const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(value);
 	if (!match) return false;

@@ -431,6 +431,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 
 	// #220 S1：只读重跑必须把「通道是否收敛」纳入判定。双可见 + 意图已结但消费者通道
 	// 落后于本次候选时不得报成功——否则通道失败会被只读 PASS 掩盖（R5）。
+	let convergenceReport = null;
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 		const convergence = channelConvergence({
 			tagKind: parsedTag.kind,
@@ -442,6 +443,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		if (!convergence.ok) {
 			return failResult(convergence.reasons, { state, pluginVisible, carrierVisible, convergence });
 		}
+		convergenceReport = { verdict: convergence.verdict, channel: convergence.channel, current: convergence.current };
 	}
 
 	return {
@@ -469,7 +471,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		channelCurrent,
 		channelDecision: channelDecision.action,
 		channelDecisionReason: channelDecision.reason,
-		channelConverged: state === PUBLISH_STATES.FULLY_PUBLISHED,
+		channelConvergence: convergenceReport,
 		timeView: timeReport,
 		pluginEvidence: state === PUBLISH_STATES.PARTIAL_CARRIER ? "clear-to-resume-plugin" : "not-applicable",
 		leftoverIntent,

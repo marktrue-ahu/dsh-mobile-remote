@@ -26,7 +26,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { RELEASE_META_BRANCH, RELEASE_META_PATH, parseSemver, reason } from "./release-policy.mjs";
+import { RELEASE_META_BRANCH, RELEASE_META_PATH, isRfc3339Utc, parseSemver, reason } from "./release-policy.mjs";
 
 const TAG_PATTERN = "refs/tags/v*";
 
@@ -50,23 +50,9 @@ function run(command, args, options = {}) {
 	return spawnSync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024, ...options });
 }
 
-/** RFC3339 UTC 时间戳（npm `time` 的规范形状；不带时区/本地时间的值一律不接受）。 */
-const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
-
-/** 真实可解析的 RFC3339 UTC 时间戳（regex 通过但日期不存在，例如 2026-02-31，也拒绝）。 */
-export function isRfc3339Utc(value) {
-	if (typeof value !== "string" || !RFC3339_UTC_RE.test(value)) return false;
-	const parsed = Date.parse(value);
-	if (!Number.isFinite(parsed)) return false;
-	// Date.parse 对 2026-02-31 会滚到 3 月：用 round-trip 再确认日期分量真实存在。
-	const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(value);
-	if (!match) return false;
-	const [, year, month, day, hour, minute, second] = match.map(Number);
-	if (month < 1 || month > 12 || day < 1 || day > 31) return false;
-	if (hour > 23 || minute > 59 || second > 60) return false;
-	const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate();
-	return day <= daysInMonth;
-}
+// RFC3339 UTC 校验与「人工核销证据」共用同一实现（release-policy.isRfc3339Utc），
+// 避免两份校验器随时间漂移（其中一份放宽 = 另一条路径的证据校验被绕过）。
+export { isRfc3339Utc };
 
 /**
  * 规范化 `npm view <pkg> time` 的返回值（#220 S1 / 设计 §3「严格 time」）。
