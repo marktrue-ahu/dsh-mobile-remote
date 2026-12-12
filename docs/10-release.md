@@ -715,7 +715,8 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 #### 恢复使用受信工具，源码仍取目标 tag（issue #219 复审 P1）
 
 - `workflow_dispatch` 恢复旧 tag 时，**源码/产物签出目标 tag**；`tools/`、`release-policy.mjs`
-  等策略工具签出**受信 ref**（`tools_ref`，默认仓库默认分支）到独立目录，所有
+  等策略工具签出**受信 ref**（`tools_ref`，默认当前 workflow ref/分支；恢复旧 tag 时可显式
+  传默认分支）到独立目录，所有
   `release-gate.mjs` 调用都走受信路径并显式 `--root <tag-checkout>`。
 - 受信工具缺少 #219 能力（`--resume-unknown` / `verify-release-identity`）时启动即 fail-closed
   （`trusted-tools-stale`），不会静默退回旧 tag 的旧工具。
@@ -724,7 +725,7 @@ node tools/recheck-release-intent.mjs --policy <release-meta-wt>/build-policy.js
 
 - 触发：`gh workflow run publish-npm.yml --ref <branch> -f dry_run=true [-f tag=vX.Y.Z]`；
   `tag` 可留空，dry_run 时按源码 `package.json` 版本派生（`v<version>`）。
-  其余 inputs：`tools_ref`（默认仓库默认分支）、`resume_unknown`（默认 false）、
+  其余 inputs：`tools_ref`（默认当前 workflow ref）、`resume_unknown`（默认 false）、
   `resume_reason`（resume 时必填）。
 - 仅 `workflow_dispatch` 可开启；tag push 永远按正式发布执行（Resolve 忽略 input）。
 - 完整执行：Resolve（含 `$GITHUB_ENV` 跨步骤）、构建、签名、证书校验、演练、release-gate

@@ -386,7 +386,7 @@ test("workflow #219 P1: trusted tooling is separated from the tagged source chec
 	const trusted = stepByName("Check out trusted release tooling");
 	assert.equal(trusted.if, "${{ github.event_name == 'workflow_dispatch' }}");
 	assert.equal(trusted.with.path, ".trusted-tools");
-	assert.match(trusted.with.ref, /inputs\.tools_ref \|\| github\.event\.repository\.default_branch/);
+	assert.match(trusted.with.ref, /inputs\.tools_ref \|\| github\.ref_name/);
 	const resolve = blockByName("Resolve release tag kind and version").run;
 	assert.match(resolve, /tools_root="\$GITHUB_WORKSPACE\/\.trusted-tools"/);
 	assert.match(resolve, /source_root="\$GITHUB_WORKSPACE"/);
