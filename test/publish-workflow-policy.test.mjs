@@ -37,8 +37,8 @@ function stepByName(name) {
 	return step;
 }
 
-function blockByName(name) {
-	const block = BLOCKS.find((candidate) => candidate.name === name);
+function blockByName(name, document = WORKFLOW, jobId = "publish") {
+	const block = runBlocks(document, jobId).find((candidate) => candidate.name === name);
 	assert.ok(block, `workflow 缺少 run 块 ${name}`);
 	return block;
 }
@@ -167,7 +167,9 @@ test("workflow: build frontier comes from release-gate (never full tag max)", ()
 test("workflow: app pointer pre-compared and moved only forward (never `--tag app` unconditionally)", () => {
 	const carrier = blockByName("Publish carrier").run;
 	assert.match(carrier, /--tag "\$CARRIER_PUBLISH_TAG"/);
-	assert.match(GATE, /CARRIER_PUBLISH_TAG: result\.appDecision === "move" \? "app" : "app-staging"/);
+	// #220 收口：publish 一律 staging，app 只能由核验后的 dist-tag 步骤移动。
+	assert.match(GATE, /CARRIER_PUBLISH_TAG: "app-staging"/);
+	assert.doesNotMatch(GATE, /CARRIER_PUBLISH_TAG: result\.appDecision/);
 	assert.match(GATE, /appDistTagDecision/);
 	const tags = blockByName("Set and verify channel / app / latest dist-tags").run;
 	assert.match(tags, /if \[\[ "\$APP_DECISION" == "move" \]\]; then[\s\S]*?npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/);
@@ -185,7 +187,8 @@ test("workflow: alpha/rc channel anti-rollback — candidate vs channel, staging
 	assert.match(tags, /--channel-decision "\$\{CHANNEL_DECISION:-move\}"/);
 	assert.match(tags, /--channel-before "\$\{CHANNEL_CURRENT:-\}"/);
 	assert.match(GATE, /channelDistTagDecision/);
-	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stableKeep \|\| channelStaging \? stagingTag : result\.pluginTag/);
+	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stagingTag/);
+	assert.match(GATE, /const stagingTag = "release-staging"/);
 	assert.match(blockByName("Publish plugin").run, /--tag "\$PLUGIN_PUBLISH_TAG"/);
 	// n2：旧的 dead latest echo 已移除；staging 分支绝不移动 channel。
 	assert.doesNotMatch(tags, /latest dist-tag is prerelease\/bootstrap state/);
@@ -197,7 +200,9 @@ test("workflow: latest only advances for stable; prerelease publishes never move
 	assert.match(tags, /latest dist-tag stays at newer\/equal version/);
 	assert.match(tags, /prerelease never moves latest/);
 	assert.match(tags, /--latest-decision "\$LATEST_DECISION"/);
-	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stableKeep/);
+	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stagingTag/);
+	// 发布 env 不得出现消费者通道名作为 publish tag。
+	assert.doesNotMatch(GATE, /PLUGIN_PUBLISH_TAG: result\.pluginTag/);
 	assert.doesNotMatch(WORKFLOW_TEXT, /--tag latest[\s\\]/);
 });
 
@@ -212,6 +217,8 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	// #220 S1-6：期望 integrity 由产物字节推导（--carrier-file），不允许手填字符串。
 	assert.match(intent, /record-intent[\s\S]*?--tag "\$TAG"[\s\S]*?--carrier-file "\$carrier_file"/);
 	assert.match(intent, /--manifest dsh-mobile-app\/dist\/manifest\.json/);
+	// #220 收口：首发必须封存插件期望（恢复对照它，而不是「已存在的 arm」）。
+	assert.match(intent, /--plugin-file "\$plugin_file"/);
 	assert.match(intent, /--run-id "\$GITHUB_RUN_ID"/);
 	assert.doesNotMatch(intent, /--integrity "\$integrity"/);
 	// #220 S1.5：CI 不得再用「无证据 --resume」复用 open intent；恢复必须走证据出口。
@@ -292,9 +299,13 @@ test("#220 S2-lite：每次 npm publish 之前先 arm（写不进就不发），
 	for (const block of [carrierArmBlock, pluginArmBlock]) {
 		assert.doesNotMatch(block, /npm publish/);
 	}
+	// #220 收口：每次 npm publish 之前断言只写 staging（消费者通道只能由 dist-tag 移动）。
+	assert.match(blockByName("Publish carrier").run, /assert-staging --publish-tag "\$CARRIER_PUBLISH_TAG"/);
+	assert.match(blockByName("Publish plugin").run, /assert-staging --publish-tag "\$PLUGIN_PUBLISH_TAG"/);
+	assert.match(GATE, /CARRIER_PUBLISH_TAG: "app-staging"/);
 });
 
-test("#220 S2-lite：resume workflow 只发原封存插件字节（不重建、不重记 carrier）", () => {
+test("#220 S2-lite 收口：resume workflow 只发原封存插件字节（不重建、不重记 carrier、输入白名单）", () => {
 	const file = path.join(ROOT, ".github", "workflows", "resume-release.yml");
 	assert.ok(fs.existsSync(file), "缺少恢复入口 workflow");
 	const text = fs.readFileSync(file, "utf8");
@@ -302,6 +313,19 @@ test("#220 S2-lite：resume workflow 只发原封存插件字节（不重建、�
 	assert.deepEqual(workflow.on && Object.keys(workflow.on), ["workflow_dispatch"], "恢复入口必须是 workflow_dispatch");
 	assert.equal(workflow.permissions?.contents, "read", "恢复入口不需要 contents:write");
 	assert.equal(workflow.permissions?.["id-token"], "write", "npm OIDC 发布需要 id-token");
+	// 输入白名单 + 固定工具 ref + 无 registry override。
+	const inputs = workflow.on.workflow_dispatch.inputs;
+	assert.ok(inputs.tools_ref?.required, "必须要求 tools_ref（固定受信工具提交）");
+	assert.match(String(inputs.tools_ref.description ?? ""), /40 位 SHA/);
+	assert.equal(inputs.registry, undefined, "不得允许 registry override");
+	assert.match(text, /IN_TOOLS_REF.*\^\[0-9a-f\]\{40\}/s);
+	assert.match(text, /operator-mismatch/);
+	assert.match(text, /invalid-reason/);
+	// run: 块里不得直接插值 inputs（防 shell 注入）；只允许通过 env。
+	const blocks = runBlocks(workflow, "resume");
+	for (const block of blocks) {
+		assert.doesNotMatch(block.run, /\$\{\{\s*inputs\./, `步骤「${block.name}」直接插值 inputs`);
+	}
 	const steps = workflowSteps(workflow, "resume");
 	const names = steps.map((step) => step.name);
 	const indexOf = (name) => {
@@ -309,16 +333,19 @@ test("#220 S2-lite：resume workflow 只发原封存插件字节（不重建、�
 		assert.ok(index >= 0, `恢复 workflow 缺少步骤 ${name}`);
 		return index;
 	};
-	const download = indexOf("Download original sealed artifacts");
-	const verifyArtifact = indexOf("Verify original plugin bytes against the arm");
+	const verify = indexOf("Verify original plugin bytes against the sealed expectation (before arm)");
+	const verifyCarrier = indexOf("Verify carrier arm (no rebuild, no re-record)");
+	const authorize = indexOf("Authorize recovery from the arm ledger");
+	const prepare = indexOf("Decide publish state (read latest policy from worktree)");
 	const armPlugin = indexOf("Arm plugin before publish (write-ahead ledger)");
-	const publish = indexOf("Publish original plugin bytes (once)");
+	const publish = indexOf("Publish original plugin bytes (staging only, once)");
 	const verified = indexOf("Record plugin verified (registry SRI)");
-	const tags = indexOf("Converge channel / app / latest");
-	const close = indexOf("Close intent as published");
-	assert.ok(download < verifyArtifact, "必须先下载原 artifact 再核 SRI");
-	assert.ok(verifyArtifact < armPlugin, "核原字节之后才 arm");
-	assert.ok(armPlugin < publish, "arm 必须早于发布");
+	const tags = indexOf("Converge channel / app / latest (after identity verification)");
+	const close = indexOf("Close intent as published (channel convergence required)");
+	assert.ok(verify < verifyCarrier, "先校验原字节（对照封存期望），再核销 carrier");
+	assert.ok(verifyCarrier < authorize, "carrier 核销后才能授权恢复");
+	assert.ok(authorize < prepare, "授权后才能 prepare");
+	assert.ok(prepare < armPlugin && armPlugin < publish, "arm 必须早于发布");
 	assert.ok(publish < verified && verified < tags && tags < close);
 	// 不重建：不得出现构建/打包步骤（否则 SRI 必不同）。
 	assert.doesNotMatch(text, /flutter|gradle|build-app-carrier|package-release\.sh/);
@@ -328,6 +355,10 @@ test("#220 S2-lite：resume workflow 只发原封存插件字节（不重建、�
 	assert.match(text, /verify-artifact/);
 	assert.match(text, /gh run download/);
 	assert.match(text, /release-artifacts-/);
+	// 发布前断言 staging；prepare 读 worktree 的最新台账（修复陈旧快照）。
+	assert.match(blockByName("Publish original plugin bytes (staging only, once)", workflow, "resume").run, /assert-staging --publish-tag "\$PLUGIN_PUBLISH_TAG"/);
+	assert.match(blockByName("Decide publish state (read latest policy from worktree)", workflow, "resume").run, /--policy "\$RELEASE_META_WT\/build-policy\.json"/);
+	assert.doesNotMatch(blockByName("Decide publish state (read latest policy from worktree)", workflow, "resume").run, /RUNNER_TEMP\/build-policy\.json/);
 });
 
 test("workflow: m8 asserts BUILD vs manifest.app.version/carrier before publish", () => {

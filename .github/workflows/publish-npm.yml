@@ -547,7 +547,9 @@ jobs:
           source "$RUNNER_TEMP/release-meta-helpers.sh"
           release_meta_checkout
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
+          plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$carrier_file"
+          test -s "$plugin_file"
           # 在提交任何 npm publish 之前写入发布意图；之后无法确认结果时才能区分
           # “从未提交”与“提交后结果未知”。#220 S1-6：期望 integrity 由**产物字节**推导
           #（--carrier-file），不接受手填字符串或别处抄来的哈希；--manifest 同时封存
@@ -561,6 +563,7 @@ jobs:
             --tag "$TAG" \
             --build "$BUILD" \
             --carrier-file "$carrier_file" \
+            --plugin-file "$plugin_file" \
             --manifest dsh-mobile-app/dist/manifest.json \
             --run-id "$GITHUB_RUN_ID" \
             --run-attempt "$GITHUB_RUN_ATTEMPT"
@@ -601,6 +604,8 @@ jobs:
           fi
           carrier_file="dsh-mobile-app/dist/$(node -p "require('./dsh-mobile-app/dist/app-carrier.json').file")"
           test -s "$carrier_file"
+          # #220 收口：npm publish 只允许 staging；消费者通道由核验后的 dist-tag 步骤移动。
+          node tools/release-gate.mjs assert-staging --publish-tag "$CARRIER_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
           set +e
           npm publish "$carrier_file" \
@@ -693,6 +698,7 @@ jobs:
           fi
           plugin_file="dsh-mobile-app/dist/dsh-mobile-remote-v${PLUGIN_VERSION}.tgz"
           test -s "$plugin_file"
+          node tools/release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
           set +e
           npm publish "$plugin_file" \
