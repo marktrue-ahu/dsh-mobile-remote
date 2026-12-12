@@ -700,6 +700,94 @@ export function verifyDistTagsAfterPublish(input = {}) {
 
 // ── 发布意图（submitted / unknown / published / failed）────────────────────────────
 
+// ── #220 S1-3：人工核销证据（failed 终态必须绑定证据）──────────────────────────────
+
+export const MANUAL_EVIDENCE_SCHEMA = 1;
+const MANUAL_EVIDENCE_TEXT_MAX = 200;
+const RFC3339_UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+function isRfc3339Utc(value) {
+	if (typeof value !== "string" || !RFC3339_UTC_RE.test(value)) return false;
+	const match = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})/.exec(value);
+	if (!match) return false;
+	const [, year, month, day, hour, minute, second] = match.map(Number);
+	if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60) return false;
+	return day <= new Date(Date.UTC(year, month, 0)).getUTCDate();
+}
+
+function boundedText(value) {
+	return typeof value === "string" && value.trim() !== "" && value.length <= MANUAL_EVIDENCE_TEXT_MAX;
+}
+
+/** 递归键序稳定的 JSON（证据摘要必须与键顺序无关）。 */
+function stableJson(value) {
+	if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`;
+	if (value !== null && typeof value === "object") {
+		return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${stableJson(value[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+/** 人工核销证据的 sha256（只落摘要，绝不把原始证据/日志写进 release-meta）。 */
+export function manualEvidenceDigest(evidence) {
+	return crypto.createHash("sha256").update(stableJson(evidence)).digest("hex");
+}
+
+/**
+ * 校验「人工核销证据」（docs/10-release.md §10.3、#220 S1-3）。
+ *
+ * `failed` 是**终态**：写下去就解除了该 tag 的阻断。因此必须绑定可审计证据，而不是
+ * 「操作者说没发」：
+ *   - kind：`no-dispatch`（受信执行器证明两端从未发出）或 `not-accepted`（registry 权威拒绝）；
+ *   - observedAt：真实 RFC3339 UTC；
+ *   - operator / authority：非空短文本（谁、依据什么渠道）；
+ *   - registry.carrierVisible / registry.pluginVisible：必须显式为 false；任一为 true 说明
+ *     已有正证据（版本可见），此时不得写 failed 解阻断，只能走 published 或人工核销。
+ *
+ * 注意：本证据**是审计绑定，不是密码学证明**；真正的「未发」证明要等 S2 的 attempt ledger，
+ * 在此之前宁可按 evidence 缺失阻断（manual），也不接受空口 failed。
+ *
+ * @returns {{ok:boolean, reasons:object[], evidence:object|null, digest:string|null}}
+ */
+export function validateManualEvidence(evidence) {
+	const reasons = [];
+	if (evidence === null || typeof evidence !== "object" || Array.isArray(evidence)) {
+		return { ok: false, reasons: [reason("manual-evidence-missing", "failed 必须提供证据文件（--evidence）")], evidence: null, digest: null };
+	}
+	if (evidence.schema !== MANUAL_EVIDENCE_SCHEMA) {
+		reasons.push(reason("manual-evidence-invalid", `schema=${JSON.stringify(evidence.schema)} 期望=${MANUAL_EVIDENCE_SCHEMA}`));
+	}
+	if (!["no-dispatch", "not-accepted"].includes(evidence.kind)) {
+		reasons.push(reason("manual-evidence-invalid", `kind=${JSON.stringify(evidence.kind)} 只接受 no-dispatch/not-accepted`));
+	}
+	if (!isRfc3339Utc(evidence.observedAt)) {
+		reasons.push(reason("manual-evidence-invalid", `observedAt=${JSON.stringify(evidence.observedAt)} 必须是 RFC3339 UTC`));
+	}
+	if (!boundedText(evidence.operator)) reasons.push(reason("manual-evidence-invalid", "operator 必填（≤200 字符）"));
+	if (!boundedText(evidence.authority)) reasons.push(reason("manual-evidence-invalid", "authority 必填（依据的权威渠道，≤200 字符）"));
+	const registry = evidence.registry;
+	if (registry === null || typeof registry !== "object" || Array.isArray(registry)) {
+		reasons.push(reason("manual-evidence-invalid", "registry 必须是 {carrierVisible:false, pluginVisible:false}"));
+	} else {
+		if (registry.carrierVisible !== false || registry.pluginVisible !== false) {
+			reasons.push(reason(
+				"manual-evidence-conflict",
+				`registry 观测到可见版本（carrier=${JSON.stringify(registry.carrierVisible)} plugin=${JSON.stringify(registry.pluginVisible)}）：有正证据时不得写 failed，只能按 §10.3 走 published 或人工核销`,
+			));
+		}
+	}
+	if (reasons.length > 0) return { ok: false, reasons, evidence: null, digest: null };
+	const normalized = {
+		schema: MANUAL_EVIDENCE_SCHEMA,
+		kind: evidence.kind,
+		observedAt: evidence.observedAt,
+		operator: evidence.operator,
+		authority: evidence.authority,
+		registry: { carrierVisible: false, pluginVisible: false },
+	};
+	return { ok: true, reasons: [], evidence: normalized, digest: manualEvidenceDigest(normalized) };
+}
+
 /** 校验单条发布意图。 */
 export function validateReleaseIntent(intent) {
 	const reasons = [];
@@ -802,9 +890,17 @@ export function applyReleaseIntent(policy, input) {
 /**
  * 更新发布意图状态（unknown/published/failed）。必须已有该 tag 的发布意图；
  * 不允许凭空创建缺少 tag/plugin/carrier/build 的非法意图（fail-closed）。
+ *
+ * #220 S1-3「缺证一律阻断」：
+ *   - `published` 必须提供**registry 实测** integrity（缺 → release-intent-integrity-missing）；
+ *     若意图里已记录期望 integrity 且与实测不符 → artifact-identity-mismatch，**不得结算**；
+ *   - `failed` 必须提供人工核销证据（见 validateManualEvidence）；有正证据（任一版本可见）
+ *     时拒绝写 failed。证据只落摘要（sha256），不把原文写进 release-meta；
+ *   - `unknown` 保持原语义（fail-closed，不需要证据）。
+ *
  * @returns {{ok:boolean, policy:object|null, reasons:object[], changed:boolean}}
  */
-export function markReleaseIntent(policy, { tag, status, note = "", integrity = null, updatedAt = new Date().toISOString() } = {}) {
+export function markReleaseIntent(policy, { tag, status, note = "", integrity = null, pluginIntegrity = null, evidence = null, updatedAt = new Date().toISOString() } = {}) {
 	const validation = validateBuildPolicy(policy);
 	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
 	if (!["unknown", "published", "failed"].includes(status)) {
@@ -812,6 +908,30 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 	}
 	if (integrity !== null && integrity !== undefined && (typeof integrity !== "string" || !INTEGRITY_RE.test(integrity))) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 integrity: ${JSON.stringify(integrity)}`)], changed: false };
+	}
+	if (status === "published" && (integrity === null || integrity === undefined)) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("release-intent-integrity-missing", "published 必须提供来自 registry 的实测 carrier integrity（不得凭可见性/退出码结算）")],
+			changed: false,
+		};
+	}
+	if (pluginIntegrity !== null && pluginIntegrity !== undefined && (typeof pluginIntegrity !== "string" || !INTEGRITY_RE.test(pluginIntegrity))) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-invalid", `非法 pluginIntegrity: ${JSON.stringify(pluginIntegrity)}`)], changed: false };
+	}
+	if (status === "published" && (pluginIntegrity === null || pluginIntegrity === undefined)) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("plugin-identity-missing", "published 必须同时提供来自 registry 的实测 plugin integrity：只在 carrier 上核身份不能证明双制品完成")],
+			changed: false,
+		};
+	}
+	let evidenceResult = null;
+	if (status === "failed") {
+		evidenceResult = validateManualEvidence(evidence);
+		if (!evidenceResult.ok) return { ok: false, policy: null, reasons: evidenceResult.reasons, changed: false };
 	}
 	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
 	let index = -1;
@@ -823,6 +943,23 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 		return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
 	}
 	const current = intents[index];
+	// 期望完整性 vs 实测完整性：不符一律不结算（含「已 published 后再用另一个 integrity 打一次」）。
+	if (status === "published" && typeof current.integrity === "string" && current.integrity !== integrity) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("artifact-identity-mismatch", `${tag} 意图记录的期望 integrity=${current.integrity} 与 registry 实测=${integrity} 不符：不得结算为 published，按 §10.3 人工核销`)],
+			changed: false,
+		};
+	}
+	if (status === "published" && typeof current.pluginIntegrity === "string" && current.pluginIntegrity !== pluginIntegrity) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("artifact-identity-mismatch", `${tag} 意图记录的期望 pluginIntegrity=${current.pluginIntegrity} 与 registry 实测=${pluginIntegrity} 不符：不得结算为 published`)],
+			changed: false,
+		};
+	}
 	if (current.status === status) {
 		return { ok: true, policy, reasons: [], changed: false };
 	}
@@ -834,13 +971,27 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 			changed: false,
 		};
 	}
-	intents[index] = {
+	const next = {
 		...current,
 		status,
 		note: note || current.note,
 		updatedAt,
 		...(integrity !== null && integrity !== undefined ? { integrity } : {}),
+		...(pluginIntegrity !== null && pluginIntegrity !== undefined ? { pluginIntegrity } : {}),
 	};
+	if (evidenceResult) {
+		// 证据只落摘要 + 结构化字段，绝不落原始内容/日志/token。
+		next.failedEvidence = {
+			schema: evidenceResult.evidence.schema,
+			kind: evidenceResult.evidence.kind,
+			observedAt: evidenceResult.evidence.observedAt,
+			operator: evidenceResult.evidence.operator,
+			authority: evidenceResult.evidence.authority,
+			registry: evidenceResult.evidence.registry,
+			digest: evidenceResult.digest,
+		};
+	}
+	intents[index] = next;
 	const nextPolicy = { ...policy, intents };
 	return { ok: true, policy: nextPolicy, reasons: [], changed: true };
 }

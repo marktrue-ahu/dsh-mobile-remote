@@ -52,7 +52,10 @@ const USAGE = `用法:
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         [--integrity sha512-...] [--resume] [--root DIR] [--out FILE] [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
-        --status unknown|published|failed [--note TEXT] [--integrity sha512-...] [--out FILE] [--json]
+        --status unknown|published|failed [--note TEXT] [--integrity sha512-...]
+        [--plugin-integrity sha512-...] [--evidence FILE] [--out FILE] [--json]
+        （published 必须同时给 --integrity 与 --plugin-integrity；failed 必须 --evidence，
+         schema 见 docs/10-release.md §10.3）
   node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
         --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE
         [--app-decision move|keep] [--app-before V] [--latest-before V] [--latest-decision move|keep]
@@ -78,6 +81,8 @@ function parseArgs(argv) {
 		out: null,
 		status: null,
 		note: "",
+		evidence: null,
+		pluginIntegrity: null,
 		pluginVersion: null,
 		carrierVersion: null,
 		pluginTag: null,
@@ -107,6 +112,8 @@ function parseArgs(argv) {
 			case "--out": options.out = path.resolve(take(++index)); break;
 			case "--status": options.status = take(++index); break;
 			case "--note": options.note = take(++index); break;
+			case "--evidence": options.evidence = path.resolve(take(++index)); break;
+			case "--plugin-integrity": options.pluginIntegrity = take(++index); break;
 			case "--plugin-version": options.pluginVersion = take(++index); break;
 			case "--carrier-version": options.carrierVersion = take(++index); break;
 			case "--plugin-tag": options.pluginTag = take(++index); break;
@@ -275,6 +282,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	const timeDetail = timeView.k === "valid" ? "valid" : `unavailable:${timeView.reason}`;
 	const timeReport = { k: timeView.k, ...(timeView.k === "valid" ? { entries: [...timeView.value.keys()] } : { reason: timeView.reason }) };
 
+	let partialCarrierMetadata = null;
 	// 状态=carrier 已可见、插件未可见：这正是「可续发插件」的分支，必须先证明插件未被接受。
 	if (state === PUBLISH_STATES.PARTIAL_CARRIER) {
 		if (timeView.k !== "valid") {
@@ -299,6 +307,34 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		if (openTagIntent.pluginVersion !== pluginVersion || openTagIntent.carrierVersion !== carrierVersion) {
 			return failResult(
 				[reason("plugin-arm-evidence-mismatch", `${tag} 的意图是 ${openTagIntent.pluginVersion}/${openTagIntent.carrierVersion}，与本次 ${pluginVersion}/${carrierVersion} 不一致`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		// #220 S1-3：续发插件前必须核**已发布 carrier 的身份**——期望 integrity 缺失、registry
+		// 观测不到、或与期望不符，都不允许把「可见的 carrier」当成已核身份继续发布插件。
+		try {
+			partialCarrierMetadata = adapters.npm.viewVersion(name, carrierVersion);
+		} catch (error) {
+			return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+		}
+		const observedCarrierIntegrity = typeof partialCarrierMetadata?.dist?.integrity === "string"
+			? partialCarrierMetadata.dist.integrity
+			: null;
+		if (typeof openTagIntent.integrity !== "string" || openTagIntent.integrity === "") {
+			return failResult(
+				[reason("artifact-identity-missing", `${tag} 的意图没有记录期望 integrity：无法核验已发布 carrier 的身份，先按 §10.3 人工核销`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		if (observedCarrierIntegrity === null) {
+			return failResult(
+				[reason("artifact-identity-missing", `${carrierVersion}: registry 未给出 dist.integrity，无法核验已发布 carrier 身份`)],
+				{ state, pluginVisible, carrierVisible, timeView: timeReport },
+			);
+		}
+		if (observedCarrierIntegrity !== openTagIntent.integrity) {
+			return failResult(
+				[reason("artifact-identity-mismatch", `${carrierVersion}: registry=${observedCarrierIntegrity} 期望=${openTagIntent.integrity}，不得续发插件`)],
 				{ state, pluginVisible, carrierVisible, timeView: timeReport },
 			);
 		}
@@ -328,12 +364,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	let frontier = 0;
 	let partialOwnCarrierBuild = null;
 	if (state === PUBLISH_STATES.PARTIAL_CARRIER) {
-		let ownMetadata = null;
-		try {
-			ownMetadata = adapters.npm.viewVersion(name, carrierVersion);
-		} catch (error) {
-			return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
-		}
+		const ownMetadata = partialCarrierMetadata;
 		const ownAppVersion = ownMetadata?.appVersion;
 		const ownParsed = typeof ownAppVersion === "string" ? parseAppVersion(ownAppVersion) : null;
 		if (ownParsed === null || ownParsed.build === null) {
@@ -549,15 +580,35 @@ function cmdRecordIntent(options) {
 function cmdMarkIntent(options) {
 	const policyResult = loadPolicyFile(options.policy);
 	if (!policyResult.ok) return policyResult;
+	let evidence = null;
+	if (options.evidence) {
+		try {
+			evidence = JSON.parse(fs.readFileSync(options.evidence, "utf8"));
+		} catch (error) {
+			return failResult([reason("manual-evidence-unreadable", `${options.evidence}: ${String(error?.message ?? error)}`)]);
+		}
+	}
 	const result = markReleaseIntent(policyResult.policy, {
 		tag: options.tag,
 		status: options.status,
 		note: options.note,
 		integrity: options.integrity ?? null,
+		pluginIntegrity: options.pluginIntegrity ?? null,
+		evidence,
 	});
 	if (!result.ok) return failResult(result.reasons);
 	if (result.changed) fs.writeFileSync(options.out ?? options.policy, serializeBuildPolicy(result.policy), "utf8");
-	return { ok: true, reasons: [], changed: result.changed, status: options.status, out: result.changed ? (options.out ?? options.policy) : null };
+	const intent = [...(result.policy?.intents ?? [])].reverse().find((entry) => entry.tag === options.tag) ?? null;
+	return {
+		ok: true,
+		reasons: [],
+		changed: result.changed,
+		status: options.status,
+		integrity: intent?.integrity ?? null,
+		pluginIntegrity: intent?.pluginIntegrity ?? null,
+		failedEvidence: intent?.failedEvidence ?? null,
+		out: result.changed ? (options.out ?? options.policy) : null,
+	};
 }
 
 async function cmdVerifyTags(options) {
@@ -598,6 +649,8 @@ const MANUAL_REASON_CODES = new Set([
 	"channel-invalid",
 	"artifact-identity-missing",
 	"carrier-integrity-mismatch",
+	"plugin-integrity-mismatch",
+	"plugin-identity-missing",
 	"app-pointer-not-carrier",
 	"app-pointer-rolled-back",
 ]);
@@ -650,6 +703,19 @@ async function cmdVerifyReadonly(options) {
 	} else if (publishedIntent?.integrity && observedIntegrity !== publishedIntent.integrity) {
 		reasons.push(reason("carrier-integrity-mismatch", `${carrierVersion}: registry=${observedIntegrity} intent=${publishedIntent.integrity}`));
 	}
+	// 插件身份同样要核：只有 carrier 的 integrity 不能证明双制品完成（#220 S1-3）。
+	let pluginMetadata = null;
+	try {
+		pluginMetadata = adapters.npm.viewVersion(packageName, pluginVersion);
+	} catch (error) {
+		reasons.push(reason("npm-metadata-unavailable", String(error?.message ?? error)));
+	}
+	const observedPluginIntegrity = typeof pluginMetadata?.dist?.integrity === "string" ? pluginMetadata.dist.integrity : null;
+	if (publishedIntent?.pluginIntegrity && observedPluginIntegrity === null) {
+		reasons.push(reason("artifact-identity-missing", `${pluginVersion}: registry 未给出插件 dist.integrity，无法核验双制品身份`));
+	} else if (publishedIntent?.pluginIntegrity && observedPluginIntegrity !== publishedIntent.pluginIntegrity) {
+		reasons.push(reason("plugin-integrity-mismatch", `${pluginVersion}: registry=${observedPluginIntegrity} intent=${publishedIntent.pluginIntegrity}`));
+	}
 
 	const distTags = await (async () => {
 		try {
@@ -700,6 +766,7 @@ async function cmdVerifyReadonly(options) {
 			pluginVisible,
 			carrierVisible,
 			observedIntegrity,
+			observedPluginIntegrity,
 			intentStatus: tagIntent?.status ?? null,
 			appCurrent,
 			channel: convergence.channel,

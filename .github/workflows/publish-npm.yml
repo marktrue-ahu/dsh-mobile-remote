@@ -303,9 +303,16 @@ jobs:
               echo "release-meta unchanged (${action}); no commit"
             fi
           }
+          # 只允许 CI 自动写 unknown（fail-closed）。published/failed 需要证据（registry 实测
+          # integrity / 人工核销证据文件），不由自动步骤调用；failed 由 docs/10-release.md §10.3
+          # 人工执行（mark-intent 会拒绝缺证据的 failed）。
           release_meta_mark() {
             local status="$1"
             local note="${2:-}"
+            if [[ "$status" != "unknown" ]]; then
+              echo "::error::release_meta_mark 只允许 unknown（${status} 需要证据，见 docs/10-release.md §10.3）"
+              exit 1
+            fi
             release_meta_checkout
             node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
@@ -757,18 +764,26 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/release-meta-helpers.sh"
           release_meta_checkout
-          # 意图里记录**registry 实际可见**的 carrier integrity（不是本地重建字节）：
+          # 意图里记录**registry 实际可见**的双制品 integrity（不是本地重建字节）：
           # 重跑/部分恢复时本地构建字节可能与首次 CI 不同，published 意图必须以
-          # registry 的 dist.integrity 为准确认身份。
+          # registry 的 dist.integrity 为准确认身份；只核 carrier 不能证明双制品完成
+          #（#220 S1-3：plugin 身份未核不得结算）。
           remote_integrity="$(npm view "$PACKAGE_NAME@$CARRIER_VERSION" dist.integrity --json --prefer-online \
             --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
           if [[ -z "$remote_integrity" || "$remote_integrity" == "null" ]]; then
             echo '::error::release-intent-integrity-missing: 无法读取已发布 carrier 的 dist.integrity'
             exit 1
           fi
+          remote_plugin_integrity="$(npm view "$PACKAGE_NAME@$PLUGIN_VERSION" dist.integrity --json --prefer-online \
+            --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" | jq -r '.')"
+          if [[ -z "$remote_plugin_integrity" || "$remote_plugin_integrity" == "null" ]]; then
+            echo '::error::plugin-identity-missing: 无法读取已发布插件的 dist.integrity（不得只凭 carrier 结算 published）'
+            exit 1
+          fi
           node tools/release-gate.mjs mark-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --status published --note "dist-tags verified" \
-            --integrity "$remote_integrity"
+            --integrity "$remote_integrity" \
+            --plugin-integrity "$remote_plugin_integrity"
           release_meta_push "intent-published"
-          echo "Release intent for $TAG marked published (registry integrity)."
+          echo "Release intent for $TAG marked published (registry integrity, both artifacts)."

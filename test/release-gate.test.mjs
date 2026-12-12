@@ -152,7 +152,7 @@ test("gate prepare: partial carrier recovery excludes own carrier; newer publish
 	// publish 之前一定写过 submitted 意图，没有它说明 carrier 是被流程外发出去的。
 	const armEvidence = [{
 		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-		build: 33, status: "submitted",
+		build: 33, status: "submitted", integrity: fixtureIntegrity("own"),
 	}];
 	const partial = makeGateFixture(t, { carriers: [own], carrierVisible: true, intents: armEvidence });
 	const result = await prepare(partial, "v3.2.4-alpha.2");
@@ -402,14 +402,48 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	const markedPolicy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	assert.equal(markedPolicy.intents.at(-1).status, "unknown");
 
-	// published 时以 registry 实际 integrity 为准（覆盖本地重建字节差异）。
-	const publishedIntegrity = `sha512-${"C".repeat(86)}==`;
+	// #220 S1-3：published 必须提供 registry 实测 integrity，且必须与意图记录的期望一致；
+	// 「另填一个 integrity 覆盖期望」的旧路径（原期望固化了不安全前提）现在被拒绝。
+	const driftIntegrity = `sha512-${"C".repeat(86)}==`;
+	const beforeDrift = fs.readFileSync(fixture.policyFile, "utf8");
+	const drifted = spawnSync(process.execPath, [
+		CLI, "mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "published",
+		"--integrity", driftIntegrity,
+		"--plugin-integrity", `sha512-${"F".repeat(86)}==`, "--json",
+	], { encoding: "utf8", env });
+	assert.equal(drifted.status, 1, "observed≠expected 不得结算为 published");
+	assert.ok(JSON.parse(drifted.stdout).reasons.some((item) => item.code === "artifact-identity-mismatch"));
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "拒绝路径不得写策略文件（写次数为 0）");
+
+	// 缺 integrity 同样不得结算。
+	const missingIntegrity = runGateCli([
+		"mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "published", "--json",
+	], env);
+	assert.equal(missingIntegrity.status, 1);
+	assert.ok(JSON.parse(missingIntegrity.stdout).reasons.some((item) => item.code === "release-intent-integrity-missing"));
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "缺证路径不得写策略文件");
+
+	// 只有 carrier integrity → 缺插件身份，不结算。
+	const missingPlugin = runGateCli([
+		"mark-intent", "--policy", fixture.policyFile,
+		"--tag", "v3.2.4-alpha.2", "--status", "published",
+		"--integrity", `sha512-${"A".repeat(86)}==`, "--json",
+	], env);
+	assert.equal(missingPlugin.status, 1);
+	assert.ok(JSON.parse(missingPlugin.stdout).reasons.some((item) => item.code === "plugin-identity-missing"));
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "缺证路径不得写策略文件");
+
+	// 与意图一致的双制品 registry integrity → 结算 published。
+	const publishedIntegrity = `sha512-${"A".repeat(86)}==`;
 	const published = spawnSync(process.execPath, [
 		CLI, "mark-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--status", "published",
-		"--integrity", publishedIntegrity, "--json",
+		"--integrity", publishedIntegrity,
+		"--plugin-integrity", `sha512-${"B".repeat(86)}==`, "--json",
 	], { encoding: "utf8", env });
-	assert.equal(published.status, 0, published.stderr);
+	assert.equal(published.status, 0, published.stdout + published.stderr);
 	const publishedPolicy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	assert.equal(publishedPolicy.intents.at(-1).status, "published");
 	assert.equal(publishedPolicy.intents.at(-1).integrity, publishedIntegrity);
@@ -462,7 +496,7 @@ test("gate prepare: alpha channel anti-rollback — candidate older than current
 		distTags: { latest: "3.2.3-rc.1", alpha: "3.2.4-alpha.3", app: "3.2.4-alpha.3-app" },
 		intents: [{
 			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-			build: 33, status: "submitted",
+			build: 33, status: "submitted", integrity: fixtureIntegrity("own-alpha2"),
 		}],
 	});
 	const partialResult = await prepare(partial, "v3.2.4-alpha.2");
@@ -542,10 +576,11 @@ test("gate prepare: 双可见但意图未结（submitted/unknown）→ intent-op
 // ── #220 S1-2：carrier 可见不得掩盖 plugin（顺序：先判 plugin 再给 carrier-published）──
 
 test("gate prepare: partial-carrier 续发插件前先判 plugin —— time 正信号/不可用/无 arm 证据都阻断", async (t) => {
-	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("own") };
+	const ownIntegrity = fixtureIntegrity("own");
+	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: ownIntegrity };
 	const intent = {
 		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-		build: 33, status: "submitted",
+		build: 33, status: "submitted", integrity: ownIntegrity,
 	};
 	const base = { carriers: [own], carrierVisible: true, intents: [intent] };
 
@@ -584,7 +619,19 @@ test("gate prepare: partial-carrier 续发插件前先判 plugin —— time 正
 	assert.equal(mismatchResult.ok, false);
 	assert.ok(codes(mismatchResult).includes("plugin-arm-evidence-mismatch"));
 
-	// 证据齐备（time 合法且无插件条目 + arm 证据匹配）→ 允许续发插件。
+	// 期望 integrity 与 registry 实测不符 → 身份冲突，不得续发插件（写 0）。
+	const drift = makeGateFixture(t, {
+		carriers: [{ ...own, integrity: fixtureIntegrity("observed-different") }],
+		carrierVisible: true,
+		intents: [intent],
+	});
+	const sink2 = createWriteSink({ policyFile: drift.policyFile, callsFile: drift.callsFile });
+	const driftResult = await prepare(drift, "v3.2.4-alpha.2");
+	assert.equal(driftResult.ok, false);
+	assert.ok(codes(driftResult).includes("artifact-identity-mismatch"));
+	assert.equal(sink2.total(), 0);
+
+	// 证据齐备（time 合法且无插件条目 + arm 证据匹配 + carrier 身份一致）→ 允许续发插件。
 	const clear = makeGateFixture(t, base);
 	const clearResult = await prepare(clear, "v3.2.4-alpha.2");
 	assert.equal(clearResult.ok, true, JSON.stringify(clearResult.reasons));
@@ -593,10 +640,11 @@ test("gate prepare: partial-carrier 续发插件前先判 plugin —— time 正
 });
 
 test("v3.4.1 事故序列重放：carrier 迟到可见 40 分钟，任何阶段都不得重发", async (t) => {
-	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("v341") };
+	const ownIntegrity = fixtureIntegrity("v341");
+	const own = { version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: ownIntegrity };
 	const intent = {
 		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-		build: 33, status: "submitted",
+		build: 33, status: "submitted", integrity: ownIntegrity,
 	};
 
 	// 阶段 1：提交前（carrier 请求已发）——时间视图里还没有条目。
@@ -789,7 +837,9 @@ test("release-gate CLI: mark-intent for a tag without existing intent fails clos
 	const env = { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile };
 	const result = runGateCli([
 		"mark-intent", "--policy", fixture.policyFile,
-		"--tag", "v3.2.4-alpha.9", "--status", "published", "--json",
+		"--tag", "v3.2.4-alpha.9", "--status", "published",
+		"--integrity", `sha512-${"D".repeat(86)}==`,
+		"--plugin-integrity", `sha512-${"E".repeat(86)}==`, "--json",
 	], env);
 	assert.equal(result.status, 1);
 	assert.ok(JSON.parse(result.stdout).reasons.some((item) => item.code === "release-intent-missing"));
