@@ -213,7 +213,10 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.match(WORKFLOW_TEXT, /release-visibility-unknown/);
 	assert.match(WORKFLOW_TEXT, /release_meta_mark unknown/);
 	assert.match(WORKFLOW_TEXT, /manual recovery required \(do not republish\/delete tag\)/);
-	assert.match(WORKFLOW_TEXT, /E409[\s\S]*?polling visibility without republishing/);
+	// #220 S1-5：E409/staged 与 rejected 码的白名单移到 tools/lib/release-log.mjs（纯函数可测），
+	// workflow 只按结构化分类分支，不再从日志原文里 grep。
+	assert.match(WORKFLOW_TEXT, /conflict\)[\s\S]*?polling visibility without republishing/);
+	assert.match(fs.readFileSync(path.join(ROOT, "tools", "lib", "release-log.mjs"), "utf8"), /E409/);
 	assert.match(WORKFLOW_TEXT, /--tag "\$TAG" --status published --note "dist-tags verified"/);
 	assert.match(WORKFLOW_TEXT, /--integrity "\$remote_integrity"/);
 	assert.match(WORKFLOW_TEXT, /release-meta-write-token-missing/);
@@ -230,6 +233,19 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.match(GATE, /leftoverIntent/);
 	assert.match(GATE, /intent-open-needs-resume/);
 	assert.match(GATE, /channelConvergence/);
+});
+
+test("workflow: #220 S1-5 不 tail/cat/上传原始 npm 日志，失败只用结构化字段", () => {
+	// 补充断言（行为级覆盖见 test/release-log.test.mjs）。
+	assert.doesNotMatch(WORKFLOW_TEXT, /cat\s+"?\$publish_log/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /tail\s+[^\n]*publish_log/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /upload-artifact[\s\S]{0,400}(log|logs)/i, "不得上传发布日志");
+	assert.match(WORKFLOW_TEXT, /release-log\.mjs classify --log "\$publish_log"/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /sed -n 's\/\^npm error code \/\/p'/);
+	// 失败消息里只允许白名单码/分类变量，不得拼日志内容。
+	for (const line of WORKFLOW_TEXT.split("\n").filter((entry) => entry.includes("::error::") || entry.includes("::warning::"))) {
+		assert.doesNotMatch(line, /\$publish_log|c\$publ|grep |tail |head /, line);
+	}
 });
 
 test("workflow: m8 asserts BUILD vs manifest.app.version/carrier before publish", () => {

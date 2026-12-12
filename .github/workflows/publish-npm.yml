@@ -556,18 +556,22 @@ jobs:
           publish_status=$?
           set -e
           if [[ "$publish_status" -ne 0 ]]; then
-            code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
-            case "$code" in
-              E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
-                echo "::error::Carrier publish rejected (npm code=${code}); no publish request was accepted."
+            # #220 S1-5：只取白名单错误码 + 结构化分类，绝不 cat/tail/上传原始 npm 日志。
+            classification="$(node tools/lib/release-log.mjs classify --log "$publish_log" --format env)"
+            npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
+            category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
+            case "$category" in
+              rejected)
+                echo "::error::Carrier publish rejected (npm code=${npm_code:-unknown}); no publish request was accepted."
                 exit "$publish_status"
                 ;;
-              E409)
-                echo '::warning::npm reports a staged/conflicting carrier version; polling visibility without republishing.'
+              conflict)
+                echo "::warning::npm reports a staged/conflicting carrier version (npm code=${npm_code:-unknown}); polling visibility without republishing."
                 ;;
               *)
-                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "carrier publish unknown (code=${code:-unknown})" || true
+                npm_code="unknown"
+                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
+                release_meta_mark unknown "carrier publish unknown (code=${npm_code})" || true
                 exit "$publish_status"
                 ;;
             esac
@@ -609,18 +613,22 @@ jobs:
           publish_status=$?
           set -e
           if [[ "$publish_status" -ne 0 ]]; then
-            code="$(sed -n 's/^npm error code //p' "$publish_log" | head -1)"
-            case "$code" in
-              E401|E402|E403|E404|E413|E422|EOTP|ENEEDAUTH)
-                echo "::error::Plugin publish rejected (npm code=${code}); no publish request was accepted."
+            # #220 S1-5：同 carrier，只取白名单错误码 + 结构化分类，不接触日志原文。
+            classification="$(node tools/lib/release-log.mjs classify --log "$publish_log" --format env)"
+            npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
+            category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
+            case "$category" in
+              rejected)
+                echo "::error::Plugin publish rejected (npm code=${npm_code:-unknown}); no publish request was accepted."
                 exit "$publish_status"
                 ;;
-              E409)
-                echo '::warning::npm reports a staged/conflicting plugin version; polling visibility without republishing.'
+              conflict)
+                echo "::warning::npm reports a staged/conflicting plugin version (npm code=${npm_code:-unknown}); polling visibility without republishing."
                 ;;
               *)
-                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${code:-unknown}); see runner-local npm log."
-                release_meta_mark unknown "plugin publish unknown (code=${code:-unknown})" || true
+                npm_code="unknown"
+                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
+                release_meta_mark unknown "plugin publish unknown (code=${npm_code})" || true
                 exit "$publish_status"
                 ;;
             esac
