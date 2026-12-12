@@ -21,7 +21,7 @@ import {
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { createWriteSink } from "./helpers/release-write-sink.mjs";
 import { gatePrepare } from "../tools/release-gate.mjs";
-import { buildEvidenceFromFixture } from "../tools/release-run-evidence.mjs";
+import { fileIntegrity } from "../tools/lib/release-adapters.mjs";
 import { applyReleaseIntent, assertNoOpenReleaseIntents, latestReleaseIntent, parseBuildPolicy } from "../tools/lib/release-policy.mjs";
 import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
 
@@ -405,14 +405,14 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	assert.equal(rebuilt.status, 1, "重建字节必须阻断（不得静默续用旧意图）");
 	assert.ok(JSON.parse(rebuilt.stdout).reasons.some((item) => item.code === "release-intent-conflict"));
 
-	// 无证据的 --resume 一律拒绝（旧捷径已关闭）。
-	const noEvidenceResume = spawnSync(process.execPath, [
+	// 无 arm 的 --resume 一律拒绝（旧「无证据复用 open intent」捷径已关闭）。
+	const noArmResume = spawnSync(process.execPath, [
 		CLI, "record-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--build", "33",
-		"--carrier-file", rebuiltFile, "--resume", "--json",
+		"--carrier-file", rebuiltFile, "--resume", "--operator", "ops", "--json",
 	], { encoding: "utf8", env });
-	assert.equal(noEvidenceResume.status, 1);
-	assert.ok(JSON.parse(noEvidenceResume.stdout).reasons.some((item) => item.code === "evidence-required"));
+	assert.equal(noArmResume.status, 1);
+	assert.ok(JSON.parse(noArmResume.stdout).reasons.some((item) => item.code === "carrier-not-verified"));
 
 	const marked = spawnSync(process.execPath, [
 		CLI, "mark-intent", "--policy", fixture.policyFile,
@@ -422,51 +422,17 @@ test("release-gate CLI: record-intent writes submitted intent idempotently, mark
 	const markedPolicy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	assert.equal(markedPolicy.intents.at(-1).status, "unknown");
 
-	// #220 S1-3：published 必须提供 registry 实测 integrity，且必须与意图记录的期望一致；
-	// 「另填一个 integrity 覆盖期望」的旧路径（原期望固化了不安全前提）现在被拒绝。
-	const driftIntegrity = `sha512-${"C".repeat(86)}==`;
-	const beforeDrift = fs.readFileSync(fixture.policyFile, "utf8");
-	const drifted = spawnSync(process.execPath, [
-		CLI, "mark-intent", "--policy", fixture.policyFile,
-		"--tag", "v3.2.4-alpha.2", "--status", "published",
-		"--integrity", driftIntegrity,
-		"--plugin-integrity", `sha512-${"F".repeat(86)}==`, "--json",
-	], { encoding: "utf8", env });
-	assert.equal(drifted.status, 1, "observed≠expected 不得结算为 published");
-	assert.ok(JSON.parse(drifted.stdout).reasons.some((item) => item.code === "artifact-identity-mismatch"));
-	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "拒绝路径不得写策略文件（写次数为 0）");
-
-	// 缺 integrity 同样不得结算。
-	const missingIntegrity = runGateCli([
-		"mark-intent", "--policy", fixture.policyFile,
-		"--tag", "v3.2.4-alpha.2", "--status", "published", "--json",
-	], env);
-	assert.equal(missingIntegrity.status, 1);
-	assert.ok(JSON.parse(missingIntegrity.stdout).reasons.some((item) => item.code === "release-intent-integrity-missing"));
-	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "缺证路径不得写策略文件");
-
-	// 只有 carrier integrity → 缺插件身份，不结算。
-	const missingPlugin = runGateCli([
+	// #220 S2-lite：published 必须以双端 verified arm + registry 实测收口；没有 arm 一律拒绝。
+	const beforePublished = fs.readFileSync(fixture.policyFile, "utf8");
+	const noArm = runGateCli([
 		"mark-intent", "--policy", fixture.policyFile,
 		"--tag", "v3.2.4-alpha.2", "--status", "published",
-		"--integrity", `sha512-${"A".repeat(86)}==`, "--json",
-	], env);
-	assert.equal(missingPlugin.status, 1);
-	assert.ok(JSON.parse(missingPlugin.stdout).reasons.some((item) => item.code === "plugin-identity-missing"));
-	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeDrift, "缺证路径不得写策略文件");
-
-	// 与意图一致的双制品 registry integrity → 结算 published。
-	const publishedIntegrity = derivedIntegrity;
-	const published = spawnSync(process.execPath, [
-		CLI, "mark-intent", "--policy", fixture.policyFile,
-		"--tag", "v3.2.4-alpha.2", "--status", "published",
-		"--integrity", publishedIntegrity,
+		"--integrity", derivedIntegrity,
 		"--plugin-integrity", `sha512-${"B".repeat(86)}==`, "--json",
-	], { encoding: "utf8", env });
-	assert.equal(published.status, 0, published.stdout + published.stderr);
-	const publishedPolicy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
-	assert.equal(publishedPolicy.intents.at(-1).status, "published");
-	assert.equal(publishedPolicy.intents.at(-1).integrity, publishedIntegrity);
+	], env);
+	assert.equal(noArm.status, 1);
+	assert.ok(JSON.parse(noArm.stdout).reasons.some((item) => item.code === "arm-not-verified"));
+	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforePublished, "缺 arm 不得写策略文件");
 });
 
 test("record-intent：期望 integrity 必须由产物字节推导，手填/不符都拒绝且写次数为 0", (t) => {
@@ -515,11 +481,13 @@ test("record-intent：期望 integrity 必须由产物字节推导，手填/不�
 	assert.equal(JSON.parse(ok.stdout).intent.integrity, realIntegrity);
 });
 
-// ── #220 S1.5：部分发布的两条一次性出口（run 证据 + resume/abandon）────────────────
+// ── #220 S2-lite：arm 写前账 + 以账本判定的恢复路径 ─────────────────────────────────
 
 const PLUGIN_CONTENT_SHA = "c".repeat(64);
 
 function recoveryFixture(t, overrides = {}) {
+	// 先建空文件占位，再用**真实字节**的 SRI 回写 policy/state（arm 模型要求
+	// 「意图封存的期望」与「产物字节」一致，否则 record-verified 必然 arm-sri-mismatch）。
 	const carrierIntegrity = fixtureIntegrity("carrier-sealed");
 	const intent = {
 		tag: "v3.2.4-alpha.2",
@@ -531,7 +499,7 @@ function recoveryFixture(t, overrides = {}) {
 		pluginContentSha256: PLUGIN_CONTENT_SHA,
 		appVersion: "3.2.4+33",
 	};
-	return makeGateFixture(t, {
+	const fixture = makeGateFixture(t, {
 		pluginVersion: "3.2.4-alpha.2",
 		build: 33,
 		carriers: [{
@@ -546,192 +514,366 @@ function recoveryFixture(t, overrides = {}) {
 		times: { k: "valid", value: { "3.2.4-alpha.2-app": "2026-12-11T14:18:42.000Z" } },
 		...overrides,
 	});
+	const carrierFile = path.join(fixture.dir, "carrier.tgz");
+	const pluginFile = path.join(fixture.dir, "plugin.tgz");
+	fs.writeFileSync(carrierFile, Buffer.from("carrier bytes sealed before publish"));
+	fs.writeFileSync(pluginFile, Buffer.from("plugin bytes sealed before publish"));
+	// 用真实字节 SRI 回写意图期望与 registry 观测（两者必须一致，才是「发布前封存」）。
+	const sealedCarrierSri = fileIntegrity(carrierFile);
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	policy.intents[0].integrity = sealedCarrierSri;
+	fs.writeFileSync(fixture.policyFile, `${JSON.stringify(policy, null, 2)}\n`);
+	const state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	if (state.npm.metadata["3.2.4-alpha.2-app"]) {
+		state.npm.metadata["3.2.4-alpha.2-app"].dist.integrity = sealedCarrierSri;
+	}
+	fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
+	return { ...fixture, carrierFile, pluginFile, carrierIntegrity: sealedCarrierSri };
 }
 
-/** 写一份 run 证据 fixture，返回 bundle 文件路径。 */
-function writeRunEvidenceFixture(t, fixture, overrides = {}) {
-	const tag = overrides.tag ?? "v3.2.4-alpha.2";
-	const pluginStarted = overrides.pluginStarted === true;
-	const commit = "b".repeat(40);
-	const runFixture = {
-		repo: "201222-L/dsh-mobile-remote",
-		runId: overrides.runId ?? 48336014969,
-		tag,
-		tagObjectOid: "a".repeat(40),
-		tagCommitOid: commit,
-		run: {
-			id: overrides.runId ?? 48336014969,
-			run_attempt: 1,
-			head_sha: commit,
-			head_branch: tag,
-			path: ".github/workflows/publish-npm.yml",
-			event: "push",
-			conclusion: "failure",
-		},
-		jobs: { jobs: [{ name: "publish", steps: [
-			{ name: "Publish carrier", started_at: "2026-12-11T14:18:42Z", completed_at: "2026-12-11T14:32:42Z", conclusion: "success" },
-			pluginStarted
-				? { name: "Publish plugin", started_at: "2026-12-11T14:33:00Z", completed_at: "2026-12-11T14:33:05Z", conclusion: "failure" }
-				: { name: "Publish plugin", started_at: null, completed_at: null, conclusion: "skipped" },
-		] }] },
-		expected: overrides.expected ?? { pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33 },
-		collectedAt: "2026-12-12T09:00:00.000Z",
+/** 让插件版本在 registry 可见（metadata integrity = 原始插件字节 SRI）。 */
+function makePluginVisible(fixture) {
+	const state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	if (!state.npm.versions.includes("3.2.4-alpha.2")) state.npm.versions.push("3.2.4-alpha.2");
+	state.npm.metadata["3.2.4-alpha.2"] = {
+		version: "3.2.4-alpha.2",
+		dist: { integrity: fileIntegrity(fixture.pluginFile) },
 	};
-	const bundle = buildEvidenceFromFixture(runFixture);
-	const file = path.join(fixture.dir, `evidence-${overrides.label ?? "base"}.json`);
-	fs.writeFileSync(file, `${JSON.stringify(bundle, null, 2)}\n`);
-	return { file, bundle, fixture: runFixture };
+	fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
 }
 
-function recordIntentCli(fixture, args, extraEnv = {}) {
-	return runGateCli([
-		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
-		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, ...args, "--json",
-	], { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile, DSH_RELEASE_FAKE_CALLS: fixture.callsFile, ...extraEnv });
+function gateCli(fixture, args, extraEnv = {}) {
+	return runGateCli(args, { ...process.env, DSH_RELEASE_FAKE_STATE: fixture.stateFile, DSH_RELEASE_FAKE_CALLS: fixture.callsFile, ...extraEnv });
 }
 
-test("record-intent --resume：证据/来源/verdict/坐标/身份/正信号六重拒绝，任一拒绝写次数为 0", (t) => {
+function recordArm(fixture, kind, extra = []) {
+	return gateCli(fixture, [
+		"record-arm", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--kind", kind,
+		kind === "carrier" ? "--carrier-file" : "--plugin-file",
+		kind === "carrier" ? fixture.carrierFile : fixture.pluginFile,
+		"--run-id", "48336014969", "--run-attempt", "1", "--json", ...extra,
+	]);
+}
+
+function recordVerified(fixture, kind) {
+	return gateCli(fixture, [
+		"record-verified", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--kind", kind, "--root", fixture.root, "--adapters", FAKE_ADAPTERS,
+		"--run-id", "48336014969", "--json",
+	]);
+}
+
+test("#220 S2-lite record-arm：写前账幂等/冲突/单发许可/终态拒绝，危险路径写次数为 0", (t) => {
+	const fixture = recoveryFixture(t);
+	const first = recordArm(fixture, "carrier");
+	assert.equal(first.status, 0, first.stdout + first.stderr);
+	const firstResult = JSON.parse(first.stdout);
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	assert.equal(policy.intents[0].arms.length, 1);
+	assert.equal(policy.intents[0].arms[0].kind, "carrier");
+	assert.equal(policy.intents[0].arms[0].sri, fileIntegrity(fixture.carrierFile), "arm.sri 必须来自产物字节");
+	assert.equal(policy.intents[0].arms[0].bytes, fs.statSync(fixture.carrierFile).size);
+	assert.equal(policy.intents[0].arms[0].runId, 48336014969);
+	assert.equal(firstResult.changed, true);
+
+	// 同 eventId 同内容重试 → 幂等（push ACK 丢失后可安全重放）。
+	const replay = recordArm(fixture, "carrier");
+	assert.equal(replay.status, 0, replay.stdout + replay.stderr);
+	assert.equal(JSON.parse(replay.stdout).changed, false);
+	assert.equal(JSON.parse(fs.readFileSync(fixture.policyFile, "utf8")).intents[0].arms.length, 1);
+
+	// 同 kind 换 eventId → 单发许可，拒绝（可能有在途写）。
+	const secondEvent = recordArm(fixture, "carrier", ["--event-id", "48336014969-2-carrier"]);
+	assert.equal(secondEvent.status, 1);
+	assert.ok(JSON.parse(secondEvent.stdout).reasons.some((entry) => entry.code === "arm-already-open"));
+
+	// 同 eventId 换字节 → arm-event-conflict。
+	const otherFile = path.join(fixture.dir, "carrier-other.tgz");
+	fs.writeFileSync(otherFile, Buffer.from("different bytes"));
+	const conflict = gateCli(fixture, [
+		"record-arm", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--kind", "carrier", "--carrier-file", otherFile, "--run-id", "48336014969", "--json",
+	]);
+	assert.equal(conflict.status, 1);
+	assert.ok(JSON.parse(conflict.stdout).reasons.some((entry) => entry.code === "arm-event-conflict"), JSON.stringify(JSON.parse(conflict.stdout).reasons));
+
+	// verified 之后同一 kind 不得再 arm。
+	assert.equal(recordVerified(fixture, "carrier").status, 0);
+	const closed = recordArm(fixture, "carrier", ["--event-id", "48336014969-3-carrier"]);
+	assert.equal(closed.status, 1);
+	assert.ok(JSON.parse(closed.stdout).reasons.some((entry) => entry.code === "arm-kind-closed"));
+});
+
+test("#220 S2-lite record-verified/verify-artifact：只认 arm.sri 与原始字节", (t) => {
+	const fixture = recoveryFixture(t);
+	// 没有 arm → 不得凭空 verified。
+	const noArm = recordVerified(fixture, "plugin");
+	assert.equal(noArm.status, 1);
+	assert.ok(JSON.parse(noArm.stdout).reasons.some((entry) => entry.code === "arm-missing"));
+
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	// registry 可见但 integrity 与 arm 不符 → 拒绝。
+	let state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	state.npm.metadata["3.2.4-alpha.2-app"].dist.integrity = fixtureIntegrity("registry-different");
+	fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
+	const mismatch = recordVerified(fixture, "carrier");
+	assert.equal(mismatch.status, 1);
+	assert.ok(JSON.parse(mismatch.stdout).reasons.some((entry) => entry.code === "arm-sri-mismatch"));
+	assert.equal(JSON.parse(fs.readFileSync(fixture.policyFile, "utf8")).intents[0].verified, undefined, "拒绝路径不得写 verified");
+
+	// verify-artifact：原字节匹配；被改一个字节 → 三种 mismatch 都要报，且不做任何发布。
+	state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+	state.npm.metadata["3.2.4-alpha.2-app"].dist.integrity = fileIntegrity(fixture.carrierFile);
+	fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
+	const ok = gateCli(fixture, [
+		"verify-artifact", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--kind", "carrier", "--carrier-file", fixture.carrierFile, "--json",
+	]);
+	assert.equal(ok.status, 0, ok.stdout + ok.stderr);
+	assert.equal(JSON.parse(ok.stdout).verdict, "matches-arm");
+
+	const rebuilt = path.join(fixture.dir, "carrier-rebuilt.tgz");
+	fs.writeFileSync(rebuilt, Buffer.from("rebuilt bytes (non-deterministic build)"));
+	const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+	const bad = gateCli(fixture, [
+		"verify-artifact", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--kind", "carrier", "--carrier-file", rebuilt, "--json",
+	]);
+	assert.equal(bad.status, 1);
+	const badCodes = JSON.parse(bad.stdout).reasons.map((entry) => entry.code);
+	assert.ok(badCodes.includes("artifact-sri-mismatch"));
+	assert.ok(badCodes.includes("artifact-sha256-mismatch"));
+	assert.ok(badCodes.includes("artifact-size-mismatch"));
+	assert.equal(sink.total(), 0, "artifact 不符不得写任何东西");
+});
+
+test("gate prepare：未核销 arm 阻断普通重跑（在途写不得再发）", (t) => {
+	const fixture = recoveryFixture(t);
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	const blocked = gateCli(fixture, ["prepare", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json"]);
+	assert.equal(blocked.status, 1);
+	assert.ok(JSON.parse(blocked.stdout).reasons.some((entry) => entry.code === "arm-unsettled"));
+	const verified = recordVerified(fixture, "carrier");
+	assert.equal(verified.status, 0, `${verified.stdout}${verified.stderr}`);
+	const ok = gateCli(fixture, ["prepare", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json"]);
+	console.log("DEBUG-PREPARE", ok.status, ok.stdout, ok.stderr);
+	assert.equal(ok.status, 0, `status=${ok.status} ${ok.stdout}${ok.stderr}`);
+	assert.equal(JSON.parse(ok.stdout).state, "partial-carrier");
+});
+
+test("record-intent --resume：以 arm 账本判定（拒绝矩阵 + 放行 + 一次性），写次数 0", (t) => {
 	const cases = [];
-
-	// 1) 无证据。
+	// 插件 arm 已存在（未核销）→ 拒绝。
 	{
 		const fixture = recoveryFixture(t);
-		cases.push({ fixture, args: ["--resume", "--operator", "ops"], code: "evidence-required" });
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		assert.equal(recordArm(fixture, "plugin").status, 0);
+		cases.push({ fixture, code: "arm-unsettled" });
 	}
-	// 2) fixture 来源（非 gh api）默认拒绝。
+	// carrier 未 verified → 拒绝。
 	{
 		const fixture = recoveryFixture(t);
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "fixture-source" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops"], code: "evidence-source-not-authoritative" });
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		cases.push({ fixture, code: "carrier-not-verified" });
 	}
-	// 3) 插件步骤已开始 → maybe-dispatched。
-	{
-		const fixture = recoveryFixture(t);
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "maybe", pluginStarted: true });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "evidence-verdict-not-not-dispatched" });
-	}
-	// 4) 证据 tag 与本次 tag 不符。
-	{
-		const fixture = recoveryFixture(t);
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "other-tag", tag: "v3.2.4-alpha.9" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "evidence-tag-mismatch" });
-	}
-	// 5) 证据坐标（build）与意图不符。
-	{
-		const fixture = recoveryFixture(t);
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "build", expected: { pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 34 } });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "evidence-coordinate-mismatch" });
-	}
-	// 6) 已发布 carrier 字节与封存期望不符。
-	{
-		const fixture = recoveryFixture(t, {
-			carriers: [{ version: "3.2.4-alpha.2-app", appVersion: "3.2.4+33", integrity: fixtureIntegrity("drifted"), pluginContentSha256: PLUGIN_CONTENT_SHA }],
-		});
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "drift" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "artifact-identity-mismatch" });
-	}
-	// 7) registry 已有插件正信号（time 里有条目）。
+	// 插件已有 registry 正信号（time）→ 拒绝。
 	{
 		const fixture = recoveryFixture(t, {
 			times: { k: "valid", value: { "3.2.4-alpha.2-app": "2026-12-11T14:18:42.000Z", "3.2.4-alpha.2": "2026-12-11T14:20:00.000Z" } },
 		});
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "positive" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "plugin-positive-signal" });
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		cases.push({ fixture, code: "plugin-positive-signal" });
 	}
-	// 8) 意图缺 pluginContentSha256 → 身份不完整。
+	// carrier 字节与 arm 不符（registry 被改成另一份字节）→ 无法写 verified，resume 只能报未核验。
 	{
-		const fixture = recoveryFixture(t, {
-			intents: [{
-				tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-				build: 33, status: "submitted", integrity: fixtureIntegrity("carrier-sealed"),
-			}],
-		});
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "incomplete" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "carrier-identity-incomplete" });
+		const fixture = recoveryFixture(t);
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		const state = JSON.parse(fs.readFileSync(fixture.stateFile, "utf8"));
+		state.npm.metadata["3.2.4-alpha.2-app"].dist.integrity = fixtureIntegrity("drifted");
+		fs.writeFileSync(fixture.stateFile, `${JSON.stringify(state, null, 2)}\n`);
+		const verified = recordVerified(fixture, "carrier");
+		assert.equal(verified.status, 1);
+		assert.ok(JSON.parse(verified.stdout).reasons.some((entry) => entry.code === "arm-sri-mismatch"));
+		cases.push({ fixture, code: "carrier-not-verified" });
 	}
-	// 9) carrier 不可见 → 不是 resume 场景。
+	// time 不可用 → 拒绝释放。
 	{
-		const fixture = recoveryFixture(t, { carriers: [], carrierVisible: false });
-		const evidence = writeRunEvidenceFixture(t, fixture, { label: "no-carrier" });
-		cases.push({ fixture, args: ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"], code: "carrier-not-visible" });
+		const fixture = recoveryFixture(t, { times: null });
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		cases.push({ fixture, code: "time-unavailable" });
 	}
-
 	for (const item of cases) {
 		const sink = createWriteSink({ policyFile: item.fixture.policyFile, callsFile: item.fixture.callsFile });
-		const result = recordIntentCli(item.fixture, item.args);
+		const result = gateCli(item.fixture, [
+			"record-intent", "--policy", item.fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--resume", "--operator", "ops", "--root", item.fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
 		assert.equal(result.status, 1, `${item.code}: ${result.stdout}${result.stderr}`);
 		const codes = JSON.parse(result.stdout).reasons.map((entry) => entry.code);
 		assert.ok(codes.includes(item.code), `${item.code} 实际=${JSON.stringify(codes)}`);
-		assert.equal(sink.total(), 0, `${item.code} 拒绝路径写次数必须为 0（npm publish/dist-tag/release-meta/策略文件）`);
+		assert.equal(sink.total(), 0, `${item.code} 拒绝路径写次数必须为 0`);
 	}
 });
 
-test("record-intent --resume：证据齐备才放行，并把意图归位 submitted + 记录一次性消耗", (t) => {
+test("record-intent --resume 放行：意图归位 submitted + 恢复许可一次性；生产入口无 fixture 开关", (t) => {
 	const fixture = recoveryFixture(t);
-	const evidence = writeRunEvidenceFixture(t, fixture, { label: "ok" });
-	const first = recordIntentCli(fixture, ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"]);
-	assert.equal(first.status, 0, first.stdout + first.stderr);
-	const firstResult = JSON.parse(first.stdout);
-	assert.equal(firstResult.resumed, true);
-	assert.equal(firstResult.recovery.bundleDigest, evidence.bundle.digest);
-	assert.equal(firstResult.recovery.operator, "ops");
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	assert.equal(recordVerified(fixture, "carrier").status, 0);
+	const resumed = gateCli(fixture, [
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--resume", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
+	assert.equal(JSON.parse(resumed.stdout).resumed, true);
 	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
 	const intent = latestReleaseIntent(policy, "v3.2.4-alpha.2");
-	assert.equal(intent.status, "submitted", "unknown/submitted 恢复后应归位为 submitted");
+	assert.equal(intent.status, "submitted");
 	assert.equal(intent.recovery.history.length, 1);
-	assert.equal(intent.recovery.history[0].runId, 48336014969);
+	assert.match(intent.recovery.history[0].permit, /^carrier-arm:/);
 
-	// 同一份证据第二次使用 → already-consumed，且不再写。
-	const beforeSecond = fs.readFileSync(fixture.policyFile, "utf8");
-	const second = recordIntentCli(fixture, ["--resume", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"]);
-	assert.equal(second.status, 1);
-	assert.ok(JSON.parse(second.stdout).reasons.some((entry) => entry.code === "recovery-already-consumed"));
-	assert.equal(fs.readFileSync(fixture.policyFile, "utf8"), beforeSecond, "重复消费不得写策略文件");
+	// 同一许可第二次 → already-consumed（release-intent-conflict 之前先撞 permit）。
+	const again = gateCli(fixture, [
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--resume", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(again.status, 1);
+	const codes = JSON.parse(again.stdout).reasons.map((entry) => entry.code);
+	assert.ok(codes.includes("recovery-already-consumed"), JSON.stringify(codes));
+
+	// 生产写入口不再有 fixture 开关：未知参数 → 用法错误（exit 2），不读任何证据文件。
+	const fixtureFlag = gateCli(fixture, [
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--resume", "--evidence", path.join(fixture.dir, "whatever.json"), "--allow-fixture-evidence",
+		"--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(fixtureFlag.status, 2, "fixture 开关必须不存在（usage error）");
+	// 任何用户可设置的 env 也不能打开它（结构上不存在该分支）。
+	const envFlag = gateCli(fixture, [
+		"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--resume", "--allow-fixture-evidence", "--operator", "ops",
+		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	], { DSH_RELEASE_ALLOW_FIXTURE_EVIDENCE: "1", NODE_ENV: "production" });
+	assert.equal(envFlag.status, 2);
 });
 
-test("record-intent --abandon：证据齐备才关闭 failed；同 tag 不可复用、新版本可分配", (t) => {
-	const fixture = recoveryFixture(t, {
-		intents: [{
-			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app",
-			build: 33, status: "unknown", integrity: fixtureIntegrity("carrier-sealed"),
-			pluginContentSha256: PLUGIN_CONTENT_SHA, appVersion: "3.2.4+33",
-		}],
-	});
-	// maybe-dispatched 不得关闭。
-	const maybeEvidence = writeRunEvidenceFixture(t, fixture, { label: "abandon-maybe", pluginStarted: true });
-	const maybeSink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
-	const maybe = recordIntentCli(fixture, ["--abandon", "--evidence", maybeEvidence.file, "--operator", "ops", "--allow-fixture-evidence"]);
-	assert.equal(maybe.status, 1);
-	assert.ok(JSON.parse(maybe.stdout).reasons.some((entry) => entry.code === "evidence-verdict-not-not-dispatched"));
-	assert.equal(maybeSink.total(), 0);
+test("record-intent --abandon：carrier 未 verified / 插件正信号 / time 不可用都拒绝；齐备后同 tag 不可复用", (t) => {
+	// carrier 未 verified → 拒绝。
+	{
+		const fixture = recoveryFixture(t);
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+		const result = gateCli(fixture, [
+			"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--abandon", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(result.status, 1);
+		assert.ok(JSON.parse(result.stdout).reasons.some((entry) => entry.code === "carrier-not-verified"));
+		assert.equal(sink.total(), 0);
+	}
+	// 插件正信号 → 拒绝。
+	{
+		const fixture = recoveryFixture(t, {
+			times: { k: "valid", value: { "3.2.4-alpha.2-app": "2026-12-11T14:18:42.000Z", "3.2.4-alpha.2": "2026-12-11T14:20:00.000Z" } },
+		});
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+		const result = gateCli(fixture, [
+			"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--abandon", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(result.status, 1);
+		assert.ok(JSON.parse(result.stdout).reasons.some((entry) => entry.code === "plugin-positive-signal"));
+		assert.equal(sink.total(), 0);
+	}
+	// time 不可用 → 拒绝。
+	{
+		const fixture = recoveryFixture(t, { times: null });
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		const result = gateCli(fixture, [
+			"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--abandon", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(result.status, 1);
+		assert.ok(JSON.parse(result.stdout).reasons.some((entry) => entry.code === "time-unavailable"));
+	}
+	// 齐备 → failed；同 tag 不可复用、新版本可分配。
+	{
+		const fixture = recoveryFixture(t);
+		assert.equal(recordArm(fixture, "carrier").status, 0);
+		assert.equal(recordVerified(fixture, "carrier").status, 0);
+		const done = gateCli(fixture, [
+			"record-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--abandon", "--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(done.status, 0, done.stdout + done.stderr);
+		const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+		const intent = latestReleaseIntent(policy, "v3.2.4-alpha.2");
+		assert.equal(intent.status, "failed");
+		assert.equal(intent.closedBy.action, "abandon");
+		assert.equal(intent.closedBy.carrierArm.sri, fileIntegrity(fixture.carrierFile));
+		assert.equal(assertNoOpenReleaseIntents(parseBuildPolicy(fs.readFileSync(fixture.policyFile, "utf8")).policy).ok, true);
+		const reused = applyReleaseIntent(policy, {
+			tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33,
+		});
+		assert.equal(reused.ok, false);
+		assert.equal(reused.reasons[0].code, "release-intent-tag-consumed");
+		const next = applyReleaseIntent(policy, {
+			tag: "v3.2.4-alpha.3", pluginVersion: "3.2.4-alpha.3", carrierVersion: "3.2.4-alpha.3-app", build: 34,
+		});
+		assert.equal(next.ok, true, JSON.stringify(next.reasons));
+	}
+});
 
-	// 证据齐备 → failed + run 证据 + 一次性消耗记录。
-	const evidence = writeRunEvidenceFixture(t, fixture, { label: "abandon-ok" });
-	const done = recordIntentCli(fixture, ["--abandon", "--evidence", evidence.file, "--operator", "ops", "--allow-fixture-evidence"]);
-	assert.equal(done.status, 0, done.stdout + done.stderr);
-	const doneResult = JSON.parse(done.stdout);
-	assert.equal(doneResult.abandoned, true);
-	assert.equal(doneResult.status, "failed");
-	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
-	const intent = latestReleaseIntent(policy, "v3.2.4-alpha.2");
-	assert.equal(intent.status, "failed");
-	assert.equal(intent.failedEvidence.kind, "run-plugin-not-dispatched");
-	assert.equal(intent.failedEvidence.runEvidence.bundleDigest, evidence.bundle.digest);
-	assert.equal(intent.failedEvidence.runEvidence.evidenceSource, "fixture");
-	assert.equal(intent.recovery.history[0].action, "abandon");
-	assert.equal(assertNoOpenReleaseIntents(parseBuildPolicy(fs.readFileSync(fixture.policyFile, "utf8")).policy).ok, true, "failed 后全局阻断必须解除");
+test("mark-intent failed：释放型动作不得用手写证据/手填值绕过", (t) => {
+	const fixture = recoveryFixture(t);
+	const operator = ["--operator", "ops", "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json"];
+	// 手写证据文件入口已不存在（未知参数 → usage error）。
+	const evidenceFlag = gateCli(fixture, [
+		"mark-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--status", "failed", "--evidence", path.join(fixture.dir, "handwritten.json"), ...operator,
+	]);
+	assert.equal(evidenceFlag.status, 2);
 
-	// 同 tag 新建意图一律拒绝（npm 版本不可复用）。
-	const reused = applyReleaseIntent(policy, {
-		tag: "v3.2.4-alpha.2", pluginVersion: "3.2.4-alpha.2", carrierVersion: "3.2.4-alpha.2-app", build: 33,
-	});
-	assert.equal(reused.ok, false);
-	assert.equal(reused.reasons[0].code, "release-intent-tag-consumed");
-	// 新版本可以分配/发布。
-	const next = applyReleaseIntent(policy, {
-		tag: "v3.2.4-alpha.3", pluginVersion: "3.2.4-alpha.3", carrierVersion: "3.2.4-alpha.3-app", build: 34,
-	});
-	assert.equal(next.ok, true, JSON.stringify(next.reasons));
+	// 有未核销 arm → 拒绝（不得释放）。
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	const unsettled = gateCli(fixture, [
+		"mark-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--status", "failed", ...operator,
+	]);
+	assert.equal(unsettled.status, 1);
+	assert.ok(JSON.parse(unsettled.stdout).reasons.some((entry) => entry.code === "arm-unsettled"));
+
+	// carrier verified + plugin absent（部分发布）→ 必须走 resume/abandon，不能 failed。
+	assert.equal(recordVerified(fixture, "carrier").status, 0);
+	const partial = gateCli(fixture, [
+		"mark-intent", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
+		"--status", "failed", ...operator,
+	]);
+	assert.equal(partial.status, 1);
+	assert.ok(JSON.parse(partial.stdout).reasons.some((entry) => entry.code === "release-state-needs-recovery"));
+
+	// 双端 arm 都不存在且 registry 无正信号 → 允许 failed（确实从未发出）。
+	{
+		const clean = recoveryFixture(t, {
+			carrierVisible: false,
+			carriers: [],
+			times: { k: "valid", value: {} },
+		});
+		const sink = createWriteSink({ policyFile: clean.policyFile, callsFile: clean.callsFile });
+		const done = gateCli(clean, [
+			"mark-intent", "--policy", clean.policyFile, "--tag", "v3.2.4-alpha.2",
+			"--status", "failed", ...operator.slice(0, 2), "--root", clean.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(done.status, 0, done.stdout + done.stderr);
+		assert.equal(JSON.parse(fs.readFileSync(clean.policyFile, "utf8")).intents[0].status, "failed");
+		assert.ok(sink.total() >= 1);
+	}
 });
 
 test("release-gate CLI: verify-tags verifies no rollback and channel/latest invariants", (t) => {

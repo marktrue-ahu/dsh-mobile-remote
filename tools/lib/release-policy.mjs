@@ -873,12 +873,24 @@ export function validateReleaseIntent(intent) {
 	if (intent.runAttempt !== undefined && !isPositiveInteger(intent.runAttempt)) {
 		reasons.push(reason("release-intent-invalid", `非法 runAttempt: ${JSON.stringify(intent.runAttempt)}`));
 	}
+	for (const arm of Array.isArray(intent.arms) ? intent.arms : []) {
+		const armValidation = validateArm(arm);
+		if (!armValidation.ok) reasons.push(...armValidation.reasons);
+	}
+	if (intent.arms !== undefined && !Array.isArray(intent.arms)) reasons.push(reason("release-intent-invalid", "arms 必须是数组"));
+	if (intent.verified !== undefined) {
+		if (!Array.isArray(intent.verified) || intent.verified.some((entry) => entry === null || typeof entry !== "object" || !ARM_KINDS.includes(entry.kind) || typeof entry.sri !== "string" || !INTEGRITY_RE.test(entry.sri))) {
+			reasons.push(reason("release-intent-invalid", "verified 必须是 [{kind,sri,...}]"));
+		}
+	}
 	if (intent.recovery !== undefined) {
 		const recovery = intent.recovery;
+		const validEntry = (entry) => entry !== null && typeof entry === "object"
+			&& (typeof entry.permit === "string" || typeof entry.bundleDigest === "string");
 		if (recovery === null || typeof recovery !== "object" || Array.isArray(recovery)
 			|| !Array.isArray(recovery.history)
-			|| recovery.history.some((entry) => entry === null || typeof entry !== "object" || typeof entry.bundleDigest !== "string")) {
-			reasons.push(reason("release-intent-invalid", "recovery 必须是 {history:[{bundleDigest,...}]}"));
+			|| recovery.history.some((entry) => !validEntry(entry))) {
+			reasons.push(reason("release-intent-invalid", "recovery 必须是 {history:[{permit|bundleDigest,...}]}"));
 		}
 	}
 	return { ok: reasons.length === 0, reasons };
@@ -1104,9 +1116,11 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 	if (action !== "resume" && action !== "abandon") {
 		return { ok: false, policy: null, reasons: [reason("recovery-action-invalid", String(action))], changed: false, recovery: null };
 	}
-	if (evidence === null || typeof evidence !== "object" || Array.isArray(evidence)
-		|| typeof evidence.bundleDigest !== "string" || !/^[0-9a-f]{64}$/.test(evidence.bundleDigest)) {
-		return { ok: false, policy: null, reasons: [reason("recovery-evidence-invalid", "缺少合法的 bundleDigest")], changed: false, recovery: null };
+	const permit = evidence !== null && typeof evidence === "object" && !Array.isArray(evidence)
+		? (typeof evidence.permit === "string" ? evidence.permit : evidence.bundleDigest)
+		: null;
+	if (typeof permit !== "string" || permit.length < 8 || permit.length > 200) {
+		return { ok: false, policy: null, reasons: [reason("recovery-evidence-invalid", "缺少合法的 permit/bundleDigest")], changed: false, recovery: null };
 	}
 	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
 	let index = -1;
@@ -1120,18 +1134,20 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false, recovery: null };
 	}
 	const history = Array.isArray(current.recovery?.history) ? current.recovery.history : [];
-	if (history.some((entry) => entry?.bundleDigest === evidence.bundleDigest)) {
+	if (history.some((entry) => entry?.permit === permit || (entry?.bundleDigest !== undefined && entry.bundleDigest === permit))) {
 		return {
 			ok: false,
 			policy: null,
-			reasons: [reason("recovery-already-consumed", `${tag} 的恢复证据 ${evidence.bundleDigest.slice(0, 12)}… 已被消费过（一次性）`)],
+			reasons: [reason("recovery-already-consumed", `${tag} 的恢复许可 ${permit.slice(0, 24)}… 已被消费过（一次性）`)],
 			changed: false,
 			recovery: null,
 		};
 	}
 	const entry = {
 		action,
-		bundleDigest: evidence.bundleDigest,
+		permit,
+		...(evidence.bundleDigest ? { bundleDigest: evidence.bundleDigest } : {}),
+		carrierArm: evidence.carrierArm ?? null,
 		runId: evidence.runId ?? null,
 		verdict: evidence.verdict ?? null,
 		collectedAt: evidence.collectedAt ?? null,
@@ -1152,6 +1168,226 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 		recovery: { history: [...history, entry] },
 	};
 	return { ok: true, policy: { ...policy, intents }, reasons: [], changed: true, recovery: entry };
+}
+
+// ── #220 S2-lite：arm / verified 写前账（唯一可信的「是否已派发」来源）──────────────
+//
+// 设计要点（来自 S1.5 复审，P1-1/P1-2/P1-3）：
+//   - 证据不能来自 GitHub UI 元数据（真实 run 的 job 名、skipped 步骤时间、多 attempt 都不可靠）；
+//     唯一可信来源是**我们自己的写路径**：每次 npm publish 之前先往权威 release-meta 的意图
+//     追加一条 arm 记录并推送成功，才允许发布。于是「插件 arm 不存在」= 由我们自己保证的
+//     「插件请求从未发出」。
+//   - arm 记录 append-only、按 eventId 幂等；同一 kind 只允许一条**未 verified** 的 arm
+//     （防止两个 attempt 各拿一次发布许可）。
+//   - verified 记录只能由 registry 实测 SRI 与 arm.sri 相等时追加（发布完成的证据）。
+
+const ARM_KINDS = Object.freeze(["carrier", "plugin"]);
+
+function isHex(value, length) {
+	return typeof value === "string" && new RegExp(`^[0-9a-f]{${length}}$`).test(value);
+}
+
+/** 意图上的 arm 列表（旧意图没有该字段 → 空数组）。 */
+export function armsOf(intent, kind = null) {
+	const arms = Array.isArray(intent?.arms) ? intent.arms : [];
+	return kind === null ? arms : arms.filter((arm) => arm?.kind === kind);
+}
+
+/** 意图上最近的 arm（按数组顺序，append-only）。 */
+export function latestArm(intent, kind) {
+	const arms = armsOf(intent, kind);
+	return arms.length === 0 ? null : arms[arms.length - 1];
+}
+
+/** 某个 kind 的 arm 状态：absent（从未 arm）/ armed（已 arm 未 verified）/ verified（已核销）。 */
+export function armState(intent, kind) {
+	const arm = latestArm(intent, kind);
+	if (arm === null) return "absent";
+	const verified = (Array.isArray(intent?.verified) ? intent.verified : [])
+		.filter((entry) => entry?.kind === kind && entry?.sri === arm.sri);
+	return verified.length > 0 ? "verified" : "armed";
+}
+
+/** 该 kind 是否还有未结算的 arm（在途写风险）。 */
+export function hasUnsettledArm(intent, kind) {
+	return armState(intent, kind) === "armed";
+}
+
+function validateArm(arm) {
+	const reasons = [];
+	if (arm === null || typeof arm !== "object" || Array.isArray(arm)) {
+		return { ok: false, reasons: [reason("arm-invalid", "arm 必须是对象")] };
+	}
+	if (!ARM_KINDS.includes(arm.kind)) reasons.push(reason("arm-invalid", `kind=${JSON.stringify(arm.kind)}`));
+	if (typeof arm.eventId !== "string" || !/^[A-Za-z0-9_.:-]{8,120}$/.test(arm.eventId)) reasons.push(reason("arm-invalid", `eventId=${JSON.stringify(arm.eventId)}`));
+	if (arm.attemptId !== undefined && (typeof arm.attemptId !== "string" || !/^[A-Za-z0-9_.:-]{8,120}$/.test(arm.attemptId))) reasons.push(reason("arm-invalid", `attemptId=${JSON.stringify(arm.attemptId)}`));
+	if (typeof arm.sri !== "string" || !INTEGRITY_RE.test(arm.sri)) reasons.push(reason("arm-invalid", `sri=${JSON.stringify(arm.sri)}`));
+	if (!isHex(arm.sha256, 64)) reasons.push(reason("arm-invalid", `sha256=${JSON.stringify(arm.sha256)}`));
+	if (!isPositiveInteger(arm.bytes)) reasons.push(reason("arm-invalid", `bytes=${JSON.stringify(arm.bytes)}`));
+	if (typeof arm.armedAt !== "string" || !isRfc3339Utc(arm.armedAt)) reasons.push(reason("arm-invalid", `armedAt=${JSON.stringify(arm.armedAt)}`));
+	if (!isPositiveInteger(arm.runId)) reasons.push(reason("arm-invalid", `runId=${JSON.stringify(arm.runId)}`));
+	if (arm.runAttempt !== undefined && arm.runAttempt !== null && !isPositiveInteger(arm.runAttempt)) reasons.push(reason("arm-invalid", `runAttempt=${JSON.stringify(arm.runAttempt)}`));
+	if (typeof arm.tag !== "string" || parseReleaseTag(arm.tag) === null) reasons.push(reason("arm-invalid", `tag=${JSON.stringify(arm.tag)}`));
+	if (!isPositiveInteger(arm.build)) reasons.push(reason("arm-invalid", `build=${JSON.stringify(arm.build)}`));
+	if (arm.toolsCommit !== undefined && arm.toolsCommit !== null && !/^[0-9a-f]{7,64}$/.test(String(arm.toolsCommit))) reasons.push(reason("arm-invalid", `toolsCommit=${JSON.stringify(arm.toolsCommit)}`));
+	return { ok: reasons.length === 0, reasons };
+}
+
+function armPayloadKey(arm) {
+	// 幂等比较忽略 armedAt（服务端采集时间，重试必然不同）；其余字段必须完全一致。
+	const { armedAt: _ignored, ...rest } = arm ?? {};
+	return canonicalArmJson(rest);
+}
+
+function canonicalArmJson(value) {
+	if (Array.isArray(value)) return `[${value.map(canonicalArmJson).join(",")}]`;
+	if (value !== null && typeof value === "object") {
+		return `{${Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${canonicalArmJson(value[key])}`).join(",")}}`;
+	}
+	return JSON.stringify(value);
+}
+
+/**
+ * 追加一条 arm（append-only、按 eventId 幂等）。
+ *
+ * 幂等：同 eventId + 同内容 → `{ok:true, changed:false}`（push 重试安全）；
+ * 同 eventId + 异内容 → `arm-event-conflict`；
+ * 同 kind 已有未 verified 的 arm → `arm-already-open`（同一制品只允许一次发布许可）；
+ * 同 kind 已有 verified 的 arm → `arm-kind-closed`（已发布，不得再 arm）。
+ *
+ * @returns {{ok:boolean, policy:object|null, reasons:object[], changed:boolean, arm:object|null}}
+ */
+export function appendArm(policy, { tag, arm } = {}) {
+	const validation = validateBuildPolicy(policy);
+	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false, arm: null };
+	const armValidation = validateArm(arm);
+	if (!armValidation.ok) return { ok: false, policy: null, reasons: armValidation.reasons, changed: false, arm: null };
+	if (arm.tag !== tag) return { ok: false, policy: null, reasons: [reason("arm-tag-mismatch", `arm.tag=${arm.tag} 期望=${tag}`)], changed: false, arm: null };
+	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
+	let index = -1;
+	for (let cursor = intents.length - 1; cursor >= 0; cursor -= 1) {
+		if (intents[cursor].tag === tag) { index = cursor; break; }
+	}
+	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false, arm: null };
+	const current = intents[index];
+	if (!OPEN_INTENT_STATUSES.includes(current.status)) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}，不得再 arm`)], changed: false, arm: null };
+	}
+	if (arm.build !== current.build || arm.tag !== current.tag) {
+		return { ok: false, policy: null, reasons: [reason("arm-coordinate-mismatch", `arm.build=${arm.build} intent.build=${current.build}`)], changed: false, arm: null };
+	}
+	const sameEvent = armsOf(current).find((entry) => entry.eventId === arm.eventId);
+	if (sameEvent) {
+		if (armPayloadKey(sameEvent) === armPayloadKey(arm)) {
+			return { ok: true, policy, reasons: [], changed: false, arm: sameEvent };
+		}
+		return { ok: false, policy: null, reasons: [reason("arm-event-conflict", `eventId=${arm.eventId} 已存在且内容不同（同 id 异数据拒绝）`)], changed: false, arm: null };
+	}
+	const state = armState(current, arm.kind);
+	if (state === "armed") {
+		return { ok: false, policy: null, reasons: [reason("arm-already-open", `${tag} 的 ${arm.kind} 已有未核销 arm（可能有在途写），同一制品只允许一次发布许可`)], changed: false, arm: null };
+	}
+	if (state === "verified") {
+		return { ok: false, policy: null, reasons: [reason("arm-kind-closed", `${tag} 的 ${arm.kind} 已 verified，不得再次 arm`)], changed: false, arm: null };
+	}
+	intents[index] = { ...current, arms: [...(Array.isArray(current.arms) ? current.arms : []), arm] };
+	return { ok: true, policy: { ...policy, intents }, reasons: [], changed: true, arm };
+}
+
+/**
+ * 追加 verified 记录：只接受与既有 arm.sri **相等**的 registry 实测 SRI。
+ * 同 kind 同 sri 重复调用幂等；不同 sri → `arm-sri-mismatch`。
+ */
+export function appendVerified(policy, { tag, kind, sri, sha256 = null, runId = null, runAttempt = null, verifiedAt = new Date().toISOString() } = {}) {
+	const validation = validateBuildPolicy(policy);
+	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
+	if (!ARM_KINDS.includes(kind)) return { ok: false, policy: null, reasons: [reason("verified-invalid", `kind=${JSON.stringify(kind)}`)], changed: false };
+	if (typeof sri !== "string" || !INTEGRITY_RE.test(sri)) return { ok: false, policy: null, reasons: [reason("verified-invalid", `sri=${JSON.stringify(sri)}`)], changed: false };
+	if (sha256 !== null && !isHex(sha256, 64)) return { ok: false, policy: null, reasons: [reason("verified-invalid", `sha256=${JSON.stringify(sha256)}`)], changed: false };
+	if (!isRfc3339Utc(verifiedAt)) return { ok: false, policy: null, reasons: [reason("verified-invalid", `verifiedAt=${JSON.stringify(verifiedAt)}`)], changed: false };
+	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
+	let index = -1;
+	for (let cursor = intents.length - 1; cursor >= 0; cursor -= 1) {
+		if (intents[cursor].tag === tag) { index = cursor; break; }
+	}
+	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
+	const current = intents[index];
+	const arm = latestArm(current, kind);
+	if (arm === null) {
+		return { ok: false, policy: null, reasons: [reason("arm-missing", `${tag} 没有 ${kind} 的 arm：不得凭空写 verified`)], changed: false };
+	}
+	if (arm.sri !== sri) {
+		return { ok: false, policy: null, reasons: [reason("arm-sri-mismatch", `${kind}: registry=${sri} arm=${arm.sri}`)], changed: false };
+	}
+	const verified = Array.isArray(current.verified) ? current.verified : [];
+	if (verified.some((entry) => entry?.kind === kind && entry?.sri === sri)) {
+		return { ok: true, policy, reasons: [], changed: false };
+	}
+	const entry = {
+		kind,
+		sri,
+		sha256: sha256 ?? arm.sha256,
+		verifiedAt,
+		runId: runId ?? arm.runId,
+		runAttempt: runAttempt ?? arm.runAttempt ?? null,
+	};
+	intents[index] = { ...current, verified: [...verified, entry] };
+	return { ok: true, policy: { ...policy, intents }, reasons: [], changed: true };
+}
+
+/**
+ * 释放型动作（resume/abandon/failed）的共同前置：
+ * 某一端 `absent`（由我们的写路径保证未发）或 `verified`（已发布且核销）；`armed`（在途）一律拒绝。
+ */
+export function assertKindSettled(intent, kind) {
+	const state = armState(intent, kind);
+	if (state === "armed") {
+		return { ok: false, reasons: [reason("arm-unsettled", `${intent?.tag ?? "<tag>"} 的 ${kind} 有未核销 arm：可能存在在途写，只能只读复核或人工核销`)] };
+	}
+	return { ok: true, reasons: [] };
+}
+
+/**
+ * 释放型终态（#220 S2-lite）：把 open 意图关闭为 failed，并留下 closedBy + recovery 审计。
+ *
+ * 前置由调用方（CLI）用 arm 账本 + registry/time 观察来保证；本函数只再校验
+ * 「没有未结算 arm」（armed 表示可能有在途写，绝不允许释放）。
+ *
+ * @param {{tag:string, action:"abandon"|"fail", operator:string, at?:string,
+ *   carrierArm?:object|null, note?:string}} input
+ */
+export function closeRelease(policy, { tag, action, operator, at = new Date().toISOString(), carrierArm = null, note = "" } = {}) {
+	const validation = validateBuildPolicy(policy);
+	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false };
+	if (action !== "abandon" && action !== "fail") return { ok: false, policy: null, reasons: [reason("close-action-invalid", String(action))], changed: false };
+	if (typeof operator !== "string" || operator.trim() === "" || operator.length > 120) {
+		return { ok: false, policy: null, reasons: [reason("operator-required", "释放型动作必须记录 operator")], changed: false };
+	}
+	const intents = (Array.isArray(policy.intents) ? policy.intents : []).map((intent) => ({ ...intent }));
+	let index = -1;
+	for (let cursor = intents.length - 1; cursor >= 0; cursor -= 1) {
+		if (intents[cursor].tag === tag) { index = cursor; break; }
+	}
+	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
+	const current = intents[index];
+	if (!OPEN_INTENT_STATUSES.includes(current.status)) {
+		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false };
+	}
+	for (const kind of ARM_KINDS) {
+		if (hasUnsettledArm(current, kind)) {
+			return { ok: false, policy: null, reasons: [reason("arm-unsettled", `${tag} 的 ${kind} 有未核销 arm：可能有在途写，不得释放`)], changed: false };
+		}
+	}
+	const now = at;
+	const history = Array.isArray(current.recovery?.history) ? current.recovery.history : [];
+	intents[index] = {
+		...current,
+		status: "failed",
+		updatedAt: now,
+		closedBy: { action, operator, at: now, note: note || null, carrierArm: carrierArm ?? null },
+		recovery: { history: [...history, { action, permit: `closed:${action}:${current.tag}:${now}`, at: now, operator, carrierArm: carrierArm ?? null }] },
+	};
+	return { ok: true, policy: { ...policy, intents }, reasons: [], changed: true };
 }
 
 /** 是否有任何未关闭意图（CI 发布前置门禁用）。 */

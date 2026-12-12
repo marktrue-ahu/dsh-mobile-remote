@@ -1,6 +1,13 @@
 #!/usr/bin/env node
 // 发布 run 证据采集器（#220 S1.5，新文件）。
 //
+// ⚠️ #220 S2-lite 起**降级为只读诊断工具**：它依赖 GitHub UI 的 job/step 元数据，而真实 API
+// 里 job 显示名不是 `publish`、被判 skipped 的步骤仍有起止时间、同一 run 有多个 attempt，
+// 因此真实事故只能得到 `indeterminate`——它能做到「不误放行」，但**不能**作为恢复授权证据。
+// 恢复授权已改为以我们自己的 arm 账本为准（tools/release-gate.mjs record-arm / record-verified，
+// docs/10-release.md §10.3）。release-gate 不再读取本模块的任何输出。
+//
+//
 // 目的：把「插件发布请求是否已经发出」从「猜」变成**可复核的事实**。S1 之后，
 // 「carrier 已可见、插件未发」的部分发布状态没有出口（published 要双 integrity，
 // failed 要证两端未发）；本模块用 GitHub 发布 run 的步骤记录 + tag 指向的提交 +

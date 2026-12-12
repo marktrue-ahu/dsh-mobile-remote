@@ -11,11 +11,13 @@
 //   verify-readonly 全发布旧 tag 重跑的只读幂等校验（不要求当前 channel 等于旧版本）。
 //
 // 本工具只做判定与文件写入；npm publish / git push 由 workflow 执行（本工具零 npm 写入）。
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileIntegrity, loadAdapters, parsePubspecVersion, readPublishedCarriers } from "./lib/release-adapters.mjs";
-import { VERDICTS, readEvidenceBundle } from "./release-run-evidence.mjs";
+// #220 S2-lite：恢复证据来自我们自己的 arm 账本（record-arm / record-verified），
+// 不再读取 GitHub UI 元数据（release-run-evidence.mjs 降级为只读诊断工具）。
 import { exactCarrierAliasChecks, pluginPublishTag } from "../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	PUBLISH_STATES,
@@ -40,6 +42,12 @@ import {
 	parseReleaseTag,
 	reason,
 	attachRecovery,
+	closeRelease,
+	appendArm,
+	appendVerified,
+	armState,
+	latestArm,
+	armsOf,
 	serializeBuildPolicy,
 	validateReleaseIntent,
 	verifyDistTagsAfterPublish,
@@ -54,14 +62,22 @@ const USAGE = `用法:
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         --carrier-file FILE [--integrity sha512-...（仅作交叉核对）] [--manifest FILE]
         [--run-id N] [--run-attempt N]
-        [--resume --evidence RUN_EVIDENCE.json --operator NAME]   # 一次性恢复出口（carrier 已见/插件未发）
-        [--abandon --evidence RUN_EVIDENCE.json --operator NAME]  # 一次性放弃出口（关闭为 failed，改发新版本）
-        [--allow-fixture-evidence（仅复盘/测试）] [--root DIR] [--out FILE] [--json]
+        [--resume --operator NAME]    # 以 arm 账本判定：carrier verified + plugin arm 不存在
+        [--abandon --operator NAME]   # 以 arm 账本判定：carrier verified + plugin arm 不存在 → failed
+        [--root DIR] [--out FILE] [--json]
+  node tools/release-gate.mjs record-arm --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+        --carrier-file FILE | --plugin-file FILE --run-id N [--run-attempt N]
+        [--tools-commit SHA] [--event-id ID] [--out FILE] [--json]
+        （#220 S2-lite：发布**之前**写 arm；写不进就不许发布）
+  node tools/release-gate.mjs record-verified --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+        [--run-id N] [--root DIR] [--registry URL] [--adapters MODULE] [--out FILE] [--json]
+  node tools/release-gate.mjs verify-artifact --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+        --carrier-file FILE | --plugin-file FILE [--json]
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
-        --status unknown|published|failed [--note TEXT] [--integrity sha512-...]
-        [--plugin-integrity sha512-...] [--evidence FILE] [--out FILE] [--json]
-        （published 必须同时给 --integrity 与 --plugin-integrity；failed 必须 --evidence，
-         schema 见 docs/10-release.md §10.3）
+        --status unknown|published|failed [--note TEXT] [--operator NAME]
+        [--integrity sha512-...] [--plugin-integrity sha512-...] [--out FILE] [--json]
+        （published 要求双端 arm 已 verified，并以 registry 实测收口；failed 是释放型动作，
+         要求双端 arm 都不存在且 registry 无正信号，或双端都已 verified；手填文件不能绕过）
   node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
         --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE
         [--app-decision move|keep] [--app-before V] [--latest-before V] [--latest-decision move|keep]
@@ -71,7 +87,15 @@ const USAGE = `用法:
   node tools/release-gate.mjs verify-readonly --policy FILE --tag v... --plugin-version V
         --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]`;
 
-function parseArgs(argv) {
+function parseArgs(rawArgv) {
+	// 支持 `--registry=URL` 写法：先把 `--key=value` 规范成两个 token，避免
+	// 「照抄文档里的 --registry=… 直接 release-gate-cli-invalid」（S1.5 复审 P2-2）。
+	const argv = [];
+	for (const arg of rawArgv) {
+		const match = /^(--[a-z][a-z-]*)=(.*)$/.exec(arg);
+		if (match) argv.push(match[1], match[2]);
+		else argv.push(arg);
+	}
 	const options = {
 		command: argv[0] ?? "",
 		tag: null,
@@ -87,14 +111,16 @@ function parseArgs(argv) {
 		out: null,
 		status: null,
 		note: "",
-		evidence: null,
 		pluginIntegrity: null,
 		carrierFile: null,
 		manifest: null,
 		runId: null,
 		runAttempt: null,
 		abandon: false,
-		allowFixtureEvidence: false,
+		kind: null,
+		pluginFile: null,
+		toolsCommit: null,
+		eventId: null,
 		pluginVersion: null,
 		carrierVersion: null,
 		pluginTag: null,
@@ -124,7 +150,6 @@ function parseArgs(argv) {
 			case "--out": options.out = path.resolve(take(++index)); break;
 			case "--status": options.status = take(++index); break;
 			case "--note": options.note = take(++index); break;
-			case "--evidence": options.evidence = path.resolve(take(++index)); break;
 			case "--plugin-integrity": options.pluginIntegrity = take(++index); break;
 			case "--carrier-file": options.carrierFile = path.resolve(take(++index)); break;
 			case "--manifest": options.manifest = path.resolve(take(++index)); break;
@@ -132,7 +157,10 @@ function parseArgs(argv) {
 			case "--run-attempt": options.runAttempt = Number.parseInt(take(++index), 10); break;
 			case "--abandon": options.abandon = true; break;
 			case "--operator": options.operator = take(++index); break;
-			case "--allow-fixture-evidence": options.allowFixtureEvidence = true; break;
+			case "--kind": options.kind = take(++index); break;
+			case "--plugin-file": options.pluginFile = path.resolve(take(++index)); break;
+			case "--tools-commit": options.toolsCommit = take(++index); break;
+			case "--event-id": options.eventId = take(++index); break;
 			case "--plugin-version": options.pluginVersion = take(++index); break;
 			case "--carrier-version": options.carrierVersion = take(++index); break;
 			case "--plugin-tag": options.pluginTag = take(++index); break;
@@ -241,6 +269,19 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	const policyResult = loadPolicyFile(policy);
 	if (!policyResult.ok) return failResult(policyResult.reasons);
 	const buildPolicy = policyResult.policy;
+	// #220 S2-lite：任何未核销 arm（armed）都表示「可能有在途写」——在核销或恢复之前，
+	// 普通重跑不得再发布。这是 arm 作为发布前置条件的直接后果。
+	const preparedIntent = latestReleaseIntent(buildPolicy, tag);
+	if (preparedIntent) {
+		for (const kind of ["carrier", "plugin"]) {
+			if (armState(preparedIntent, kind) === "armed") {
+				return failResult(
+					[reason("arm-unsettled", `${tag} 的 ${kind} 有未核销 arm：可能有在途写，须先核销或按 §10.3 恢复`)],
+					{ state: "unsettled" },
+				);
+			}
+		}
+	}
 	// legacy 白名单只约束新发布；已发布历史 tag 的重跑仍走只读幂等（由 assertNewBuild 判定）。
 	const legacyTag = buildPolicy.legacyTags.includes(tag);
 
@@ -553,30 +594,30 @@ async function cmdPrepare(options) {
 	return result;
 }
 
-/** #220 S1.5 恢复出口：读取并校验 run 证据 bundle（--resume/--abandon 共用前置）。 */
-function loadExitEvidence(options) {
-	if (!options.evidence) {
-		return { ok: false, reasons: [reason("evidence-required", "--resume/--abandon 必须提供 --evidence（GitHub 发布 run 证据 bundle）")] };
-	}
-	const read = readEvidenceBundle(options.evidence);
-	if (!read.ok) return { ok: false, reasons: read.reasons };
-	const bundle = read.bundle;
-	const reasons = [];
-	// 证据来源：只认 GitHub 权威接口采集的 bundle。fixture 产物必须显式放行（复盘/测试），
-	// 生产出口默认拒绝——它证明不了「run 真的存在过」。
-	if (bundle.evidenceSource !== "gh-api" && !options.allowFixtureEvidence) {
-		reasons.push(reason("evidence-source-not-authoritative", `evidenceSource=${bundle.evidenceSource}：出口只接受 gh api 采集证据（复盘/测试需显式 --allow-fixture-evidence）`));
-	}
-	if (bundle.verdict !== VERDICTS.NOT_DISPATCHED) {
-		reasons.push(reason("evidence-verdict-not-not-dispatched", `verdict=${bundle.verdict}：插件请求可能已发出或不可判定，禁止 --resume/--abandon`));
-	}
-	if (bundle.tag !== options.tag) reasons.push(reason("evidence-tag-mismatch", `bundle.tag=${bundle.tag} 期望=${options.tag}`));
+/** 原子写策略文件（tmp + rename）：进程被杀也不留半写台账。 */
+function writePolicy(file, policy) {
+	const text = serializeBuildPolicy(policy);
+	const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+	fs.writeFileSync(tmp, text, "utf8");
+	fs.renameSync(tmp, file);
+}
+
+function sha256OfBuffer(buffer) {
+	return crypto.createHash("sha256").update(buffer).digest("hex");
+}
+
+/** 产物事实：SRI（sha512-base64）、sha256、字节数——arm 记录的原样来源。 */
+function artifactFacts(file) {
+	const buffer = fs.readFileSync(file);
+	return { sri: fileIntegrity(file), sha256: sha256OfBuffer(buffer), bytes: buffer.length };
+}
+
+function requireOperator(options) {
 	const operator = String(options.operator ?? process.env.GITHUB_ACTOR ?? "").trim();
 	if (operator === "" || operator.length > 120) {
-		reasons.push(reason("operator-required", "恢复出口必须记录 operator（--operator 或 GITHUB_ACTOR，≤120 字符）"));
+		return { ok: false, reasons: [reason("operator-required", "释放/恢复动作必须记录 operator（--operator 或 GITHUB_ACTOR，≤120 字符）")] };
 	}
-	if (reasons.length > 0) return { ok: false, reasons };
-	return { ok: true, reasons: [], bundle, operator };
+	return { ok: true, operator };
 }
 
 /** 读 registry 快照（versions + 严格 time），失败映射为稳定 reason。 */
@@ -610,10 +651,18 @@ function pluginPositiveSignal(versions, times, pluginVersion) {
 }
 
 /**
- * 已发布 carrier 的身份核验（#220 S1.5）：字节 integrity、App 版本、内容标识三项都必须
- * 与**意图里封存的期望**一致；任何一项缺证都不允许继续。
+ * 释放型动作（resume/abandon/failed）共同前置：`time` 必须可读——time 不可用意味着
+ * 无法排除「已接受未可见」，任何释放都会制造假证（S1.5 复审 P1-3）。
  */
-async function verifyCarrierIdentity(adapters, packageName, intent, carrierVersion) {
+function requireTimeView(times) {
+	if (times.k !== "valid") {
+		return { ok: false, reasons: [reason("time-unavailable", `registry time 视图不可用（${times.reason ?? "unknown"}）：无法排除已接受未可见，禁止释放`) ] };
+	}
+	return { ok: true, reasons: [] };
+}
+
+/** 已发布 carrier 的身份核验（对准 arm 里封存的 SRI；外加 App 版本与内容标识）。 */
+async function verifyCarrierIdentity(adapters, packageName, intent, carrierVersion, expectedSri) {
 	const reasons = [];
 	let metadata;
 	try {
@@ -624,10 +673,8 @@ async function verifyCarrierIdentity(adapters, packageName, intent, carrierVersi
 	const observedIntegrity = typeof metadata?.dist?.integrity === "string" ? metadata.dist.integrity : null;
 	if (observedIntegrity === null) {
 		reasons.push(reason("artifact-identity-missing", `${carrierVersion}: registry 未给出 dist.integrity`));
-	} else if (typeof intent.integrity !== "string" || intent.integrity === "") {
-		reasons.push(reason("carrier-identity-incomplete", "意图未记录期望 integrity"));
-	} else if (observedIntegrity !== intent.integrity) {
-		reasons.push(reason("artifact-identity-mismatch", `${carrierVersion}: registry=${observedIntegrity} 期望=${intent.integrity}`));
+	} else if (observedIntegrity !== expectedSri) {
+		reasons.push(reason("artifact-identity-mismatch", `${carrierVersion}: registry=${observedIntegrity} arm=${expectedSri}`));
 	}
 	const expectedAppVersion = intent.appVersion ?? `${String(intent.pluginVersion ?? "").split("-")[0]}+${intent.build}`;
 	if (metadata?.appVersion !== expectedAppVersion) {
@@ -638,141 +685,244 @@ async function verifyCarrierIdentity(adapters, packageName, intent, carrierVersi
 	} else if (metadata?.pluginContentSha256 !== intent.pluginContentSha256) {
 		reasons.push(reason("carrier-content-sha256-mismatch", `${carrierVersion}: pluginContentSha256=${JSON.stringify(metadata?.pluginContentSha256)} 期望=${intent.pluginContentSha256}`));
 	}
-	return { ok: reasons.length === 0, reasons };
+	return { ok: reasons.length === 0, reasons, observedIntegrity };
 }
 
-/** 证据 bundle 的 expected 坐标必须与意图一致（防止拿另一次发布的证据解锁本次 tag）。 */
-function evidenceCoordinateReasons(bundle, intent) {
-	const expected = bundle.expected ?? {};
+/** 同一 tag 只允许一个活动会话：其它 open 意图阻断主动续写（S1.5 复审 P1-3）。 */
+function requireNoOtherOpenIntents(policy, tag) {
 	const reasons = [];
-	for (const key of ["pluginVersion", "carrierVersion", "build"]) {
-		const value = expected[key];
-		if (value === null || value === undefined) continue;
-		if (String(value) !== String(intent[key])) {
-			reasons.push(reason("evidence-coordinate-mismatch", `bundle.${key}=${value} intent.${key}=${intent[key]}`));
+	for (const intent of (Array.isArray(policy.intents) ? policy.intents : [])) {
+		if (intent.tag === tag) continue;
+		if (["submitted", "unknown"].includes(intent.status)) {
+			reasons.push(reason("release-intent-open", `${intent.tag}（${intent.status}）未关闭：不得在同一时刻推进其它 tag 的写事务`));
 		}
 	}
 	return reasons;
 }
 
 /**
- * `--resume`（一次性恢复出口，#220 S1.5）：仅当 run 证据证明「插件步骤从未开始」、
- * 已发布 carrier 身份与意图期望一致、registry 没有插件正信号时，才允许续跑同 tag 的
- * 剩余插件发布。消耗记录（bundle 摘要 + runId + verdict + operator）写入 intent.recovery。
+ * `record-arm`（#220 S2-lite 必做 1）：在每次 npm publish **之前**把 arm 写进权威账本。
+ * 写失败/冲突 → 调用方（workflow）必须停止，不得发布。
+ */
+async function cmdRecordArm(options) {
+	const policyResult = loadPolicyFile(options.policy);
+	if (!policyResult.ok) return policyResult;
+	const parsedTag = parseReleaseTag(options.tag);
+	if (parsedTag === null) return failResult([reason("tag-version-invalid", String(options.tag))]);
+	if (!["carrier", "plugin"].includes(options.kind)) return failResult([reason("arm-invalid", `--kind=${JSON.stringify(options.kind)} 只接受 carrier/plugin`)]);
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	if (Number.isSafeInteger(options.build) && options.build > 0 && options.build !== intent.build) {
+		return failResult([reason("arm-coordinate-mismatch", `--build=${options.build} intent.build=${intent.build}`)]);
+	}
+	const file = options.kind === "carrier" ? options.carrierFile : options.pluginFile;
+	if (!file) return failResult([reason("arm-file-missing", `${options.kind} arm 必须提供 ${options.kind === "carrier" ? "--carrier-file" : "--plugin-file"}`)]);
+	let facts;
+	try {
+		facts = artifactFacts(file);
+	} catch (error) {
+		return failResult([reason("arm-file-unreadable", `${file}: ${String(error?.message ?? error)}`)]);
+	}
+	const runId = options.runId ?? Number.parseInt(process.env.GITHUB_RUN_ID ?? "", 10);
+	const runAttempt = options.runAttempt ?? Number.parseInt(process.env.GITHUB_RUN_ATTEMPT ?? "", 10);
+	if (!Number.isSafeInteger(runId) || runId <= 0) return failResult([reason("arm-run-id-invalid", `runId=${JSON.stringify(options.runId)}`)]);
+	const eventId = options.eventId ?? `${runId}-${Number.isSafeInteger(runAttempt) && runAttempt > 0 ? runAttempt : 1}-${options.kind}`;
+	const arm = {
+		eventId,
+		attemptId: eventId,
+		kind: options.kind,
+		sri: facts.sri,
+		sha256: facts.sha256,
+		bytes: facts.bytes,
+		armedAt: new Date().toISOString(),
+		runId,
+		runAttempt: Number.isSafeInteger(runAttempt) && runAttempt > 0 ? runAttempt : null,
+		tag: options.tag,
+		build: intent.build,
+		toolsCommit: options.toolsCommit ?? null,
+	};
+	const result = appendArm(policyResult.policy, { tag: options.tag, arm });
+	if (!result.ok) return failResult(result.reasons);
+	if (result.changed) writePolicy(options.out ?? options.policy, result.policy);
+	return { ok: true, reasons: [], changed: result.changed, arm: result.arm, out: result.changed ? (options.out ?? options.policy) : null };
+}
+
+/**
+ * `record-verified`：发布完成、registry 实测可见后追加 verified。SRI 必须等于 arm.sri
+ * （不做任何手填/覆盖）；写失败时调用方不得把该会话当作已收敛。
+ */
+async function cmdRecordVerified(options) {
+	const policyResult = loadPolicyFile(options.policy);
+	if (!policyResult.ok) return policyResult;
+	if (!["carrier", "plugin"].includes(options.kind)) return failResult([reason("arm-invalid", `--kind=${JSON.stringify(options.kind)}`)]);
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const arm = latestArm(intent, options.kind);
+	if (!arm) return failResult([reason("arm-missing", `${options.tag} 没有 ${options.kind} 的 arm：不得凭空写 verified`)]);
+	const version = options.kind === "carrier" ? intent.carrierVersion : intent.pluginVersion;
+	const packageName = readJson(path.join(options.root, "package.json")).name;
+	const snapshot = await readRegistrySnapshot(options, packageName);
+	if (!snapshot.ok) return failResult(snapshot.reasons);
+	if (!snapshot.versions.includes(version)) {
+		return failResult([reason("artifact-not-visible", `${version} 不在 registry versions 中：可见性未确认不得写 verified`)]);
+	}
+	let metadata;
+	try {
+		metadata = snapshot.adapters.npm.viewVersion(packageName, version);
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	const observed = typeof metadata?.dist?.integrity === "string" ? metadata.dist.integrity : null;
+	if (observed === null) return failResult([reason("artifact-identity-missing", `${version}: registry 未给出 dist.integrity`)]);
+	const result = appendVerified(policyResult.policy, {
+		tag: options.tag,
+		kind: options.kind,
+		sri: observed,
+		runId: Number.isSafeInteger(options.runId) && options.runId > 0 ? options.runId : arm.runId,
+		runAttempt: Number.isSafeInteger(options.runAttempt) && options.runAttempt > 0 ? options.runAttempt : arm.runAttempt,
+	});
+	if (!result.ok) return failResult(result.reasons);
+	if (result.changed) writePolicy(options.out ?? options.policy, result.policy);
+	return { ok: true, reasons: [], changed: result.changed, kind: options.kind, sri: observed, out: result.changed ? (options.out ?? options.policy) : null };
+}
+
+/**
+ * `verify-artifact`：恢复时必须发送**原始封存字节**。本命令把待发文件与 arm.sri
+ * （以及 sha256/字节数）逐项比对，任何不符即拒绝（不得重新构建再撞匹配）。
+ */
+function cmdVerifyArtifact(options) {
+	const policyResult = loadPolicyFile(options.policy);
+	if (!policyResult.ok) return policyResult;
+	if (!["carrier", "plugin"].includes(options.kind)) return failResult([reason("arm-invalid", `--kind=${JSON.stringify(options.kind)}`)]);
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const arm = latestArm(intent, options.kind);
+	if (!arm) return failResult([reason("arm-missing", `${options.tag} 没有 ${options.kind} 的 arm`)]);
+	const file = options.kind === "carrier" ? options.carrierFile : options.pluginFile;
+	if (!file) return failResult([reason("arm-file-missing", "verify-artifact 需要 --carrier-file/--plugin-file")]);
+	let facts;
+	try {
+		facts = artifactFacts(file);
+	} catch (error) {
+		return failResult([reason("artifact-unreadable", `${file}: ${String(error?.message ?? error)}`)]);
+	}
+	const reasons = [];
+	if (facts.sri !== arm.sri) reasons.push(reason("artifact-sri-mismatch", `file=${facts.sri} arm=${arm.sri}`));
+	if (facts.sha256 !== arm.sha256) reasons.push(reason("artifact-sha256-mismatch", `file=${facts.sha256} arm=${arm.sha256}`));
+	if (facts.bytes !== arm.bytes) reasons.push(reason("artifact-size-mismatch", `file=${facts.bytes} arm=${arm.bytes}`));
+	if (reasons.length > 0) return failResult(reasons);
+	return { ok: true, reasons: [], verdict: "matches-arm", arm: { eventId: arm.eventId, kind: arm.kind, sri: arm.sri, bytes: arm.bytes }, artifact: { sri: facts.sri, sha256: facts.sha256, bytes: facts.bytes } };
+}
+
+/**
+ * `--resume`（#220 S2-lite 必做 2）：以 arm 账本判定「插件从未派发」，允许续跑同 tag。
+ * 前置：插件 arm 不存在（absent）+ carrier 已 verified + carrier 可见且身份核验 +
+ * 插件无 registry 正信号 + time 可读 + 无其它 open 意图。
  */
 async function cmdResumeIntent(options, policyResult, parsedTag) {
-	const evidenceResult = loadExitEvidence(options);
-	if (!evidenceResult.ok) return failResult(evidenceResult.reasons);
-	const bundle = evidenceResult.bundle;
+	const operatorResult = requireOperator(options);
+	if (!operatorResult.ok) return failResult(operatorResult.reasons);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
 	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
 		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}，无可续跑会话`)]);
 	}
-	const coordReasons = evidenceCoordinateReasons(bundle, intent);
-	if (coordReasons.length > 0) return failResult(coordReasons);
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
 	if (parsedTag.pluginVersion !== intent.pluginVersion || `${parsedTag.pluginVersion}-app` !== intent.carrierVersion) {
 		return failResult([reason("tag-version-mismatch", `tag=${parsedTag.pluginVersion} intent=${intent.pluginVersion}/${intent.carrierVersion}`)]);
 	}
+	const pluginState = armState(intent, "plugin");
+	if (pluginState === "armed") {
+		return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 已有未核销 arm：可能有在途写，只能只读复核或人工核销`)]);
+	}
+	if (pluginState === "verified") {
+		return failResult([reason("plugin-already-published", `${intent.pluginVersion} 已 verified：应走 published 收口，不是 resume`)]);
+	}
+	if (armState(intent, "carrier") !== "verified") {
+		return failResult([reason("carrier-not-verified", `${intent.carrierVersion} 没有 verified 记录：先核 carrier 再续发插件`)]);
+	}
+	const carrierArm = latestArm(intent, "carrier");
 	const packageName = readJson(path.join(options.root, "package.json")).name;
 	const snapshot = await readRegistrySnapshot(options, packageName);
 	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
 	if (!snapshot.versions.includes(intent.carrierVersion)) {
-		return failResult([reason("carrier-not-visible", `${intent.carrierVersion} 不在 registry versions 中：--resume 只用于「carrier 已见、插件未发」`)]);
+		return failResult([reason("carrier-not-visible", `${intent.carrierVersion} 不可见：resume 只用于「carrier 已见、插件未发」`)]);
 	}
-	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion);
+	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
 	if (!identity.ok) return failResult(identity.reasons);
 	const signal = pluginPositiveSignal(snapshot.versions, snapshot.times, intent.pluginVersion);
 	if (signal !== null) {
 		return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：不得续发/重发`)]);
 	}
-	const summary = { ...evidenceSummaryOf(bundle), operator: evidenceResult.operator };
-	// resume 同时把意图从 unknown 归位为 submitted（证据已证明插件未发、carrier 已核身份），
-	// 否则 prepare 仍会因 unknown 阻断，恢复路径等于没有出口。
-	const recovery = attachRecovery(policyResult.policy, { tag: options.tag, action: "resume", evidence: summary, nextStatus: "submitted" });
+	const recovery = attachRecovery(policyResult.policy, {
+		tag: options.tag,
+		action: "resume",
+		nextStatus: "submitted",
+		evidence: {
+			permit: `carrier-arm:${carrierArm.eventId}:${carrierArm.sri}`,
+			runId: carrierArm.runId,
+			verdict: "carrier-verified-plugin-absent",
+			collectedAt: new Date().toISOString(),
+			operator: operatorResult.operator,
+			carrierArm: { eventId: carrierArm.eventId, sri: carrierArm.sri },
+		},
+	});
 	if (!recovery.ok) return failResult(recovery.reasons);
-	const out = options.out ?? options.policy;
-	fs.writeFileSync(out, serializeBuildPolicy(recovery.policy), "utf8");
-	return { ok: true, reasons: [], resumed: true, changed: true, recovery: recovery.recovery, evidence: summary, out };
+	writePolicy(options.out ?? options.policy, recovery.policy);
+	return { ok: true, reasons: [], resumed: true, changed: true, recovery: recovery.recovery, out: options.out ?? options.policy };
 }
 
 /**
- * `--abandon`（一次性放弃出口，#220 S1.5）：证据同样要求「插件步骤从未开始」；
- * 把意图关闭为 failed（带 run 证据），从而释放同 tag 之外的后续分配（同 tag 本身仍不可复用）。
+ * `--abandon`（#220 S2-lite）：carrier 已 verified、插件 arm 不存在、插件无正信号、time 可读
+ * → 关闭为 failed（保留坐标、永久不可复用），解除全局阻断。
  */
 async function cmdAbandonIntent(options, policyResult, parsedTag) {
-	const evidenceResult = loadExitEvidence(options);
-	if (!evidenceResult.ok) return failResult(evidenceResult.reasons);
-	const bundle = evidenceResult.bundle;
+	const operatorResult = requireOperator(options);
+	if (!operatorResult.ok) return failResult(operatorResult.reasons);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
 	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
 		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}`)]);
 	}
-	const coordReasons = evidenceCoordinateReasons(bundle, intent);
-	if (coordReasons.length > 0) return failResult(coordReasons);
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	if (parsedTag.pluginVersion !== intent.pluginVersion) {
+		return failResult([reason("tag-version-mismatch", `tag=${parsedTag.pluginVersion} intent=${intent.pluginVersion}`)]);
+	}
+	const pluginState = armState(intent, "plugin");
+	if (pluginState === "armed") return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 有未核销 arm：不得释放`)]);
+	if (pluginState === "verified") return failResult([reason("plugin-already-published", "插件已 verified：只能 published 收口")]);
+	const carrierArm = latestArm(intent, "carrier");
+	if (armState(intent, "carrier") !== "verified") {
+		return failResult([reason("carrier-not-verified", `${intent.carrierVersion} 没有 verified 记录：abandon 只允许「carrier 已核验」的退休`)]);
+	}
 	const packageName = readJson(path.join(options.root, "package.json")).name;
 	const snapshot = await readRegistrySnapshot(options, packageName);
 	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
+	if (!snapshot.versions.includes(intent.carrierVersion)) {
+		return failResult([reason("carrier-not-visible", `${intent.carrierVersion} 不可见：carrier 未核验不得 abandon`)]);
+	}
+	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
+	if (!identity.ok) return failResult(identity.reasons);
 	const signal = pluginPositiveSignal(snapshot.versions, snapshot.times, intent.pluginVersion);
-	if (signal !== null) {
-		return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：只能走 published，不能 abandon`)]);
-	}
-	const carrierVisible = snapshot.versions.includes(intent.carrierVersion);
-	if (carrierVisible) {
-		// carrier 已可见时，失败结案也必须先证明「可见的字节就是封存期望」——否则是身份冲突。
-		const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion);
-		if (!identity.ok) return failResult(identity.reasons);
-	}
-	const evidence = {
-		schema: 1,
-		kind: "run-plugin-not-dispatched",
-		observedAt: bundle.collectedAt,
-		operator: evidenceResult.operator,
-		authority: `GitHub Actions ${bundle.repo} run ${bundle.runId}`,
-		registry: { carrierVisible, pluginVisible: false },
-		runEvidence: {
-			bundleDigest: bundle.digest,
-			verdict: bundle.verdict,
-			runId: bundle.runId,
-			repo: bundle.repo,
-			headSha: bundle.headSha,
-			tagCommitOid: bundle.tagCommitOid,
-			evidenceSource: bundle.evidenceSource,
-			collectedAt: bundle.collectedAt,
-		},
-	};
-	const marked = markReleaseIntent(policyResult.policy, {
-		tag: options.tag,
-		status: "failed",
-		note: `abandon: plugin-not-dispatched (run ${bundle.runId})`,
-		evidence,
-	});
-	if (!marked.ok) return failResult(marked.reasons);
-	const recovery = attachRecovery(marked.policy, {
+	if (signal !== null) return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：只能 published`)]);
+	const closed = closeRelease(policyResult.policy, {
 		tag: options.tag,
 		action: "abandon",
-		evidence: { ...evidenceSummaryOf(bundle), operator: evidenceResult.operator },
-		allowTerminal: true,
+		operator: operatorResult.operator,
+		carrierArm: { eventId: carrierArm.eventId, sri: carrierArm.sri },
+		note: "carrier verified, plugin arm absent, retire tag",
 	});
-	if (!recovery.ok) return failResult(recovery.reasons);
-	const out = options.out ?? options.policy;
-	fs.writeFileSync(out, serializeBuildPolicy(recovery.policy), "utf8");
-	return { ok: true, reasons: [], abandoned: true, changed: true, status: "failed", recovery: recovery.recovery, out };
-}
-
-/** 证据 bundle → recovery 记录字段（不含原始响应）。 */
-function evidenceSummaryOf(bundle) {
-	return {
-		runId: bundle.runId,
-		runAttempt: bundle.runAttempt ?? null,
-		repo: bundle.repo,
-		verdict: bundle.verdict,
-		collectedAt: bundle.collectedAt,
-		headSha: bundle.headSha,
-		evidenceSource: bundle.evidenceSource,
-		bundleDigest: bundle.digest,
-	};
+	if (!closed.ok) return failResult(closed.reasons);
+	writePolicy(options.out ?? options.policy, closed.policy);
+	return { ok: true, reasons: [], abandoned: true, changed: true, status: "failed", out: options.out ?? options.policy };
 }
 
 /** manifest 封存坐标（可选；显式 --manifest 读失败必须阻断）。 */
@@ -806,13 +956,17 @@ function readManifestCoords(options, parsedTag, build) {
 	return { ok: true, coords: { appVersion, pluginContentSha256: contentSha }, reasons: [] };
 }
 
+/**
+ * `record-intent`（普通路径）：发布前写 submitted 意图 + 封存坐标。
+ * #220 S2-lite：同 tag 幂等只认「坐标 + 封存字节完全一致」；不再有无证据 --resume 捷径。
+ */
 async function cmdRecordIntent(options) {
 	const policyResult = loadPolicyFile(options.policy);
 	if (!policyResult.ok) return policyResult;
 	const parsedTag = parseReleaseTag(options.tag);
 	if (parsedTag === null) return failResult([reason("tag-version-invalid", String(options.tag))]);
-	// #220 S1.5：恢复/放弃是**独立、需要证据**的出口，不创建也不改写意图身份。
 	if (options.abandon && options.resume) return failResult([reason("recovery-action-conflict", "--abandon 与 --resume 互斥")]);
+	// 恢复/放弃出口：独立、以 arm 账本判定（不创建新意图）。
 	if (options.abandon) return cmdAbandonIntent(options, policyResult, parsedTag);
 	if (options.resume) return cmdResumeIntent(options, policyResult, parsedTag);
 
@@ -822,9 +976,7 @@ async function cmdRecordIntent(options) {
 		build = pubspec?.build ?? null;
 	}
 	if (!Number.isSafeInteger(build) || build <= 0) return failResult([reason("build-invalid", String(build))]);
-	// #220 S1-6：期望 integrity 必须由**产物字节**推导，不接受手填字符串。
-	// 手填 expected 等于允许把「另一次构建/别人给的哈希」写进账本，后续一切身份校验都会
-	// 顺着错期望做判断。--integrity 仅在同时给 --carrier-file 时作为交叉核对。
+	// 期望 integrity 必须由**产物字节**推导，不接受手填字符串（--integrity 仅作交叉核对）。
 	if (!options.carrierFile) {
 		if (options.integrity) {
 			return failResult([reason("expected-integrity-not-derived", "拒绝手填 --integrity：期望 integrity 必须由 --carrier-file 的字节实算")]);
@@ -840,6 +992,8 @@ async function cmdRecordIntent(options) {
 	if (options.integrity && options.integrity !== derivedIntegrity) {
 		return failResult([reason("expected-integrity-mismatch", `--integrity=${options.integrity} 与 ${options.carrierFile} 实算=${derivedIntegrity} 不符`)]);
 	}
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
 	const manifestResult = readManifestCoords(options, parsedTag, build);
 	if (!manifestResult.ok) return failResult(manifestResult.reasons);
 	const intent = {
@@ -855,13 +1009,9 @@ async function cmdRecordIntent(options) {
 	};
 	const validation = validateReleaseIntent(intent);
 	if (!validation.ok) return failResult(validation.reasons);
-	// #220 S1.5：同 tag 的幂等只认「坐标与 integrity 完全一致」；不再有「无证据 --resume 直接
-	// 复用 open intent」的捷径（该捷径等于免证据续发同 tag）。
 	const result = applyReleaseIntent(policyResult.policy, intent);
 	if (!result.ok) return failResult(result.reasons);
-	if (result.changed) {
-		fs.writeFileSync(options.out ?? options.policy, serializeBuildPolicy(result.policy), "utf8");
-	}
+	if (result.changed) writePolicy(options.out ?? options.policy, result.policy);
 	return {
 		ok: true,
 		reasons: [],
@@ -871,39 +1021,136 @@ async function cmdRecordIntent(options) {
 	};
 }
 
-function cmdMarkIntent(options) {
-	const policyResult = loadPolicyFile(options.policy);
-	if (!policyResult.ok) return policyResult;
-	let evidence = null;
-	if (options.evidence) {
-		try {
-			evidence = JSON.parse(fs.readFileSync(options.evidence, "utf8"));
-		} catch (error) {
-			return failResult([reason("manual-evidence-unreadable", `${options.evidence}: ${String(error?.message ?? error)}`)]);
+/** `mark-intent --status published`：以双端 verified arm + registry 实测收口，不接受手填。 */
+async function cmdPublishedIntent(options, policyResult, intent) {
+	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
+		if (intent.status === "published") return { ok: true, reasons: [], changed: false, status: "published", out: null };
+		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}`)]);
+	}
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	for (const kind of ["carrier", "plugin"]) {
+		if (armState(intent, kind) !== "verified") {
+			return failResult([reason("arm-not-verified", `${options.tag} 的 ${kind} 未 verified：不得结算 published`)]);
 		}
 	}
+	const packageName = readJson(path.join(options.root, "package.json")).name;
+	const snapshot = await readRegistrySnapshot(options, packageName);
+	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
+	const carrierArm = latestArm(intent, "carrier");
+	const pluginArm = latestArm(intent, "plugin");
+	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
+	if (!identity.ok) return failResult(identity.reasons);
+	if (!snapshot.versions.includes(intent.pluginVersion)) {
+		return failResult([reason("artifact-not-visible", `插件 ${intent.pluginVersion} 不在 versions 中`)]);
+	}
+	let pluginMetadata;
+	try {
+		pluginMetadata = snapshot.adapters.npm.viewVersion(packageName, intent.pluginVersion);
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	const observedPlugin = typeof pluginMetadata?.dist?.integrity === "string" ? pluginMetadata.dist.integrity : null;
+	if (observedPlugin === null) return failResult([reason("artifact-identity-missing", `${intent.pluginVersion}: registry 未给出 dist.integrity`)]);
+	if (observedPlugin !== pluginArm.sri) {
+		return failResult([reason("arm-sri-mismatch", `plugin: registry=${observedPlugin} arm=${pluginArm.sri}`)]);
+	}
+	// 手填值只允许作为交叉核对，绝不覆盖实测。
+	if (options.integrity && options.integrity !== identity.observedIntegrity) {
+		return failResult([reason("integrity-flag-mismatch", `--integrity=${options.integrity} registry=${identity.observedIntegrity}`)]);
+	}
+	if (options.pluginIntegrity && options.pluginIntegrity !== observedPlugin) {
+		return failResult([reason("integrity-flag-mismatch", `--plugin-integrity=${options.pluginIntegrity} registry=${observedPlugin}`)]);
+	}
+	const marked = markReleaseIntent(policyResult.policy, {
+		tag: options.tag,
+		status: "published",
+		note: options.note || "dist-tags verified",
+		integrity: identity.observedIntegrity,
+		pluginIntegrity: observedPlugin,
+	});
+	if (!marked.ok) return failResult(marked.reasons);
+	if (marked.changed) writePolicy(options.out ?? options.policy, marked.policy);
+	return { ok: true, reasons: [], changed: marked.changed, status: "published", out: marked.changed ? (options.out ?? options.policy) : null };
+}
+
+/**
+ * `mark-intent --status failed`：释放型动作，必须与 resume/abandon 同等证据强度。
+ * 只允许两种状态：① 双端 arm 都不存在且 registry 无任何正信号（确实从未发出）；
+ * ② 双端都已 verified（已发布但通道未收敛的退休）。其余（一半在途/一半已发）指向 resume/abandon。
+ */
+async function cmdFailIntent(options, policyResult, intent) {
+	const operatorResult = requireOperator(options);
+	if (!operatorResult.ok) return failResult(operatorResult.reasons);
+	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
+		if (intent.status === "failed") return { ok: true, reasons: [], changed: false, status: "failed", out: null };
+		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}`)]);
+	}
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	for (const kind of ["carrier", "plugin"]) {
+		if (armState(intent, kind) === "armed") {
+			return failResult([reason("arm-unsettled", `${options.tag} 的 ${kind} 有未核销 arm：可能有在途写，不得 failed；请走 resume/abandon 或人工核销`)]);
+		}
+	}
+	const packageName = readJson(path.join(options.root, "package.json")).name;
+	const snapshot = await readRegistrySnapshot(options, packageName);
+	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
+	const carrierState = armState(intent, "carrier");
+	const pluginState = armState(intent, "plugin");
+	const carrierVisible = snapshot.versions.includes(intent.carrierVersion);
+	const pluginVisible = snapshot.versions.includes(intent.pluginVersion);
+	const carrierTime = snapshot.times.value.has(intent.carrierVersion);
+	const pluginTime = snapshot.times.value.has(intent.pluginVersion);
+	let action;
+	if (carrierState === "absent" && pluginState === "absent") {
+		if (carrierVisible || pluginVisible || carrierTime || pluginTime) {
+			return failResult([reason("release-state-needs-recovery", "双端 arm 不存在但 registry 已有正信号：不得 failed，需人工核销或按 published 收口")]);
+		}
+		action = "fail";
+	} else if (carrierState === "verified" && pluginState === "verified") {
+		if (!carrierVisible || !pluginVisible) {
+			return failResult([reason("release-state-needs-recovery", "双端已 verified 但当前不可见：不得 failed，先只读复核")]);
+		}
+		action = "fail";
+	} else {
+		return failResult([reason("release-state-needs-recovery", `当前 arm 状态 carrier=${carrierState} plugin=${pluginState}：部分发布只能走 --resume 或 --abandon`)]);
+	}
+	const closed = closeRelease(policyResult.policy, {
+		tag: options.tag,
+		action,
+		operator: operatorResult.operator,
+		note: options.note || "manual failed (arms prove both ends settled)",
+	});
+	if (!closed.ok) return failResult(closed.reasons);
+	writePolicy(options.out ?? options.policy, closed.policy);
+	return { ok: true, reasons: [], changed: true, status: "failed", out: options.out ?? options.policy };
+}
+
+async function cmdMarkIntent(options) {
+	const policyResult = loadPolicyFile(options.policy);
+	if (!policyResult.ok) return policyResult;
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	if (!["unknown", "published", "failed"].includes(options.status)) {
+		return failResult([reason("release-intent-status-invalid", String(options.status))]);
+	}
+	if (options.status === "failed") return cmdFailIntent(options, policyResult, intent);
+	if (options.status === "published") return cmdPublishedIntent(options, policyResult, intent);
 	const result = markReleaseIntent(policyResult.policy, {
 		tag: options.tag,
-		status: options.status,
+		status: "unknown",
 		note: options.note,
-		integrity: options.integrity ?? null,
-		pluginIntegrity: options.pluginIntegrity ?? null,
-		evidence,
 	});
 	if (!result.ok) return failResult(result.reasons);
-	if (result.changed) fs.writeFileSync(options.out ?? options.policy, serializeBuildPolicy(result.policy), "utf8");
-	const intent = [...(result.policy?.intents ?? [])].reverse().find((entry) => entry.tag === options.tag) ?? null;
-	return {
-		ok: true,
-		reasons: [],
-		changed: result.changed,
-		status: options.status,
-		integrity: intent?.integrity ?? null,
-		pluginIntegrity: intent?.pluginIntegrity ?? null,
-		failedEvidence: intent?.failedEvidence ?? null,
-		out: result.changed ? (options.out ?? options.policy) : null,
-	};
+	if (result.changed) writePolicy(options.out ?? options.policy, result.policy);
+	return { ok: true, reasons: [], changed: result.changed, status: "unknown", out: result.changed ? (options.out ?? options.policy) : null };
 }
+
 
 async function cmdVerifyTags(options) {
 	const adapters = await loadAdapters({
@@ -1148,6 +1395,12 @@ function printHuman(command, result) {
 		if (result.leftoverIntent) {
 			console.log(`WARNING leftover-intent: ${result.leftoverIntent.tag} status=${result.leftoverIntent.status}；发布已完成但意图未关闭，需按 docs/10-release.md §10.3 人工恢复。`);
 		}
+	} else if (command === "record-arm") {
+		console.log(`arm ${result.arm?.kind} recorded: sri=${result.arm?.sri ?? "<none>"} eventId=${result.arm?.eventId ?? "<none>"} changed=${result.changed}`);
+	} else if (command === "record-verified") {
+		console.log(`verified ${result.kind}: sri=${result.sri ?? "<none>"} changed=${result.changed}`);
+	} else if (command === "verify-artifact") {
+		console.log(`artifact matches arm (${result.arm?.kind} ${result.arm?.sri})`);
 	} else if (command === "verify-package") {
 		console.log(`packaged artifacts OK: ${result.pluginVersion} / ${result.carrierVersion} / App ${result.appVersion}`);
 	} else if (command === "verify-tags") {
@@ -1176,7 +1429,10 @@ async function main(argv) {
 		switch (options.command) {
 			case "prepare": result = await cmdPrepare(options); break;
 			case "record-intent": result = await cmdRecordIntent(options); break;
-			case "mark-intent": result = cmdMarkIntent(options); break;
+			case "record-arm": result = await cmdRecordArm(options); break;
+			case "record-verified": result = await cmdRecordVerified(options); break;
+			case "verify-artifact": result = cmdVerifyArtifact(options); break;
+			case "mark-intent": result = await cmdMarkIntent(options); break;
 			case "verify-tags": result = await cmdVerifyTags(options); break;
 			case "verify-readonly": result = await cmdVerifyReadonly(options); break;
 			case "verify-package": result = await cmdVerifyPackage(options); break;

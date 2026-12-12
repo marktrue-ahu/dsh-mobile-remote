@@ -269,3 +269,24 @@ test("#220 S1.5: canonicalJson 与 digest 对键序不敏感", () => {
 	assert.equal(bundle.verdict, VERDICTS.INDETERMINATE);
 	assert.equal(bundle.digest, evidenceDigest(bundle));
 });
+
+test("#220 S2-lite：真实 API 形状（job 显示名/skipped 带时间/多 attempt）→ indeterminate，只能诊断", () => {
+	// 复审用真实事故 run 复演：job.name 是 "Build, verify, and publish npm packages"，
+	// skipped 步骤仍有 started_at/completed_at；这类元数据不能证明「插件未派发」。
+	const real = v341Fixture({
+		jobs: { jobs: [{
+			name: "Build, verify, and publish npm packages",
+			steps: [
+				{ name: "Publish carrier", started_at: "2026-12-10T14:00:00Z", completed_at: "2026-12-10T14:32:42Z", conclusion: "success" },
+				{ name: "Publish plugin", started_at: "2026-12-10T14:32:45Z", completed_at: "2026-12-10T14:32:45Z", conclusion: "skipped" },
+			],
+		}] },
+	});
+	const bundle = buildEvidenceFromFixture(real);
+	assert.equal(bundle.verdict, VERDICTS.INDETERMINATE, "真实 UI 元数据不得被当成未发证明");
+	assert.ok(bundle.reasons.some((item) => item.code === "run-job-ambiguous"));
+	// 授权路径不再消费该模块：release-gate 源码里不得出现 evidence bundle 依赖。
+	const gateSource = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
+	assert.doesNotMatch(gateSource, /from "\.\/release-run-evidence\.mjs"/, "release-gate 不得 import 诊断采集器");
+	assert.doesNotMatch(gateSource, /readEvidenceBundle\s*\(/, "release-gate 不得读取 evidence bundle");
+});
