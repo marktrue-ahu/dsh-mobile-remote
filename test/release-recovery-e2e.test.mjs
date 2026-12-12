@@ -139,6 +139,7 @@ function addTime(fixture, version) {
 const BASE_ARGS = (fixture) => [
 	"record-intent", "--policy", fixture.policyFile, "--tag", TAG, "--build", String(BUILD),
 	"--carrier-file", fixture.carrierFile,
+	"--plugin-file", fixture.pluginFile,
 	"--manifest", path.join(fixture.root, "dsh-mobile-app", "dist", "manifest.json"),
 	"--run-id", "48563212819", "--run-attempt", "1",
 ];
@@ -215,7 +216,30 @@ test("#220 S2-lite 端到端：arm-before-publish 的事故重放（carrier 1 �
 	assert.equal(policy.intents[0].recovery.history.length, 1);
 	assert.match(policy.intents[0].recovery.history[0].permit, /^carrier-arm:/);
 
-	// 6) 恢复只发插件：先 arm 插件，再校验**原始封存字节**，然后才允许发布。
+	// 6) 恢复只发插件：**先**对照首次发布封存的期望校验原字节，**再** arm，然后才发布。
+	//    （修复前 verify-artifact 只认已存在的 arm，而 resume 要求插件 arm 不存在 → 必停 arm-missing。）
+	const artifactOk = run(fixture, [
+		"verify-artifact", "--policy", fixture.policyFile, "--tag", TAG,
+		"--kind", "plugin", "--plugin-file", fixture.pluginFile,
+	]);
+	assert.equal(artifactOk.status, 0, artifactOk.stdout + artifactOk.stderr);
+	assert.equal(JSON.parse(artifactOk.stdout).verdict, "matches-sealed-expectation");
+	const rebuiltFile = path.join(fixture.dir, "plugin-rebuilt.tgz");
+	fs.writeFileSync(rebuiltFile, Buffer.from("rebuilt plugin bytes (non-deterministic build)"));
+	const artifactBad = run(fixture, [
+		"verify-artifact", "--policy", fixture.policyFile, "--tag", TAG,
+		"--kind", "plugin", "--plugin-file", rebuiltFile,
+	]);
+	assert.equal(artifactBad.status, 1);
+	assert.ok(JSON.parse(artifactBad.stdout).reasons.some((entry) => entry.code === "artifact-sri-mismatch"));
+	// 重建字节也不得被 arm（arm 必须与封存期望一致）。
+	const rebuiltArm = run(fixture, [
+		"record-arm", "--policy", fixture.policyFile, "--tag", TAG, "--kind", "plugin",
+		"--plugin-file", rebuiltFile, "--run-id", "48563212820", "--run-attempt", "1",
+	]);
+	assert.equal(rebuiltArm.status, 1);
+	assert.ok(JSON.parse(rebuiltArm.stdout).reasons.some((entry) => entry.code === "arm-sri-mismatch"));
+
 	const armPlugin = run(fixture, [
 		"record-arm", "--policy", fixture.policyFile, "--tag", TAG, "--kind", "plugin",
 		"--plugin-file", fixture.pluginFile, "--run-id", "48563212820", "--run-attempt", "1",
@@ -230,22 +254,6 @@ test("#220 S2-lite 端到端：arm-before-publish 的事故重放（carrier 1 �
 	]);
 	assert.equal(secondArm.status, 1);
 	assert.ok(JSON.parse(secondArm.stdout).reasons.some((entry) => entry.code === "arm-already-open"));
-
-	// 原封存字节校验：恢复时不得重建（重建字节会被 verify-artifact 拒绝）。
-	const artifactOk = run(fixture, [
-		"verify-artifact", "--policy", fixture.policyFile, "--tag", TAG,
-		"--kind", "plugin", "--plugin-file", fixture.pluginFile,
-	]);
-	assert.equal(artifactOk.status, 0, artifactOk.stdout + artifactOk.stderr);
-	assert.equal(JSON.parse(artifactOk.stdout).verdict, "matches-arm");
-	const rebuiltFile = path.join(fixture.dir, "plugin-rebuilt.tgz");
-	fs.writeFileSync(rebuiltFile, Buffer.from("rebuilt plugin bytes (non-deterministic build)"));
-	const artifactBad = run(fixture, [
-		"verify-artifact", "--policy", fixture.policyFile, "--tag", TAG,
-		"--kind", "plugin", "--plugin-file", rebuiltFile,
-	]);
-	assert.equal(artifactBad.status, 1);
-	assert.ok(JSON.parse(artifactBad.stdout).reasons.some((entry) => entry.code === "artifact-sri-mismatch"));
 
 	// 7) 只发插件一次（原始字节），carrier 不再发送。
 	assert.equal(publishArtifact(fixture, { version: PLUGIN_VERSION, integrity: pluginSri }), true);

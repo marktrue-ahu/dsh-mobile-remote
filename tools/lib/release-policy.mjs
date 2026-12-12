@@ -873,6 +873,20 @@ export function validateReleaseIntent(intent) {
 	if (intent.runAttempt !== undefined && !isPositiveInteger(intent.runAttempt)) {
 		reasons.push(reason("release-intent-invalid", `非法 runAttempt: ${JSON.stringify(intent.runAttempt)}`));
 	}
+	if (intent.ledger !== undefined && intent.ledger !== LEDGER_VERSION) {
+		reasons.push(reason("release-intent-invalid", `ledger=${JSON.stringify(intent.ledger)} 只支持 ${LEDGER_VERSION}`));
+	}
+	if (intent.sealed !== undefined) {
+		const sealed = intent.sealed;
+		const validEntry = (entry) => entry !== null && typeof entry === "object" && !Array.isArray(entry)
+			&& typeof entry.sri === "string" && INTEGRITY_RE.test(entry.sri)
+			&& typeof entry.sha256 === "string" && /^[0-9a-f]{64}$/.test(entry.sha256)
+			&& isPositiveInteger(entry.bytes);
+		if (sealed === null || typeof sealed !== "object" || Array.isArray(sealed)
+			|| !validEntry(sealed.carrier) || !validEntry(sealed.plugin)) {
+			reasons.push(reason("release-intent-invalid", "sealed 必须是 {carrier:{sri,sha256,bytes},plugin:{...}}"));
+		}
+	}
 	for (const arm of Array.isArray(intent.arms) ? intent.arms : []) {
 		const armValidation = validateArm(arm);
 		if (!armValidation.ok) reasons.push(...armValidation.reasons);
@@ -949,7 +963,7 @@ export function applyReleaseIntent(policy, input) {
 	};
 	// #220 S1.5：发布前封存的坐标（manifest 内容标识 / App 版本）与 CI run 坐标必须随意图保存，
 	// 否则恢复出口无法核「已发布 carrier 的字节与内容标识是否就是当初封存的那一份」。
-	for (const key of ["pluginContentSha256", "appVersion", "runId", "runAttempt"]) {
+	for (const key of ["pluginContentSha256", "appVersion", "runId", "runAttempt", "ledger", "sealed"]) {
 		if (input?.[key] !== undefined) candidate[key] = input[key];
 	}
 	if (candidate.integrity === undefined) delete candidate.integrity;
@@ -1129,6 +1143,9 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 	}
 	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false, recovery: null };
 	const current = intents[index];
+	if (!isLedgerTracked(current)) {
+		return { ok: false, policy: null, reasons: [reason("legacy-unproven", `${tag} 是账本前意图：禁止恢复动作`)], changed: false, recovery: null };
+	}
 	const terminal = current.status === "published" || current.status === "failed";
 	if (terminal && !allowTerminal) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false, recovery: null };
@@ -1182,6 +1199,42 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 //   - verified 记录只能由 registry 实测 SRI 与 arm.sri 相等时追加（发布完成的证据）。
 
 const ARM_KINDS = Object.freeze(["carrier", "plugin"]);
+
+/** #220 S2-lite 收口：新意图的账本标记。缺这个标记的意图 = legacy（无 arms 证据，一律不可释放）。 */
+export const LEDGER_VERSION = 2;
+
+/** 意图是否由 arm 账本创建（可判定「未派发」）。legacy 意图一律 false。 */
+export function isLedgerTracked(intent) {
+	// 账本标记是唯一判据：arms 可以不存在（= 从未 arm）。缺标记的旧意图才是 legacy。
+	return intent?.ledger === LEDGER_VERSION;
+}
+
+/**
+ * 释放型动作的 legacy 守卫（复审 P1-3）：没有账本标记的旧意图（例如 v3.4.1 的
+ * `legacy-b514194 unknown/build81`）没有 arms，**不得**被当作「双端未发」清槽。
+ * 只能走平台侧人工核销（另立放行门），代码层一律 fail-closed。
+ */
+export function assertLedgerTracked(intent) {
+	if (isLedgerTracked(intent)) return { ok: true, reasons: [] };
+	return {
+		ok: false,
+		reasons: [reason("legacy-unproven", `${intent?.tag ?? "<tag>"} 是账本前（legacy）意图：没有 arms 证据，禁止任何释放/恢复动作；按 §10.3 走平台侧人工核销`)],
+	};
+}
+
+/**
+ * 首次发布时封存的产物期望（#220 S2-lite 收口，复审 P1-1/P1-4）：
+ * `record-intent` 从构建产物实算 carrier/plugin 的 SRI/sha256/bytes 并写入意图。
+ * 恢复时 `verify-artifact` 对照**这份期望**（而不是「已存在的 arm」），因此顺序是
+ * verify → arm → publish，不再自相矛盾。
+ */
+export function sealedExpectation(intent, kind) {
+	const sealed = intent?.sealed;
+	if (sealed === null || typeof sealed !== "object" || Array.isArray(sealed)) return null;
+	const entry = sealed[kind];
+	if (entry === null || typeof entry !== "object" || Array.isArray(entry)) return null;
+	return typeof entry.sri === "string" ? entry : null;
+}
 
 function isHex(value, length) {
 	return typeof value === "string" && new RegExp(`^[0-9a-f]{${length}}$`).test(value);
@@ -1270,6 +1323,9 @@ export function appendArm(policy, { tag, arm } = {}) {
 	}
 	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false, arm: null };
 	const current = intents[index];
+	if (!isLedgerTracked(current)) {
+		return { ok: false, policy: null, reasons: [reason("legacy-unproven", `${tag} 是账本前意图：不得补记 arm（无法证明首发原件）`)], changed: false, arm: null };
+	}
 	if (!OPEN_INTENT_STATUSES.includes(current.status)) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}，不得再 arm`)], changed: false, arm: null };
 	}
@@ -1282,6 +1338,20 @@ export function appendArm(policy, { tag, arm } = {}) {
 			return { ok: true, policy, reasons: [], changed: false, arm: sameEvent };
 		}
 		return { ok: false, policy: null, reasons: [reason("arm-event-conflict", `eventId=${arm.eventId} 已存在且内容不同（同 id 异数据拒绝）`)], changed: false, arm: null };
+	}
+	// 首发原件守卫：arm 必须与首次发布封存的双产物期望完全一致（重建字节在这里被拒）。
+	const sealed = sealedExpectation(current, arm.kind);
+	if (sealed === null) {
+		return { ok: false, policy: null, reasons: [reason("sealed-expectation-missing", `${tag} 缺少 ${arm.kind} 的封存期望：无法证明这是首发原件`)], changed: false, arm: null };
+	}
+	if (arm.sri !== sealed.sri || arm.sha256 !== sealed.sha256 || arm.bytes !== sealed.bytes) {
+		return {
+			ok: false,
+			policy: null,
+			reasons: [reason("arm-sri-mismatch", `${arm.kind}: arm=${arm.sri}/${arm.sha256}/${arm.bytes} sealed=${sealed.sri}/${sealed.sha256}/${sealed.bytes}`)],
+			changed: false,
+			arm: null,
+		};
 	}
 	const state = armState(current, arm.kind);
 	if (state === "armed") {
@@ -1312,6 +1382,9 @@ export function appendVerified(policy, { tag, kind, sri, sha256 = null, runId = 
 	}
 	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
 	const current = intents[index];
+	if (!isLedgerTracked(current)) {
+		return { ok: false, policy: null, reasons: [reason("legacy-unproven", `${tag} 是账本前意图：不得写 verified`)], changed: false };
+	}
 	const arm = latestArm(current, kind);
 	if (arm === null) {
 		return { ok: false, policy: null, reasons: [reason("arm-missing", `${tag} 没有 ${kind} 的 arm：不得凭空写 verified`)], changed: false };
@@ -1370,6 +1443,9 @@ export function closeRelease(policy, { tag, action, operator, at = new Date().to
 	}
 	if (index === -1) return { ok: false, policy: null, reasons: [reason("release-intent-missing", String(tag))], changed: false };
 	const current = intents[index];
+	if (!isLedgerTracked(current)) {
+		return { ok: false, policy: null, reasons: [reason("legacy-unproven", `${tag} 是账本前意图：没有 arms 证据，不得释放`)], changed: false };
+	}
 	if (!OPEN_INTENT_STATUSES.includes(current.status)) {
 		return { ok: false, policy: null, reasons: [reason("release-intent-conflict", `${tag} 已处于终态 ${current.status}`)], changed: false };
 	}

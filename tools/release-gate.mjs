@@ -43,6 +43,10 @@ import {
 	reason,
 	attachRecovery,
 	closeRelease,
+	assertLedgerTracked,
+	isLedgerTracked,
+	sealedExpectation,
+	LEDGER_VERSION,
 	appendArm,
 	appendVerified,
 	armState,
@@ -73,6 +77,8 @@ const USAGE = `用法:
         [--run-id N] [--root DIR] [--registry URL] [--adapters MODULE] [--out FILE] [--json]
   node tools/release-gate.mjs verify-artifact --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
         --carrier-file FILE | --plugin-file FILE [--json]
+  node tools/release-gate.mjs assert-staging --publish-tag TAG [--json]
+        （发布前断言 npm publish 只写 staging；app/latest/alpha/rc 一律拒绝）
   node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
         --status unknown|published|failed [--note TEXT] [--operator NAME]
         [--integrity sha512-...] [--plugin-integrity sha512-...] [--out FILE] [--json]
@@ -121,6 +127,7 @@ function parseArgs(rawArgv) {
 		pluginFile: null,
 		toolsCommit: null,
 		eventId: null,
+		publishTag: null,
 		pluginVersion: null,
 		carrierVersion: null,
 		pluginTag: null,
@@ -161,6 +168,7 @@ function parseArgs(rawArgv) {
 			case "--plugin-file": options.pluginFile = path.resolve(take(++index)); break;
 			case "--tools-commit": options.toolsCommit = take(++index); break;
 			case "--event-id": options.eventId = take(++index); break;
+			case "--publish-tag": options.publishTag = take(++index); break;
 			case "--plugin-version": options.pluginVersion = take(++index); break;
 			case "--carrier-version": options.carrierVersion = take(++index); break;
 			case "--plugin-tag": options.pluginTag = take(++index); break;
@@ -273,6 +281,14 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	// 普通重跑不得再发布。这是 arm 作为发布前置条件的直接后果。
 	const preparedIntent = latestReleaseIntent(buildPolicy, tag);
 	if (preparedIntent) {
+		// #220 收口（复审 P1-3）：账本前的 open 意图没有 arms 证据，不能走新发布/恢复流程；
+		// 已终态的历史 tag 只读重跑不受影响。
+		if (OPEN_INTENT_STATUSES.includes(preparedIntent.status) && !isLedgerTracked(preparedIntent)) {
+			return failResult(
+				[reason("legacy-unproven", `${tag} 的未结意图是账本前（legacy）格式：没有 arms 证据，按 §10.3 走平台侧人工核销`)],
+				{ state: "legacy" },
+			);
+		}
 		for (const kind of ["carrier", "plugin"]) {
 			if (armState(preparedIntent, kind) === "armed") {
 				return failResult(
@@ -537,19 +553,18 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 }
 
 function gatePrepareEnv(result) {
-	// 稳定版 latest 不回退、或 alpha/rc channel 不比候选新时，不能直接 `npm publish --tag <channel>`
-	// （那会无条件移动 channel），改用临时 staging tag 发布，再由显式 dist-tag 步骤按决策前进。
-	const stableKeep = result.tagKind === "stable" && result.latestDecision === "keep";
-	const channelStaging = result.tagKind !== "stable" && result.channelDecision === "staging";
-	const stagingTag = stableKeep ? "release-staging" : `${result.pluginTag}-staging`;
+	// #220 收口（复审 P1-4）：**npm publish 一律只写 staging**。消费者通道（app / latest /
+	// alpha / rc）只能由后续显式 `npm dist-tag add` 在双包身份核验之后移动；publish 自身
+	// 绝不携带消费者 tag（否则「carrier 已提交→超时→插件未发」的事故形态会提前移动通道）。
+	const stagingTag = "release-staging";
 	return {
 		TAG: result.tag,
 		TAG_KIND: result.tagKind,
 		PLUGIN_VERSION: result.pluginVersion,
 		PLUGIN_TAG: result.pluginTag,
-		PLUGIN_PUBLISH_TAG: stableKeep || channelStaging ? stagingTag : result.pluginTag,
+		PLUGIN_PUBLISH_TAG: stagingTag,
 		PLUGIN_STAGING_TAG: stagingTag,
-		CARRIER_PUBLISH_TAG: result.appDecision === "move" ? "app" : "app-staging",
+		CARRIER_PUBLISH_TAG: "app-staging",
 		APP_STAGING_TAG: "app-staging",
 		CHANNEL_DECISION: result.channelDecision,
 		CHANNEL_DECISION_REASON: result.channelDecisionReason,
@@ -759,6 +774,8 @@ async function cmdRecordVerified(options) {
 	if (!["carrier", "plugin"].includes(options.kind)) return failResult([reason("arm-invalid", `--kind=${JSON.stringify(options.kind)}`)]);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
 	const arm = latestArm(intent, options.kind);
 	if (!arm) return failResult([reason("arm-missing", `${options.tag} 没有 ${options.kind} 的 arm：不得凭空写 verified`)]);
 	const version = options.kind === "carrier" ? intent.carrierVersion : intent.pluginVersion;
@@ -792,14 +809,36 @@ async function cmdRecordVerified(options) {
  * `verify-artifact`：恢复时必须发送**原始封存字节**。本命令把待发文件与 arm.sri
  * （以及 sha256/字节数）逐项比对，任何不符即拒绝（不得重新构建再撞匹配）。
  */
+/** 消费者通道名：npm publish 绝不允许直接写这些 tag（只能由显式 dist-tag add 移动）。 */
+const CONSUMER_TAGS = Object.freeze(["app", "latest", "alpha", "rc"]);
+
+/**
+ * `assert-staging`（#220 收口）：发布前断言本次 `npm publish --tag` 只写 staging。
+ * 任何消费者通道（app/latest/alpha/rc）或未知非 staging 名一律拒绝——workflow 在每次
+ * npm publish 之前调用；直写消费者通道的 publish 视为缺陷。
+ */
+function cmdAssertStaging(options) {
+	const tag = String(options.publishTag ?? "").trim();
+	if (tag === "") return failResult([reason("publish-tag-missing", "assert-staging 需要 --publish-tag")]);
+	if (CONSUMER_TAGS.includes(tag)) {
+		return failResult([reason("publish-tag-consumer-forbidden", `publish tag=${tag} 是消费者通道：npm publish 只允许 staging，消费者通道必须由显式 dist-tag 在核验后移动`)]);
+	}
+	if (!/^[a-z0-9][a-z0-9._-]*-staging$/.test(tag)) {
+		return failResult([reason("publish-tag-not-staging", `publish tag=${JSON.stringify(tag)} 不是 staging 名（应为 <name>-staging）`)]);
+	}
+	return { ok: true, reasons: [], publishTag: tag, verdict: "staging-only" };
+}
+
 function cmdVerifyArtifact(options) {
 	const policyResult = loadPolicyFile(options.policy);
 	if (!policyResult.ok) return policyResult;
 	if (!["carrier", "plugin"].includes(options.kind)) return failResult([reason("arm-invalid", `--kind=${JSON.stringify(options.kind)}`)]);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
-	const arm = latestArm(intent, options.kind);
-	if (!arm) return failResult([reason("arm-missing", `${options.tag} 没有 ${options.kind} 的 arm`)]);
+	const sealed = sealedExpectation(intent, options.kind);
+	if (sealed === null) {
+		return failResult([reason("sealed-expectation-missing", `${options.tag} 没有 ${options.kind} 的封存期望（legacy 意图无法证明原件，禁止恢复）`)]);
+	}
 	const file = options.kind === "carrier" ? options.carrierFile : options.pluginFile;
 	if (!file) return failResult([reason("arm-file-missing", "verify-artifact 需要 --carrier-file/--plugin-file")]);
 	let facts;
@@ -809,11 +848,11 @@ function cmdVerifyArtifact(options) {
 		return failResult([reason("artifact-unreadable", `${file}: ${String(error?.message ?? error)}`)]);
 	}
 	const reasons = [];
-	if (facts.sri !== arm.sri) reasons.push(reason("artifact-sri-mismatch", `file=${facts.sri} arm=${arm.sri}`));
-	if (facts.sha256 !== arm.sha256) reasons.push(reason("artifact-sha256-mismatch", `file=${facts.sha256} arm=${arm.sha256}`));
-	if (facts.bytes !== arm.bytes) reasons.push(reason("artifact-size-mismatch", `file=${facts.bytes} arm=${arm.bytes}`));
+	if (facts.sri !== sealed.sri) reasons.push(reason("artifact-sri-mismatch", `file=${facts.sri} sealed=${sealed.sri}`));
+	if (facts.sha256 !== sealed.sha256) reasons.push(reason("artifact-sha256-mismatch", `file=${facts.sha256} sealed=${sealed.sha256}`));
+	if (facts.bytes !== sealed.bytes) reasons.push(reason("artifact-size-mismatch", `file=${facts.bytes} sealed=${sealed.bytes}`));
 	if (reasons.length > 0) return failResult(reasons);
-	return { ok: true, reasons: [], verdict: "matches-arm", arm: { eventId: arm.eventId, kind: arm.kind, sri: arm.sri, bytes: arm.bytes }, artifact: { sri: facts.sri, sha256: facts.sha256, bytes: facts.bytes } };
+	return { ok: true, reasons: [], verdict: "matches-sealed-expectation", sealed: { kind: options.kind, sri: sealed.sri, bytes: sealed.bytes }, artifact: { sri: facts.sri, sha256: facts.sha256, bytes: facts.bytes } };
 }
 
 /**
@@ -826,6 +865,8 @@ async function cmdResumeIntent(options, policyResult, parsedTag) {
 	if (!operatorResult.ok) return failResult(operatorResult.reasons);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
 	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
 		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}，无可续跑会话`)]);
 	}
@@ -886,6 +927,8 @@ async function cmdAbandonIntent(options, policyResult, parsedTag) {
 	if (!operatorResult.ok) return failResult(operatorResult.reasons);
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
 	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
 	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
 		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}`)]);
 	}
@@ -983,14 +1026,26 @@ async function cmdRecordIntent(options) {
 		}
 		return failResult([reason("expected-integrity-missing", "record-intent 必须提供 --carrier-file（期望 integrity 由产物字节推导）")]);
 	}
-	let derivedIntegrity;
+	let carrierFacts;
 	try {
-		derivedIntegrity = fileIntegrity(options.carrierFile);
+		carrierFacts = artifactFacts(options.carrierFile);
 	} catch (error) {
 		return failResult([reason("carrier-file-unreadable", `${options.carrierFile}: ${String(error?.message ?? error)}`)]);
 	}
+	const derivedIntegrity = carrierFacts.sri;
 	if (options.integrity && options.integrity !== derivedIntegrity) {
 		return failResult([reason("expected-integrity-mismatch", `--integrity=${options.integrity} 与 ${options.carrierFile} 实算=${derivedIntegrity} 不符`)]);
+	}
+	// #220 S2-lite 收口：首次发布就封存**双产物**期望（SRI/sha256/bytes）。恢复时
+	// verify-artifact 对照这份期望，因此顺序是 verify → arm → publish（不再要求先有 arm）。
+	if (!options.pluginFile) {
+		return failResult([reason("sealed-plugin-missing", "record-intent 必须提供 --plugin-file（封存插件期望 SRI/sha256/bytes，恢复要对照原件）")]);
+	}
+	let pluginFacts;
+	try {
+		pluginFacts = artifactFacts(options.pluginFile);
+	} catch (error) {
+		return failResult([reason("plugin-file-unreadable", `${options.pluginFile}: ${String(error?.message ?? error)}`)]);
 	}
 	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
 	if (otherOpen.length > 0) return failResult(otherOpen);
@@ -1003,6 +1058,12 @@ async function cmdRecordIntent(options) {
 		build,
 		integrity: derivedIntegrity,
 		status: "submitted",
+		// 账本标记：缺这个标记的旧意图一律 legacy（无 arms 证据，不可释放）。
+		ledger: LEDGER_VERSION,
+		sealed: {
+			carrier: { sri: carrierFacts.sri, sha256: carrierFacts.sha256, bytes: carrierFacts.bytes },
+			plugin: { sri: pluginFacts.sri, sha256: pluginFacts.sha256, bytes: pluginFacts.bytes },
+		},
 		...(manifestResult.coords ?? {}),
 		...(Number.isSafeInteger(options.runId) && options.runId > 0 ? { runId: options.runId } : {}),
 		...(Number.isSafeInteger(options.runAttempt) && options.runAttempt > 0 ? { runAttempt: options.runAttempt } : {}),
@@ -1064,6 +1125,29 @@ async function cmdPublishedIntent(options, policyResult, intent) {
 	if (options.pluginIntegrity && options.pluginIntegrity !== observedPlugin) {
 		return failResult([reason("integrity-flag-mismatch", `--plugin-integrity=${options.pluginIntegrity} registry=${observedPlugin}`)]);
 	}
+	// #220 收口：published 必须带通道收敛证据（复用 verify-readonly 的判定）。
+	const parsedTag = parseReleaseTag(options.tag);
+	let distTags;
+	try {
+		distTags = snapshot.adapters.npm.distTags(packageName);
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	const convergence = channelConvergence({
+		tagKind: parsedTag?.kind ?? "stable",
+		pluginVersion: intent.pluginVersion,
+		channelTag: parsedTag?.kind ?? null,
+		channelCurrent: distTags?.[parsedTag?.kind ?? ""] ?? null,
+		latestCurrent: distTags?.latest ?? null,
+	});
+	if (!convergence.ok) return failResult(convergence.reasons);
+	const appParsed = parseCarrierVersion(distTags?.app ?? "");
+	if (appParsed === null) {
+		return failResult([reason("app-pointer-not-carrier", `app=${JSON.stringify(distTags?.app ?? null)}：published 前 app 必须指向合法 carrier`)]);
+	}
+	if (compareSemver(appParsed.pluginVersion, intent.pluginVersion) < 0) {
+		return failResult([reason("app-pointer-rolled-back", `app=${distTags.app} 早于 ${intent.pluginVersion}：通道未收敛`)]);
+	}
 	const marked = markReleaseIntent(policyResult.policy, {
 		tag: options.tag,
 		status: "published",
@@ -1088,6 +1172,8 @@ async function cmdFailIntent(options, policyResult, intent) {
 		if (intent.status === "failed") return { ok: true, reasons: [], changed: false, status: "failed", out: null };
 		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}`)]);
 	}
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
 	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
 	if (otherOpen.length > 0) return failResult(otherOpen);
 	for (const kind of ["carrier", "plugin"]) {
@@ -1400,7 +1486,9 @@ function printHuman(command, result) {
 	} else if (command === "record-verified") {
 		console.log(`verified ${result.kind}: sri=${result.sri ?? "<none>"} changed=${result.changed}`);
 	} else if (command === "verify-artifact") {
-		console.log(`artifact matches arm (${result.arm?.kind} ${result.arm?.sri})`);
+		console.log(`artifact matches sealed expectation (${result.sealed?.kind} ${result.sealed?.sri})`);
+	} else if (command === "assert-staging") {
+		console.log(`publish tag OK (staging-only): ${result.publishTag}`);
 	} else if (command === "verify-package") {
 		console.log(`packaged artifacts OK: ${result.pluginVersion} / ${result.carrierVersion} / App ${result.appVersion}`);
 	} else if (command === "verify-tags") {
@@ -1432,6 +1520,7 @@ async function main(argv) {
 			case "record-arm": result = await cmdRecordArm(options); break;
 			case "record-verified": result = await cmdRecordVerified(options); break;
 			case "verify-artifact": result = cmdVerifyArtifact(options); break;
+			case "assert-staging": result = cmdAssertStaging(options); break;
 			case "mark-intent": result = await cmdMarkIntent(options); break;
 			case "verify-tags": result = await cmdVerifyTags(options); break;
 			case "verify-readonly": result = await cmdVerifyReadonly(options); break;
