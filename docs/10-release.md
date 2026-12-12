@@ -214,9 +214,9 @@ node dsh-mobile-app/tools/publish-carrier-check.mjs dsh-mobile-app/dist
 # 或：bash dsh-mobile-app/tools/package-release.sh --check-only dsh-mobile-app/dist
 ```
 
-校验内容：载体发布元数据（`private=false`、`publishConfig.access=public`、`publishConfig.tag=app` 且非 latest、`files` 含 APK 与 `manifest.json`、version=`X.Y.Z-app` 且与主包版本配对、license/description/repository 齐备）；主包精确别名；清单 ↔ APK ↔ 构建记录 ↔ 载体 tarball 的 size/sha256；`npm pack --dry-run` 打包内容恰为 APK + 清单 + README + LICENSE + package.json。
+校验内容：载体发布元数据（`private=false`、`publishConfig.access=public`、`publishConfig.tag=app-staging` 且非 latest——**裸 `npm publish` 只落 staging，不移动消费者 `app` 通道**，app 只能由发布方案里显式的 `--tag app` 移动、`files` 含 APK 与 `manifest.json`、version=`X.Y.Z-app` 且与主包版本配对、license/description/repository 齐备）；主包精确别名；清单 ↔ APK ↔ 构建记录 ↔ 载体 tarball 的 size/sha256；`npm pack --dry-run` 打包内容恰为 APK + 清单 + README + LICENSE + package.json。
 
-输出逐条 `PASS/FAIL`；失败行带稳定 reason（如 `carrier-publish-tag-not-app`），结尾 `RESULT: FAIL` 且退出码非 0。
+输出逐条 `PASS/FAIL`；失败行带稳定 reason（如 `carrier-publish-tag-not-staging`），结尾 `RESULT: FAIL` 且退出码非 0。
 
 ### 5.2 清单严格校验（发布目录内部一致性）
 

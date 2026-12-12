@@ -9,7 +9,8 @@
 //
 // 预检内容：
 //   1. 载体 package.json 的发布元数据：private=false、publishConfig.access=public、
-//      publishConfig.tag=app（绝 latest）、files 含 APK 与 manifest.json、
+//      publishConfig.tag=app-staging（裸发布只落 staging，不移动 app 通道；绝 latest）、
+//      files 含 APK 与 manifest.json、
 //      version=`X.Y.Z-app` 且与主插件版本严格配对、license/description/repository 齐备；
 //   2. 两条版本配对：主包 package.json `X.Y.Z` ↔ 清单 plugin.version ↔ 载体 `X.Y.Z-app`，
 //      主包对载体的 optionalDependencies 别名必须是精确 `npm:<name>@X.Y.Z-app`；
@@ -39,7 +40,7 @@
 //               carrier-plugin-size-mismatch、carrier-plugin-sha256-mismatch …（复用共享红线）
 //   发布元数据：carrier-publish-name-mismatch、carrier-publish-version-not-app-suffix、
 //               carrier-publish-version-mismatch、carrier-publish-private-not-false、
-//               carrier-publish-access-not-public、carrier-publish-tag-not-app、
+//               carrier-publish-access-not-public、carrier-publish-tag-not-staging、
 //               carrier-publish-tag-latest、carrier-publish-files-missing-apk、
 //               carrier-publish-files-missing-manifest、carrier-publish-license-missing/mismatch、
 //               carrier-publish-description-missing、carrier-publish-repository-missing/mismatch
@@ -375,10 +376,11 @@ function main() {
 
 		// ── `npm pack --dry-run --json --offline`：真正的打包视图（不写盘、不联网）──
 		check({
-			name: "发布方案：dist-tag 固定 app，发布命令必须带 --tag app（永不 latest）",
-			pass: carrierPkg?.publishConfig?.tag === "app",
+			// #220 S1-6：包内 tag 必须是 app-staging（裸发布不移动 app）；发布方案仍显式 --tag app。
+			name: "发布方案：包内 publishConfig.tag=app-staging，裸发布不移动 app；发布命令必须显式 --tag app（永不 latest）",
+			pass: carrierPkg?.publishConfig?.tag === "app-staging",
 			detail: `publishConfig.tag=${carrierPkg?.publishConfig?.tag ?? "<缺失>"}`,
-			code: "carrier-publish-tag-not-app",
+			code: "carrier-publish-tag-not-staging",
 		});
 		const pack = npmPackDryRun(carrierDir);
 		const packTail = String(pack.stderr || pack.stdout || "").trim().split(/\r?\n/).slice(-3).join(" | ");

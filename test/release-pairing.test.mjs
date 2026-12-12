@@ -14,6 +14,8 @@ import crypto from "node:crypto";
 import {
 	appendFile, chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile,
 } from "node:fs/promises";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -320,17 +322,18 @@ test("正常顺序：先插件 tgz 后载体；清单/载体/APK/tgz 四者一�
 		);
 		assert.deepEqual(await readFile(join(extracted.packageDir, APK_FILE)), APK_BYTES);
 
-		// npm 发布元数据（P3-A：载体发布到 npm，dist-tag 固定 app）
+		// npm 发布元数据（P3-A；#220 S1-6：包内默认 app-staging，裸发布不移动 app 通道）
 		assert.equal(carrierPkg.private, false, "private 必须显式 false 才能 npm publish");
-		assert.deepEqual(carrierPkg.publishConfig, { access: "public", tag: "app" }, "dist-tag 固定 app，绝不用 latest");
+		assert.deepEqual(carrierPkg.publishConfig, { access: "public", tag: "app-staging" }, "包内默认 app-staging：裸发布不移动 app，绝不用 latest");
 		assert.equal(carrierPkg.license, "MIT", "license 继承主包");
 		assert.equal(carrierPkg.repository?.url, "git+https://example.com/fixture.git", "repository 继承主包");
 		assert.ok(String(carrierPkg.description ?? "").trim() !== "", "description 非空");
-		assertPassLine(build, "publishConfig.tag 必须是 app");
+		assertPassLine(build, "publishConfig.tag 必须是 app-staging");
 		// 发布 tag 契约（task-28）：稳定版主插件用 latest；载体恒为 app。
 		// issue #113：builder 只报告 CI 期望 tag，不再打印手工 npm publish 命令行（公共发布由 tag 触发 CI）。
 		assert.match(build.stdout, /插件期望 tag\s*:\s*latest/, "稳定版主插件期望 tag 必须是 latest");
-		assert.match(build.stdout, /载体期望 tag\s*:\s*app/, "载体期望 tag 必须是 app");
+		assert.match(build.stdout, /载体期望 tag\s*:\s*app/, "载体消费者通道仍是 app");
+		assert.match(build.stdout, /裸发布落地\s*:\s*app-staging/, "必须说明包内默认 tag=app-staging（裸发布不移动 app）");
 		assert.doesNotMatch(build.stdout, /npm publish/, "builder 不得再打印手工 npm publish 提示");
 
 		// 严格发布门禁
@@ -640,7 +643,7 @@ test("publish-carrier-check PASS：发布元数据/版本配对/产物哈希/离
 		const check = publishCheck(f);
 		assertExitPass(check, "发布前预检应 PASS");
 		assert.match(check.stdout, /REASONS: none/);
-		assertPassLine(check, "publishConfig.tag 必须是 app");
+		assertPassLine(check, "publishConfig.tag 必须是 app-staging");
 		assertPassLine(check, "发布版本与主插件版本严格配对");
 		assertPassLine(check, "npm pack --dry-run 成功（离线元数据检查，不发布、不落盘）");
 		assertPassLine(check, "dry-run 打包内容包含 APK 本体");
@@ -665,8 +668,9 @@ test("publish-carrier-check FAIL：非法发布元数据（tag/private/access/�
 	try {
 		assertExitPass(buildCarrier(f));
 		const variants = [
-			{ label: "tag-latest", reason: "carrier-publish-tag-not-app", mutate: (pkg) => { pkg.publishConfig.tag = "latest"; } },
-			{ label: "tag-missing", reason: "carrier-publish-tag-not-app", mutate: (pkg) => { delete pkg.publishConfig.tag; } },
+			{ label: "tag-latest", reason: "carrier-publish-tag-not-staging", mutate: (pkg) => { pkg.publishConfig.tag = "latest"; } },
+			{ label: "tag-missing", reason: "carrier-publish-tag-not-staging", mutate: (pkg) => { delete pkg.publishConfig.tag; } },
+			{ label: "tag-app-moves-channel", reason: "carrier-publish-tag-not-staging", mutate: (pkg) => { pkg.publishConfig.tag = "app"; } },
 			{ label: "private-true", reason: "carrier-publish-private-not-false", mutate: (pkg) => { pkg.private = true; } },
 			{ label: "access-restricted", reason: "carrier-publish-access-not-public", mutate: (pkg) => { pkg.publishConfig.access = "restricted"; } },
 			{ label: "version-skew", reason: "carrier-version-pairing-mismatch", mutate: (pkg) => { pkg.version = "3.2.1-app"; } },
@@ -769,8 +773,8 @@ test("预发布配对：插件 3.2.1-alpha.1 + App 3.2.1+24 + 载体 3.2.1-alpha
 			const carrierPkg = JSON.parse(await readFile(join(extracted.packageDir, "package.json"), "utf8"));
 			assert.equal(carrierPkg.version, PRE_CARRIER_VERSION);
 			assert.equal(carrierPkg.dsh.appCarrier, true);
-			assert.deepEqual(carrierPkg.publishConfig, { access: "public", tag: "app" },
-				"载体 dist-tag 恒为 app，绝不用 latest");
+			assert.deepEqual(carrierPkg.publishConfig, { access: "public", tag: "app-staging" },
+				"包内默认 app-staging：裸发布不移动 app 通道，绝不用 latest");
 			const mainPkg = JSON.parse(await readFile(f.mainPkgPath, "utf8"));
 			assert.equal(
 				mainPkg.optionalDependencies[CARRIER_ALIAS],
@@ -841,4 +845,92 @@ test("npm publish workflow delegates release policy to release-gate (latest only
 	assert.doesNotMatch(workflow, /latest_decision="\$\$?\(node/, "inline latest auto-advance logic must be removed");
 	assert.doesNotMatch(workflow, /--tag latest[\s\\]/, "publish must not hardcode latest");
 	assert.match(workflow, /node tools\/release-gate\.mjs verify-tags/, "workflow must verify dist-tags via release-gate");
+});
+
+// ── #220 S1-6：裸发布不移动 app（真实 npm + 本地假 registry 的行为级证明）─────────────
+//
+// 只断言包内 publishConfig.tag 还不够：审查要看到「npm 实际把 dist-tags 写成了什么」。
+// 这里起一个只记录 PUT body 的本地 registry，用真实 npm publish 验证：
+//   - 不显式 --tag：dist-tags 只有 app-staging（app 通道不动）；
+//   - 显式 --tag app：dist-tags 才是 app（CI 发布方案里唯一动 app 的路径）。
+test("#220 S1-6：无 --tag 直发载体只落 app-staging，不移动 app（真实 npm）", async (t) => {
+	const npmProbe = spawnSync("npm", ["--version"], { encoding: "utf8" });
+	if (npmProbe.status !== 0) {
+		t.skip("本机没有可用的 npm，跳过真实 publish 行为验证");
+		return;
+	}
+	const { createServer } = await import("node:http");
+	const base = mkdtempSync(join(os.tmpdir(), "dsh-carrier-tag-"));
+	t.after(() => rmSync(base, { recursive: true, force: true }));
+	const userconfig = join(base, "npmrc");
+	writeFileSync(userconfig, "");
+	const cache = join(base, "cache");
+	mkdirSync(cache, { recursive: true });
+
+	const puts = [];
+	const server = createServer((req, res) => {
+		let body = "";
+		req.on("data", (chunk) => { body += chunk; });
+		req.on("end", () => {
+			if (req.method === "PUT") {
+				puts.push(JSON.parse(body));
+				res.writeHead(201, { "content-type": "application/json" });
+				res.end(JSON.stringify({ ok: true }));
+				return;
+			}
+			res.writeHead(404, { "content-type": "application/json" });
+			res.end(JSON.stringify({ error: "not found" }));
+		});
+	});
+	await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+	t.after(() => server.close());
+	const port = server.address().port;
+	const registry = `http://127.0.0.1:${port}/`;
+
+	// 必须用异步 spawn：spawnSync 会阻塞事件循环，同进程里的假 registry 就收不到请求。
+	const publish = async (version, tagArgs) => {
+		const pkgDir = join(base, `pkg-${version}`);
+		mkdirSync(pkgDir, { recursive: true });
+		writeFileSync(join(pkgDir, "package.json"), `${JSON.stringify({
+			name: "@marktrue/dsh-mobile-remote",
+			version,
+			private: false,
+			description: "carrier staging tag fixture",
+			license: "MIT",
+			repository: { type: "git", url: "git+https://example.com/fixture.git" },
+			// 与 build-app-carrier 产出完全一致：包内默认 app-staging。
+			publishConfig: { access: "public", tag: "app-staging" },
+			files: [],
+		}, null, 2)}\n`);
+		const { spawn } = await import("node:child_process");
+		const result = await new Promise((resolve) => {
+			const child = spawn("npm", [
+				"publish", pkgDir,
+				...tagArgs,
+				"--registry", registry,
+				`--//127.0.0.1:${port}/:_authToken=fake-token`,
+				"--userconfig", userconfig,
+				"--cache", cache,
+			], { stdio: ["ignore", "pipe", "pipe"] });
+			let stdout = "";
+			let stderr = "";
+			child.stdout.on("data", (chunk) => { stdout += chunk; });
+			child.stderr.on("data", (chunk) => { stderr += chunk; });
+			const timer = setTimeout(() => child.kill("SIGKILL"), 60_000);
+			child.on("close", (code) => { clearTimeout(timer); resolve({ code, stdout, stderr }); });
+		});
+		assert.equal(result.code, 0, `npm publish 失败：${result.stdout}\n${result.stderr}`);
+		return puts.at(-1);
+	};
+
+	const bare = await publish("9.9.9-app", []);
+	assert.deepEqual(Object.keys(bare["dist-tags"]), ["app-staging"], "无 --tag 只能落 app-staging，不得移动 app");
+	assert.equal(bare["dist-tags"].app, undefined, "裸发布绝不能写 app dist-tag");
+
+	const explicit = await publish("9.9.10-app", ["--tag", "app"]);
+	assert.deepEqual(Object.keys(explicit["dist-tags"]), ["app"], "显式 --tag app 才会移动消费者通道");
+
+	// tag 值必须是本次版本（不是 latest/别的版本）。
+	assert.equal(bare["dist-tags"]["app-staging"], "9.9.9-app");
+	assert.equal(explicit["dist-tags"].app, "9.9.10-app");
 });

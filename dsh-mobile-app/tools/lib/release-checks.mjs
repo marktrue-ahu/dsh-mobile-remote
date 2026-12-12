@@ -409,7 +409,7 @@ export function carrierPackageChecks(pkg, { expectedName, expectedVersion, expec
 	return checks;
 }
 
-// ── 载体 npm 发布元数据（P3-A：载体发布到 npm，dist-tag 固定 app、绝不 latest）───────────
+// ── 载体 npm 发布元数据（P3-A 载体发布到 npm；#220 S1-6 包内默认 app-staging、绝不 latest）────
 //
 // 只用于「发布前预检」与「构建器自检」，不改变运行期数据角色判定（carrierPackageChecks）。
 // 依据 issue #36 P3-A：载体 X.Y.Z-app 是 semver prerelease，`^X.Y.Z` 不会匹配它，
@@ -489,9 +489,11 @@ export function carrierPublishMetadataChecks(pkg, {
 		detail: `access=${publishConfig.access ?? "<缺失>"}`,
 	});
 	checks.push({
-		code: "carrier-publish-tag-not-app",
-		name: "publishConfig.tag 必须是 app（dist-tag 固定 app，绝不用 latest）",
-		pass: publishConfig.tag === "app",
+		// #220 S1-6：包内默认 tag 改为 app-staging —— 裸发布只落 staging，不移动消费者 app 通道；
+		// app 通道只允许 CI 显式 `--tag app` 移动。否则「不显式 --tag 的直发」会静默移动 app。
+		code: "carrier-publish-tag-not-staging",
+		name: "publishConfig.tag 必须是 app-staging（裸发布不得移动 app 通道，绝不用 latest）",
+		pass: publishConfig.tag === "app-staging",
 		detail: `tag=${publishConfig.tag ?? "<缺失>"}`,
 	});
 	checks.push({
