@@ -30,7 +30,19 @@ test('declared DSH peer range and lock agree with latest 0.2.2-rc.1 prerelease d
     assert.equal(semver.satisfies('0.2.3-alpha.2', range), true, `${name} must accept 0.2.3 prereleases`);
     assert.equal(semver.satisfies('0.2.3-rc.1', range), true, `${name} must accept 0.2.3 release candidates`);
     assert.equal(semver.satisfies('0.2.3', range), true, `${name} must accept the 0.2.3 stable release`);
-    assert.equal(semver.satisfies('0.3.0-rc.1', range), false, `${name} must keep the next-major boundary`);
+    // issue #222（2026-12，用户裁决 A）：把 0.3.0 这一 core 全系纳入声明式范围。
+    // 0.2.4 stable 由 `<=0.3.0` 的裸上界顺带纳入（副作用，已记录）；0.2.4 预发布仍拒。
+    assert.equal(semver.satisfies('0.2.4-alpha.1', range), false, `${name} must keep rejecting 0.2.4 prereleases`);
+    assert.equal(semver.satisfies('0.2.4', range), true, `${name} now accepts 0.2.4 stable via the <=0.3.0 bound (documented side effect)`);
+    assert.equal(semver.satisfies('0.3.0-0', range), true, `${name} must accept the 0.3.0 prerelease floor`);
+    assert.equal(semver.satisfies('0.3.0-alpha.1', range), true, `${name} must accept 0.3.0 alphas`);
+    assert.equal(semver.satisfies('0.3.0-rc.1', range), true, `${name} must accept 0.3.0 release candidates`);
+    assert.equal(semver.satisfies('0.3.0', range), true, `${name} must accept the 0.3.0 stable release`);
+    // 决定 A 的授权单位是 0.3.0 这一 core，不是 0.3.x：0.3.1 与 0.4.0 一律拒。
+    assert.equal(semver.satisfies('0.3.1-0', range), false, `${name} must reject 0.3.1 prereleases`);
+    assert.equal(semver.satisfies('0.3.1', range), false, `${name} must reject 0.3.1 stable`);
+    assert.equal(semver.satisfies('0.4.0-rc.1', range), false, `${name} must reject 0.4.0 release candidates`);
+    assert.equal(semver.satisfies('0.4.0', range), false, `${name} must reject 0.4.0 stable`);
   }
   assert.equal(semver.satisfies('3.19.0', manifest.peerDependencies['@deepseek-ai/schemastery']), true);
 });
