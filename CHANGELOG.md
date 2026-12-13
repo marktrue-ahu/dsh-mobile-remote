@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.4.2-alpha.1（build 82，issues #220/#222）— 支持 DSH 0.3.0 系列
+
+> 插件 `3.4.2-alpha.1` / App `3.4.2+82` / 载体 `3.4.2-alpha.1-app`。
+
+### 新增
+
+- **#222 支持 DSH 0.3.0 全系**（`0.3.0-alpha.1` / `0.3.0-rc.1` / `0.3.0`）：四个 peer 包范围从 `<=0.2.3` 放宽到 `<=0.3.0`，并显式接纳 0.3.0 预发布分支（`>=0.3.0-0 <0.3.0`）；`0.3.1` 与 `0.4.0`（含预发布）仍被拒。**代价明确**：`0.2.4` 稳定版因 `<=0.3.0` 一并被接纳（原为拒绝），与 #166 对 0.2.3 的取舍同理——日后破坏性变更只能靠 canary 与运行时能力探测（ADR 0017）暴露，范围不再拦截。
+- **#222 会话投影能力探测跨代**：DSH 0.3.0 把 `sessionProjections.registrations` 收成私有 `viewCells`，插件改为**按形状探测**（`registrations.has` → `viewCells` 条目 `refs` 为安全正整数 → 否则降级），避免把私有字段当公开契约；0.2.x 判定语义逐字不变。
+
+### 修复
+
+- **0.3.0 宿主下轮次大纲与 Team 开关被静默隐藏**：修复前 `turnOutline.supported=false`、`teamMode.readable=false`（不崩、不报错，功能直接消失）；修复后在 0.3.0-rc.1 上两者均恢复 `true`，0.2 形状仍为 `true`。
+- **畸形投影条目不再误报已注册**：`{}`、`refs:NaN`、`refs:"3"`、`refs:true`、非有限数、`viewCells` 非 Map 或读取抛错，一律判为未注册——避免「声称可读却去调用不存在的投影面」。
+
+### 发布链路（不影响用户面）
+
+- **#220 发布状态机**：每次 `npm publish` **之前**先向 `release-meta` 写 arm（写不进即停，fail-closed），可见后写 verified；`resume` / `abandon` / 人工结算一律以 arm + verified 为据；公开指针只经 staging 发布后由 `dist-tag` 移动；同一 tag 进入终态后永不复用。决策记录 `docs/adr/0045`。生产写入仍受平台放行门（#221）约束。
+
+### 已知边界
+
+- `0.3.1` / `0.4.0` 未声明支持（需实测后另开范围元组）；`0.2.4` stable 因范围表达一并被接纳。
+- `viewCells` 是 DSH 私有字段，未来改名只会回落到降级（功能隐藏，不崩）。
+
+### 未验证
+
+- **0.3.0-rc.1 的浏览器验收未做**：隔离宿主已实测 bootstrap（`hostCapabilities` 11 项全 ok）、会话列表与读取、模型目录端点回退（`models/catalog`）、`host-settings`、`plugin-inventory`、SSE hello；但 **Web 设置页渲染、双 tab 槽位注册、二维码页、非空真实模型目录、合成审批 SSE→respond、subagent interrupt** 均未验证（本机无 Chromium/Playwright，隔离 HOME 无模型凭据）。验收清单见 GitLab #222。
+- **0.2.2 真宿主加载候选包未实测**：当前宿主仍为 `0.2.2-rc.5`，新包只装入了隔离 profile；旧宿主行为由 0.2 形状测试与假宿主覆盖。
+- 真机 / 发布形态未验证。
+
+
 ## v3.4.1-alpha.3（build 80，issues #217）— 语音状态刷新修复
 
 > 插件 `3.4.1-alpha.3` / App `3.4.1+80` / 载体 `3.4.1-alpha.3-app`。
