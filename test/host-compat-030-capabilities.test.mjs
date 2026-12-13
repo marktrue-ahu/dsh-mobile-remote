@@ -138,6 +138,68 @@ test("#222 读取抛错：整条探测降级为 false，端点不 500", () => {
 	assert.equal(sessionProjectionRegistered(scoped({ sessionProjections: throwingCells }), "turnOutline"), false);
 });
 
+test("#222 0.3 形状：只认数值安全正整数 refs（畸形条目一律降级）", () => {
+	// 复审 P2：`{}`、NaN、字符串、布尔、0/负数、条目本身假值都不算注册。
+	// 0.3.0-rc1 的真实条目是 `{def, cells, refs}`；这里逐形状验证公开能力位，两个能力都覆盖。
+	const cases = [
+		["cell {}", {}, false],
+		["cell {refs: NaN}", { refs: Number.NaN }, false],
+		["cell {refs: Infinity}", { refs: Number.POSITIVE_INFINITY }, false],
+		['cell {refs: "3"}', { refs: "3" }, false],
+		["cell {refs: true}", { refs: true }, false],
+		["cell {refs: false}", { refs: false }, false],
+		["cell {refs: null}", { refs: null }, false],
+		["cell {refs: undefined}", { refs: undefined }, false],
+		["cell {refs: 3.5}", { refs: 3.5 }, false],
+		["cell {refs: 0}", { refs: 0 }, false],
+		["cell {refs: -1}", { refs: -1 }, false],
+		["cell false", false, false],
+		["cell {refs: 1}", { refs: 1 }, true],
+		["cell {refs: 10}", { refs: 10 }, true],
+	];
+	for (const [label, cell, expected] of cases) {
+		assert.deepEqual(
+			turnOutlineCapabilityOf(scoped({
+				sessionProjections: { viewCells: new Map([["turnOutline", cell]]) },
+				sessionQuery: observableQuery,
+			})),
+			expected
+				? { version: 1, supported: true, unloaded: true, truncated: true }
+				: { version: 1, supported: false },
+			`turnOutline ${label}`,
+		);
+		assert.deepEqual(
+			teamModeCapabilityOf(scoped({
+				sessionProjections: { viewCells: new Map([["agentTeam", cell]]) },
+				agentTeams: teamService,
+			})),
+			{ supported: expected, readable: expected, writable: true },
+			`teamMode ${label}`,
+		);
+	}
+});
+
+test("#222 0.3 形状：viewCells 非 Map/Array、get 抛错都降级为 false", () => {
+	const contexts = [
+		["viewCells: []", { viewCells: [] }],
+		["viewCells: {}", { viewCells: {} }],
+		["viewCells.get throws", { viewCells: { get() { throw new Error("cells-boom"); } } }],
+	];
+	for (const [label, sessionProjections] of contexts) {
+		assert.equal(sessionProjectionRegistered(scoped({ sessionProjections }), "turnOutline"), false, label);
+		assert.deepEqual(
+			turnOutlineCapabilityOf(scoped({ sessionProjections, sessionQuery: observableQuery })),
+			{ version: 1, supported: false },
+			label,
+		);
+		assert.deepEqual(
+			teamModeCapabilityOf(scoped({ sessionProjections, agentTeams: teamService })),
+			{ supported: false, readable: false, writable: true },
+			label,
+		);
+	}
+});
+
 test("#222 观察接口仍参与 turnOutline 判定（0.3 形状也不能绕过）", () => {
 	assert.deepEqual(
 		turnOutlineCapabilityOf(scoped({
