@@ -25,7 +25,7 @@ const fixture = JSON.parse(await readFile(new URL("./fixtures/host-endpoints.jso
 const docs = await readFile(new URL("../docs/09-compatibility.md", import.meta.url), "utf8");
 
 /** 受支持宿主代际（与 docs/09-compatibility.md 的声明式范围一致）。 */
-const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4"];
+const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4", "0.3.0-rc.1"];
 /**
  * 只存在于 **0.2.2-rc.1 及更早**的 subagents 端点（`listChildren`/`interruptByParent` 代际）。
  * 它们本来就不在 rc.5+ 的端点表里：新版走 `subagents/interruptByUser`（由
@@ -34,7 +34,7 @@ const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4"];
  */
 const LEGACY_PRE_RC2_METHODS = new Set(["subagent.list", "subagent.interrupt"]);
 /** 端点表条数（issue #211 事实表；夹具过期时这里会红）。 */
-const EXPECTED_COUNTS = { "0.2.2-rc.5": 158, "0.2.3-alpha.3": 167, "0.2.3-alpha.4": 168 };
+const EXPECTED_COUNTS = { "0.2.2-rc.5": 158, "0.2.3-alpha.3": 167, "0.2.3-alpha.4": 168, "0.3.0-rc.1": 170 };
 
 test("#211 端点夹具：三代宿主端点条数与本 issue 记录一致，且与文档支持矩阵同步", () => {
 	assert.deepEqual(Object.keys(fixture).sort(), [...SUPPORTED].sort());
@@ -68,6 +68,11 @@ test("#211 模型目录端点：旧名属于 rc.5/alpha.3，新名属于 alpha.4
 	assert.equal(fixture["0.2.3-alpha.4"].includes("session/modelCatalog"), false);
 	assert.equal(fixture["0.2.2-rc.5"].includes("models/catalog"), false);
 	assert.equal(fixture["0.2.3-alpha.4"].includes("models/catalog"), true);
+	// issue #222：0.3.0-rc.1 真实端点表（170 条）只有新名，旧名不存在——回退链必须命中新名。
+	assert.equal(fixture["0.3.0-rc.1"].includes("session/modelCatalog"), false);
+	assert.equal(fixture["0.3.0-rc.1"].includes("models/catalog"), true);
+	// issue 正文说的「两代端点都在」不成立；夹具按真实 tarball 抽取，不以 issue 描述为准。
+	assert.equal(fixture["0.3.0-rc.1"].length, 170);
 	// 文档必须同时写清两代名字（否则读者会以为只有旧名）
 	assert.equal(docs.includes("models/catalog"), true);
 	assert.equal(docs.includes("session/modelCatalog"), true);
