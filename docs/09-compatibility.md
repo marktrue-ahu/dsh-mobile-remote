@@ -31,9 +31,9 @@
 
 **DSH ≥0.2.3 路由准入（issue #216）**：DSH 自 `0.2.3` 起把 `webServer.register()` 的 `auth` 默认值改为 `required`：未声明 `auth` 的路由会在**宿主准入层**被拒绝，响应是纯文本 `401 unauthorized`（与插件自己返回的 JSON `auth-required` 可区分）。手机端没有、也不该有 DSH 浏览器登录 Cookie，所以本插件的两条 HTTP 路由——`/m/api`（`kind: "prefix"`）与 `/m/qr.png`（`kind: "exact"`）——都显式声明 `auth: "anonymous"`；漏掉 `/m/qr.png` 会让二维码渲染失败。匿名只移除 **DSH 层**的 Peer 凭据要求：插件自身的 host 白名单、`x-mobile-token` 常量时间比对、登录失败限流（10 次/60s）、跨站拦截与 fail-closed，以及 `/m/api/qr-config`、`/m/qr.png` 的 loopback + 代理头围栏全部不变（匿名 ≠ 不校验来源）。对旧宿主安全：`0.2.2-rc.5` 的 `register()` 只是 `Map.set`，会忽略未知的 `auth` 字段，无需版本分支。回归用例 `test/host-compat-023-route-auth.test.mjs` 用假 `webServer` 捕获 `register` 入参，钉住两条路由的 `auth`（移除字段或只漏 `qr.png` 都会失败）。真机验收必须从**非 loopback 地址**（LAN IP）请求 `/m/api/*`：`127.0.0.1` 走 DSH 的可信本机路径，会掩盖这一缺陷。
 
-**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <=0.3.0 || >=0.2.0-0 <0.2.0 || >=0.2.1-0 <0.2.1 || >=0.2.2-0 <0.2.2 || >=0.2.3-0 <0.2.3 || >=0.3.0-0 <0.3.0`（issue #222，2026-12，用户裁决 A）。稳定版上限为 `0.3.0`，四个显式预发布分支分别纳入已发布的 `0.2.0-rc.*`、`0.2.1-rc.*`、`0.2.2-alpha/rc.*`、`0.2.3-alpha/rc.*`，最后一个分支纳入 `0.3.0-0`/`0.3.0-alpha.1`/`0.3.0-rc.1`/`0.3.0`（npm 默认 semver 语义不会把裸 `<=0.3.0` 认作覆盖预发布版本）。**`0.3.1` 与 `0.4.0`（含预发布）仍被判为不兼容**：授权单位是 `0.3.0` 这一 core，不是 `0.3.x`。副作用：裸上界 `<=0.3.0` 顺带接受 `0.2.4` **stable**（0.2.4 预发布仍拒）；这是表达式必然结果，已在 `test/host-compat-022.test.mjs` 显式断言并记录。
+**声明式兼容范围（`peerDependencies`）**：`@deepseek-ai/dsh-{credentials,llm,sandbox-policy,scope}` 声明 `>=0.1.0-rc.6 <=0.3.0 || >=0.2.0-0 <0.2.0 || >=0.2.1-0 <0.2.1 || >=0.2.2-0 <0.2.2 || >=0.2.3-0 <0.2.3 || >=0.3.0-0 <0.3.0`（issue #222，2026-12，用户裁决 A）。分支归属要分清：**(a) `0.3.0` stable 由第一个分支的 `<=0.3.0` 收纳**；**(b) `0.3.0` 的预发布（`0.3.0-0`/`0.3.0-alpha.1`/`0.3.0-rc.1`）由最后一个分支 `>=0.3.0-0 <0.3.0` 收纳**（npm 默认 semver 语义不会把裸 `<=0.3.0` 认作覆盖预发布版本；宿主 `dsh-app-boot` 的 `{includePrerelease:true}` 判定另算，见下）。四个显式预发布分支分别覆盖已发布的 `0.2.0-rc.*`、`0.2.1-rc.*`、`0.2.2-alpha/rc.*`、`0.2.3-alpha/rc.*`。**`0.3.1` 与 `0.4.0`（含预发布）仍被判为不兼容**：授权单位是 `0.3.0` 这一 core，不是 `0.3.x`。副作用：裸上界 `<=0.3.0` 顺带接受 `0.2.4` **stable**（`0.2.4` 预发布在 npm 默认语义下仍拒）；这是表达式必然结果，已在 `test/host-compat-022.test.mjs` 逐项断言并记录。
 
-> **上界放宽记录（issue #166，2026-11-23）**：原上界为 `<=0.2.2`，且 `test/host-compat-022.test.mjs` 显式断言 `0.2.3` 必须被拒（"must cap the stable line at 0.2.2"）。用户裁决按方案 B 放宽到 `0.2.3`，该保护随之移除 —— **代价明确**：日后 `0.2.3` 若引入破坏性变更，peer 范围不再拦截，只能靠 canary 与运行时能力探测（ADR 0017）暴露。`0.3.0` 边界仍由测试守住。
+> **上界放宽记录（issue #166，2026-11-23）**：原上界为 `<=0.2.2`，且 `test/host-compat-022.test.mjs` 显式断言 `0.2.3` 必须被拒（"must cap the stable line at 0.2.2"）。用户裁决按方案 B 放宽到 `0.2.3`，该保护随之移除 —— **代价明确**：日后 `0.2.3` 若引入破坏性变更，peer 范围不再拦截，只能靠 canary 与运行时能力探测（ADR 0017）暴露。该记录描述的是 2026-11 的历史边界；2026-12 的 issue #222（裁决 A）已把 `0.3.0` 这一 core 全系纳入，当前**拒绝的是 `0.3.1`/`0.4.0`**（含预发布），由 `test/host-compat-022.test.mjs` 的负例断言守住。
 
 > **Node 门槛**：DSH `0.2.3` 把 Node 要求提高到 `24.22.3`，而本插件**不声明 `engines`**（用户裁决）。因此版本过低时不会在 `npm install` 阶段被拦，而是在宿主启动时由 DSH 自己报错。
 
@@ -78,7 +78,7 @@
 | `sessions` | 会话列表/touch/创建/停止 | 硬依赖（内核核心） | 移动端会话功能不可用 |
 | `agents` | 会话创建、状态 | 硬依赖（内核核心） | 同上 |
 | `workspaceRegistry` | 工作区列表、会话归档（与 PC 端同一份状态） | 软依赖 | 归档/工作区筛选不可用；App 回退为 cwd 前缀分组（旧版兼容路径） |
-| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`）与 `agentTeam`（团队开关） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」；形状探测：0.2.x 公开 `registrations.has(key)`，0.3.0 改私有 `viewCells`（`refs > 0` 才算注册），两者都缺/抛错才判 false（issue #222） |
+| `sessionProjections` | `turnOutline` 投影单元注册探测（轮次导航，决定 `capabilities.turnOutline`）与 `agentTeam`（团队开关） | 软依赖 | 缺失或未注册 → 能力位 `supported: false`，App 退回「只用已加载轮次」；形状探测：0.2.x 公开 `registrations.has(key)`；0.3.0-rc.1 改私有 `viewCells`（条目 `{def,cells,refs}`，只认 `Number.isSafeInteger(refs) && refs > 0`，`{}`/NaN/字符串/布尔/0/负数一律不算），两者都缺/读取抛错才判 false（issue #222） |
 | `messageFeedback` | 消息 👍/👎（与 PC 端同一份） | 软依赖 | 反馈菜单隐藏/报错 |
 | `approval` | 权限策略读取（`setPolicy` 仅当存在时调用） | 可选 | 跳过策略写入 |
 | `credentials` | DeepSeek 余额查询 | 可选 | 回退环境变量 `DEEPSEEK_API_KEY`；都没有则余额不可用 |
