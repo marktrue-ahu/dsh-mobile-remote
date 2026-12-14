@@ -116,7 +116,9 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
         export XDG_CONFIG_HOME="$GATE_HOME/.config" XDG_CACHE_HOME="$GATE_HOME/.cache"
         export XDG_DATA_HOME="$GATE_HOME/.local/share" npm_config_cache="$GATE_HOME/.npm-cache"
         export PUB_CACHE="$GATE_HOME/.pub-cache"
-        node --test test/*.mjs
+        # 覆盖 test/*.mjs 与 test/*.js（package.json 没有 npm test 脚本；根目录只有
+        # release:carrier:check；node --test 直接跑全部顶层 .test.mjs/.js）
+        node --test test/*.mjs test/*.js
         ( cd dsh-mobile-app && flutter analyze && flutter test )
       )
       ```
@@ -563,13 +565,15 @@ NODE
 |---|---|---|
 | 1 | Flutter 静态检查 | `cd dsh-mobile-app && flutter analyze --no-pub --no-fatal-infos` |
 | 2 | Flutter 单测 | `cd dsh-mobile-app && flutter test --no-pub` |
-| 3 | **Node 测试套件** | `node --test test/*.mjs`（隔离 HOME/DSH_HOME/XDG） |
+| 3 | **Node 测试套件** | `node --test test/*.mjs test/*.js`（隔离 HOME/DSH_HOME/XDG；`worktree.sh verify` 的 `node-tests` 必需门禁覆盖同一集合） |
 | 4 | 时间线契约 | `node tools/timeline-contract-check.mjs` |
 | 5 | 用量归一化 | `node tools/account-usage-check.mjs` |
 | 6 | Kotlin 用量面板 | `cd dsh-mobile-app/android && ./gradlew :app:testDebugUnitTest --tests "com.dsh.remote.UsagePanelModelTest" --offline` |
 
-- `tools/worktree.sh verify` 的 5/5 门禁**不包含 Node 套件**（#226），不能当作 JavaScript 证据；
-  必须单独登记 Node 套件的运行 SHA、退出码与失败数。
+- `tools/worktree.sh verify` 的必需门禁自 #226 起**包含 `node-tests`**（共 6 项：
+  flutter-analyze / flutter-test / timeline-contract / account-usage / kotlin-usage-panel /
+  node-tests）；`verify` / `verify-baseline` / `integrate` 共用同一集合与证据报告格式，
+  细节见 §10.4。
 - 门禁红灯先做**非 root 干净隔离复验**（干净 clone + 临时 HOME）；复验仍红则是真失败，阻断发布。
 - Agent 的只读排查与 registry 查询**不需要再次确认**；任何**写**（续发/修通道/结案/终止）都需要。
 
@@ -743,6 +747,75 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
 
 > 应急手工兜底：从受信发布源/维护者取得**同一次发布**的 APK + 完整清单，放入人工区（宿主不自动改写人工区），由宿主**读取时校验**后服务——校验发生在 `/update/manifest` 的清单结构校验与 `/update/plugin` 的 sha256 比对，人工区没有导入动作；不要用其他版本的 APK 顶替。
 
+### 10.4 工作树 verify 证据与 `node-tests` 必需门禁（#226）
+
+`tools/worktree.sh verify` 是 `deliver` / `integrate` / `cleanup` 唯一认可的证据来源。自 #226
+起，**必需门禁集合**为 6 项（`verify`、`verify-baseline`、`integrate` 的 develop 集成门禁共用）：
+
+1. `flutter-analyze`
+2. `flutter-test`
+3. `timeline-contract`
+4. `account-usage`
+5. `kotlin-usage-panel`
+6. **`node-tests`**（新增，不得省略 / 跳过 / 用旧版报告绕过）
+
+#### 10.4.1 `node-tests` 门禁做什么
+
+- 真实执行 `node --test test/*.mjs test/*.js`（Bash 展开顶层测试文件；Windows Git Bash 同样适用）。
+  核对结论：根 `package.json` **没有 `test` 脚本**（`npm test` 不可用，只有 `release:carrier:check`）；
+  仓库 `test/` 下除 128 个 `.mjs` 外还有 5 个真实 `.js` 测试文件，因此门禁同时覆盖两类扩展名，
+  本机覆盖比 CI `publish-npm.yml` 的 `node --test test/*.mjs` 更全（CI 侧是否跟进另案，不在此改）。
+- **非 root**：直接在工作树内执行，使用 `verify` 创建的隔离 `HOME`/`DSH_HOME`/`XDG_*`/npm cache。
+- **root**：必须用 `setpriv` 降到 **UID/GID 1000** 执行，且在 `/tmp` 下的**独立干净 clone**
+  中运行：`git clone --no-hardlinks` 固定当前 HEAD（天然排除 `dsh-mobile-app/dist` 等 ignored
+  本地产物与真实 HOME），复制工作树的 `node_modules` 作为受控依赖，缺少的
+  dependencies/devDependencies 在 clone 内以 `NODE_ENV=development` 补齐；只对 `/tmp` 临时
+  目录 chown，**不递归 chmod/chown 原工作树**。这样避免 root 可写 `chmod 000` 目录造成的
+  root-only 假红（`app-carrier-routes`、`host-canary-smoke` 的 UID 0 门禁）。
+- **环境不支持**（没有 `setpriv`、无法切到 UID/GID 1000、clean clone/依赖安装失败、找不到
+  `node`/测试文件）→ 门禁记为 `status=fail, kind=skipped` 并在报告里写明 `NODE_TESTS_SKIPPED:
+  <原因>`；**不能交付、也不能作为基线例外**（例外只接受 `kind=executed` 的失败）。
+- `init` 与 `verify-baseline` 的 `npm install` 显式 `NODE_ENV=development`，保证 devDependencies
+  （如测试需要的 `semver`）进入独立 `node_modules`。
+
+#### 10.4.2 报告版本与任务绑定（v2）
+
+新报告内嵌唯一权威结果行：
+
+```html
+<!--GATES {"version":2,"issue":"<issue>","commit":"<40hex>","mode":"required","results":{...}}-->
+```
+
+- `version=2` 报告的必需门禁集合必须**完整包含 `node-tests`**；剥掉 `node-tests` 即结构不合法。
+- `issue` 必须等于任务登记的 issue；`commit` 必须等于报告正文 `- 提交：\`<sha>\`` 行，且
+  `report_has_commit` 仍校验交付/验证 SHA 一致。
+- 新脚本 `verify` 成功/失败都会在任务登记写 `last_report_version=2`；`deliver` / `integrate` /
+  `authorize-exception` 要求报告版本与登记一致——把 v2 报告手动改回 v1（五门）格式会被
+  「验证报告版本/任务绑定不匹配」拒绝，**禁止用旧版本报告绕过 `node-tests`**。
+- **旧证据兼容**：历史任务（没有 `last_report_version` 记录）的 v1 五门报告仍可验证/交付/集成，
+  不会被追溯判无效；这类任务重新跑新脚本 `verify` 后即转为 v2 契约。
+- **基线例外**：当前失败报告与基线报告必须是同一契约版本（v1/v2 不混用）、失败门禁集合完全
+  一致且每项 `kind=executed`；`skipped`/`missing`/`not-run`/`lock-timeout`/`source-changed`
+  不能开例外（`node-tests` 因环境不支持记为 `skipped` 时同样不可开例外）。
+
+#### 10.4.3 合并后旧主树脚本的 `integrate` 引导
+
+本改动合并进 GitHub `develop` 后，**主目录本地 `develop` 在 `integrate` 完成前仍是旧脚本**；
+旧脚本的 `report_gate_query` 不认识 v2 报告里的 `node-tests`（也不认 `issue`/`commit` 绑定），
+用它执行 `integrate` 会以「缺少有效验证证据」拒绝（fail-closed，不会误放行）。正确做法：
+
+```bash
+# 在包含已验证/已交付任务树的那台机器上，用**任务工作树（已交付且通过门禁）里的脚本**执行集成：
+cd /home/mark/projects/dsh-mobile-remote          # 主目录（仍在 develop；脚本从任务树读取）
+DSH_WT_ROLE=integrator bash /path/to/issue-<N>-<slug>/tools/worktree.sh integrate <issue> <PR>
+# 或者：从已交付 SHA 检出/归档一个临时副本，用其中的 tools/worktree.sh 执行同样的命令
+```
+
+- 该脚本会自行识别主目录（`git worktree list` 第一项），核验 PR 并快进本地 `develop`，随后用
+  **新脚本**在快进后的 develop 上重新跑 6 项门禁（`integrate` 报告同样为 v2）。
+- 本地 `develop` 快进后，主目录的 `tools/worktree.sh` 自动更新为新脚本，之后的 `cleanup` 等
+  可直接从主目录执行。**不要**为绕过旧脚本的拒绝而手工编辑报告/删 `node-tests` 或提前 `git pull` 跳过 PR 核验。
+
 ---
 
 ## 11. 记录与清理
@@ -817,7 +890,7 @@ node tools/next-build.mjs --remotes github
 node tools/prepare-release.mjs --version 3.2.4-alpha.N --build <next>
 git diff --check
 
-# 4) 本地门禁：node --test test/*.mjs + flutter analyze/test
+# 4) 本地门禁：node --test test/*.mjs test/*.js + flutter analyze/test（或 tools/worktree.sh verify）
 #    （产物预检与演练不在本机做：CI 在 tag 触发后执行 package-release.sh --drill 并阻断失败；
 #      仅人工兜底链路或本机自查时才在本地构建产物并跑预检/演练）
 # 5) 提交 bump；经授权打 annotated tag 并推送 develop 与 tag 到双远端
