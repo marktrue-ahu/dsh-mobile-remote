@@ -470,7 +470,7 @@ NODE
 4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 已随第 2 步发布到 npm `app` tag、主插件 tarball 随第 3 步发布到对应 channel；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
 5. **记录结果**：两次发布各自的耗时/结果/公开 URL；失败与部分成功按 §10 处理。
 
-> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（或带证据 failed）；无法确认可见性时标记 unknown 并停止。
+> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（`mark-intent --status failed` 不再接受手写证据，只能在 arm 结算后由账本+registry 推导；见 §10.3.3）；无法确认可见性时标记 unknown 并停止。
 
 ### 8.2 发布窗口注意事项
 
@@ -599,11 +599,21 @@ NODE
 - `push`（tag）只跑 `publish` job；`workflow_dispatch` 只跑 `recovery` job；两者**互斥**，并共用
   顶层 `concurrency: npm-publish`（正常与恢复、跨 tag 全部串行，`cancel-in-progress: false`）。
 - dispatch 输入：`action`（`resume-plugin` / `converge` / `terminate`）、`tag`、`run_id`、`reason`、
-  `operator`、`tools_ref`。输入先白名单校验并写入 `env`，`run:` 里不直接插值；
-  `operator` 必须等于本次 dispatch 的 actor；`tools_ref` 必须是 40 位提交 SHA：配置
-  `vars.RELEASE_TRUSTED_TOOLS_REF` 时必须与之相等，未配置时必须**就是本次 dispatch 所在提交**
-  （workflow 与工具来自同一受信 ref，不接受任意 SHA）。首发 arm 记录的 `toolsCommit` 与本次
-  工具版本可能不同（恢复工具通常更新），只作为审计信息记录，不作放行条件。
+  `operator`、`tools_ref`、`confirmation`。输入先白名单校验并写入 `env`，`run:` 里不直接插值；
+  `operator` 必须等于本次 dispatch 的 actor；`reason` 10–200 字符；`tools_ref` 必须是 40 位
+  提交 SHA：配置 `vars.RELEASE_TRUSTED_TOOLS_REF` 时必须与之相等，未配置时必须**就是本次
+  dispatch 所在提交**（workflow 与工具来自同一受信 ref，不接受任意 SHA）。首发 arm 记录的
+  `toolsCommit` 与本次工具版本可能不同（恢复工具通常更新），只作为审计信息记录，不作放行条件。
+- **`confirmation` 是必填的独立确认**（不是 workflow 常量，也不由 dispatch 动作代填），按 action
+  精确取值，填错即 `invalid-confirmation` 拒绝：
+
+  | action | confirmation | 含义 |
+  |---|---|---|
+  | `resume-plugin` | `no-extra-manual-publish` | 本人确认该 tag 没有额外人工 `npm publish`；恢复只补首次封存插件字节 |
+  | `converge` | `converge-tag` | 本人确认只补落后指针/结案，不发布任何制品 |
+  | `terminate` | `terminate-tag` | 本人确认终止该 tag、改用新版本、永不复用 |
+
+  该值随 `record-intent` 写入账本审计（`recovery.history[].confirm`），后续可复核。
 - 恢复绝不执行 fresh 发布：`recovery-plan` 在「无意图 / legacy / 终态 / fresh / 其它 tag 未结 /
   在途 arm」时一律拒绝。每次动作都会往账本 `recovery.history` 追加一次性许可（重复 dispatch 报
   `recovery-already-consumed`）。
@@ -617,7 +627,8 @@ NODE
    tag 指向的提交（干净、package.json/pubspec 与意图一致）；carrier arm 已核验（若原 run 在
    核销前被杀，先 `record-verified --kind carrier` 并**持久推送** release-meta）；插件 arm 不存在；
    插件在 registry 无任何正信号；`time` 可读；证据新鲜（≤24h）且 digest 自洽。
-3. `record-intent --resume --evidence … --confirm-no-manual-publish "…" --reason "…" --tools-ref <SHA>`
+3. `record-intent --resume --evidence … --confirm-no-manual-publish "$CONFIRMATION" --reason "…" --tools-ref <SHA>`
+   （`$CONFIRMATION` 就是 dispatch 的 `confirmation=no-extra-manual-publish`；下同）
    记录一次性许可；随后 `prepare --mode resume` → `gh run download` 取回首次封存原件 →
    `verify-artifact` 对照 sealed 期望（过期/缺失/哈希不符一律拒绝）→ `record-arm --kind plugin`
    （写不进就不发）→ **只发该原件一次** → 只读等待可见 → verified plugin → 前推消费者通道 → published。
@@ -626,13 +637,18 @@ NODE
 
 **R05 `converge`（双包已见、指针落后/意图未结）**——零 publish：
 
-1. `recovery-plan --action converge`：要求双包都在 registry 可见、双端 arm 已 verified、无在途 arm、
-   无终态冲突。
-2. `record-intent --converge --operator … --reason …` 记录一次性收敛授权。
-3. `prepare --mode repair` 给出**只前推**的 app/channel/latest 决策（落后才 move；指针已不低于候选时 keep；
+1. `recovery-plan --action converge`：要求双包都在 registry 可见、无终态冲突。双端 arm 若已是
+   `verified` 直接通过；若某端仍是 **`armed`**（publish 成功、但在 `record-verified` 前被杀），
+   只有当该版本在 registry 可见且 `dist.integrity === arm.sri` 时才放行，并输出
+   `RECOVERY_ARMED_KINDS`；不可见、`dist.integrity` 缺失或字节不符 → 仍然冻结
+   （`arm-unsettled` / `artifact-identity-mismatch`）。
+2. workflow 在收敛授权前先执行 `record-verified --kind <armed kind>`（只读 registry 实测 SRI）并
+   **持久推送** release-meta（`verified-<kind>`）。这一步**零 publish、零标签写**；任何核销失败即退出。
+3. `record-intent --converge --operator … --reason …` 记录一次性收敛授权（此时双端必须已 verified）。
+4. `prepare --mode repair` 给出**只前推**的 app/channel/latest 决策（落后才 move；指针已不低于候选时 keep；
    channel 比候选新时保持不动，绝不回退），随后只执行 `npm dist-tag add`（**不 publish**）→
    `mark-intent --status published`（它自己复核双端身份 + 通道收敛）。
-4. 双包已见时**不得**再发任何制品；`mark-intent --status failed` 也不能把可见发布“退休”。
+5. 双包已见时**不得**再发任何制品；`mark-intent --status failed` 也不能把可见发布“退休”。
    收敛动作本身也要一次性：同一 tag 的收敛授权被消费后再次 dispatch 会被拒绝；新的异常需要新的授权。
    如果指针已经收敛、只差结案，converge 只做 `mark-intent --status published` 这一步，不做任何标签移动。
 
@@ -641,9 +657,40 @@ NODE
 1. 仅用于「carrier 已核验、插件从未派发、且证据充分」的 tag 退休；双包已见只能 converge。
    终止是不可逆的运维决定：它把该 tag 的意图永久关闭为 failed、保留全部坐标与审计字段，
    并明确要求改用新版本；此后任何补发、收敛或再次终止都会被 `release-intent-conflict` 拒绝。
-2. `record-intent --abandon --evidence … --confirm-terminate "…" --reason "…" --tools-ref <SHA>`
+2. `record-intent --abandon --evidence … --confirm-terminate "$CONFIRMATION" --reason "…" --tools-ref <SHA>`
+   （`$CONFIRMATION` = dispatch 的 `confirmation=terminate-tag`）
    关闭为 `failed`（保留坐标与 `closedBy` 审计）；同 tag **永久不可复用**，此后用新版本重新分配。
 3. 未知（unknown/在途）状态**不得**终止；只能只读复核或冻结。
+
+#### 10.3.3b 受权恢复 run 中断与 rejected-after-arm 的人工路径
+
+**受权恢复 run 在产生效果前被杀**（许可已消费、但插件未发/指针未动/意图未结）：
+
+- 再次 dispatch 同一动作会被 `recovery-already-consumed` 拒绝（一次性许可按
+  `tag + runId + tagOid` 确定性去重，重新采集证据不会刷新许可）。**不要**尝试用另一个 action
+  绕过（resume 之后 plugin arm 仍 absent 时可用 converge？不能——converge 只用于双包已见）。
+- 维护者可用**受信工具**手工补完剩余步骤，并在每一步后推送 release-meta（CAS 冲突即停，不强推）：
+  - `resume` 中断：若插件 arm 仍 absent、registry 无插件正信号、`time` 可读，可继续
+    `record-arm --kind plugin` → 只发**同一封存原件**（先 `verify-artifact`）→ 只读等待 →
+    `record-verified --kind plugin` → 前推标签 → `mark-intent --status published`；
+    若插件已有正信号但未核销，改走 converge（双包已见）。
+  - `converge` 中断：重跑 `prepare --mode repair` 重新计算——已前移的指针会得到 `keep`，
+    只需补剩下的 `npm dist-tag add` 与 `mark-intent --status published`；**不得回退**任何指针。
+  - `terminate` 中断：若意图已是 `failed` 则无需续做；若仍是 open，按 R06 重新收集证据后
+    用 `record-intent --abandon`（新证据 permit 相同仍会被拒 → 只能平台侧人工核销）。
+- 所有这些人工步骤都要记录 operator、时间、命令与输出摘要，并同步到发布记录。
+
+**rejected-after-arm**（publish 在 arm 之后被白名单错误码明确拒绝，如 E401/E403/E413）：
+
+- 当前行为：`rejected` 直接失败退出，**不等待、不核销**，意图停在 `submitted`、该端 arm 停在
+  `armed`；此时 fresh 状态无法用 resume/converge/terminate 自动恢复（三者都要求已可见或已核验），
+  新的 tag 也会被 `requireNoOtherOpenIntents` 挡住。
+- 这是 #220 遗留的已知边界（arm 是写前账，拒绝码无法区分「请求未发出」与「发出后被拒」的中间态）。
+  **当前唯一出口是人工核销**：维护者用只读 `npm view` 确认该版本确实不存在且 `time` 无条目后，
+  在受保护的 release-meta 上人工把该意图关闭为 `failed`（保留坐标与审计）或按平台流程清槽；
+  不得自动重发、不得放宽 fail-closed。后续如要给代码出口，必须先设计「rejected 结算证据」，
+  不在本手册承诺。
+- 若拒绝发生在 **arm 之前**（构建/预检/身份校验），意图未创建、无 armed 臂，修因后可用同一 tag 重跑。
 
 #### 10.3.4 只读诊断与命令
 
