@@ -16,6 +16,7 @@ import {
 	packumentVersions, pnpmAdd, verifyRegistryScope, writeProfile,
 } from "./registry.mjs";
 import {
+	CARRIER_TAG_LATEST_REASON, CARRIER_TAG_NOT_STAGING_REASON,
 	makePreflightFixture, projectCarrier, projectPlugin, runPublishCarrierCheck,
 	validateSourceArtifacts,
 } from "./projection.mjs";
@@ -693,6 +694,13 @@ export async function failurePhase(ctx) {
 	}));
 
 	// A18：载体发布元数据不合规 → 预检以稳定 reason 失败。
+	//
+	// 坏夹具 = `makePreflightFixture({kind:"bad-metadata"})`：把载体副本的
+	// `publishConfig.tag` 改成 `latest` 后重新打包。契约来自 #220 S1-6（#222 S1-6b 收口）：
+	// 包内默认 tag 是 `app-staging`（裸发布只落 staging、不移动消费者 `app` 通道），
+	// 所以任何非 staging 的 tag 都会产出 `carrier-publish-tag-not-staging`，`latest` 额外
+	// 产出 `carrier-publish-tag-latest`。两个 reason 必须**同时**断言——issue #223 的 CI
+	// 失败就是因为 drill 仍期待已废弃的旧 reason（`carrier-publish-tag-not-*app*`）。
 	const fixtureBadMetadata = await makePreflightFixture({
 		assets: ctx.assets,
 		workDir: path.join(ctx.workDir, "fixtures"),
@@ -701,7 +709,7 @@ export async function failurePhase(ctx) {
 		env: envForContext(ctx, null),
 		logFile: logFile(ctx, "fixture-bad-metadata"),
 	});
-	assertions.push(await assertion("A18", "载体发布元数据不合规时，预检以稳定 reason 失败", async () => {
+	assertions.push(await assertion("A18", "载体发布元数据不合规（publishConfig.tag=latest）时，预检以 staging 契约的两个稳定 reason 失败", async () => {
 		if (!fixtureBadMetadata.ok) {
 			return { pass: false, reason: REASONS.PREFLIGHT_REASON_MISMATCH, detail: fixtureBadMetadata.error };
 		}
@@ -712,12 +720,12 @@ export async function failurePhase(ctx) {
 			logFile: logFile(ctx, "preflight-bad-metadata"),
 		});
 		if (preflight.ok) return { pass: false, reason: REASONS.WEB_PREFLIGHT_UNEXPECTED_PASS, detail: "预检意外通过" };
-		const expected = "carrier-publish-tag-not-app";
-		const pass = preflight.reasons.includes(expected);
+		const expected = [CARRIER_TAG_NOT_STAGING_REASON, CARRIER_TAG_LATEST_REASON];
+		const missing = expected.filter((code) => !preflight.reasons.includes(code));
 		return {
-			pass,
+			pass: missing.length === 0,
 			reason: REASONS.PREFLIGHT_REASON_MISMATCH,
-			detail: `reasons=${preflight.reasons.join(",") || "<无>"} 期望=${expected}`,
+			detail: `reasons=${preflight.reasons.join(",") || "<无>"} 期望全部=${expected.join(",")} 缺失=${missing.join(",") || "<无>"}`,
 		};
 	}));
 

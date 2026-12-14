@@ -23,6 +23,14 @@ import { REASONS } from "./reasons.mjs";
 // 本模块位于仓库根 tools/lib/npm-drill/，故需跨到 dsh-mobile-app/tools。
 const TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../dsh-mobile-app/tools");
 
+// 载体发布 tag 契约的**稳定 reason**（与 `dsh-mobile-app/tools/publish-carrier-check.mjs` 同源）。
+// #220 S1-6 把包内默认 `publishConfig.tag` 从 `app` 改为 `app-staging`：裸发布只落 staging，
+// 不移动消费者 `app` 通道；`app` 只能由发布方案显式 `--tag app` 移动。任何 tag != app-staging
+// 都会产出 `NOT_STAGING`；tag == latest 时另有 `LATEST`。drill 的 A18 与本地单测共用这两个
+// 常量，避免预检词表变更后 drill 期望再次滞后（issue #222 → #223）。
+export const CARRIER_TAG_NOT_STAGING_REASON = "carrier-publish-tag-not-staging";
+export const CARRIER_TAG_LATEST_REASON = "carrier-publish-tag-latest";
+
 /** 读取并校验发布目录的配对产物（清单 / 构建记录 / APK / 插件 tgz / 载体 tgz）。 */
 export function readDistAssets(distDir) {
 	const problems = [];
