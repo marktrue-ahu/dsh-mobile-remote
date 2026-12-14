@@ -297,10 +297,9 @@ report_contract_check() { # <报告> <任务文件>
   mode="$(report_evidence_mode "$report" 2>/dev/null)" || return 1
   version="$(report_gate_query "$report" "$mode" version 2>/dev/null)" || return 1
   recorded="$(json_get "$task" last_report_version)"
+  # 有版本记录（新脚本 verify 后）必须一致；无记录（旧任务，或 verify 事务进行中）按报告自身版本校验。
   if [ -n "$recorded" ]; then
     [ "$version" = "$recorded" ] || return 1
-  else
-    [ "$version" = "1" ] || return 1
   fi
   if [ "$version" = "2" ]; then
     issue="$(json_get "$task" issue)"
@@ -316,8 +315,6 @@ report_baseline_contract_check() { # <基线报告> <任务文件>
   recorded="$(json_get "$task" last_baseline_report_version)"
   if [ -n "$recorded" ]; then
     [ "$version" = "$recorded" ] || return 1
-  else
-    [ "$version" = "1" ] || return 1
   fi
   if [ "$version" = "2" ]; then
     issue="$(json_get "$task" issue)"
