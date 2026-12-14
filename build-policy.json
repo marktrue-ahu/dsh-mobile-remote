@@ -668,6 +668,14 @@
           "verifiedAt": "2026-12-14T02:31:44.868Z",
           "runId": 49197056216,
           "runAttempt": 1
+        },
+        {
+          "kind": "plugin",
+          "sri": "sha512-SuPPkIKI4A+WTNPSHrOvlRh4pxo4k7Mqdw7fOZobOwvR5tdCjPQbs9XILMOzx6M7T/bUJYBnjhP8ud0VneHhHw==",
+          "sha256": "05466aea350511433cf9a8b1d1ff2da203355ebe19d7be653a34c8d1d43cc504",
+          "verifiedAt": "2026-12-14T02:37:11.136Z",
+          "runId": 49197056216,
+          "runAttempt": 1
         }
       ]
     }
