@@ -873,6 +873,9 @@ export function validateReleaseIntent(intent) {
 	if (intent.runAttempt !== undefined && !isPositiveInteger(intent.runAttempt)) {
 		reasons.push(reason("release-intent-invalid", `非法 runAttempt: ${JSON.stringify(intent.runAttempt)}`));
 	}
+	if (intent.commitSha !== undefined && (typeof intent.commitSha !== "string" || !/^[0-9a-f]{40}$/.test(intent.commitSha))) {
+		reasons.push(reason("release-intent-invalid", `非法 commitSha: ${JSON.stringify(intent.commitSha)}`));
+	}
 	if (intent.ledger !== undefined && intent.ledger !== LEDGER_VERSION) {
 		reasons.push(reason("release-intent-invalid", `ledger=${JSON.stringify(intent.ledger)} 只支持 ${LEDGER_VERSION}`));
 	}
@@ -1127,7 +1130,9 @@ export function markReleaseIntent(policy, { tag, status, note = "", integrity = 
 export function attachRecovery(policy, { tag, action, evidence, allowTerminal = false, nextStatus = null, updatedAt = new Date().toISOString() } = {}) {
 	const validation = validateBuildPolicy(policy);
 	if (!validation.ok) return { ok: false, policy: null, reasons: validation.reasons, changed: false, recovery: null };
-	if (action !== "resume" && action !== "abandon") {
+	// #221 R05/R06：converge（只修落后指针/补结案）与 terminate（安全终止）同样是一次
+	// 需要独立授权、一次性消费的恢复动作。
+	if (!["resume", "abandon", "converge", "terminate"].includes(action)) {
 		return { ok: false, policy: null, reasons: [reason("recovery-action-invalid", String(action))], changed: false, recovery: null };
 	}
 	const permit = evidence !== null && typeof evidence === "object" && !Array.isArray(evidence)
@@ -1171,6 +1176,10 @@ export function attachRecovery(policy, { tag, action, evidence, allowTerminal = 
 		headSha: evidence.headSha ?? null,
 		operator: evidence.operator ?? null,
 		evidenceSource: evidence.evidenceSource ?? null,
+		// #221 R04/R05：恢复理由、维护者确认文本与 tag 对象 OID 一并留痕（不含原始证据）。
+		...(typeof evidence.reason === "string" && evidence.reason !== "" ? { reason: evidence.reason } : {}),
+		...(typeof evidence.confirm === "string" && evidence.confirm !== "" ? { confirm: evidence.confirm } : {}),
+		...(typeof evidence.tagOid === "string" ? { tagOid: evidence.tagOid } : {}),
 		consumedAt: updatedAt,
 	};
 	if (nextStatus !== null && !["submitted", "unknown", "published", "failed"].includes(nextStatus)) {

@@ -17,6 +17,10 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileIntegrity, loadAdapters, parsePubspecVersion, readPublishedCarriers } from "./lib/release-adapters.mjs";
 import {
+	recoveryEvidenceDigest,
+	validateRecoveryEvidence,
+} from "./release-recovery-evidence.mjs";
+import {
 	DEFAULT_ARTIFACT_WAIT_MINUTES,
 	DEFAULT_POLL_INTERVAL_SECONDS,
 	DEFAULT_TOTAL_BUDGET_MINUTES,
@@ -72,10 +76,18 @@ const USAGE = `用法:
         [--registry URL] [--adapters MODULE] [--github-env FILE] [--json]
   node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         --carrier-file FILE [--integrity sha512-...（仅作交叉核对）] [--manifest FILE]
-        [--run-id N] [--run-attempt N]
-        [--resume --operator NAME]    # 以 arm 账本判定：carrier verified + plugin arm 不存在
-        [--abandon --operator NAME]   # 以 arm 账本判定：carrier verified + plugin arm 不存在 → failed
-        [--root DIR] [--out FILE] [--json]
+        [--run-id N] [--run-attempt N] [--commit SHA]
+        [--resume --operator NAME --evidence FILE --confirm-no-manual-publish TEXT --reason TEXT]
+              # R04：账本 + 完整 CI 历史 + 原件 + registry + 本人确认「无额外人工发布」
+        [--abandon --operator NAME --evidence FILE --confirm-terminate TEXT --reason TEXT]
+              # R06：安全终止（carrier 已核验、插件未派发且有证据）
+        [--converge --operator NAME --reason TEXT]
+              # R05：双包已见时只补结账/修落后指针（零 publish）
+        [--tools-ref SHA] [--root DIR] [--out FILE] [--json]
+  node tools/release-gate.mjs recovery-plan --policy FILE --tag vX.Y.Z[-pre]
+        --action resume-plugin|converge|terminate [--evidence FILE]
+        [--owner-operator NAME] [--tools-ref SHA] [--root DIR] [--registry URL]
+        [--adapters MODULE] [--github-env FILE] [--json]
   node tools/release-gate.mjs record-arm --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
         --carrier-file FILE | --plugin-file FILE --run-id N [--run-attempt N]
         [--tools-commit SHA] [--event-id ID] [--out FILE] [--json]
@@ -158,6 +170,16 @@ function parseArgs(rawArgv) {
 		budgetMinutes: null,
 		intervalSeconds: null,
 		packageName: null,
+		evidence: null,
+		confirmNoManualPublish: null,
+		confirmTerminate: null,
+		reason: null,
+		toolsRef: null,
+		repo: null,
+		mode: null,
+		converge: false,
+		action: null,
+		commit: null,
 	};
 	const take = (index) => argv[index];
 	for (let index = 1; index < argv.length; index += 1) {
@@ -206,6 +228,16 @@ function parseArgs(rawArgv) {
 			case "--budget-minutes": options.budgetMinutes = Number.parseInt(take(++index), 10); break;
 			case "--interval-seconds": options.intervalSeconds = Number.parseInt(take(++index), 10); break;
 			case "--package": options.packageName = take(++index); break;
+			case "--evidence": options.evidence = path.resolve(take(++index)); break;
+			case "--confirm-no-manual-publish": options.confirmNoManualPublish = take(++index); break;
+			case "--confirm-terminate": options.confirmTerminate = take(++index); break;
+			case "--reason": options.reason = take(++index); break;
+			case "--tools-ref": options.toolsRef = take(++index); break;
+			case "--repo": options.repo = take(++index); break;
+			case "--mode": options.mode = take(++index); break;
+			case "--converge": options.converge = true; break;
+			case "--action": options.action = take(++index); break;
+			case "--commit": options.commit = take(++index); break;
 			case "--help": case "-h": options.help = true; break;
 			default: throw new Error(`未知参数: ${arg}`);
 		}
@@ -277,8 +309,15 @@ function readLocalIdentity(root) {
 }
 
 /** prepare：CI 发布前判定（不发布、不写 release-meta）。 */
-export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, packageName = null } = {}) {
+export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, packageName = null, mode = "normal" } = {}) {
 	const reasons = [];
+	// #221 R05/R04：模式决定「这次 prepare 是普通 tag 重跑，还是已获单独授权的恢复/收敛」。
+	//   normal：正常 tag 触发的发布；部分发布一律拒绝（续发必须走独立授权的 resume dispatch）。
+	//   resume：已 token 化的插件续发（dispatch 已完成证据校验与 --resume 授权）。
+	//   repair：双包已见时只补标签/结案（零 publish，dispatch 已完成 --converge 授权）。
+	if (!["normal", "resume", "repair"].includes(mode)) {
+		return failResult([reason("prepare-mode-invalid", `mode=${JSON.stringify(mode)} 只接受 normal/resume/repair`)]);
+	}
 	const identity = readLocalIdentity(root);
 	if (!identity.ok) return failResult(identity.reasons);
 	const name = packageName ?? identity.packageJson.name;
@@ -348,21 +387,32 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	const openTagIntent = tagIntent && OPEN_INTENT_STATUSES.includes(tagIntent.status) ? tagIntent : null;
 	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 		// #220 S1：双可见但意图未结时**不得**再走「已完成重跑」捷径（旧实现只打 warning 就
-		// 只读成功，于是关闭意图的步骤被永久跳过、后续发布被静默卡住）。这里必须显式阻断，
-		// 把恢复动作交给 docs/10-release.md §10.3（带证据的 mark-intent + 推送 release-meta）。
+		// 只读成功，于是关闭意图的步骤被永久跳过、后续发布被静默卡住）。
+		// #221 R05：只有显式 repair 模式（独立 dispatch + --converge 授权）才允许继续，
+		// 且下文把 publish 决策强制为「已发布、不得再发」。
 		if (openTagIntent) {
 			const lastIntent = openTagIntent;
 			leftoverIntent = lastIntent;
-			return failResult(
-				[reason("intent-open-needs-resume", `${tag} 的插件与载体都已可见，但发布意图仍是 ${lastIntent.status}；不得按「已完成重跑」跳过关闭步骤`)],
-				{
-					state,
-					pluginVisible,
-					carrierVisible,
-					leftoverIntent,
-					nextAction: "按 docs/10-release.md §10.3 用 registry 实测 integrity 执行 mark-intent --status published（或带证据 --status failed）并推送 release-meta；禁止重新发布/删 tag",
-				},
-			);
+			if (mode !== "repair") {
+				return failResult(
+					[reason("intent-open-needs-resume", `${tag} 的插件与载体都已可见，但发布意图仍是 ${lastIntent.status}；不得按「已完成重跑」跳过关闭步骤`)],
+					{
+						state,
+						pluginVisible,
+						carrierVisible,
+						leftoverIntent,
+						nextAction: "按 docs/10-release.md §10.3 授权后走 converge（只补标签/结案，零 publish）：record-intent --converge --operator … --reason … 后 prepare --mode repair",
+					},
+				);
+			}
+			if (!isLedgerTracked(lastIntent)) {
+				return failResult([reason("legacy-unproven", `${tag} 是账本前意图：没有 arm/verified 证据，不得收敛`)], { state });
+			}
+			for (const kind of ["carrier", "plugin"]) {
+				if (armState(lastIntent, kind) !== "verified") {
+					return failResult([reason("arm-not-verified", `${tag} 的 ${kind} 未 verified：双包已见也不能动标签`)], { state });
+				}
+			}
 		}
 	} else {
 		const intents = assertNoOpenReleaseIntents(buildPolicy, { tag });
@@ -386,7 +436,17 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 
 	let partialCarrierMetadata = null;
 	// 状态=carrier 已可见、插件未可见：这正是「可续发插件」的分支，必须先证明插件未被接受。
+	// #221 R04/R06：普通 tag 重跑**不得**当恢复用——续发插件必须有单独授权（resume dispatch）。
 	if (state === PUBLISH_STATES.PARTIAL_CARRIER) {
+		if (mode === "normal") {
+			return failResult(
+				[reason("partial-release-needs-authorized-resume", `${tag} 只有 carrier 可见：中断恢复必须走单独授权的恢复入口（publish-npm.yml dispatch action=resume-plugin），普通 tag 重跑不得续发插件`)],
+				{ state, pluginVisible, carrierVisible },
+			);
+		}
+		if (mode === "repair") {
+			return failResult([reason("recovery-not-fully-visible", `repair 只用于双包已见（当前 state=${state}）`)], { state });
+		}
 		if (timeView.k !== "valid") {
 			return failResult(
 				[reason("plugin-time-unavailable", `plugin ${pluginVersion} 的 npm time 视图不可用（${timeDetail}）：无法证明插件未被接受，禁止续发插件`)],
@@ -445,6 +505,9 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	// 状态=两端都不可见：time 若已有本次坐标的正信号（accepted-not-visible），不得当作全新发布；
 	// 同 tag 有未结意图但 time 不可读时同样不能重发（无法证明上次请求未被接受）。
 	if (state === PUBLISH_STATES.FRESH) {
+		if (mode === "repair") {
+			return failResult([reason("recovery-not-fully-visible", "repair 只用于双包已见；fresh 状态没有可收敛的标签")], { state });
+		}
 		if (timeHas(pluginVersion) || timeHas(carrierVersion)) {
 			return failResult(
 				[reason("release-visibility-unknown", `本次 ${pluginVersion}/${carrierVersion} 在 npm time 中已有条目但 versions 不可见：accepted-not-visible，禁止重发`)],
@@ -520,7 +583,13 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	if (parsedTag.kind === "stable") {
 		channelDecision = { action: latestDecision.action === "move" ? "move" : "keep", reason: `stable-${latestDecision.action}` };
 	} else if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
-		channelDecision = { action: "keep", reason: "fully-published-readonly" };
+		// repair 只允许把落后指针向前补；normal 的只读重跑保持 keep（不改动任何指针）。
+		channelDecision = mode === "repair"
+			? channelDistTagDecision(pluginVersion, channelCurrent)
+			: { action: "keep", reason: "fully-published-readonly" };
+		if (channelDecision.action === "manual") {
+			return failResult([reason("channel-invalid", `${channelDecision.reason}: ${pluginTag}=${JSON.stringify(channelCurrent)}`)]);
+		}
 	} else {
 		channelDecision = channelDistTagDecision(pluginVersion, channelCurrent);
 		if (channelDecision.action === "manual") {
@@ -531,7 +600,7 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 	// #220 S1：只读重跑必须把「通道是否收敛」纳入判定。双可见 + 意图已结但消费者通道
 	// 落后于本次候选时不得报成功——否则通道失败会被只读 PASS 掩盖（R5）。
 	let convergenceReport = null;
-	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
+	if (state === PUBLISH_STATES.FULLY_PUBLISHED && mode !== "repair") {
 		const convergence = channelConvergence({
 			tagKind: parsedTag.kind,
 			pluginVersion,
@@ -572,6 +641,8 @@ export async function gatePrepare({ adapters, root = REPO_ROOT, tag, policy, pac
 		channelDecisionReason: channelDecision.reason,
 		channelConvergence: convergenceReport,
 		timeView: timeReport,
+		mode,
+		repair: mode === "repair",
 		pluginEvidence: state === PUBLISH_STATES.PARTIAL_CARRIER ? "clear-to-resume-plugin" : "not-applicable",
 		leftoverIntent,
 		policy,
@@ -611,6 +682,9 @@ function gatePrepareEnv(result) {
 		LATEST_DECISION: result.latestDecision,
 		LATEST_DECISION_REASON: result.latestDecisionReason,
 		CHANNEL_CURRENT: result.channelCurrent,
+		// #221：让 workflow 知道本次 prepare 属于哪种模式；normal 永远不会承担恢复。
+		RECOVERY_MODE: result.mode ?? "normal",
+		REPAIR: result.repair ? "1" : "0",
 	};
 }
 
@@ -630,6 +704,7 @@ async function cmdPrepare(options) {
 		tag: options.tag,
 		policy: options.policy,
 		packageName,
+		mode: options.mode ?? "normal",
 	});
 	if (result.ok) appendGitHubEnv(options.githubEnv, gatePrepareEnv(result));
 	return result;
@@ -881,8 +956,113 @@ function cmdVerifyArtifact(options) {
 	return { ok: true, reasons: [], verdict: "matches-sealed-expectation", sealed: { kind: options.kind, sri: sealed.sri, bytes: sealed.bytes }, artifact: { sri: facts.sri, sha256: facts.sha256, bytes: facts.bytes } };
 }
 
+// ── #221 恢复证据与可信工具（R04 / R05 / R06）────────────────────────────────────
+//
+// 复审结论（review-220-s2lite P1-1）：单靠「arm 缺席」不能证明「插件未派发」——历史 tag
+// 源码、OIDC、手工 npm publish 都没有撤权证据。R04 因此要求把**多源证据**一起作为恢复
+// 前提：账本 arm + 完整 CI 历史（旧运行是否终止、是否有在途 run/attempt）+ registry 视图
+// + 首封原件（90 天 artifact 未过期）+ 维护者「无额外人工发布」确认。
+// 「插件未派发」仍只由 arm 账本证明；CI 历史里的 skipped 永远不作为「未派发」证据。
+
+const RECOVERY_ACTIONS = Object.freeze(["resume-plugin", "converge", "terminate"]);
+
+/** 恢复操作的受信工具提交：账本里 arm 记录的 toolsCommit（首发实际使用的工具）。 */
+function trustedToolsCommit(intent) {
+	for (const arm of armsOf(intent)) {
+		if (typeof arm?.toolsCommit === "string" && /^[0-9a-f]{7,64}$/.test(arm.toolsCommit)) return arm.toolsCommit;
+	}
+	return null;
+}
+
+function readEvidenceFile(options) {
+	if (typeof options.evidence !== "string" || options.evidence === "") {
+		return { ok: false, reasons: [reason("recovery-evidence-missing", "恢复/终止必须提供 --evidence（release-recovery-evidence.mjs collect 的产物）")] };
+	}
+	try {
+		const evidence = JSON.parse(fs.readFileSync(options.evidence, "utf8"));
+		return { ok: true, evidence };
+	} catch (error) {
+		return { ok: false, reasons: [reason("recovery-evidence-unreadable", `${options.evidence}: ${String(error?.message ?? error)}`)] };
+	}
+}
+
+/** 远端 tag 对象 OID（tag 不可变引用：把证据绑定到本次发布的提交）。 */
+function remoteTagOid(adapters, tag) {
+	let tags;
+	try {
+		tags = adapters.git.listRemoteTags("origin");
+	} catch (error) {
+		return { ok: false, reasons: [reason("git-metadata-unavailable", String(error?.message ?? error))] };
+	}
+	const entry = (Array.isArray(tags) ? tags : []).find((candidate) => candidate?.name === tag);
+	if (!entry) return { ok: false, reasons: [reason("recovery-tag-not-found", `origin 上找不到 ${tag}`)] };
+	if (!/^[0-9a-f]{40,64}$/.test(String(entry.sha ?? ""))) {
+		return { ok: false, reasons: [reason("recovery-tag-oid-invalid", `${tag} sha=${JSON.stringify(entry.sha)}`)] };
+	}
+	return { ok: true, oid: entry.sha };
+}
+
+/** 校验恢复理由与维护者确认文本（只记录进账本，不进脚本）。 */
+function requireAuditText(options, { field, code, min }) {
+	const value = String(options[field] ?? "").trim();
+	if (value.length < min || value.length > 200) {
+		return { ok: false, reasons: [reason(code, `--${field.replace(/[A-Z]/g, (ch) => `-${ch.toLowerCase()}`)} 需要 ${min}-200 字符的明确文本`) ] };
+	}
+	if (/[\n\r]/.test(value)) return { ok: false, reasons: [reason(code, "不得包含换行")] };
+	return { ok: true, value };
+}
+
 /**
- * `--resume`（#220 S2-lite 必做 2）：以 arm 账本判定「插件从未派发」，允许续跑同 tag。
+ * 读取并校验恢复证据（R04 必做）。返回的 digest 是「同一份证据只能消费一次」的凭据；
+ * permit 另用 **tag+runId+tagOid 的确定性字符串**，避免重新采集一次就让一次性失效。
+ */
+async function loadRecoveryEvidence({ options, intent, adapters, requireArtifact }) {
+	const read = readEvidenceFile(options);
+	if (!read.ok) return read;
+	const evidence = read.evidence;
+	// 首发 runId 优先取意图；旧账本意图可能只把 runId 写在 arm 上（arm 是写前账，同样是我们
+	// 自己的写路径产物），两者都缺才拒绝。
+	const originalRunId = Number.isSafeInteger(intent.runId) && intent.runId > 0
+		? intent.runId
+		: (latestArm(intent, "carrier")?.runId ?? latestArm(intent, "plugin")?.runId ?? null);
+	if (!Number.isSafeInteger(originalRunId) || originalRunId <= 0) {
+		return { ok: false, reasons: [reason("recovery-original-run-missing", `${options.tag} 的意图/arm 都没有记录首发 runId：无法绑定 CI 历史，按 legacy 走平台人工核销`)] };
+	}
+	const tagCheck = remoteTagOid(adapters, options.tag);
+	if (!tagCheck.ok) return tagCheck;
+	const ledgerTools = trustedToolsCommit(intent);
+	if (typeof options.toolsRef === "string" && options.toolsRef !== "" && !/^[0-9a-f]{40}$/.test(options.toolsRef)) {
+		return { ok: false, reasons: [reason("recovery-tools-untrusted", `--tools-ref=${JSON.stringify(options.toolsRef)} 必须是 40 位提交 SHA`)] };
+	}
+	if (typeof options.toolsRef === "string" && options.toolsRef !== "" && ledgerTools !== null && options.toolsRef !== ledgerTools) {
+		return {
+			ok: false,
+			reasons: [reason("recovery-tools-untrusted", `--tools-ref=${options.toolsRef} 与账本 arm 记录的发布工具提交 ${ledgerTools} 不一致：恢复必须用首发同一受信工具版本`)],
+		};
+	}
+	const expectedTools = (typeof options.toolsRef === "string" && options.toolsRef !== "") ? options.toolsRef : ledgerTools;
+	const validation = validateRecoveryEvidence(evidence, {
+		tag: options.tag,
+		runId: originalRunId,
+		tagOid: tagCheck.oid,
+		toolsCommit: expectedTools,
+		requireArtifact,
+	});
+	if (!validation.ok) return { ok: false, reasons: validation.reasons };
+	return {
+		ok: true,
+		evidence,
+		tagOid: tagCheck.oid,
+		digest: evidence.digest,
+		runId: evidence.run.runId,
+		runAttempt: evidence.run.runAttempt ?? null,
+		collectedAt: evidence.collectedAt,
+		toolsCommit: evidence.collector.toolsCommit ?? null,
+	};
+}
+
+/**
+ * `--resume`（#220 S2-lite 必做 2 / #221 R04）：以 arm 账本判定「插件从未派发」，允许续跑同 tag。
  * 前置：插件 arm 不存在（absent）+ carrier 已 verified + carrier 可见且身份核验 +
  * 插件无 registry 正信号 + time 可读 + 无其它 open 意图。
  */
@@ -926,17 +1106,35 @@ async function cmdResumeIntent(options, policyResult, parsedTag) {
 	if (signal !== null) {
 		return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：不得续发/重发`)]);
 	}
+	// #221 R04：续发不是「arm 缺席就放行」。必须同时满足：
+	//   - 完整 CI 历史可读且旧运行终止、无在途 run/attempt（证据 bundle）；
+	//   - 首封原件仍在 90 天保留期内（artifact 未过期）；
+	//   - 维护者明确确认「没有额外人工发布」（该确认只留痕，不进入脚本）；
+	//   - 恢复用的工具提交 == 账本里 arm 记录的发布工具提交。
+	const reasonText = requireAuditText(options, { field: "reason", code: "recovery-reason-required", min: 10 });
+	if (!reasonText.ok) return failResult(reasonText.reasons);
+	const confirmText = requireAuditText(options, { field: "confirmNoManualPublish", code: "recovery-confirmation-required", min: 10 });
+	if (!confirmText.ok) return failResult(confirmText.reasons);
+	const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: true });
+	if (!evidenceCheck.ok) return failResult(evidenceCheck.reasons);
 	const recovery = attachRecovery(policyResult.policy, {
 		tag: options.tag,
 		action: "resume",
 		nextStatus: "submitted",
 		evidence: {
-			permit: `carrier-arm:${carrierArm.eventId}:${carrierArm.sri}`,
-			runId: carrierArm.runId,
-			verdict: "carrier-verified-plugin-absent",
-			collectedAt: new Date().toISOString(),
+			// permit 用 tag+run+tagOid 的确定性字符串：重新采集证据不会让「一次性」失效。
+			permit: `resume:${options.tag}:${evidenceCheck.runId}:${evidenceCheck.tagOid}`,
+			bundleDigest: evidenceCheck.digest,
+			runId: evidenceCheck.runId,
+			verdict: "carrier-verified-plugin-absent+evidence-terminal+artifact-sealed",
+			collectedAt: evidenceCheck.collectedAt,
 			operator: operatorResult.operator,
+			headSha: evidenceCheck.tagOid,
+			tagOid: evidenceCheck.tagOid,
 			carrierArm: { eventId: carrierArm.eventId, sri: carrierArm.sri },
+			reason: reasonText.value,
+			confirm: confirmText.value,
+			evidenceSource: "release-recovery-evidence",
 		},
 	});
 	if (!recovery.ok) return failResult(recovery.reasons);
@@ -981,17 +1179,254 @@ async function cmdAbandonIntent(options, policyResult, parsedTag) {
 	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
 	if (!identity.ok) return failResult(identity.reasons);
 	const signal = pluginPositiveSignal(snapshot.versions, snapshot.times, intent.pluginVersion);
-	if (signal !== null) return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：只能 published`)]);
+	if (signal !== null) return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${signal} 中已有正信号：只能 published/converge`)]);
+	// #221 R06：安全终止同样要独立证据 + 维护者确认（不能只看 arm 缺席就清槽）。
+	const reasonText = requireAuditText(options, { field: "reason", code: "recovery-reason-required", min: 10 });
+	if (!reasonText.ok) return failResult(reasonText.reasons);
+	const confirmText = requireAuditText(options, { field: "confirmTerminate", code: "recovery-confirmation-required", min: 10 });
+	if (!confirmText.ok) return failResult(confirmText.reasons);
+	const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: false });
+	if (!evidenceCheck.ok) return failResult(evidenceCheck.reasons);
+	const permit = `terminate:${options.tag}:${intent.runId}:${evidenceCheck.tagOid}`;
+	const existingHistory = Array.isArray(intent.recovery?.history) ? intent.recovery.history : [];
+	if (existingHistory.some((entry) => entry?.permit === permit)) {
+		return failResult([reason("recovery-already-consumed", `${options.tag} 的安全终止许可已被消费过（一次性）`)]);
+	}
 	const closed = closeRelease(policyResult.policy, {
 		tag: options.tag,
 		action: "abandon",
 		operator: operatorResult.operator,
 		carrierArm: { eventId: carrierArm.eventId, sri: carrierArm.sri },
-		note: "carrier verified, plugin arm absent, retire tag",
+		note: `terminated with evidence: ${reasonText.value} | confirm: ${confirmText.value} | evidence=${evidenceCheck.digest}`,
 	});
 	if (!closed.ok) return failResult(closed.reasons);
 	writePolicy(options.out ?? options.policy, closed.policy);
 	return { ok: true, reasons: [], abandoned: true, changed: true, status: "failed", out: options.out ?? options.policy };
+}
+
+/**
+ * `--converge`（#221 R05）：双包已可见、身份已核验、但消费者指针落后或意图未结案时，
+ * **只补结案/修落后指针**——本命令不发布任何制品，只往账本追加一次「收敛授权」（一次性）。
+ * 之后由 workflow 移动 dist-tag（只前推）并 mark-intent published。
+ */
+async function cmdConvergeIntent(options, policyResult, parsedTag) {
+	const operatorResult = requireOperator(options);
+	if (!operatorResult.ok) return failResult(operatorResult.reasons);
+	const reasonText = requireAuditText(options, { field: "reason", code: "recovery-reason-required", min: 10 });
+	if (!reasonText.ok) return failResult(reasonText.reasons);
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("release-intent-missing", String(options.tag))]);
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
+	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
+		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}：无可收敛会话`)]);
+	}
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	if (parsedTag.pluginVersion !== intent.pluginVersion || `${parsedTag.pluginVersion}-app` !== intent.carrierVersion) {
+		return failResult([reason("tag-version-mismatch", `tag=${parsedTag.pluginVersion} intent=${intent.pluginVersion}/${intent.carrierVersion}`)]);
+	}
+	for (const kind of ["carrier", "plugin"]) {
+		const state = armState(intent, kind);
+		if (state === "armed") return failResult([reason("arm-unsettled", `${options.tag} 的 ${kind} 有未核销 arm：在途写未知，禁止收敛`)]);
+		if (state !== "verified") return failResult([reason("arm-not-verified", `${options.tag} 的 ${kind} 未 verified：双包已见只能补标签/结案，但必须先有核销证据`)]);
+	}
+	const packageName = readJson(path.join(options.root, "package.json")).name;
+	const snapshot = await readRegistrySnapshot(options, packageName);
+	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
+	if (!snapshot.versions.includes(intent.carrierVersion) || !snapshot.versions.includes(intent.pluginVersion)) {
+		return failResult([reason("artifact-not-visible", "收敛要求双包同时在 registry 可见（否则属于恢复，不是收敛）")]);
+	}
+	const carrierArm = latestArm(intent, "carrier");
+	const pluginArm = latestArm(intent, "plugin");
+	const identity = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
+	if (!identity.ok) return failResult(identity.reasons);
+	let pluginMetadata;
+	try {
+		pluginMetadata = snapshot.adapters.npm.viewVersion(packageName, intent.pluginVersion);
+	} catch (error) {
+		return failResult([reason("npm-metadata-unavailable", String(error?.message ?? error))]);
+	}
+	const observedPlugin = typeof pluginMetadata?.dist?.integrity === "string" ? pluginMetadata.dist.integrity : null;
+	if (observedPlugin === null) return failResult([reason("artifact-identity-missing", `${intent.pluginVersion}: registry 未给出 dist.integrity`)]);
+	if (observedPlugin !== pluginArm.sri) {
+		return failResult([reason("arm-sri-mismatch", `plugin: registry=${observedPlugin} arm=${pluginArm.sri}`)]);
+	}
+	const tagCheck = remoteTagOid(snapshot.adapters, options.tag);
+	if (!tagCheck.ok) return failResult(tagCheck.reasons);
+	const originalRunId = Number.isSafeInteger(intent.runId) ? intent.runId : (latestArm(intent, "carrier")?.runId ?? latestArm(intent, "plugin")?.runId ?? null);
+	const permit = `converge:${options.tag}:${originalRunId}:${tagCheck.oid}`;
+	const history = Array.isArray(intent.recovery?.history) ? intent.recovery.history : [];
+	if (history.some((entry) => entry?.permit === permit)) {
+		return failResult([reason("recovery-already-consumed", `${options.tag} 的收敛授权已被消费过（一次性；新的异常需要新的授权）`)]);
+	}
+	const attached = attachRecovery(policyResult.policy, {
+		tag: options.tag,
+		action: "converge",
+		evidence: {
+			permit,
+			runId: originalRunId,
+			verdict: "fully-visible-identity-verified",
+			collectedAt: new Date().toISOString(),
+			operator: operatorResult.operator,
+			headSha: tagCheck.oid,
+			tagOid: tagCheck.oid,
+			reason: reasonText.value,
+			evidenceSource: "arm-ledger+registry",
+		},
+	});
+	if (!attached.ok) return failResult(attached.reasons);
+	writePolicy(options.out ?? options.policy, attached.policy);
+	return { ok: true, reasons: [], converged: true, changed: true, status: intent.status, permit, tagOid: tagCheck.oid, out: options.out ?? options.policy };
+}
+
+/**
+ * `recovery-plan`（#221 R04/R05/R06）：恢复 dispatch 的**唯一入口判定**。
+ *
+ * 只读（registry + 账本 + 证据文件），把「这次 dispatch 允许做什么」变成一条明确的 plan：
+ *   - fresh / 无意图 / 非账本 / 终态 → 一律拒绝（恢复绝不执行 fresh）；
+ *   - 部分发布 → 只有 resume-plugin（要证据）或 terminate（要证据）；
+ *   - 双包已见 → 只有 converge（零 publish）；
+ *   - 有任何在途 arm → 冻结拒绝。
+ * 输出 GITHUB_ENV：RECOVERY_PLAN / RECOVERY_STATE / RECOVERY_ACTION / RECOVERY_TAG_OID。
+ */
+async function cmdRecoveryPlan(options) {
+	const action = String(options.action ?? "").trim();
+	if (!RECOVERY_ACTIONS.includes(action)) {
+		return failResult([reason("recovery-action-invalid", `--action=${JSON.stringify(options.action)} 只接受 ${RECOVERY_ACTIONS.join("/")}`)]);
+	}
+	const policyResult = loadPolicyFile(options.policy);
+	if (!policyResult.ok) return policyResult;
+	const parsedTag = parseReleaseTag(options.tag);
+	if (parsedTag === null) return failResult([reason("tag-version-invalid", String(options.tag))]);
+	const intent = latestReleaseIntent(policyResult.policy, options.tag);
+	if (!intent) return failResult([reason("recovery-intent-missing", `${options.tag} 没有发布意图：恢复不得执行 fresh 发布`)]);
+	const ledgerCheck = assertLedgerTracked(intent);
+	if (!ledgerCheck.ok) return failResult(ledgerCheck.reasons);
+	if (!OPEN_INTENT_STATUSES.includes(intent.status)) {
+		return failResult([reason("release-intent-conflict", `${options.tag} 已处于终态 ${intent.status}：同一 tag/版本不得复用，也不得重复恢复`)]);
+	}
+	const otherOpen = requireNoOtherOpenIntents(policyResult.policy, options.tag);
+	if (otherOpen.length > 0) return failResult(otherOpen);
+	if (parsedTag.pluginVersion !== intent.pluginVersion || `${parsedTag.pluginVersion}-app` !== intent.carrierVersion) {
+		return failResult([reason("tag-version-mismatch", `tag=${parsedTag.pluginVersion} intent=${intent.pluginVersion}/${intent.carrierVersion}`)]);
+	}
+	// tag 数据 checkout 必须就是意图封存的那一版（不是别的分支/提交）。
+	const identity = readLocalIdentity(options.root);
+	if (!identity.ok) return failResult(identity.reasons);
+	if (identity.pluginVersion !== intent.pluginVersion) {
+		return failResult([reason("recovery-tag-data-mismatch", `tag 数据 package.json=${identity.pluginVersion} 期望=${intent.pluginVersion}`)]);
+	}
+	if (identity.pubspec === null || identity.pubspec.build !== intent.build) {
+		return failResult([reason("recovery-tag-data-mismatch", `tag 数据 pubspec build=${JSON.stringify(identity.pubspec?.build)} 期望=${intent.build}`)]);
+	}
+	const packageName = identity.packageJson.name;
+	const snapshot = await readRegistrySnapshot(options, packageName);
+	if (!snapshot.ok) return failResult(snapshot.reasons);
+	const timeCheck = requireTimeView(snapshot.times);
+	if (!timeCheck.ok) return failResult(timeCheck.reasons);
+	const pluginState = armState(intent, "plugin");
+	const carrierState = armState(intent, "carrier");
+	if (pluginState === "armed") {
+		return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 有未核销 arm：在途写未知，只能只读等待/人工核销，禁止任何恢复写`)]);
+	}
+	const state = classifyPublishState(
+		snapshot.versions.includes(intent.pluginVersion),
+		snapshot.versions.includes(intent.carrierVersion),
+	);
+	const pluginSignal = pluginPositiveSignal(snapshot.versions, snapshot.times, intent.pluginVersion);
+	const tagCheck = remoteTagOid(snapshot.adapters, options.tag);
+	if (!tagCheck.ok) return failResult(tagCheck.reasons);
+	const baseReport = {
+		action,
+		tag: options.tag,
+		state,
+		carrierState,
+		pluginState,
+		pluginSignal,
+		tagOid: tagCheck.oid,
+		runId: intent.runId ?? latestArm(intent, "carrier")?.runId ?? null,
+	};
+
+	const writePlanEnv = (plan, report) => appendGitHubEnv(options.githubEnv, {
+		RECOVERY_PLAN: plan,
+		RECOVERY_STATE: report.state,
+		RECOVERY_CARRIER_STATE: report.carrierState,
+		RECOVERY_PLUGIN_STATE: report.pluginState,
+		RECOVERY_TAG_OID: report.tagOid,
+		RECOVERY_ORIGINAL_RUN_ID: report.runId,
+	});
+
+	if (action === "converge") {
+		if (state !== PUBLISH_STATES.FULLY_PUBLISHED) {
+			return failResult([reason("recovery-not-fully-visible", `converge 只用于双包已可见（当前 state=${state}）；部分发布请用 resume-plugin/terminate`)], baseReport);
+		}
+		if (carrierState !== "verified" || pluginState !== "verified") {
+			return failResult([reason("arm-not-verified", `carrier=${carrierState} plugin=${pluginState}：双包已见但未核销，禁止动标签`)], baseReport);
+		}
+		writePlanEnv("converge", baseReport);
+		return { ok: true, reasons: [], plan: "converge", ...baseReport };
+	}
+
+	if (action === "resume-plugin") {
+		if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
+			return failResult([reason("recovery-nothing-to-resume", "双包都已可见：不得再发插件，请用 converge 只补标签/结案")], baseReport);
+		}
+		if (state !== PUBLISH_STATES.PARTIAL_CARRIER) {
+			return failResult([reason("recovery-not-partial-carrier", `resume-plugin 只用于「carrier 已见、插件未发」（当前 state=${state}）`)], baseReport);
+		}
+		if (carrierState !== "verified" && carrierState !== "armed") {
+			return failResult([reason("carrier-not-published", `carrier arm state=${carrierState}：没有本会话的载体制品证据`)], baseReport);
+		}
+		if (pluginState !== "absent") {
+			return failResult([reason("plugin-already-started", `plugin arm state=${pluginState}：插件可能已派发，只能人工核销`)], baseReport);
+		}
+		if (pluginSignal !== null) {
+			return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${pluginSignal} 已有正信号：不得续发`)], baseReport);
+		}
+		if (carrierState === "armed") {
+			// 原 run 在写 verified 前被杀：仅允许按 registry 实测 SRI 核销既有 arm（不新增 arm、
+			// 不重发 carrier），并把核销结果持久推送。
+			const carrierArm = latestArm(intent, "carrier");
+			const identityCheck = await verifyCarrierIdentity(snapshot.adapters, packageName, intent, intent.carrierVersion, carrierArm.sri);
+			if (!identityCheck.ok) return failResult(identityCheck.reasons, baseReport);
+		}
+		const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: true });
+		if (!evidenceCheck.ok) return failResult(evidenceCheck.reasons, baseReport);
+		// 证据必须来自首发 run；同一 tag 的历史 run 里不能再有别的「可能写了插件」的 run。
+		const foreignRuns = await (async () => {
+			try {
+				const runs = evidenceCheck.evidence.runsForTag ?? [];
+				return runs.filter((entry) => Number(entry?.runId) !== Number(intent.runId));
+			} catch {
+				return [];
+			}
+		})();
+		if (foreignRuns.length > 0) {
+			// 同 tag 的其它 run 都属于重跑：它们若存在，说明「未派发」只能靠账本 + 旧运行终止共同证明，
+			// 证据里已经要求所有 run completed；这里只记录数量，供人工复核（不阻断）。
+			baseReport.sameTagRunCount = foreignRuns.length + 1;
+		}
+		writePlanEnv("resume-plugin", baseReport);
+		return { ok: true, reasons: [], plan: "resume-plugin", evidenceDigest: evidenceCheck.digest, ...baseReport };
+	}
+
+	// terminate：carrier 已核验、插件从未派发，且证据证明旧运行终止/无在途/无额外人工发布。
+	if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
+		return failResult([reason("release-visible-needs-converge", "双包已可见：不得终止，只能 converge 补标签/结案")], baseReport);
+	}
+	if (state !== PUBLISH_STATES.PARTIAL_CARRIER) {
+		return failResult([reason("recovery-not-partial-carrier", `terminate 只用于「carrier 已见、插件未发」（当前 state=${state}）`)], baseReport);
+	}
+	if (carrierState !== "verified") return failResult([reason("carrier-not-verified", `carrier arm state=${carrierState}：终止要求 carrier 已核验`)], baseReport);
+	if (pluginState !== "absent") return failResult([reason("plugin-already-started", `plugin arm state=${pluginState}：插件可能已派发，只能人工核销`)], baseReport);
+	if (pluginSignal !== null) return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${pluginSignal} 已有正信号：只能 converge`)], baseReport);
+	const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: false });
+	if (!evidenceCheck.ok) return failResult(evidenceCheck.reasons, baseReport);
+	writePlanEnv("terminate", baseReport);
+	return { ok: true, reasons: [], plan: "terminate", evidenceDigest: evidenceCheck.digest, ...baseReport };
 }
 
 /** manifest 封存坐标（可选；显式 --manifest 读失败必须阻断）。 */
@@ -1034,10 +1469,13 @@ async function cmdRecordIntent(options) {
 	if (!policyResult.ok) return policyResult;
 	const parsedTag = parseReleaseTag(options.tag);
 	if (parsedTag === null) return failResult([reason("tag-version-invalid", String(options.tag))]);
-	if (options.abandon && options.resume) return failResult([reason("recovery-action-conflict", "--abandon 与 --resume 互斥")]);
-	// 恢复/放弃出口：独立、以 arm 账本判定（不创建新意图）。
+	if ([options.abandon, options.resume, options.converge].filter(Boolean).length > 1) {
+		return failResult([reason("recovery-action-conflict", "--resume / --abandon / --converge 互斥（每次 dispatch 只授权一类恢复动作）")]);
+	}
+	// 恢复/终止/收敛出口：各自独立、以 arm 账本 + 证据判定（都不创建新意图）。
 	if (options.abandon) return cmdAbandonIntent(options, policyResult, parsedTag);
 	if (options.resume) return cmdResumeIntent(options, policyResult, parsedTag);
+	if (options.converge) return cmdConvergeIntent(options, policyResult, parsedTag);
 
 	let build = options.build;
 	if (!Number.isSafeInteger(build) || build <= 0) {
@@ -1093,6 +1531,7 @@ async function cmdRecordIntent(options) {
 		...(manifestResult.coords ?? {}),
 		...(Number.isSafeInteger(options.runId) && options.runId > 0 ? { runId: options.runId } : {}),
 		...(Number.isSafeInteger(options.runAttempt) && options.runAttempt > 0 ? { runAttempt: options.runAttempt } : {}),
+		...(typeof options.commit === "string" && /^[0-9a-f]{40}$/.test(options.commit) ? { commitSha: options.commit } : {}),
 	};
 	const validation = validateReleaseIntent(intent);
 	if (!validation.ok) return failResult(validation.reasons);
@@ -1244,6 +1683,11 @@ async function cmdFailIntent(options, policyResult, intent) {
 }
 
 async function cmdMarkIntent(options) {
+	// #221 R06：mark-intent 不接受 --evidence。释放型动作只能走 record-intent --resume /
+	// --abandon / --converge（各有独立授权与一次性许可），手写证据不能从这里开洞。
+	if (typeof options.evidence === "string" && options.evidence !== "") {
+		return failResult([reason("evidence-flag-not-accepted", "mark-intent 不接受 --evidence：释放型动作必须走 record-intent --resume/--abandon/--converge")]);
+	}
 	const policyResult = loadPolicyFile(options.policy);
 	if (!policyResult.ok) return policyResult;
 	const intent = latestReleaseIntent(policyResult.policy, options.tag);
@@ -1607,6 +2051,8 @@ function printHuman(command, result) {
 		console.log(`dist-tags=${JSON.stringify(result.distTags ?? {})}`);
 	} else if (command === "verify-readonly") {
 		console.log(`read-only verification ok; verdict=${result.verdict ?? "historical-readonly"}; dist-tags=${JSON.stringify(result.distTags ?? {})}`);
+	} else if (command === "recovery-plan") {
+		console.log(`recovery plan=${result.plan} state=${result.state} carrier=${result.carrierState} plugin=${result.pluginState} tagOid=${result.tagOid}${result.evidenceDigest ? ` evidence=${result.evidenceDigest}` : ""}`);
 	} else if (command === "wait-visible") {
 		console.log(`${result.version} visible on ${result.packageName} (read-only; attempts=${result.attempts}, waited=${result.waitedMs}ms, deadline=${result.deadline}, binding=${result.binding})`);
 	} else {
@@ -1639,6 +2085,7 @@ async function main(argv) {
 			case "verify-tags": result = await cmdVerifyTags(options); break;
 			case "verify-readonly": result = await cmdVerifyReadonly(options); break;
 			case "wait-visible": result = await cmdWaitVisible(options); break;
+			case "recovery-plan": result = await cmdRecoveryPlan(options); break;
 			case "verify-package": result = await cmdVerifyPackage(options); break;
 			default: throw new Error(`未知子命令: ${options.command}`);
 		}
