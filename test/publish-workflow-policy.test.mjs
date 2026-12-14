@@ -29,6 +29,8 @@ const WORKFLOW_TEXT = fs.readFileSync(WORKFLOW_FILE, "utf8");
 const WORKFLOW = parseWorkflowFile(WORKFLOW_FILE);
 const STEPS = workflowSteps(WORKFLOW);
 const BLOCKS = runBlocks(WORKFLOW);
+// publish 与 recovery 两个 job 的 run 块都要被检查（#221 起同文件双入口）。
+const ALL_BLOCKS = [...BLOCKS, ...runBlocks(WORKFLOW, "recovery")];
 const GATE = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
 
 function stepByName(name) {
@@ -68,7 +70,7 @@ test("workflow: YAML parses and keeps required triggers/permissions/concurrency"
 });
 
 test("workflow: B1 regression — no run block references GITHUB_ENV keys written in the same block", () => {
-	for (const block of BLOCKS) {
+	for (const block of ALL_BLOCKS) {
 		assert.deepEqual(
 			sameBlockEnvReferences(block.run),
 			[],
@@ -98,11 +100,18 @@ test("workflow: B1 regression — no run block references GITHUB_ENV keys writte
 });
 
 test("workflow: every run block passes bash -n; every inline node snippet passes node --check", () => {
-	const bashFailures = checkRunBlocksBashSyntax(BLOCKS);
+	// #221：恢复 job 的 run 块同样必须真实可执行（bash -n / node --check 都覆盖两个 job）。
+	const bashFailures = checkRunBlocksBashSyntax(ALL_BLOCKS);
 	assert.deepEqual(bashFailures, [], `bash -n 失败: ${JSON.stringify(bashFailures)}`);
-	const nodeFailures = checkNodeSnippetsSyntax(BLOCKS);
+	const nodeFailures = checkNodeSnippetsSyntax(ALL_BLOCKS);
 	assert.deepEqual(nodeFailures, [], `node --check 失败: ${JSON.stringify(nodeFailures)}`);
 	assert.ok(nodeSnippets(blockByName("Validate tag and version pairing").run).length > 0);
+	// 恢复 job 的每个 run 块也必须被解析并检查。
+	const recoveryBlocks = runBlocks(WORKFLOW, "recovery");
+	assert.ok(recoveryBlocks.length >= 15, `恢复 job 的 run 块数量异常: ${recoveryBlocks.length}`);
+	assert.ok(recoveryBlocks.some((block) => block.name === "Decide what this dispatch is allowed to do (plan)"));
+	// 恢复 job 内联 node/py 片段：recovery-plan 不内联 node，但 gh/edge 命令必须在 bash -n 覆盖内。
+	assert.deepEqual(checkRunBlocksBashSyntax(recoveryBlocks), []);
 });
 
 test("workflow: tag identity and ancestry — alpha reachable from origin/develop; rc/stable from release/v<core>", () => {
