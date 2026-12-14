@@ -6,7 +6,7 @@
 // 覆盖：正常顺序成功；逆序（缺插件 tgz / 先有载体再重打 tgz）失败；范围别名被拒；
 // 载体平台字段/入口/dsh.bundle/安装钩子被拒；两条版本不配对被拒；哈希不符被拒；
 // 发布顺序前置（缺载体 tarball 拒绝发布主包）；无 aapt 时显式降级并标注“未实读”；
-// npm 载体发布前预检（publish-carrier-check）：发布元数据（tag=app/access/private/files）、
+// npm 载体发布前预检（publish-carrier-check）：发布元数据（包内 tag=app-staging；发布命令显式 --tag app / access / private / files）、
 // X.Y.Z ↔ X.Y.Z-app 版本配对、产物哈希与离线 `npm pack --dry-run` 的 PASS/FAIL 两条路径。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
