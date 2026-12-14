@@ -18,6 +18,7 @@ import { fileURLToPath } from "node:url";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { buildPolicySeed, writeFakeState } from "./helpers/release-fixtures.mjs";
 import { fileIntegrity } from "../tools/lib/release-adapters.mjs";
+import { buildRecoveryEvidence } from "../tools/release-recovery-evidence.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
 const CLI = path.join(ROOT_DIR, "tools", "release-gate.mjs");
@@ -59,11 +60,13 @@ function makeIncidentFixture(t) {
 	const versions = historical.map((entry) => entry.version);
 	const metadata = {};
 	for (const entry of historical) metadata[entry.version] = { version: entry.version, dist: { integrity: entry.integrity } };
+	// #221 R04：恢复证据要求 tag→commit 绑定（fake git 的 remoteTags）。
+	const tagOid = "a".repeat(40);
 	const stateFile = writeFakeState(dir, {
 		releaseMeta: null,
 		tags: [],
 		tagFiles: {},
-		remoteTags: {},
+		remoteTags: { origin: [{ name: TAG, sha: tagOid }] },
 		npm: {
 			versions,
 			metadata,
@@ -73,7 +76,22 @@ function makeIncidentFixture(t) {
 		},
 	});
 	const callsFile = path.join(dir, "fake-calls.jsonl");
-	return { dir, root, policyFile, stateFile, callsFile, carrierFile, pluginFile };
+	const evidenceFile = path.join(dir, "recovery-evidence.json");
+	const collectedAt = new Date().toISOString();
+	fs.writeFileSync(evidenceFile, `${JSON.stringify(buildRecoveryEvidence({
+		repo: "marktrue-ahu/dsh-mobile-remote",
+		tag: TAG,
+		tagOid,
+		run: { id: 48563212819, run_attempt: 1, status: "completed", conclusion: "failure", head_sha: tagOid, event: "push", created_at: collectedAt, updated_at: collectedAt },
+		attempts: [{ run_attempt: 1, status: "completed", conclusion: "failure", created_at: collectedAt, updated_at: collectedAt }],
+		runsForTag: [{ id: 48563212819, run_attempt: 1, status: "completed", conclusion: "failure", head_sha: tagOid, created_at: collectedAt, updated_at: collectedAt }],
+		artifacts: [{ id: 1, name: "release-artifacts-" + TAG + "-48563212819", size_in_bytes: 1024, expired: false, created_at: collectedAt, expires_at: collectedAt }],
+		toolsCommit: "d".repeat(40),
+		collectedAt,
+		ghBin: "gh",
+		command: "fixture",
+	}), null, 2)}\n`);
+	return { dir, root, policyFile, stateFile, callsFile, carrierFile, pluginFile, evidenceFile, tagOid };
 }
 
 function envOf(fixture) {
@@ -208,13 +226,18 @@ test("#220 S2-lite 端到端：arm-before-publish 的事故重放（carrier 1 �
 
 	const resumed = run(fixture, [
 		"record-intent", "--policy", fixture.policyFile, "--tag", TAG, "--resume", "--operator", "release-operator",
+		"--reason", "carrier visible, plugin never dispatched after the run was killed",
+		"--confirm-no-manual-publish", "维护者确认：该 tag 没有额外人工 npm publish",
+		"--evidence", fixture.evidenceFile, "--tools-ref", "d".repeat(40),
 	]);
 	assert.equal(resumed.status, 0, resumed.stdout + resumed.stderr);
 	assert.equal(JSON.parse(resumed.stdout).resumed, true);
 	let policy = readPolicy(fixture);
 	assert.equal(policy.intents[0].status, "submitted");
 	assert.equal(policy.intents[0].recovery.history.length, 1);
-	assert.match(policy.intents[0].recovery.history[0].permit, /^carrier-arm:/);
+	// #221 R04：permit 由 tag+run+tagOid 确定（一次性），证据 digest 单独留痕。
+	assert.match(policy.intents[0].recovery.history[0].permit, /^resume:v3\.2\.4-alpha\.2:48563212819:/);
+	assert.match(policy.intents[0].recovery.history[0].bundleDigest, /^sha256:[0-9a-f]{64}$/);
 
 	// 6) 恢复只发插件：**先**对照首次发布封存的期望校验原字节，**再** arm，然后才发布。
 	//    （修复前 verify-artifact 只认已存在的 arm，而 resume 要求插件 arm 不存在 → 必停 arm-missing。）

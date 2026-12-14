@@ -427,7 +427,8 @@ NODE
 4. 已发布状态判定 → build 前沿校验 → app/latest/channel 决策（`tools/release-gate.mjs`；channel 反回退：候选不大于当前 channel 时用 staging tag）；
 5. 现场构建签名 APK、校验证书、跑完整发版演练，并断言 BUILD = `manifest.app.version` = carrier 记录/内嵌清单（`verify-package`）；
 6. 在 release-meta 记录发布意图（`submitted`）；
-7. 先载体后插件发布；E409/staged/轮询超时 → `unknown` 并阻断（见 §10.3）；
+7. 先载体后插件发布；**每制品从请求时刻独立只读等待 60 分钟**（总预算含构建，轮询不重发），
+   E409/staged/结果未知同样进入只读等待，超时 → 意图保留 `unknown` 并阻断（见 §10.3.2）；
 8. 按决策移动 channel/app/latest（app/channel 只前进；channel 决策为 staging 时插件留在 staging tag、channel 不动；latest 仅 stable），发布后校验指针不回退；
 9. 关闭发布意图（`published`），校验 tarball integrity 与 carrier 身份元数据。
 
@@ -469,7 +470,7 @@ NODE
 4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 已随第 2 步发布到 npm `app` tag、主插件 tarball 随第 3 步发布到对应 channel；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
 5. **记录结果**：两次发布各自的耗时/结果/公开 URL；失败与部分成功按 §10 处理。
 
-> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（或带证据 failed）；无法确认可见性时标记 unknown 并停止。
+> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（`mark-intent --status failed` 不再接受手写证据，只能在 arm 结算后由账本+registry 推导；见 §10.3.3）；无法确认可见性时标记 unknown 并停止。
 
 ### 8.2 发布窗口注意事项
 
@@ -517,10 +518,10 @@ NODE
 | 演练失败 | 安装/别名/dist-tag/更新链路问题 | 按 reason + 证据日志修复；重跑演练 |
 | `E403`/`EPUBLISHCONFLICT`（版本已存在） | 同版本已发布（不可覆盖） | 申请**新版本**；如属误发立即评估 unpublish 政策，不静默覆盖 |
 | `E413`（请求体过大） | registry 体积上限 | 换用支持大包的 registry 配置/方案；记录证据，回到方案选择 |
-| 载体已发、主插件失败 | 部分成功（预期 fail-closed 窗口） | 修因后用**同一 tgz** 重试；不得重打；记录部分成功 |
+| 载体已发、主插件失败 | 部分成功（预期 fail-closed 窗口） | **普通 tag 重跑不得续发**；只有受权 `resume-plugin`（证据齐备）才用**同一封存 tgz** 补一次；不得重打（§10.3.3） |
 | 宿主拉不到/装不上 | 镜像滞后或版本选择问题 | 核验镜像可取性；给出诊断与手工兜底路径（见 §9） |
 | build 不大于已发布前沿（过期发布） | 排队期间更高 build 已发布 | 不发布；确认从未提交 publish 请求且获授权后才可删 tag 重新分配；绝不覆盖已发布版本 |
-| 部分发布（carrier 已发、插件未发） | 恢复会话 | 用同一 tag 重跑；CI 排除自身 carrier 后校验 build；若已有更高版本发布则拒绝恢复，重新分配 |
+| 部分发布（carrier 已发、插件未发） | 恢复会话 | 普通重跑阻断（`partial-release-needs-authorized-resume`）；走受权 `resume-plugin`（账本+完整 CI 历史+原件 90 天+本人确认），零载体重发；不打算复用该 tag 时用受权 `terminate` |
 | 提交后可见性未知（E409/staged/轮询超时/响应丢失） | 发布意图 `unknown` | 阻断后续发布；按 §10.3 人工查询 registry 后恢复；不得删除 tag 重新分配 |
 | release-meta 缺失/schema 非法（或显式配置的第二远端不一致） | 政策记录不可用 | fail-closed：先按 §12 修复 release-meta，不得跳过或改用分支内副本 |
 | 历史 legacy carrier 缺 `appVersion` 且未登记 | 无发布前沿证据 | 按 §12 下载核验并登记后才可参与前沿；不得静默跳过 |
@@ -536,133 +537,208 @@ NODE
   3. App：不自动降级已装 App；如需降级须人工卸载重装并重扫连接码。
   4. 记录：在发布记录中写明回滚时间、原因、恢复版本与验证结果。
 
-### 10.3 未确认发布（unknown/staged）、过期 tag 与人工恢复
+### 10.3 单人维护的发布、异常与恢复（#221 单人流程）
 
-- 每次发布在提交 npm publish **之前**，先把发布意图（tag、插件/carrier 版本、build、期望 integrity、状态 `submitted`）写入 `release-meta`。确认可见后标记 `published` 并清除未关闭状态。
-- 以下情况必须进入 `unknown` 并**阻断后续发布/通道移动**：E409/staged、可见性轮询超时、publish 响应丢失或其它无法确认最终状态的情况。不得把超时当作“确定未发布”，不得删除 tag 重新分配，也不得自动重发。
-- 人工恢复（#220 S1：恢复能力保留，但**每个终态都必须绑定证据**）：
-  1. 只读诊断（零写入；不发布、不动 dist-tag、不写 release-meta）：
-     ```bash
-     node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
-       --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
-       --registry=https://registry.npmjs.org --json
-     ```
-     进程码 `0`=可证结论（`verdict=historical-readonly`，不等于「发布成功」）、`2`=manual/inconclusive
-     （`intent-open-needs-resume` / `channel-not-converged` / `artifact-identity-*` / `plugin-integrity-mismatch`）、
-     `1`=调用或基础设施错误。报告里的 `diagnosis` 给出双端可见性、intent 状态、app 指针与通道收敛情况。
-  2. 双端都已 `verified`（arm 账本）且 registry 实测一致、通道已收敛 → 标记 published：
-     ```bash
-     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
-       --tag "$TAG" --status published
-     ```
-     该命令自己回读 registry 的双制品 `dist.integrity` 并与 `verified`/`arm.sri` 对账，同时要求
-     `alpha|rc|latest` 已追平候选、`app` 指向合法且不回退的 carrier（否则 `channel-not-converged` /
-     `app-pointer-*`）。**手填 `--integrity/--plugin-integrity` 只作交叉核对，与实测不符即拒绝**；
-     不接受用 note 自述“已验证”。
-  3. 释放型 `failed`（无手写证据文件）：只有两种形态允许，命令自己按 arm 账本 + registry/time 判定：
-     ```bash
-     node tools/release-gate.mjs mark-intent --policy <release-meta-wt>/build-policy.json \
-       --tag "$TAG" --status failed --operator "$OPERATOR"
-     ```
-     ① 双端 arm 都不存在且 registry 无任何正信号（确实从未发出）；② 双端都已 verified（已发布但
-     通道未收敛的退休）。部分发布（一端 verified、另一端 absent）一律拒绝（`release-state-needs-recovery`），
-     必须走 `--resume`/`--abandon`；`time` 不可用一律拒绝（`time-unavailable`）。
-     **legacy 意图（无账本标记）一律拒绝（`legacy-unproven`）**：v3.4.1 的 `unknown/build81` 这类旧记录
-     没有 arms 证据，只能走平台侧人工核销（ADR 放行门），代码层不做释放。
-  4. 经授权提交并推送 `release-meta`（只推 `github`），再继续后续发布。
-- 期望值的来源：`record-intent` 必须同时给 `--carrier-file` 与 `--plugin-file`，期望
-  integrity 与 **sealed 双产物期望（sri/sha256/bytes）** 都由产物字节实算并写进意图；
-  手填 `--integrity` 一律拒绝（仅在同时给 `--carrier-file` 时作交叉核对）。`--manifest` 另存
-  pluginContentSha256/appVersion。缺 `--plugin-file` → `sealed-plugin-missing`（恢复将无法证明原件）。
-- **部分发布（carrier 已见、插件未发）的受控出口（#220 S2-lite，以 arm 账本为准）**：
-  这是 v3.4.1 的形态——carrier 已可见、插件请求是否发出未知。**不要再用 GitHub UI 的 job/step
-  元数据推断「插件是否已派发」**（真实 API 的 job 显示名与 skipped 步骤时间都不可靠，采集器只能
-  给出 `indeterminate`）。唯一可信来源是我们自己的写路径：**每次 `npm publish` 之前**由 CI 往权威
-  `release-meta` 的意图追加一条 arm 并推送成功，才允许发布；arm 写不进就不发（不得「先发后记」）。
-  因此「插件 arm 不存在」= 由本账本保证的「插件请求从未发出」。arm 记录形状：
-  ```json
-  {
-    "eventId": "48563212819-2-plugin",
-    "attemptId": "48563212819-2-plugin",
-    "kind": "plugin",
-    "sri": "sha512-…（产物字节的 sha512-base64，发布前实算）",
-    "sha256": "…（64 hex）",
-    "bytes": 4202489,
-    "armedAt": "2026-12-12T09:00:00.000Z",
-    "runId": 48563212819,
-    "runAttempt": 2,
-    "tag": "v3.4.1",
-    "build": 80,
-    "toolsCommit": "…（发布工具所在提交）"
-  }
-  ```
-  同 kind 只允许一条**未 verified** 的 arm（同一制品一次发布许可）；同 `eventId` 同内容重试幂等，
-  同 `eventId` 异内容拒绝（`arm-event-conflict`）。发布可见后追加 verified（`verified[].sri`
-  必须等于 arm.sri）。
-  恢复步骤（carrier 已见、插件未发）：
+> 本节取代旧版的「同 tag 重跑即恢复」口径。单人维护下，**正常发布一次授权**；中断后的
+> 续发（resume-plugin）、修通道/补结案（converge）、安全终止（terminate）**分别另批**，
+> 每次都是独立授权，不从前一次授权推导。
+
+#### 10.3.1 正常路径（一次确认）
+
+1. **Agent 准备（不对外写）**：Team Task ↔ GitLab issue 对账；确认分支/台账干净；
+   `node tools/next-build.mjs --remotes github` 分配全局 build；`prepare-release` 原子 bump
+   （package.json + 精确 carrier alias + pubspec + CHANGELOG）；填 CHANGELOG；跑**六项门禁**
+   （见下）；提交到本地。
+2. **汇报**：版本、通道、提交 SHA、门禁结果与风险。
+3. **维护者一次明确确认**后，Agent 才推送该提交与 annotated tag 到双远端（先分支、后 tag）。
+4. **CI 自动发布**（tag 触发 `publish-npm.yml`）：意图 → arm carrier → 发布 carrier → 只读等待
+   可见（R03）→ verified carrier → arm plugin → 发布 plugin → 只读等待可见 → verified plugin →
+   双身份核验 → 移动用户通道 → published。
+5. **Agent 监控并记录**：官方发布成功与镜像分发**分开记**（R07）；镜像失败只重试同步，不重发。
+6. 后续修复分支推送/PR、平台权限、部署重启、清理**都不包含**在发布授权里；PR 合并由维护者手动执行。
+
+**六项门禁**（Node 套件不可省略）：
+
+| # | 门禁 | 命令 |
+|---|---|---|
+| 1 | Flutter 静态检查 | `cd dsh-mobile-app && flutter analyze --no-pub --no-fatal-infos` |
+| 2 | Flutter 单测 | `cd dsh-mobile-app && flutter test --no-pub` |
+| 3 | **Node 测试套件** | `node --test test/*.mjs`（隔离 HOME/DSH_HOME/XDG） |
+| 4 | 时间线契约 | `node tools/timeline-contract-check.mjs` |
+| 5 | 用量归一化 | `node tools/account-usage-check.mjs` |
+| 6 | Kotlin 用量面板 | `cd dsh-mobile-app/android && ./gradlew :app:testDebugUnitTest --tests "com.dsh.remote.UsagePanelModelTest" --offline` |
+
+- `tools/worktree.sh verify` 的 5/5 门禁**不包含 Node 套件**（#226），不能当作 JavaScript 证据；
+  必须单独登记 Node 套件的运行 SHA、退出码与失败数。
+- 门禁红灯先做**非 root 干净隔离复验**（干净 clone + 临时 HOME）；复验仍红则是真失败，阻断发布。
+- Agent 的只读排查与 registry 查询**不需要再次确认**；任何**写**（续发/修通道/结案/终止）都需要。
+
+#### 10.3.2 R03：每制品从请求时刻独立 60 分钟只读等待
+
+- 每次 `npm publish` 之前记录**请求时刻**；随后用 `release-gate wait-visible` **只读**轮询
+  （只用 `npm view` 类查询，绝无 publish 路径、绝不重发）。
+- 等待上限 = `min(请求时刻 + 60 分钟, 本次 run 总预算截止)`；总预算默认 190 分钟，**包含构建**
+  与双端等待（job 上限 210 分钟；可用仓库变量 `RELEASE_ARTIFACT_WAIT_MINUTES` /
+  `RELEASE_TOTAL_BUDGET_MINUTES` 调整，但「超时=unknown 阻断」语义不放宽）。
+- publish 返回非 0 且分类为 `unknown`/`conflict` 时，请求**可能已被接受**，因此同样进入只读等待；
+  只要在截止前可见就继续，超时才把意图保留为 `unknown` 并阻断（`release-visibility-unknown`）。
+- 手工复现：
   ```bash
-  # 1) 只读诊断（零写入）：确认 carrier 可见、插件无正信号、意图仍未关闭
-  node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
-    --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
-    --registry https://registry.npmjs.org --json
-  # 2) 取回**原封存字节**（不得重建）并对照「首次发布封存的期望」校验 → 顺序必须在 arm 之前
-  gh run download <ORIGINAL_RUN_ID> --repo <owner/repo> \
-    --name "release-artifacts-$TAG-<ORIGINAL_RUN_ID>" --dir /tmp/recovery-artifacts
-  node tools/release-gate.mjs verify-artifact \
-    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --kind plugin \
-    --plugin-file /tmp/recovery-artifacts/dsh-mobile-remote-v<PLUGIN_VERSION>.tgz
-  #    期望来自 record-intent 首次发布时封存的 sealed.plugin（sri/sha256/bytes）；
-  #    重建/过期/错名 → artifact-*-mismatch 或 artifact-unreadable，拒绝且零写。
-  # 3) 若 carrier 的 arm 还没 verified（原 run 在核销前被杀）：按 registry 实测核销
-  node tools/release-gate.mjs record-verified \
-    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --kind carrier \
-    --run-id <ORIGINAL_RUN_ID> --root <tag-checkout> --registry https://registry.npmjs.org
-  # 4) 以 arm 账本授权恢复（carrier verified + plugin arm 不存在 + time 可读）
-  node tools/release-gate.mjs record-intent \
-    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --resume --operator "$OPERATOR" \
+  node tools/release-gate.mjs wait-visible --version "$VERSION" \
+    --requested-at "$REQUESTED_AT_UTC" --wait-minutes 60 \
+    --budget-started-at "$BUDGET_STARTED_AT_UTC" --budget-minutes 190 \
     --root <tag-checkout> --registry https://registry.npmjs.org
   ```
-  随后用 **Resume npm release (arm-ledger recovery)** workflow（`workflow_dispatch`，输入
-  `tag / run_id / reason / operator / tools_ref`；`tools_ref` 必须是 40 位 SHA，否则 fail-closed；
-  输入先白名单校验并写入 env，不直接进 shell）执行：下载原 artifact → verify-artifact（对照封存期望）
-  → 核销 carrier → resume → `record-arm --kind plugin` → **只发插件**（不重建、不重发 carrier）→ record-verified
-  plugin → 通道收敛 → published。或改用 `--abandon`（carrier 已 verified、插件 arm 不存在、
-  time 可读）把意图关闭为 failed，之后**用新版本**重新分配；同 tag 永久不可复用：
-  ```bash
-  node tools/release-gate.mjs record-intent \
-    --policy <release-meta-wt>/build-policy.json --tag "$TAG" --abandon --operator "$OPERATOR" \
-    --root <tag-checkout> --registry https://registry.npmjs.org
-  ```
-- **发布只走 staging**（#220 收口）：CI 的 `npm publish` 一律 `--tag app-staging`（载体）/
-  `--tag release-staging`（插件），每次 publish 之前用
-  `node tools/release-gate.mjs assert-staging --publish-tag "$TAG"` 断言；`app`/`latest`/`alpha`/`rc`
-  只能由**双包身份核验之后**的显式 `npm dist-tag add` 移动。直接写消费者通道的 publish 视为缺陷
-  （`publish-tag-consumer-forbidden`）。
-- **释放型动作的拒绝码**（全部写次数为 0）：`arm-unsettled`（有未核销 arm/在途写）、
-  `arm-already-open`（同 kind 第二次许可）、`arm-event-conflict`（同 eventId 异数据）、
-  `arm-kind-closed`（已 verified 再 arm）、`arm-missing`/`arm-sri-mismatch`（verified 无 arm/不符）、
-  `carrier-not-verified`、`carrier-not-visible`、`plugin-positive-signal`、`plugin-already-published`、
-  `time-unavailable`、`artifact-identity-missing|mismatch`、`carrier-app-version-mismatch`、
-  `carrier-content-sha256-mismatch`、`artifact-sri-mismatch|artifact-sha256-mismatch|artifact-size-mismatch`
-  （恢复时重建字节）、`release-state-needs-recovery`（部分发布不能直接 failed）、
-  `release-intent-tag-consumed`（同 tag 终态复用）、`recovery-already-consumed`。
-- **`mark-intent failed` 不能绕过**：它和 resume/abandon 同等强度——双端 arm 都不存在且 registry
-  无任何正信号，或双端都已 verified 才允许；手写证据文件入口与 `--allow-fixture-evidence`
-  已从生产 CLI 移除（fixture 只存在于测试进程内）。
-- 部分恢复：carrier 已发布、插件未发布的会话允许用同一 tag 重跑，但 `prepare` 会先判插件：
-  npm `time` 视图不可用/形状非法、`time` 已有本次插件条目（accepted-not-visible）、没有本 tag 的
-  未结意图（arm 证据）、或已发布 carrier 的实测 integrity 与意图期望不符时**一律阻断**
-  （`plugin-time-unavailable` / `release-visibility-unknown` / `plugin-arm-evidence-missing` /
-  `artifact-identity-mismatch`），不得降级为「可续发插件」。CI 使用“排除自身 carrier 后的发布前沿”
-  校验 build；若期间已有更高版本发布，恢复必须被拒绝（不能借恢复把通道回退），只能重新分配。
-- **残留 submitted 意图**：若插件与 carrier 都已可见但发布意图仍是 `submitted`/`unknown`（例如上次
-  job 在 publish 后、mark-published 前退出），fully-published 重跑**不再只读成功**：`prepare` 报
-  `intent-open-needs-resume`，CI 的只读步骤以退出码 `2` 失败并打印本节恢复指引。按上面的第 1→2 步
-  诊断并用 registry 实测 integrity 关闭意图；不要重新发布、不要删 tag。
-- tag 已创建但 CI 失败且**从未提交 publish 请求**（无发布意图/unknown）时，才可在授权后删除 tag 重新分配；已部分发布或状态未知时必须走恢复流程（failed 按上面的 arm 账本规则，不接受手写证据文件）。
-- 发布日志：CI 只输出白名单 npm 错误码与结构化字段（`rejected` / `conflict` / `unknown`），
-  不 tail、不上传原始 npm 日志；本机排查时用 `node tools/lib/release-log.mjs sanitize --log <file>`
-  脱敏后查看，不要把原文贴进 issue/PR。
+  退出码 `0`=截止前可见；`1`=未知/阻断（保留 unknown，禁止重发/删 tag）。
+
+#### 10.3.3 R04～R06：异常入口（合并进 `publish-npm.yml` 的 dispatch，分别授权）
+
+旧 `resume-release.yml` **已退役**：npm Trusted Publisher 按 repo + workflow 文件名 + environment
+绑定，新增 workflow 很可能拿不到 npm 写身份。恢复入口因此合并进**同一个** `publish-npm.yml`：
+
+- `push`（tag）只跑 `publish` job；`workflow_dispatch` 只跑 `recovery` job；两者**互斥**，并共用
+  顶层 `concurrency: npm-publish`（正常与恢复、跨 tag 全部串行，`cancel-in-progress: false`）。
+- dispatch 输入：`action`（`resume-plugin` / `converge` / `terminate`）、`tag`、`run_id`、`reason`、
+  `operator`、`tools_ref`、`confirmation`。输入先白名单校验并写入 `env`，`run:` 里不直接插值；
+  `operator` 必须等于本次 dispatch 的 actor；`reason` 10–200 字符；`tools_ref` 必须是 40 位
+  提交 SHA：配置 `vars.RELEASE_TRUSTED_TOOLS_REF` 时必须与之相等，未配置时必须**就是本次
+  dispatch 所在提交**（workflow 与工具来自同一受信 ref，不接受任意 SHA）。首发 arm 记录的
+  `toolsCommit` 与本次工具版本可能不同（恢复工具通常更新），只作为审计信息记录，不作放行条件。
+- **`confirmation` 是必填的独立确认**（不是 workflow 常量，也不由 dispatch 动作代填），按 action
+  精确取值，填错即 `invalid-confirmation` 拒绝：
+
+  | action | confirmation | 含义 |
+  |---|---|---|
+  | `resume-plugin` | `no-extra-manual-publish` | 本人确认该 tag 没有额外人工 `npm publish`；恢复只补首次封存插件字节 |
+  | `converge` | `converge-tag` | 本人确认只补落后指针/结案，不发布任何制品 |
+  | `terminate` | `terminate-tag` | 本人确认终止该 tag、改用新版本、永不复用 |
+
+  三种 action 的 `confirmation` 都是**必填 dispatch 输入 + 按 action 精确校验**；但只有
+  `resume-plugin` / `terminate` 的文本会随 `record-intent` 写入账本审计
+  （`recovery.history[].confirm`，后续可复核）。`converge` 没有 confirm flag：它的
+  `confirmation=converge-tag` 只在 dispatch/workflow 层校验，**不进入**账本的 confirm 字段，
+  converge 的账本记录只含 `operator` / `reason`。
+- 恢复绝不执行 fresh 发布：`recovery-plan` 在「无意图 / legacy / 终态 / fresh / 其它 tag 未结 /
+  在途 arm」时一律拒绝。每次动作都会往账本 `recovery.history` 追加一次性许可（重复 dispatch 报
+  `recovery-already-consumed`）。
+
+**R04 `resume-plugin`（carrier 已见、插件未发）**——证据齐备才允许：
+
+1. `release-recovery-evidence.mjs collect`（只读）采集：首发 run 与全部 attempts 的终止状态、
+   同 tag 全部 run（不得有 queued/in_progress）、首次封存 artifact 是否仍在 **90 天**保留期内、
+   远端 tag 对象 OID。**不用 skipped 步骤推断「插件未派发」**；「未派发」只由 arm 账本证明。
+2. `recovery-plan --action resume-plugin --evidence <bundle>` 复核：tag 数据 checkout 必须就是
+   tag 指向的提交（干净、package.json/pubspec 与意图一致）；carrier arm 已核验（若原 run 在
+   核销前被杀，先 `record-verified --kind carrier` 并**持久推送** release-meta）；插件 arm 不存在；
+   插件在 registry 无任何正信号；`time` 可读；证据新鲜（≤24h）且 digest 自洽。
+3. `record-intent --resume --evidence … --confirm-no-manual-publish "$CONFIRMATION" --reason "…" --tools-ref <SHA>`
+   （`$CONFIRMATION` 就是 dispatch 的 `confirmation=no-extra-manual-publish`；下同）
+   记录一次性许可；随后 `prepare --mode resume` → `gh run download` 取回首次封存原件 →
+   `verify-artifact` 对照 sealed 期望（过期/缺失/哈希不符一律拒绝）→ `record-arm --kind plugin`
+   （写不进就不发）→ **只发该原件一次** → 只读等待可见 → verified plugin → 前推消费者通道 → published。
+4. 前提无法证实时（原件过期、证据不足、存在在途 run/arm）**只能冻结**——“时间到”不是解锁，
+   `failed` 也不是默认出口。
+
+**R05 `converge`（双包已见、指针落后/意图未结）**——零 publish：
+
+1. `recovery-plan --action converge`：要求双包都在 registry 可见、无终态冲突。双端 arm 若已是
+   `verified` 直接通过；若某端仍是 **`armed`**（publish 成功、但在 `record-verified` 前被杀），
+   只有当该版本在 registry 可见且 `dist.integrity === arm.sri` 时才放行，并输出
+   `RECOVERY_ARMED_KINDS`；不可见、`dist.integrity` 缺失或字节不符 → 仍然冻结
+   （`arm-unsettled` / `artifact-identity-mismatch`）。
+2. workflow 在收敛授权前先执行 `record-verified --kind <armed kind>`（只读 registry 实测 SRI）并
+   **持久推送** release-meta（`verified-<kind>`）。这一步**零 publish、零标签写**；任何核销失败即退出。
+3. `record-intent --converge --operator … --reason …` 记录一次性收敛授权（此时双端必须已 verified）。
+4. `prepare --mode repair` 给出**只前推**的 app/channel/latest 决策（落后才 move；指针已不低于候选时 keep；
+   channel 比候选新时保持不动，绝不回退），随后只执行 `npm dist-tag add`（**不 publish**）→
+   `mark-intent --status published`（它自己复核双端身份 + 通道收敛）。
+5. 双包已见时**不得**再发任何制品。注意：当前 CLI 在「双端 verified 且都可见」时仍会接受
+   `mark-intent --status failed`（它只能关闭意图，不发布也不动标签），但这**不是** R05/R06 的
+   受权出口——把可见发布退休应走受权 `terminate`/`converge`；把 failed 当捷径会绕开 dispatch
+   授权与证据。该行为是 #220 遗留边界，代码收口另立（本手册不把它写成操作步骤）。
+   收敛动作本身也要一次性：同一 tag 的收敛授权被消费后再次 dispatch 会被拒绝；新的异常需要新的授权。
+   如果指针已经收敛、只差结案，converge 只做 `mark-intent --status published` 这一步，不做任何标签移动。
+
+**R06 `terminate`（安全终止，有证才允许）**：
+
+1. 仅用于「carrier 已核验、插件从未派发、且证据充分」的 tag 退休；双包已见只能 converge。
+   终止是不可逆的运维决定：它把该 tag 的意图永久关闭为 failed、保留全部坐标与审计字段，
+   并明确要求改用新版本；此后任何补发、收敛或再次终止都会被 `release-intent-conflict` 拒绝。
+2. `record-intent --abandon --evidence … --confirm-terminate "$CONFIRMATION" --reason "…" --tools-ref <SHA>`
+   （`$CONFIRMATION` = dispatch 的 `confirmation=terminate-tag`）
+   关闭为 `failed`（保留坐标与 `closedBy` 审计）；同 tag **永久不可复用**，此后用新版本重新分配。
+3. 未知（unknown/在途）状态**不得**终止；只能只读复核或冻结。
+
+#### 10.3.3b 受权恢复 run 中断与 rejected-after-arm 的人工路径
+
+**受权恢复 run 在产生效果前被杀**（许可已消费、但插件未发/指针未动/意图未结）：
+
+- 再次 dispatch 同一动作会被 `recovery-already-consumed` 拒绝（一次性许可按
+  `tag + runId + tagOid` 确定性去重，重新采集证据不会刷新许可）。**不要**尝试用另一个 action
+  绕过（resume 之后 plugin arm 仍 absent 时可用 converge？不能——converge 只用于双包已见）。
+- 维护者可用**受信工具**手工补完剩余步骤，并在每一步后推送 release-meta（CAS 冲突即停，不强推）：
+  - `resume` 中断：若插件 arm 仍 absent、registry 无插件正信号、`time` 可读，可继续
+    `record-arm --kind plugin` → 只发**同一封存原件**（先 `verify-artifact`）→ 只读等待 →
+    `record-verified --kind plugin` → 前推标签 → `mark-intent --status published`；
+    若插件已有正信号但未核销，改走 converge（双包已见）。
+  - `converge` 中断：重跑 `prepare --mode repair` 重新计算——已前移的指针会得到 `keep`，
+    只需补剩下的 `npm dist-tag add` 与 `mark-intent --status published`；**不得回退**任何指针。
+  - `terminate` 中断：若意图已是 `failed` 则无需续做；若仍是 open，按 R06 重新收集证据后
+    用 `record-intent --abandon`（新证据 permit 相同仍会被拒 → 只能平台侧人工核销）。
+- 所有这些人工步骤都要记录 operator、时间、命令与输出摘要，并同步到发布记录。
+
+**rejected-after-arm**（publish 在 arm 之后被白名单错误码明确拒绝，如 E401/E403/E413）：
+
+- 当前行为：`rejected` 直接失败退出，**不等待、不核销**，意图停在 `submitted`、该端 arm 停在
+  `armed`；此时 fresh 状态无法用 resume/converge/terminate 自动恢复（三者都要求已可见或已核验），
+  新的 tag 也会被 `requireNoOtherOpenIntents` 挡住。
+- 这是 #220 遗留的已知边界（arm 是写前账，拒绝码无法区分「请求未发出」与「发出后被拒」的中间态）。
+  **没有现成 CLI 能从这个状态出去**：`mark-intent --status failed` 会因为没有结算（arm 仍
+  `armed`）而以 `arm-unsettled` 拒绝；`recovery-plan` 的三个 action 也都拒绝（fresh/未核验）。
+  维护者只能：先用只读 `npm view` 确认该版本确实不存在且 `time` 无条目，然后**直接编辑受保护的
+  `release-meta` 分支**（保留原有坐标与审计字段，另获维护者授权，并在发布记录里写明
+  operator、UTC 时间、所用命令与只读证据），把该意图人工核销/清槽；或按平台流程处理。
+  不得自动重发、不得放宽 fail-closed。后续如要给代码出口，必须先设计「rejected 结算证据」，
+  不在本手册承诺。
+- 若拒绝发生在 **arm 之前**（构建/预检/身份校验），意图未创建、无 armed 臂，修因后可用同一 tag 重跑。
+
+#### 10.3.4 只读诊断与命令
+
+```bash
+# 只读诊断（零写入；不发布、不动 dist-tag、不写 release-meta）
+node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
+  --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
+  --registry=https://registry.npmjs.org --json
+```
+进程码 `0`=可证结论（`verdict=historical-readonly`，不等于「发布成功」）、`2`=manual/inconclusive、
+`1`=调用/基础设施错误。报告 `diagnosis` 给出双端可见性、intent 状态、app 指针与通道收敛。
+
+**拒绝码（全部写次数为 0）**：`arm-unsettled`、`arm-already-open`、`arm-event-conflict`、
+`arm-kind-closed`、`arm-missing`/`arm-sri-mismatch`、`carrier-not-verified`、`carrier-not-visible`、
+`plugin-positive-signal`、`plugin-already-published`、`time-unavailable`、
+`artifact-identity-missing|mismatch`、`carrier-app-version-mismatch`、`carrier-content-sha256-mismatch`、
+`artifact-sri-mismatch|artifact-sha256-mismatch|artifact-size-mismatch`、`release-state-needs-recovery`、
+`release-intent-tag-consumed`、`recovery-already-consumed`、`recovery-evidence-*`（missing/unreadable/
+digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-terminal`、
+`recovery-attempt-in-flight`、`recovery-runs-for-tag-missing`、`recovery-in-flight`、
+`recovery-artifact-missing|expired`、`recovery-tools-untrusted`、`recovery-confirmation-required`、
+`recovery-reason-required`、`partial-release-needs-authorized-resume`、`recovery-intent-missing`、
+`legacy-unproven`、`evidence-flag-not-accepted`。
+
+#### 10.3.5 其它不变量
+
+- **发布只走 staging**：CI 的 `npm publish` 一律 `--tag app-staging`（载体）/`--tag release-staging`
+  （插件），每次 publish 前 `assert-staging` 断言；`app`/`latest`/`alpha`/`rc` 只能由双包身份核验后的
+  显式 `npm dist-tag add` 移动。
+- **期望值来源**：`record-intent` 必须同时给 `--carrier-file` 与 `--plugin-file`；期望 integrity 与
+  sealed 双产物期望（sri/sha256/bytes）都由产物字节实算，手填 `--integrity` 只能在同时给
+  `--carrier-file` 时作交叉核对；缺 `--plugin-file` → `sealed-plugin-missing`。
+- **残留 submitted 意图**：双包已见但意图未结时，`prepare`（normal）报 `intent-open-needs-resume`，
+  只读步骤以退出码 `2` 失败并打印本节指引；用 `converge` 关账，不要重新发布、不要删 tag。
+- **tag 删除**：仅限「从未提交 publish 请求（无意图/unknown）、无在途、无冲突且单独获准」；
+  已部分发布或状态未知时必须走恢复/终止流程。
+- **日志**：CI 只输出白名单 npm 错误码与结构化字段；本机排查用
+  `node tools/lib/release-log.mjs sanitize --log <file>`，不要把原文贴进 issue/PR。
 - 迟到可见的版本不得覆盖已分配/已发布的更高 build；release-meta 的恢复记录保留。
 
 > 应急手工兜底：从受信发布源/维护者取得**同一次发布**的 APK + 完整清单，放入人工区（宿主不自动改写人工区），由宿主**读取时校验**后服务——校验发生在 `/update/manifest` 的清单结构校验与 `/update/plugin` 的 sha256 比对，人工区没有导入动作；不要用其他版本的 APK 顶替。
