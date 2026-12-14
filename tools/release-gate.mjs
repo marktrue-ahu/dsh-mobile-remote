@@ -1187,7 +1187,10 @@ async function cmdAbandonIntent(options, policyResult, parsedTag) {
 	if (!confirmText.ok) return failResult(confirmText.reasons);
 	const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: false });
 	if (!evidenceCheck.ok) return failResult(evidenceCheck.reasons);
-	const permit = `terminate:${options.tag}:${intent.runId}:${evidenceCheck.tagOid}`;
+	const originalRunId = Number.isSafeInteger(intent.runId) && intent.runId > 0
+		? intent.runId
+		: (latestArm(intent, "carrier")?.runId ?? latestArm(intent, "plugin")?.runId ?? null);
+	const permit = `terminate:${options.tag}:${originalRunId}:${evidenceCheck.tagOid}`;
 	const existingHistory = Array.isArray(intent.recovery?.history) ? intent.recovery.history : [];
 	if (existingHistory.some((entry) => entry?.permit === permit)) {
 		return failResult([reason("recovery-already-consumed", `${options.tag} 的安全终止许可已被消费过（一次性）`)]);
@@ -1329,9 +1332,6 @@ async function cmdRecoveryPlan(options) {
 	if (!timeCheck.ok) return failResult(timeCheck.reasons);
 	const pluginState = armState(intent, "plugin");
 	const carrierState = armState(intent, "carrier");
-	if (pluginState === "armed") {
-		return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 有未核销 arm：在途写未知，只能只读等待/人工核销，禁止任何恢复写`)]);
-	}
 	const state = classifyPublishState(
 		snapshot.versions.includes(intent.pluginVersion),
 		snapshot.versions.includes(intent.carrierVersion),
@@ -1348,6 +1348,7 @@ async function cmdRecoveryPlan(options) {
 		pluginSignal,
 		tagOid: tagCheck.oid,
 		runId: intent.runId ?? latestArm(intent, "carrier")?.runId ?? null,
+		armedKinds: [],
 	};
 
 	const writePlanEnv = (plan, report) => appendGitHubEnv(options.githubEnv, {
@@ -1355,22 +1356,67 @@ async function cmdRecoveryPlan(options) {
 		RECOVERY_STATE: report.state,
 		RECOVERY_CARRIER_STATE: report.carrierState,
 		RECOVERY_PLUGIN_STATE: report.pluginState,
+		RECOVERY_ARMED_KINDS: (report.armedKinds ?? []).join(","),
 		RECOVERY_TAG_OID: report.tagOid,
 		RECOVERY_ORIGINAL_RUN_ID: report.runId,
 	});
+
+	/**
+	 * #221 P1-1：已发布但「核销前被杀」的臂（armed）不是死锁——只要 registry 实测可见且
+	 * `dist.integrity === arm.sri`，就可以按实测核销（record-verified）后再收敛。
+	 * 这里只做**只读核验**；真正的 record-verified 由 workflow 在 converge 授权前执行。
+	 * 任何不可见/身份不符/元数据不可读 → 仍然拒绝（冻结），与 resume/terminate 一致。
+	 */
+	const verifyArmedIdentity = async (kind) => {
+		const arm = latestArm(intent, kind);
+		const version = kind === "carrier" ? intent.carrierVersion : intent.pluginVersion;
+		if (!snapshot.versions.includes(version)) {
+			return { ok: false, reasons: [reason("arm-unsettled", `${kind} arm 未核销且 ${version} 在 registry 不可见：在途写未知，只能只读等待/人工核销`)] };
+		}
+		let metadata;
+		try {
+			metadata = snapshot.adapters.npm.viewVersion(packageName, version);
+		} catch (error) {
+			return { ok: false, reasons: [reason("npm-metadata-unavailable", String(error?.message ?? error))] };
+		}
+		const observed = typeof metadata?.dist?.integrity === "string" ? metadata.dist.integrity : null;
+		if (observed === null) {
+			return { ok: false, reasons: [reason("arm-unsettled", `${kind} arm 未核销且 registry 未给出 dist.integrity：无法证明在途写已落地`)] };
+		}
+		if (observed !== arm.sri) {
+			return { ok: false, reasons: [reason("artifact-identity-mismatch", `${kind}: registry=${observed} arm=${arm.sri}：已发布字节与写前账不一致，禁止自动核销`)] };
+		}
+		return { ok: true, reasons: [], observed };
+	};
 
 	if (action === "converge") {
 		if (state !== PUBLISH_STATES.FULLY_PUBLISHED) {
 			return failResult([reason("recovery-not-fully-visible", `converge 只用于双包已可见（当前 state=${state}）；部分发布请用 resume-plugin/terminate`)], baseReport);
 		}
-		if (carrierState !== "verified" || pluginState !== "verified") {
-			return failResult([reason("arm-not-verified", `carrier=${carrierState} plugin=${pluginState}：双包已见但未核销，禁止动标签`)], baseReport);
+		// #221 P1-1：carrier/plugin 任一端 armed（publish 成功但 record-verified 前被杀）时，
+		// 只读证明「registry 已落地且字节 == arm.sri」即可先核销再收敛（零 publish）。
+		const armedKinds = [];
+		for (const kind of ["carrier", "plugin"]) {
+			const stateOfKind = kind === "carrier" ? carrierState : pluginState;
+			if (stateOfKind === "verified") continue;
+			if (stateOfKind !== "armed") {
+				return failResult([reason("arm-not-verified", `${kind} arm state=${stateOfKind}：双包已见但该臂没有可核销/已核销证据，禁止动标签`)], baseReport);
+			}
+			const identityCheck = await verifyArmedIdentity(kind);
+			if (!identityCheck.ok) return failResult(identityCheck.reasons, baseReport);
+			armedKinds.push(kind);
 		}
+		baseReport.armedKinds = armedKinds;
 		writePlanEnv("converge", baseReport);
 		return { ok: true, reasons: [], plan: "converge", ...baseReport };
 	}
 
 	if (action === "resume-plugin") {
+		if (pluginState === "armed") {
+			// #221 P1-1 的不对称是有意的：resume 会再发插件，armed 表示可能有在途写，
+			// 绝不能在这里补发；插件已可见时走 converge（只补标签/结案）。
+			return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 有未核销 arm：在途写未知，只能只读等待/人工核销；若已双包可见请走 converge`)], baseReport);
+		}
 		if (state === PUBLISH_STATES.FULLY_PUBLISHED) {
 			return failResult([reason("recovery-nothing-to-resume", "双包都已可见：不得再发插件，请用 converge 只补标签/结案")], baseReport);
 		}
@@ -1421,6 +1467,9 @@ async function cmdRecoveryPlan(options) {
 		return failResult([reason("recovery-not-partial-carrier", `terminate 只用于「carrier 已见、插件未发」（当前 state=${state}）`)], baseReport);
 	}
 	if (carrierState !== "verified") return failResult([reason("carrier-not-verified", `carrier arm state=${carrierState}：终止要求 carrier 已核验`)], baseReport);
+	if (pluginState === "armed") {
+		return failResult([reason("arm-unsettled", `${options.tag} 的 plugin 有未核销 arm：在途写未知，禁止终止；若已双包可见请走 converge`)], baseReport);
+	}
 	if (pluginState !== "absent") return failResult([reason("plugin-already-started", `plugin arm state=${pluginState}：插件可能已派发，只能人工核销`)], baseReport);
 	if (pluginSignal !== null) return failResult([reason("plugin-positive-signal", `插件 ${intent.pluginVersion} 在 registry ${pluginSignal} 已有正信号：只能 converge`)], baseReport);
 	const evidenceCheck = await loadRecoveryEvidence({ options, intent, adapters: snapshot.adapters, requireArtifact: false });

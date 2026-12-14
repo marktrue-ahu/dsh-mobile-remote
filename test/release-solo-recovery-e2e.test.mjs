@@ -471,3 +471,67 @@ test("#221 演练 E：有证 terminate（carrier 已核验 / 插件未发）→ 
 	});
 	assert.equal(next.ok, true, JSON.stringify(next.reasons));
 });
+
+// ── P1-1：插件已发布可见、record-verified 前被杀 → 先核销再 converge（零 publish）──────
+
+test("#221 演练 F：plugin armed + 双包已见 → registry 核销后 converge（含身份不符/不可见负例）", (t) => {
+	const drill = makeDrill(t);
+	assert.equal(drill.gate(INTENT_ARGS(drill), { push: "intent-submitted" }).status, 0);
+	assert.equal(drill.gate(["record-arm", "--tag", TAG, "--kind", "carrier", "--carrier-file", drill.carrierFile, "--run-id", String(RUN_ID), "--run-attempt", "1", "--tools-commit", TOOLS_REF], { push: "arm-carrier" }).status, 0);
+	const carrierSri = fileIntegrity(drill.carrierFile);
+	assert.equal(drill.publish(CARRIER_VERSION, { appVersion: `3.2.4+${BUILD}`, integrity: carrierSri, pluginContentSha256: PLUGIN_CONTENT_SHA }), true);
+	assert.equal(drill.gate(["record-verified", "--tag", TAG, "--kind", "carrier", "--run-id", String(RUN_ID)], { push: "verified-carrier" }).status, 0);
+	assert.equal(drill.gate(["record-arm", "--tag", TAG, "--kind", "plugin", "--plugin-file", drill.pluginFile, "--run-id", String(RUN_ID), "--run-attempt", "1", "--tools-commit", TOOLS_REF], { push: "arm-plugin" }).status, 0);
+	// 插件 publish 已发出但 **verified 前被杀**：先模拟「armed 且不可见」→ converge 必须冻结。
+	assert.equal(drill.publishCallOnly(PLUGIN_VERSION), true);
+	const frozen = drill.gate(["recovery-plan", "--tag", TAG, "--action", "converge"]);
+	assert.equal(frozen.status, 1, "armed 且不可见必须冻结");
+	assert.ok(frozen.payload.reasons.some((entry) => ["arm-unsettled", "recovery-not-fully-visible"].includes(entry.code)));
+	// 迟到可见：registry 有该版本且 SRI == arm.sri（尚未核销）。
+	const pluginSri = fileIntegrity(drill.pluginFile);
+	assert.equal(drill.publish(PLUGIN_VERSION, { integrity: pluginSri }), true);
+	const publishedBefore = drill.publishCounts().all.length;
+
+	// 负例：registry 字节被改成另一份 → 禁止自动核销（不能拿身份漂移当已发布）。
+	const state = drill.readState();
+	state.npm.metadata[PLUGIN_VERSION].dist.integrity = fixtureIntegrity("drifted-plugin-bytes");
+	drill.writeState(state);
+	const driftPlan = drill.gate(["recovery-plan", "--tag", TAG, "--action", "converge"]);
+	assert.equal(driftPlan.status, 1);
+	assert.ok(driftPlan.payload.reasons.some((entry) => entry.code === "artifact-identity-mismatch"));
+	// 恢复真实字节后放行，并给出需要先核销的臂。
+	const restored = drill.readState();
+	restored.npm.metadata[PLUGIN_VERSION].dist.integrity = pluginSri;
+	drill.writeState(restored);
+	const plan = drill.gate(["recovery-plan", "--tag", TAG, "--action", "converge"]);
+	assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+	assert.deepEqual(plan.payload.armedKinds, ["plugin"]);
+	assert.equal(plan.payload.state, "fully-published");
+	assert.equal(plan.payload.pluginState, "armed");
+	// resume 仍拒（不得在 armed 时补发）。
+	const resumePlan = drill.gate(["recovery-plan", "--tag", TAG, "--action", "resume-plugin", "--evidence", path.join(drill.dir, "no-evidence.json")]);
+	assert.equal(resumePlan.status, 1);
+	assert.ok(resumePlan.payload.reasons.some((entry) => entry.code === "arm-unsettled"));
+
+	// workflow 的核销步骤：record-verified plugin（registry 实测 SRI）并持久推送。
+	const verifiedPlugin = drill.gate(["record-verified", "--tag", TAG, "--kind", "plugin", "--run-id", String(RUN_ID)], { push: "verified-plugin" });
+	assert.equal(verifiedPlugin.status, 0, verifiedPlugin.stdout + verifiedPlugin.stderr);
+	assert.equal(drill.pull().intents.at(-1).verified.some((entry) => entry.kind === "plugin"), true);
+	// 核销后 converge 授权 + repair 决策 + 只前推标签（零 publish）。
+	const converge = drill.gate(["record-intent", "--tag", TAG, "--converge", "--operator", "ops", "--reason", "plugin was published but unverified when the run died"], { push: "converge-authorized" });
+	assert.equal(converge.status, 0, converge.stdout + converge.stderr);
+	const repair = drill.gate(["prepare", "--tag", TAG, "--mode", "repair"]);
+	assert.equal(repair.status, 0, repair.stdout + repair.stderr);
+	assert.equal(repair.payload.repair, true);
+	assert.equal(repair.payload.appDecision, "move");
+	drill.moveTag("alpha", PLUGIN_VERSION);
+	drill.moveTag("app", CARRIER_VERSION);
+	const published = drill.gate(["mark-intent", "--tag", TAG, "--status", "published"], { push: "intent-published" });
+	assert.equal(published.status, 0, published.stdout + published.stderr);
+	assert.equal(drill.publishCounts().all.length, publishedBefore, "P1-1 修复路径零 publish");
+	assert.equal(drill.pull().intents.at(-1).status, "published");
+	// 账本历史里能看到「核销」与「收敛授权」两次推送，且没有第二次 publish。
+	const log = git(drill.ledger, "log", "--format=%s", "origin/release-meta");
+	assert.match(log, /verified-plugin/);
+	assert.match(log, /converge-authorized/);
+});

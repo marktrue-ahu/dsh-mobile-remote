@@ -1739,3 +1739,92 @@ test("#221 R06 跨 tag 互斥：其它 tag 有未结意图时，正常发布与�
 	assert.equal(prepareResult.status, 1);
 	assert.equal(sink.total(), 0, "跨 tag 阻断路径写次数为 0");
 });
+
+// ── #221 P1-1：插件已发布可见但 record-verified 前被杀（arm=armed + 双包已见）─────────
+
+test("#221 P1-1 recovery-plan converge：plugin armed 且 registry 身份相符 → 先核销再收敛；不符/不可见冻结", (t) => {
+	const fixture = recoveryFixture(t);
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	assert.equal(recordVerified(fixture, "carrier").status, 0);
+	assert.equal(recordArm(fixture, "plugin").status, 0);
+	makePluginVisible(fixture); // 插件已发布且可见；**故意跳过** record-verified plugin（模拟被杀）
+	registerRemoteTag(fixture);
+	const envFile = path.join(fixture.dir, "github-env");
+	const plan = gateCli(fixture, [
+		"recovery-plan", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--action", "converge",
+		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--github-env", envFile, "--json",
+	]);
+	assert.equal(plan.status, 0, plan.stdout + plan.stderr);
+	const payload = JSON.parse(plan.stdout);
+	assert.equal(payload.plan, "converge");
+	assert.deepEqual(payload.armedKinds, ["plugin"], "只有未核销的 plugin 臂需要先核销");
+	assert.equal(payload.carrierState, "verified");
+	assert.equal(payload.pluginState, "armed");
+	// workflow 需要的 env：armed kinds 供核销步骤使用。
+	assert.match(fs.readFileSync(envFile, "utf8"), /^RECOVERY_ARMED_KINDS=plugin$/m);
+
+	// 负例 1：registry 字节与 arm.sri 不符 → 拒绝自动核销（不得把身份漂移当已发布）。
+	const drifted = recoveryFixture(t);
+	assert.equal(recordArm(drifted, "carrier").status, 0);
+	assert.equal(recordVerified(drifted, "carrier").status, 0);
+	assert.equal(recordArm(drifted, "plugin").status, 0);
+	makePluginVisible(drifted);
+	registerRemoteTag(drifted);
+	const driftState = JSON.parse(fs.readFileSync(drifted.stateFile, "utf8"));
+	driftState.npm.metadata["3.2.4-alpha.2"].dist.integrity = fixtureIntegrity("drifted-plugin");
+	fs.writeFileSync(drifted.stateFile, `${JSON.stringify(driftState, null, 2)}\n`);
+	const driftPlan = gateCli(drifted, [
+		"recovery-plan", "--policy", drifted.policyFile, "--tag", RECOVERY_TAG, "--action", "converge",
+		"--root", drifted.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(driftPlan.status, 1);
+	assert.ok(JSON.parse(driftPlan.stdout).reasons.some((entry) => entry.code === "artifact-identity-mismatch"));
+
+	// 负例 2：plugin armed 但不可见（state=partial-carrier）→ converge 冻结；resume/terminate 也拒。
+	const hidden = recoveryFixture(t);
+	assert.equal(recordArm(hidden, "carrier").status, 0);
+	assert.equal(recordVerified(hidden, "carrier").status, 0);
+	assert.equal(recordArm(hidden, "plugin").status, 0);
+	registerRemoteTag(hidden);
+	for (const action of ["converge", "resume-plugin", "terminate"]) {
+		const blocked = gateCli(hidden, [
+			"recovery-plan", "--policy", hidden.policyFile, "--tag", RECOVERY_TAG, "--action", action,
+			"--evidence", writeRecoveryEvidence(hidden), "--root", hidden.root, "--adapters", FAKE_ADAPTERS, "--json",
+		]);
+		assert.equal(blocked.status, 1, `${action} 必须冻结`);
+		const codes = JSON.parse(blocked.stdout).reasons.map((entry) => entry.code);
+		assert.ok(codes.some((code) => ["arm-unsettled", "recovery-not-fully-visible"].includes(code)), `${action}: ${JSON.stringify(codes)}`);
+	}
+
+	// 负例 3：即便双包可见，resume 也绝不能在有 plugin armed 时补发（只能走 converge）。
+	const visibleArmed = recoveryFixture(t);
+	assert.equal(recordArm(visibleArmed, "carrier").status, 0);
+	assert.equal(recordVerified(visibleArmed, "carrier").status, 0);
+	assert.equal(recordArm(visibleArmed, "plugin").status, 0);
+	makePluginVisible(visibleArmed);
+	registerRemoteTag(visibleArmed);
+	const resumeBlocked = gateCli(visibleArmed, [
+		"recovery-plan", "--policy", visibleArmed.policyFile, "--tag", RECOVERY_TAG, "--action", "resume-plugin",
+		"--evidence", writeRecoveryEvidence(visibleArmed), "--root", visibleArmed.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(resumeBlocked.status, 1);
+	assert.ok(JSON.parse(resumeBlocked.stdout).reasons.some((entry) => entry.code === "arm-unsettled"));
+
+	// 核销插件后（registry SRI == arm.sri）→ converge 授权与 repair 正常，且零 publish。
+	const verifiedPlugin = gateCli(fixture, [
+		"record-verified", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--kind", "plugin",
+		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--run-id", "48336014969", "--json",
+	]);
+	assert.equal(verifiedPlugin.status, 0, verifiedPlugin.stdout + verifiedPlugin.stderr);
+	const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+	const converge = gateCli(fixture, [
+		"record-intent", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--converge",
+		"--operator", "ops", "--reason", "plugin was already published but unverified when the run died",
+		"--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(converge.status, 0, converge.stdout + converge.stderr);
+	const repair = gateCli(fixture, ["prepare", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--mode", "repair", "--json"]);
+	assert.equal(repair.status, 0, repair.stdout + repair.stderr);
+	assert.equal(JSON.parse(repair.stdout).repair, true);
+	assert.deepEqual(sink.writes(), [], "P1-1 修复路径不得有任何 npm 写");
+});
