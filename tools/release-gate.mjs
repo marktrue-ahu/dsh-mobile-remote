@@ -1034,12 +1034,9 @@ async function loadRecoveryEvidence({ options, intent, adapters, requireArtifact
 	if (typeof options.toolsRef === "string" && options.toolsRef !== "" && !/^[0-9a-f]{40}$/.test(options.toolsRef)) {
 		return { ok: false, reasons: [reason("recovery-tools-untrusted", `--tools-ref=${JSON.stringify(options.toolsRef)} 必须是 40 位提交 SHA`)] };
 	}
-	if (typeof options.toolsRef === "string" && options.toolsRef !== "" && ledgerTools !== null && options.toolsRef !== ledgerTools) {
-		return {
-			ok: false,
-			reasons: [reason("recovery-tools-untrusted", `--tools-ref=${options.toolsRef} 与账本 arm 记录的发布工具提交 ${ledgerTools} 不一致：恢复必须用首发同一受信工具版本`)],
-		};
-	}
+	// 信任锚：workflow 已把 tools_ref 绑定到 vars.RELEASE_TRUSTED_TOOLS_REF 或 dispatch 提交；
+	// 这里只要求证据的采集工具版本与本命令一致。首发 arm.toolsCommit 与本次工具版本可能不同
+	//（恢复工具通常比首发更新），因此它只作为审计信息输出，不作为放行条件。
 	const expectedTools = (typeof options.toolsRef === "string" && options.toolsRef !== "") ? options.toolsRef : ledgerTools;
 	const validation = validateRecoveryEvidence(evidence, {
 		tag: options.tag,
@@ -1055,6 +1052,7 @@ async function loadRecoveryEvidence({ options, intent, adapters, requireArtifact
 		tagOid: tagCheck.oid,
 		digest: evidence.digest,
 		runId: evidence.run.runId,
+		ledgerToolsCommit: ledgerTools,
 		runAttempt: evidence.run.runAttempt ?? null,
 		collectedAt: evidence.collectedAt,
 		toolsCommit: evidence.collector.toolsCommit ?? null,
@@ -1132,6 +1130,8 @@ async function cmdResumeIntent(options, policyResult, parsedTag) {
 			headSha: evidenceCheck.tagOid,
 			tagOid: evidenceCheck.tagOid,
 			carrierArm: { eventId: carrierArm.eventId, sri: carrierArm.sri },
+			ledgerToolsCommit: evidenceCheck.ledgerToolsCommit ?? null,
+			toolsCommit: evidenceCheck.toolsCommit ?? null,
 			reason: reasonText.value,
 			confirm: confirmText.value,
 			evidenceSource: "release-recovery-evidence",

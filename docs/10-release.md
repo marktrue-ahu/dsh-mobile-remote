@@ -600,8 +600,10 @@ NODE
   顶层 `concurrency: npm-publish`（正常与恢复、跨 tag 全部串行，`cancel-in-progress: false`）。
 - dispatch 输入：`action`（`resume-plugin` / `converge` / `terminate`）、`tag`、`run_id`、`reason`、
   `operator`、`tools_ref`。输入先白名单校验并写入 `env`，`run:` 里不直接插值；
-  `operator` 必须等于本次 dispatch 的 actor；`tools_ref` 必须是 40 位提交 SHA，并且**等于账本 arm
-  记录的发布工具提交**（若配置 `vars.RELEASE_TRUSTED_TOOLS_REF` 还必须与之一致）。
+  `operator` 必须等于本次 dispatch 的 actor；`tools_ref` 必须是 40 位提交 SHA：配置
+  `vars.RELEASE_TRUSTED_TOOLS_REF` 时必须与之相等，未配置时必须**就是本次 dispatch 所在提交**
+  （workflow 与工具来自同一受信 ref，不接受任意 SHA）。首发 arm 记录的 `toolsCommit` 与本次
+  工具版本可能不同（恢复工具通常更新），只作为审计信息记录，不作放行条件。
 - 恢复绝不执行 fresh 发布：`recovery-plan` 在「无意图 / legacy / 终态 / fresh / 其它 tag 未结 /
   在途 arm」时一律拒绝。每次动作都会往账本 `recovery.history` 追加一次性许可（重复 dispatch 报
   `recovery-already-consumed`）。

@@ -987,6 +987,7 @@ jobs:
           IN_OPERATOR: ${{ inputs.operator }}
           IN_TOOLS_REF: ${{ inputs.tools_ref }}
           TRUSTED_TOOLS_REF: ${{ vars.RELEASE_TRUSTED_TOOLS_REF }}
+          DISPATCH_SHA: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
@@ -998,8 +999,12 @@ jobs:
           [[ "$IN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "invalid-tag: $IN_TAG"
           [[ "$IN_RUN_ID" =~ ^[0-9]{1,20}$ ]] || fail "invalid-run-id: $IN_RUN_ID"
           [[ "$IN_TOOLS_REF" =~ ^[0-9a-f]{40}$ ]] || fail "invalid-tools-ref: 必须固定 40 位提交 SHA"
-          if [[ -n "${TRUSTED_TOOLS_REF:-}" && "$IN_TOOLS_REF" != "$TRUSTED_TOOLS_REF" ]]; then
-            fail "tools-ref-not-trusted: 与 vars.RELEASE_TRUSTED_TOOLS_REF 不一致"
+          # 受信工具版本：优先用仓库变量显式固定；未配置时必须就是本次 dispatch 所在提交
+          # （workflow 文件与工具来自同一受信 ref，而不是操作者任意填的 SHA）。
+          if [[ -n "${TRUSTED_TOOLS_REF:-}" ]]; then
+            [[ "$IN_TOOLS_REF" == "$TRUSTED_TOOLS_REF" ]] || fail "tools-ref-not-trusted: 与 vars.RELEASE_TRUSTED_TOOLS_REF 不一致"
+          else
+            [[ "$IN_TOOLS_REF" == "$DISPATCH_SHA" ]] || fail "tools-ref-not-trusted: 未配置 vars.RELEASE_TRUSTED_TOOLS_REF 时 tools_ref 必须等于本次 dispatch 的提交（$DISPATCH_SHA）"
           fi
           [[ "$IN_OPERATOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || fail "invalid-operator: $IN_OPERATOR"
           [[ "$IN_OPERATOR" == "$ACTOR" ]] || fail "operator-mismatch: operator 必须是本次 dispatch 的 actor"
