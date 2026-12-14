@@ -604,6 +604,32 @@
       "createdAt": "2026-12-11T06:48:33.692Z",
       "note": "dist-tags verified",
       "updatedAt": "2026-12-11T06:50:40.868Z"
+    },
+    {
+      "tag": "v3.4.2-alpha.1",
+      "pluginVersion": "3.4.2-alpha.1",
+      "carrierVersion": "3.4.2-alpha.1-app",
+      "build": 82,
+      "integrity": "sha512-fQ9zjvuJHzBLYzY/DCiqY767LkUCPjWI67LjLkyIJw6+UE+Us+OD9y2svSLbmVTfKJwpkbKVwbDqTGe9STizsw==",
+      "status": "submitted",
+      "createdAt": "2026-12-14T02:27:54.567Z",
+      "pluginContentSha256": "0d0e7685f5c95384d662892cbf1c8ee49ed2954822886d53de86ab868148f1cb",
+      "appVersion": "3.4.2+82",
+      "runId": 49197056216,
+      "runAttempt": 1,
+      "ledger": 2,
+      "sealed": {
+        "carrier": {
+          "sri": "sha512-fQ9zjvuJHzBLYzY/DCiqY767LkUCPjWI67LjLkyIJw6+UE+Us+OD9y2svSLbmVTfKJwpkbKVwbDqTGe9STizsw==",
+          "sha256": "570c620e9f2ee9eb03beb5ca046bdad67cfd50e3584d1629e0f1b1708ae3ede0",
+          "bytes": 49447915
+        },
+        "plugin": {
+          "sri": "sha512-SuPPkIKI4A+WTNPSHrOvlRh4pxo4k7Mqdw7fOZobOwvR5tdCjPQbs9XILMOzx6M7T/bUJYBnjhP8ud0VneHhHw==",
+          "sha256": "05466aea350511433cf9a8b1d1ff2da203355ebe19d7be653a34c8d1d43cc504",
+          "bytes": 4208298
+        }
+      }
     }
   ]
 }
