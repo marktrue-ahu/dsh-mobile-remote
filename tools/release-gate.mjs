@@ -16,6 +16,13 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { fileIntegrity, loadAdapters, parsePubspecVersion, readPublishedCarriers } from "./lib/release-adapters.mjs";
+import {
+	DEFAULT_ARTIFACT_WAIT_MINUTES,
+	DEFAULT_POLL_INTERVAL_SECONDS,
+	DEFAULT_TOTAL_BUDGET_MINUTES,
+	pollVisibility,
+	visibilityPlan,
+} from "./lib/release-visibility.mjs";
 // #220 S2-lite：恢复证据来自我们自己的 arm 账本（record-arm / record-verified），
 // 不再读取 GitHub UI 元数据（release-run-evidence.mjs 降级为只读诊断工具）。
 import { exactCarrierAliasChecks, pluginPublishTag } from "../dsh-mobile-app/tools/lib/release-checks.mjs";
@@ -91,7 +98,12 @@ const USAGE = `用法:
   node tools/release-gate.mjs verify-package --root DIR [--dist DIR] --plugin-version V
         --carrier-version V-app --build N [--json]
   node tools/release-gate.mjs verify-readonly --policy FILE --tag v... --plugin-version V
-        --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]`;
+        --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]
+  node tools/release-gate.mjs wait-visible --version V --requested-at RFC3339Z
+        [--wait-minutes 60] [--budget-started-at RFC3339Z] [--budget-minutes 190]
+        [--interval-seconds 10] [--package NAME] [--root DIR] [--registry URL]
+        [--adapters MODULE] [--json]
+        （#221 R03：每制品从请求时刻独立只读等待；超时=unknown 阻断，绝不重发）`;
 
 function parseArgs(rawArgv) {
 	// 支持 `--registry=URL` 写法：先把 `--key=value` 规范成两个 token，避免
@@ -139,6 +151,13 @@ function parseArgs(rawArgv) {
 		channelDecision: null,
 		channelBefore: null,
 		resume: false,
+		version: null,
+		requestedAt: null,
+		waitMinutes: null,
+		budgetStartedAt: null,
+		budgetMinutes: null,
+		intervalSeconds: null,
+		packageName: null,
 	};
 	const take = (index) => argv[index];
 	for (let index = 1; index < argv.length; index += 1) {
@@ -180,6 +199,13 @@ function parseArgs(rawArgv) {
 			case "--channel-decision": options.channelDecision = take(++index); break;
 			case "--channel-before": options.channelBefore = take(++index); break;
 			case "--resume": options.resume = true; break;
+			case "--version": options.version = take(++index); break;
+			case "--requested-at": options.requestedAt = take(++index); break;
+			case "--wait-minutes": options.waitMinutes = Number.parseInt(take(++index), 10); break;
+			case "--budget-started-at": options.budgetStartedAt = take(++index); break;
+			case "--budget-minutes": options.budgetMinutes = Number.parseInt(take(++index), 10); break;
+			case "--interval-seconds": options.intervalSeconds = Number.parseInt(take(++index), 10); break;
+			case "--package": options.packageName = take(++index); break;
 			case "--help": case "-h": options.help = true; break;
 			default: throw new Error(`未知参数: ${arg}`);
 		}
@@ -1404,6 +1430,92 @@ async function cmdVerifyReadonly(options) {
 }
 
 /**
+ * `wait-visible`（#221 R03）：发布请求已发出后，**只读**等待该制品可见。
+ *
+ * 关键语义：
+ *   - 等待起点是 `--requested-at`（publish 请求发出的时刻），不是命令启动时刻；
+ *   - 每制品独立 60 分钟，但不得越过本次发布 run 的总预算（含构建）；
+ *   - 超时返回 `release-visibility-unknown`（进程码 1），调用方必须把意图保留为
+ *     unknown 并阻断；**本命令没有任何发布/标签写入路径**。
+ */
+async function cmdWaitVisible(options) {
+	const version = String(options.version ?? "").trim();
+	if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/.test(version)) {
+		return failResult([reason("visibility-version-invalid", `--version=${JSON.stringify(options.version)} 需要 X.Y.Z[-pre]（carrier 再加 -app）`)]);
+	}
+	const waitMinutes = Number.isSafeInteger(options.waitMinutes) && options.waitMinutes > 0
+		? options.waitMinutes
+		: DEFAULT_ARTIFACT_WAIT_MINUTES;
+	const budgetMinutes = Number.isSafeInteger(options.budgetMinutes) && options.budgetMinutes > 0
+		? options.budgetMinutes
+		: DEFAULT_TOTAL_BUDGET_MINUTES;
+	const intervalMs = (Number.isSafeInteger(options.intervalSeconds) && options.intervalSeconds > 0
+		? options.intervalSeconds
+		: DEFAULT_POLL_INTERVAL_SECONDS) * 1000;
+	const plan = visibilityPlan({
+		requestedAt: options.requestedAt,
+		waitMinutes,
+		budgetStartedAt: options.budgetStartedAt,
+		budgetMinutes,
+	});
+	if (!plan.ok) return failResult(plan.reasons, { verdict: "unknown", readonly: true });
+	const planReport = {
+		requestedAt: new Date(plan.requestedAtMs).toISOString(),
+		waitMinutes: plan.waitMinutes,
+		budgetStartedAt: plan.budgetStartedAtMs === null ? null : new Date(plan.budgetStartedAtMs).toISOString(),
+		budgetMinutes: plan.budgetMinutes,
+		deadline: new Date(plan.deadlineMs).toISOString(),
+		binding: plan.binding,
+	};
+	if (plan.expired) {
+		return failResult(
+			[reason("release-visibility-unknown", `等待截止（${plan.binding === "budget" ? "总预算" : "单制品 60 分钟"}）在请求后已用尽：${version} 结果未知；保留 unknown 阻断，不得重发`)],
+			{ verdict: "unknown", readonly: true, version, binding: plan.binding, deadline: planReport },
+		);
+	}
+	let packageName = options.packageName;
+	if (typeof packageName !== "string" || packageName === "") {
+		try {
+			packageName = readJson(path.join(options.root, "package.json")).name;
+		} catch (error) {
+			return failResult([reason("package-name-missing", `${options.root}/package.json: ${String(error?.message ?? error)}`)]);
+		}
+	}
+	const adapters = await loadAdapters({
+		adaptersPath: options.adaptersPath,
+		repoRoot: options.root,
+		packageName,
+		registry: options.registry,
+	});
+	const poll = await pollVisibility({
+		deadlineMs: plan.deadlineMs,
+		intervalMs,
+		// 只读取样：listVersions（`npm view <pkg> versions`）。适配器没有 publish 原语。
+		isVisible: () => {
+			const versions = adapters.npm.listVersions(packageName);
+			return Array.isArray(versions) && versions.includes(version);
+		},
+	});
+	const report = {
+		version,
+		packageName,
+		readonly: true,
+		attempts: poll.attempts,
+		waitedMs: poll.waitedMs,
+		deadline: planReport.deadline,
+		binding: plan.binding,
+		...(poll.lastError === null ? {} : { lastError: poll.lastError }),
+	};
+	if (!poll.visible) {
+		const reasons = poll.reason === null
+			? [reason("release-visibility-unknown", `${version} 不可见；按 unknown 阻断`)]
+			: [poll.reason];
+		return failResult(reasons, { verdict: "unknown", ...report });
+	}
+	return { ok: true, reasons: [], verdict: "visible", ...report };
+}
+
+/**
  * m8：发布产物必须与 tag 的 build 完全一致（在写发布意图/发布之前断言）。
  * 断言 manifest.app.version = <core>+<BUILD>、manifest.plugin.version = 插件版本、
  * carrier 记录版本 = <plugin>-app、carrier 内嵌清单与 dist 清单的 app/plugin 版本一致。
@@ -1495,6 +1607,8 @@ function printHuman(command, result) {
 		console.log(`dist-tags=${JSON.stringify(result.distTags ?? {})}`);
 	} else if (command === "verify-readonly") {
 		console.log(`read-only verification ok; verdict=${result.verdict ?? "historical-readonly"}; dist-tags=${JSON.stringify(result.distTags ?? {})}`);
+	} else if (command === "wait-visible") {
+		console.log(`${result.version} visible on ${result.packageName} (read-only; attempts=${result.attempts}, waited=${result.waitedMs}ms, deadline=${result.deadline}, binding=${result.binding})`);
 	} else {
 		console.log(`${command}: changed=${result.changed ?? false}`);
 	}
@@ -1524,6 +1638,7 @@ async function main(argv) {
 			case "mark-intent": result = await cmdMarkIntent(options); break;
 			case "verify-tags": result = await cmdVerifyTags(options); break;
 			case "verify-readonly": result = await cmdVerifyReadonly(options); break;
+			case "wait-visible": result = await cmdWaitVisible(options); break;
 			case "verify-package": result = await cmdVerifyPackage(options); break;
 			default: throw new Error(`未知子命令: ${options.command}`);
 		}

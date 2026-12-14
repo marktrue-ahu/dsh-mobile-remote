@@ -226,10 +226,13 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	assert.match(WORKFLOW_TEXT, /--resume 续发插件 \/ --abandon/);
 	assert.match(WORKFLOW_TEXT, /release-visibility-unknown/);
 	assert.match(WORKFLOW_TEXT, /release_meta_mark unknown/);
-	assert.match(WORKFLOW_TEXT, /manual recovery required \(do not republish\/delete tag\)/);
+	// #221 R03 更新：unknown/conflict 的发布结果也要进入只读等待（不再立刻退出），
+	// 超时统一以 release-visibility-unknown 阻断并提示禁止重发。
+	assert.match(WORKFLOW_TEXT, /result unknown → read-only wait only, never republish/);
+	assert.match(WORKFLOW_TEXT, /release-visibility-unknown: (Carrier|Plugin) 在单制品等待\/总预算内仍不可见/);
 	// #220 S1-5：E409/staged 与 rejected 码的白名单移到 tools/lib/release-log.mjs（纯函数可测），
 	// workflow 只按结构化分类分支，不再从日志原文里 grep。
-	assert.match(WORKFLOW_TEXT, /conflict\)[\s\S]*?polling visibility without republishing/);
+	assert.match(WORKFLOW_TEXT, /conflict\)[\s\S]*?read-only wait only, never republish/);
 	assert.match(fs.readFileSync(path.join(ROOT, "tools", "lib", "release-log.mjs"), "utf8"), /E409/);
 	assert.match(WORKFLOW_TEXT, /--tag "\$TAG" --status published --note "dist-tags verified"/);
 	assert.match(WORKFLOW_TEXT, /--integrity "\$remote_integrity"/);
@@ -411,4 +414,45 @@ test("workflow: caches Gradle and runs Node/Flutter tests in parallel", () => {
 
 	assert.equal(STEPS.some((step) => step.name === "Run Node tests"), false);
 	assert.equal(STEPS.some((step) => step.name === "Run Flutter analysis and tests"), false);
+});
+
+// #221 R03：可见性等待改为「每制品从请求时刻独立 60 分钟、只读轮询、受总预算约束」。
+// 旧实现是固定 90 次 × 10 秒（≈15 分钟），且超时文案与实际语义不一致。
+test("workflow: #221 R03 每制品从请求时刻独立只读等待 60 分钟，总预算含构建", () => {
+	assert.equal(WORKFLOW.env.RELEASE_ARTIFACT_WAIT_MINUTES, "${{ vars.RELEASE_ARTIFACT_WAIT_MINUTES || 60 }}");
+	assert.equal(WORKFLOW.env.RELEASE_TOTAL_BUDGET_MINUTES, "${{ vars.RELEASE_TOTAL_BUDGET_MINUTES || 190 }}");
+	// 总预算 190 分钟：job 上限必须留出余量，不能仍是 120。
+	assert.equal(WORKFLOW.jobs.publish["timeout-minutes"], "210");
+
+	const budget = blockByName("Record release budget start (build + both visibility waits)");
+	assert.match(budget.run, /RELEASE_BUDGET_STARTED_AT=\$\(date -u \+%Y-%m-%dT%H:%M:%SZ\)/);
+	assert.match(budget.run, />> "\$GITHUB_ENV"/);
+
+	const cases = [
+		{ block: blockByName("Publish carrier"), version: "CARRIER_VERSION", requestedAt: "carrier_requested_at", mark: "carrier visibility timeout" },
+		{ block: blockByName("Publish plugin"), version: "PLUGIN_VERSION", requestedAt: "plugin_requested_at", mark: "plugin visibility timeout" },
+	];
+	for (const { block, version, requestedAt, mark } of cases) {
+		const run = block.run;
+		// 请求时刻必须在 npm publish 之前取样（等待起点是请求，不是命令返回）。
+		const requestedIndex = run.indexOf(`${requestedAt}="$(date -u`);
+		// 注释里也会出现 "npm publish" 字样，因此按行首锚定真正的命令。
+		const publishIndex = run.search(/^npm publish /m);
+		assert.ok(requestedIndex >= 0 && publishIndex > requestedIndex, `${version}: 等待起点必须先于 npm publish`);
+
+		assert.match(run, new RegExp(`wait-visible[\\s\\S]*--version "\\$${version}"`));
+		assert.match(run, new RegExp(`--requested-at "\\$${requestedAt}"`));
+		assert.match(run, /--wait-minutes "\$RELEASE_ARTIFACT_WAIT_MINUTES"/);
+		assert.match(run, /--budget-started-at "\$RELEASE_BUDGET_STARTED_AT"/);
+		assert.match(run, /--budget-minutes "\$RELEASE_TOTAL_BUDGET_MINUTES"/);
+		// 只读等待：不得再有自带 sleep 的轮询循环，等待块里只有一次 npm publish。
+		assert.doesNotMatch(run, /seq 1 90/);
+		assert.doesNotMatch(run, /sleep 10/);
+		assert.equal((run.match(/^npm publish /gm) ?? []).length, 1, `${version}: 等待不得重发`);
+		// unknown/conflict 的发布结果也必须进入只读等待（请求可能已被接受）。
+		assert.match(run, /result unknown → read-only wait only, never republish/);
+		// 超时：保留 unknown 并阻断。
+		assert.match(run, new RegExp(`release_meta_mark unknown "${mark}`));
+		assert.match(run, /release-visibility-unknown/);
+	}
 });

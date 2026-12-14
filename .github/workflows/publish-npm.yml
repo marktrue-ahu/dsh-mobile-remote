@@ -16,6 +16,8 @@ name: Publish npm release
 #     latest 只有 stable 可前进，prerelease 永不移动 latest。
 #   - 发布请求提交前把 release 意图写入 release-meta（submitted）；可见性无法确认时
 #     标记 unknown 并阻断后续发布，必须人工恢复；绝不把超时当作“确定未发布”。
+#   - #221 R03：每制品从**发布请求时刻**独立只读等待 60 分钟（总预算 190 分钟含构建）；
+#     轮询不重发、超时保留 unknown 并阻断。
 #
 # 需要的仓库设置（fail-closed）：
 #   - 受保护分支 release-meta（内容 build-policy.json）。
@@ -44,15 +46,29 @@ concurrency:
 
 env:
   REGISTRY: https://registry.npmjs.org/
+  # #221 R03：每制品从**发布请求时刻**独立只读等待 60 分钟；总预算包含构建 + 双端等待。
+  # 两者都可用仓库变量覆盖（仅供运维调整，不放宽「超时=unknown 阻断」语义）。
+  RELEASE_ARTIFACT_WAIT_MINUTES: ${{ vars.RELEASE_ARTIFACT_WAIT_MINUTES || 60 }}
+  RELEASE_TOTAL_BUDGET_MINUTES: ${{ vars.RELEASE_TOTAL_BUDGET_MINUTES || 190 }}
 
 jobs:
   publish:
     name: Build, verify, and publish npm packages
     runs-on: ubuntu-24.04
     environment: npm-publish
-    timeout-minutes: 120
+    # 总预算 190 分钟（构建 + 双端各最多 60 分钟）；job 上限留 20 分钟余量。
+    timeout-minutes: 210
 
     steps:
+      # #221 R03：总预算的起点是 job 开始（构建时间也算在内），不是第一个 npm publish。
+      # 后续每次 wait-visible 都用它算「单制品 60 分钟」与「总预算」的较早起止。
+      - name: Record release budget start (build + both visibility waits)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "RELEASE_BUDGET_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "release budget: total=${RELEASE_TOTAL_BUDGET_MINUTES}m includes build; per-artifact visibility wait=${RELEASE_ARTIFACT_WAIT_MINUTES}m"
+
       - name: Check out tagged release
         uses: actions/checkout@v6
         with:
@@ -607,6 +623,8 @@ jobs:
           # #220 收口：npm publish 只允许 staging；消费者通道由核验后的 dist-tag 步骤移动。
           node tools/release-gate.mjs assert-staging --publish-tag "$CARRIER_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-carrier.log"
+          # #221 R03：等待起点＝**请求发出时刻**（不是命令返回时刻）。
+          carrier_requested_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           set +e
           npm publish "$carrier_file" \
             --tag "$CARRIER_PUBLISH_TAG" --access public \
@@ -625,29 +643,28 @@ jobs:
                 exit "$publish_status"
                 ;;
               conflict)
-                echo "::warning::npm reports a staged/conflicting carrier version (npm code=${npm_code:-unknown}); polling visibility without republishing."
+                echo "::warning::npm reports a staged/conflicting carrier version (npm code=${npm_code:-unknown}); result unknown → read-only wait only, never republish."
                 ;;
               *)
-                npm_code="unknown"
-                echo "::error::release-visibility-unknown: carrier publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
-                release_meta_mark unknown "carrier publish unknown (code=${npm_code})" || true
-                exit "$publish_status"
+                echo "::warning::carrier publish result unknown (npm code=${npm_code:-unknown}); request may have been accepted → read-only wait only, never republish."
                 ;;
             esac
           fi
 
-          # npm can stage/process a successful publish. Poll; never retry the PUT.
-          for attempt in $(seq 1 90); do
-            if npm view "$PACKAGE_NAME@$CARRIER_VERSION" version --json --prefer-online \
-              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
-              echo "Carrier $CARRIER_VERSION is visible on npmjs (attempt $attempt)."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo '::error::release-visibility-unknown: Carrier is not visible after 15 minutes; recorded as unknown, manual recovery required (do not republish/delete tag).'
-          release_meta_mark unknown "carrier visibility timeout" || true
-          exit 1
+          # #221 R03：npm 可能 staged/延迟传播。**只读**轮询（wait-visible 只读 npm view），
+          # 每制品从请求时刻独立 60 分钟，且不越过本次 run 总预算；超时=unknown 阻断，绝不重发。
+          if ! node tools/release-gate.mjs wait-visible \
+            --version "$CARRIER_VERSION" \
+            --requested-at "$carrier_requested_at" \
+            --wait-minutes "$RELEASE_ARTIFACT_WAIT_MINUTES" \
+            --budget-started-at "$RELEASE_BUDGET_STARTED_AT" \
+            --budget-minutes "$RELEASE_TOTAL_BUDGET_MINUTES" \
+            --root . --registry "$REGISTRY"; then
+            echo '::error::release-visibility-unknown: Carrier 在单制品等待/总预算内仍不可见；意图保留 unknown，阻塞后续发布，禁止重发/删 tag（docs/10-release.md §10.3）。'
+            release_meta_mark unknown "carrier visibility timeout (read-only wait exhausted)" || true
+            exit 1
+          fi
+          echo "Carrier $CARRIER_VERSION is visible on npmjs (read-only wait since request ${carrier_requested_at})."
 
       - name: Record carrier verified (registry SRI)
         if: ${{ env.STATE != 'fully-published' }}
@@ -700,6 +717,8 @@ jobs:
           test -s "$plugin_file"
           node tools/release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-plugin.log"
+          # #221 R03：插件等待同样从**它自己的**请求时刻独立计时。
+          plugin_requested_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           set +e
           npm publish "$plugin_file" \
             --tag "$PLUGIN_PUBLISH_TAG" --access public \
@@ -718,28 +737,27 @@ jobs:
                 exit "$publish_status"
                 ;;
               conflict)
-                echo "::warning::npm reports a staged/conflicting plugin version (npm code=${npm_code:-unknown}); polling visibility without republishing."
+                echo "::warning::npm reports a staged/conflicting plugin version (npm code=${npm_code:-unknown}); result unknown → read-only wait only, never republish."
                 ;;
               *)
-                npm_code="unknown"
-                echo "::error::release-visibility-unknown: plugin publish result unknown (npm code=${npm_code}); recorded as unknown, manual recovery required (do not republish/delete tag)."
-                release_meta_mark unknown "plugin publish unknown (code=${npm_code})" || true
-                exit "$publish_status"
+                echo "::warning::plugin publish result unknown (npm code=${npm_code:-unknown}); request may have been accepted → read-only wait only, never republish."
                 ;;
             esac
           fi
 
-          for attempt in $(seq 1 90); do
-            if npm view "$PACKAGE_NAME@$PLUGIN_VERSION" version --json --prefer-online \
-              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" >/dev/null 2>&1; then
-              echo "Plugin $PLUGIN_VERSION is visible on npmjs (attempt $attempt)."
-              exit 0
-            fi
-            sleep 10
-          done
-          echo '::error::release-visibility-unknown: Plugin is not visible after 15 minutes; recorded as unknown, manual recovery required (do not republish/delete tag).'
-          release_meta_mark unknown "plugin visibility timeout" || true
-          exit 1
+          # #221 R03：同 carrier——只读轮询、独立 60 分钟、受总预算约束、超时=unknown 阻断。
+          if ! node tools/release-gate.mjs wait-visible \
+            --version "$PLUGIN_VERSION" \
+            --requested-at "$plugin_requested_at" \
+            --wait-minutes "$RELEASE_ARTIFACT_WAIT_MINUTES" \
+            --budget-started-at "$RELEASE_BUDGET_STARTED_AT" \
+            --budget-minutes "$RELEASE_TOTAL_BUDGET_MINUTES" \
+            --root . --registry "$REGISTRY"; then
+            echo '::error::release-visibility-unknown: Plugin 在单制品等待/总预算内仍不可见；意图保留 unknown，阻塞后续发布，禁止重发/删 tag（docs/10-release.md §10.3）。'
+            release_meta_mark unknown "plugin visibility timeout (read-only wait exhausted)" || true
+            exit 1
+          fi
+          echo "Plugin $PLUGIN_VERSION is visible on npmjs (read-only wait since request ${plugin_requested_at})."
 
       - name: Record plugin verified (registry SRI)
         if: ${{ env.STATE != 'fully-published' }}
