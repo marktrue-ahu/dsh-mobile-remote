@@ -1703,3 +1703,39 @@ test("#221 R05 双包已见：converge 只补标签/结案，零 publish；普�
 	// 零 publish：只有标签移动（测试模拟）与账本写，没有任何 npm.publish。
 	assert.deepEqual(sink.writes(), [], "converge 不得产生任何 npm 写/标签写");
 });
+
+// ── #221 R06：跨 tag 互斥与重复/未知/手工绕过 ─────────────────────────────────────
+
+test("#221 R06 跨 tag 互斥：其它 tag 有未结意图时，正常发布与恢复写都被拒绝", (t) => {
+	const fixture = recoveryFixture(t);
+	assert.equal(recordArm(fixture, "carrier").status, 0);
+	assert.equal(recordVerified(fixture, "carrier").status, 0);
+	registerRemoteTag(fixture);
+	// 另一个 tag 的 unknown 意图（未关闭）→ 阻断一切新的写事务。
+	const policy = JSON.parse(fs.readFileSync(fixture.policyFile, "utf8"));
+	policy.intents.unshift({
+		tag: "v3.2.4-alpha.9", pluginVersion: "3.2.4-alpha.9", carrierVersion: "3.2.4-alpha.9-app",
+		build: 40, status: "unknown", ledger: 2,
+		sealed: {
+			carrier: { sri: fixtureIntegrity("other-carrier"), sha256: "a".repeat(64), bytes: 10 },
+			plugin: { sri: fixtureIntegrity("other-plugin"), sha256: "b".repeat(64), bytes: 20 },
+		},
+	});
+	fs.writeFileSync(fixture.policyFile, `${JSON.stringify(policy, null, 2)}\n`);
+	const sink = createWriteSink({ policyFile: fixture.policyFile, callsFile: fixture.callsFile });
+	// 恢复入口：plan 直接被其它 tag 的 unknown 拒绝（`release-intent-unknown` 或 `release-intent-open`）。
+	const plan = gateCli(fixture, [
+		"recovery-plan", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--action", "resume-plugin",
+		"--evidence", writeRecoveryEvidence(fixture), "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json",
+	]);
+	assert.equal(plan.status, 1);
+	assert.ok(JSON.parse(plan.stdout).reasons.some((entry) => ["release-intent-unknown", "release-intent-open"].includes(entry.code)));
+	// resume 授权同样拒绝（不会因为本 tag 的 carrier 已核验就越过其它 tag）。
+	const resume = gateCli(fixture, resumeArgs(fixture, writeRecoveryEvidence(fixture)));
+	assert.equal(resume.status, 1);
+	assert.ok(JSON.parse(resume.stdout).reasons.some((entry) => ["release-intent-unknown", "release-intent-open"].includes(entry.code)));
+	// 正常 prepare（新 tag）也拒绝。
+	const prepareResult = gateCli(fixture, ["prepare", "--policy", fixture.policyFile, "--tag", RECOVERY_TAG, "--root", fixture.root, "--adapters", FAKE_ADAPTERS, "--json"]);
+	assert.equal(prepareResult.status, 1);
+	assert.equal(sink.total(), 0, "跨 tag 阻断路径写次数为 0");
+});
