@@ -65,7 +65,11 @@ on:
         required: true
         type: string
       tools_ref:
-        description: '受信工具提交（必须 40 位 SHA，且等于账本 arm 记录的发布工具提交）'
+        description: '受信工具提交（40 位 SHA）。配置 vars.RELEASE_TRUSTED_TOOLS_REF 时须与之相等；未配置时须等于本次 dispatch 所在提交。首发 arm.toolsCommit 仅作审计'
+        required: true
+        type: string
+      confirmation:
+        description: '按 action 精确填写的确认语：resume-plugin → no-extra-manual-publish；converge → converge-tag；terminate → terminate-tag'
         required: true
         type: string
 
@@ -975,7 +979,9 @@ jobs:
     if: ${{ github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-24.04
     environment: npm-publish
-    timeout-minutes: 150
+    # 与 publish 对齐：wait-visible 用同一个总预算（默认 190 分钟），job 上限必须留余量，
+    # 否则调大 RELEASE_ARTIFACT_WAIT_MINUTES 时 job 会先被杀、来不及写 unknown。
+    timeout-minutes: 210
     steps:
       - name: Validate recovery dispatch inputs (whitelist, no shell interpolation)
         shell: bash
@@ -986,6 +992,7 @@ jobs:
           IN_REASON: ${{ inputs.reason }}
           IN_OPERATOR: ${{ inputs.operator }}
           IN_TOOLS_REF: ${{ inputs.tools_ref }}
+          IN_CONFIRMATION: ${{ inputs.confirmation }}
           TRUSTED_TOOLS_REF: ${{ vars.RELEASE_TRUSTED_TOOLS_REF }}
           DISPATCH_SHA: ${{ github.sha }}
           ACTOR: ${{ github.actor }}
@@ -1008,14 +1015,22 @@ jobs:
           fi
           [[ "$IN_OPERATOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || fail "invalid-operator: $IN_OPERATOR"
           [[ "$IN_OPERATOR" == "$ACTOR" ]] || fail "operator-mismatch: operator 必须是本次 dispatch 的 actor"
-          [[ "${#IN_REASON}" -ge 4 && "${#IN_REASON}" -le 200 ]] || fail "invalid-reason: 4-200 字符"
+          [[ "${#IN_REASON}" -ge 10 && "${#IN_REASON}" -le 200 ]] || fail "invalid-reason: 10-200 字符（与 record-intent 审计要求一致）"
           [[ "$IN_REASON" != *$'\n'* ]] || fail "invalid-reason: 不得包含换行"
+          # #221 P2-2：本人确认是**独立、显式**的 dispatch 输入（不是 workflow 里的常量），
+          # 且必须与 action 精确匹配；确认由 dispatch 授权本身替代不了这一步。
+          case "$IN_ACTION" in
+            resume-plugin) [[ "$IN_CONFIRMATION" == "no-extra-manual-publish" ]] || fail "invalid-confirmation: resume-plugin 需要 confirmation=no-extra-manual-publish" ;;
+            converge)      [[ "$IN_CONFIRMATION" == "converge-tag" ]] || fail "invalid-confirmation: converge 需要 confirmation=converge-tag" ;;
+            terminate)     [[ "$IN_CONFIRMATION" == "terminate-tag" ]] || fail "invalid-confirmation: terminate 需要 confirmation=terminate-tag" ;;
+          esac
           {
             echo "REQUESTED_ACTION=$IN_ACTION"
             echo "TAG=$IN_TAG"
             echo "ORIGINAL_RUN_ID=$IN_RUN_ID"
             echo "RECOVERY_OPERATOR=$IN_OPERATOR"
             echo "RECOVERY_REASON=$IN_REASON"
+            echo "RECOVERY_CONFIRMATION=$IN_CONFIRMATION"
             echo "TOOLS_REF=$IN_TOOLS_REF"
             echo "RELEASE_BUDGET_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           } >> "$GITHUB_ENV"
@@ -1229,7 +1244,7 @@ jobs:
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --resume --operator "$RECOVERY_OPERATOR" \
             --reason "$RECOVERY_REASON" \
-            --confirm-no-manual-publish "维护者确认：该 tag 没有额外人工 npm publish；恢复只补发首次封存的插件字节" \
+            --confirm-no-manual-publish "$RECOVERY_CONFIRMATION" \
             --evidence "$RUNNER_TEMP/recovery-evidence.json" \
             --tools-ref "$TOOLS_REF" \
             --root ../release --registry "$REGISTRY"
@@ -1325,6 +1340,29 @@ jobs:
           release_meta_push "verified-plugin"
 
       # ── converge / resume 共用：只动消费者指针（前推），零 publish ────────────────
+      - name: Verify already-published but unverified arm(s) before converge (no publish)
+        if: ${{ env.RECOVERY_PLAN == 'converge' && env.RECOVERY_ARMED_KINDS != '' }}
+        working-directory: tools
+        shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/recovery-meta-helpers.sh"
+          # #221 P1-1：插件/载体已发布且可见、但在 record-verified 前被杀 → arm 仍是 armed。
+          # recovery-plan 已只读证明 registry 可见且 dist.integrity == arm.sri；这里按实测核销
+          # 并推送权威账本（零 publish、零标签写）。任何一端核销失败 → 退出，不进入收敛。
+          IFS=',' read -ra kinds <<< "$RECOVERY_ARMED_KINDS"
+          for kind in "${kinds[@]}"; do
+            [[ "$kind" == "carrier" || "$kind" == "plugin" ]] || { echo "::error::recovery-armed-kind-invalid: $kind"; exit 1; }
+            release_meta_checkout
+            node release-gate.mjs record-verified \
+              --policy "$RELEASE_META_WT/build-policy.json" \
+              --tag "$TAG" --kind "$kind" --run-id "$ORIGINAL_RUN_ID" \
+              --root ../release --registry "$REGISTRY"
+            release_meta_push "verified-${kind}"
+          done
+
       - name: Authorize pointer convergence (one-shot, needs separate dispatch)
         if: ${{ env.RECOVERY_PLAN == 'converge' }}
         working-directory: tools
@@ -1445,7 +1483,7 @@ jobs:
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --abandon --operator "$RECOVERY_OPERATOR" \
             --reason "$RECOVERY_REASON" \
-            --confirm-terminate "维护者确认：终止该 tag，改用新版本；本 tag 永不复用" \
+            --confirm-terminate "$RECOVERY_CONFIRMATION" \
             --evidence "$RUNNER_TEMP/recovery-evidence.json" \
             --tools-ref "$TOOLS_REF" \
             --root ../release --registry "$REGISTRY"

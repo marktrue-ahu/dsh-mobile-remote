@@ -52,7 +52,16 @@ test("workflow: YAML parses and keeps required triggers/permissions/concurrency"
 	assert.deepEqual(Object.keys(WORKFLOW.on).sort(), ["push", "workflow_dispatch"]);
 	assert.deepEqual(WORKFLOW.on.push, { tags: ["v*"] });
 	const dispatchInputs = WORKFLOW.on.workflow_dispatch.inputs;
-	assert.deepEqual(Object.keys(dispatchInputs).sort(), ["action", "operator", "reason", "run_id", "tag", "tools_ref"]);
+	assert.deepEqual(Object.keys(dispatchInputs).sort(), ["action", "confirmation", "operator", "reason", "run_id", "tag", "tools_ref"]);
+	// #221 P2-2：本人确认是必填 dispatch 输入（不是 workflow 常量），且语义词表写在 description。
+	assert.equal(dispatchInputs.confirmation.required, "true");
+	assert.match(String(dispatchInputs.confirmation.description), /resume-plugin → no-extra-manual-publish/);
+	assert.match(String(dispatchInputs.confirmation.description), /converge → converge-tag/);
+	assert.match(String(dispatchInputs.confirmation.description), /terminate → terminate-tag/);
+	// #221 P2-1：tools_ref 描述必须与实现一致（vars 或 dispatch SHA；arm.toolsCommit 仅审计）。
+	assert.match(String(dispatchInputs.tools_ref.description), /vars\.RELEASE_TRUSTED_TOOLS_REF/);
+	assert.match(String(dispatchInputs.tools_ref.description), /dispatch 所在提交/);
+	assert.doesNotMatch(String(dispatchInputs.tools_ref.description), /且等于账本 am?r?m?\.?toolsCommit/);
 	assert.equal(dispatchInputs.action.type, "choice");
 	assert.deepEqual(dispatchInputs.action.options, ["resume-plugin", "converge", "terminate"]);
 	assert.equal(dispatchInputs.tools_ref.required, "true");
@@ -398,6 +407,35 @@ test("#221 R04/R06：恢复入口并入 publish-npm.yml（旧 resume-release.yml
 	assert.match(recoveryText, /recovery-plan/);
 	assert.match(recoveryText, /tools-ref-not-trusted/);
 	assert.match(recoveryText, /tag-data-checkout-mismatch/);
+	// #221 P2-2：确认来自 dispatch input，按 action 精确校验并透传，不得硬编码常量。
+	assert.match(recoveryText, /IN_CONFIRMATION/);
+	assert.match(recoveryText, /invalid-confirmation/);
+	assert.match(recoveryText, /resume-plugin\) \[\[ "\$IN_CONFIRMATION" == "no-extra-manual-publish" \]\]/);
+	assert.match(recoveryText, /converge\)      \[\[ "\$IN_CONFIRMATION" == "converge-tag" \]\]/);
+	assert.match(recoveryText, /terminate\)     \[\[ "\$IN_CONFIRMATION" == "terminate-tag" \]\]/);
+	assert.match(recoveryText, /--confirm-no-manual-publish "\$RECOVERY_CONFIRMATION"/);
+	assert.match(recoveryText, /--confirm-terminate "\$RECOVERY_CONFIRMATION"/);
+	assert.doesNotMatch(recoveryText, /--confirm-no-manual-publish "维护者/);
+	assert.doesNotMatch(recoveryText, /--confirm-terminate "维护者/);
+	// NIT：reason 长度与 record-intent 的 10-200 对齐。
+	assert.match(recoveryText, /-ge 10 && "\$\{#IN_REASON\}" -le 200|-ge 10 && "\$\{#IN_REASON\}" -le 200/);
+
+	// #221 P1-1：converge 前先把「已发布但未核销的臂」按 registry 实测核销（零 publish），
+	// 且必须早于收敛授权；resume/terminate 对 plugin armed 仍拒绝（由 gate 保证）。
+	const verifyArmed = indexOf("Verify already-published but unverified arm(s) before converge (no publish)");
+	assert.ok(verifyArmed < authorizeConverge, "armed 臂核销必须早于 converge 授权");
+	assert.ok(verifyArmed > plan, "armed 臂核销必须在 plan 之后");
+	const armedBlock = blockByName("Verify already-published but unverified arm(s) before converge (no publish)", WORKFLOW, "recovery");
+	assert.match(armedBlock.run, /RECOVERY_ARMED_KINDS/);
+	assert.match(armedBlock.run, /record-verified[\s\S]*--kind "\$kind"/);
+	assert.match(armedBlock.run, /release_meta_push "verified-\$\{kind\}"/);
+	assert.equal((armedBlock.run.match(/npm publish/g) ?? []).length, 0, "核销路径不得发布");
+	assert.match(String(armedBlock.step.if), /RECOVERY_PLAN == 'converge'/);
+	assert.match(String(armedBlock.step.if), /RECOVERY_ARMED_KINDS != ''/);
+
+	// P2-5：recovery job timeout 与总预算对齐（≥190 + 余量）。
+	assert.equal(recoveryJob["timeout-minutes"], "210");
+
 	// 恢复同样走只读等待（R03）与 staging-only publish。
 	const publishBlock = blockByName("Publish original plugin bytes (staging only, exactly once)", WORKFLOW, "recovery");
 	assert.match(publishBlock.run, /assert-staging --publish-tag "\$PLUGIN_PUBLISH_TAG"/);
