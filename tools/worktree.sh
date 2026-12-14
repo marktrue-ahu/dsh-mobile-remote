@@ -176,21 +176,21 @@ f,op=sys.argv[1:3]; args=sys.argv[3:]
 with open(f,encoding="utf-8") as src: d=json.load(src)
 if op=="verify-begin":
     sha,run_id=args; d["verification_state"]="running"; d["verification_attempt_sha"]=sha; d["verification_run_id"]=run_id
-    d.pop("last_verified_sha",None); d.pop("last_report",None); d["status"]="verifying"
+    d.pop("last_verified_sha",None); d.pop("last_report",None); d.pop("last_report_version",None); d["status"]="verifying"
 elif op=="verify-pass":
     sha,report,run_id=args; d["verification_state"]="passed"; d["verification_attempt_sha"]=sha; d["verification_run_id"]=run_id
-    d["last_verified_sha"]=sha; d["last_report"]=report; d["status"]="verified"
+    d["last_verified_sha"]=sha; d["last_report"]=report; d["last_report_version"]=2; d["status"]="verified"
     d.pop("last_failed_sha",None); d.pop("last_failed_gates",None)
 elif op=="verify-fail":
     sha,report,gates,run_id=args; d["verification_state"]="failed"; d["verification_attempt_sha"]=sha; d["verification_run_id"]=run_id
-    d["last_report"]=report; d["last_failed_sha"]=sha; d["last_failed_gates"]=gates; d["status"]="verify-failed"
+    d["last_report"]=report; d["last_report_version"]=2; d["last_failed_sha"]=sha; d["last_failed_gates"]=gates; d["status"]="verify-failed"
     d.pop("last_verified_sha",None)
 elif op=="baseline-begin":
     sha,run_id=args; d["baseline_verification_state"]="running"; d["baseline_attempt_sha"]=sha; d["baseline_run_id"]=run_id
-    d.pop("last_baseline_report",None); d.pop("last_baseline_sha",None); d.pop("last_baseline_failed_gates",None)
+    d.pop("last_baseline_report",None); d.pop("last_baseline_sha",None); d.pop("last_baseline_failed_gates",None); d.pop("last_baseline_report_version",None)
 elif op=="baseline-finish":
     sha,report,gates,run_id=args; d["baseline_verification_state"]="complete"; d["baseline_attempt_sha"]=sha; d["baseline_run_id"]=run_id
-    d["last_baseline_report"]=report; d["last_baseline_sha"]=sha; d["last_baseline_failed_gates"]=gates
+    d["last_baseline_report"]=report; d["last_baseline_report_version"]=2; d["last_baseline_sha"]=sha; d["last_baseline_failed_gates"]=gates
 else: raise ValueError("unknown task transition: "+op)
 json.dump(d,sys.stdout,ensure_ascii=False)
 PY
@@ -205,34 +205,60 @@ raise SystemExit(0 if f"- 提交：`{sys.argv[2]}`" in text.splitlines() else 1)
 PY
 }
 # 门禁集合：required 为真实门禁，synthetic 仅供 tools/worktree-selftest.sh 的临时克隆。
-REQUIRED_GATES=(flutter-analyze flutter-test timeline-contract account-usage kotlin-usage-panel)
+# #226：node-tests 进入必需门禁（verify / verify-baseline / integrate 共用）。旧版（v1）
+# 五门报告仍可读以兼容历史已交付证据；新脚本 verify 一律写版本 2 报告并登记任务版本，
+# 版本/任务绑定不匹配（例如把 v2 报告改成 v1 或剥掉 node-tests）一律拒绝。
+REQUIRED_GATES_V1=(flutter-analyze flutter-test timeline-contract account-usage kotlin-usage-panel)
+REQUIRED_GATES=(flutter-analyze flutter-test timeline-contract account-usage kotlin-usage-panel node-tests)
 SYNTHETIC_GATES=(synthetic-pass synthetic-plugin-path synthetic-flutter synthetic-heavy-a synthetic-heavy-b)
+REPORT_VERSION=2
 GATES_MARK_PREFIX='<!--GATES '
 
 # 报告里内嵌唯一权威的门禁结果：<!--GATES {json}-->
 # 只认这一行；文本摘要（通过/失败）不参与判定，避免"报告被截断仍算绿"。
-report_gate_query() { # <报告> <模式 required|synthetic> <查询>
+# v2 结构：{"version":2,"issue":"<issue>","commit":"<40hex>","mode":"required|synthetic","results":{...}}
+# v1（无 version 字段）：仅 5 个旧必需门禁；只作为历史证据被读取，新脚本不再产出。
+report_gate_query() { # <报告> <模式 required|synthetic> <查询> [issue]
   python3 - "$@" <<'PY'
 import json,sys
 path,mode,query=sys.argv[1:4]
-expected={"required":["flutter-analyze","flutter-test","timeline-contract","account-usage","kotlin-usage-panel"],
-          "synthetic":["synthetic-pass","synthetic-plugin-path","synthetic-flutter","synthetic-heavy-a","synthetic-heavy-b"]}
-if mode not in expected: raise SystemExit(8)
+want_issue=sys.argv[4] if len(sys.argv)>4 else ""
+v1=["flutter-analyze","flutter-test","timeline-contract","account-usage","kotlin-usage-panel"]
+v2=v1+["node-tests"]
+synthetic=["synthetic-pass","synthetic-plugin-path","synthetic-flutter","synthetic-heavy-a","synthetic-heavy-b"]
+if mode not in ("required","synthetic"): raise SystemExit(8)
 try: lines=open(path,encoding="utf-8").read().splitlines()
 except OSError: raise SystemExit(2)
 tags=[l for l in lines if l.startswith("<!--GATES ") and l.endswith("-->")]
 if len(tags)!=1: raise SystemExit(3)
 try: doc=json.loads(tags[0][len("<!--GATES "):-len("-->")])
 except Exception: raise SystemExit(4)
+if not isinstance(doc,dict): raise SystemExit(4)
+version=doc.get("version",1)
+if version not in (1,2): raise SystemExit(9)
 if doc.get("mode")!=mode: raise SystemExit(5)
 res=doc.get("results")
 if not isinstance(res,dict): raise SystemExit(6)
-want=expected[mode]
+if mode=="synthetic":
+    want=synthetic
+elif version==2:
+    want=v2
+else:
+    want=v1
+# #226：v2 报告必须绑定任务（issue）与提交（与正文 `- 提交：` 行一致）。
+if version==2:
+    issue=doc.get("issue")
+    if not isinstance(issue,str) or not issue.isdigit(): raise SystemExit(10)
+    if want_issue and issue!=str(want_issue): raise SystemExit(11)
+    commit=doc.get("commit")
+    if not (isinstance(commit,str) and len(commit)==40 and all(c in "0123456789abcdef" for c in commit)): raise SystemExit(12)
+    body=[l.split("`")[1] for l in lines if l.startswith("- 提交：`") and l.count("`")>=2]
+    if len(body)!=1 or body[0]!=commit: raise SystemExit(13)
 for g in want:
     if g not in res or not isinstance(res[g],dict): raise SystemExit(7)
     if res[g].get("status") not in ("pass","fail"): raise SystemExit(7)
     if not res[g].get("kind"): raise SystemExit(7)
-allowed=set(expected["required"]) | set(expected["synthetic"]) | {"synthetic-fail"}
+allowed=set(v1) | set(v2) | set(synthetic) | {"synthetic-fail"}
 if set(res)-allowed: raise SystemExit(7)
 # 失败/类别查询要把"可选但确实运行过"的门禁（如 synthetic-fail）计入，
 # 否则失败集合会被算成空、例外登记随之错配。all-pass 仍只要求必需集合。
@@ -240,6 +266,8 @@ report_set=list(want)
 extra=[g for g in sorted(set(res)-set(want)) if res[g]["status"]!="pass"]
 if query in ("failing","kinding"): report_set=report_set+extra
 if query=="mode": print(doc["mode"])
+elif query=="version": print(version)
+elif query=="issue": print(doc.get("issue",""))
 elif query=="failing": print(",".join(g for g in report_set if res[g]["status"]!="pass"))
 elif query=="kinds": print(",".join("%s:%s"%(g,res[g]["kind"]) for g in report_set))
 elif query=="kinding": print(",".join("%s:%s"%(g,res[g]["kind"]) for g in report_set if res[g]["status"]!="pass"))
@@ -253,10 +281,50 @@ else: raise SystemExit(8)
 PY
 }
 
-report_failed_gates() { # <报告> [模式]；结构不合法时返回非 0
-  report_gate_query "$1" "${2:-required}" failing
+report_failed_gates() { # <报告> [模式] [issue]；结构不合法时返回非 0
+  report_gate_query "$1" "${2:-required}" failing "${3:-}"
 }
 
+# 校验报告结构完整（唯一 GATES 行、必需门禁齐全、无越权门禁、v2 绑定 issue/commit）。
+report_validate() { # <报告> <模式> [issue]
+  report_gate_query "$1" "${2:-required}" mode "${3:-}" >/dev/null
+}
+# 报告的版本 + 任务绑定检查（#226）：新任务登记了 last_report_version=2，报告必须同为 v2 且
+# issue 匹配；没有版本记录的旧任务（pre-#226）才允许读取 v1 五门报告（历史证据兼容）。
+report_contract_check() { # <报告> <任务文件>
+  local report="$1" task="$2" mode version recorded issue
+  [ -f "$report" ] || return 1
+  mode="$(report_evidence_mode "$report" 2>/dev/null)" || return 1
+  version="$(report_gate_query "$report" "$mode" version 2>/dev/null)" || return 1
+  recorded="$(json_get "$task" last_report_version)"
+  if [ -n "$recorded" ]; then
+    [ "$version" = "$recorded" ] || return 1
+  else
+    [ "$version" = "1" ] || return 1
+  fi
+  if [ "$version" = "2" ]; then
+    issue="$(json_get "$task" issue)"
+    report_gate_query "$report" "$mode" mode "$issue" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+report_baseline_contract_check() { # <基线报告> <任务文件>
+  local report="$1" task="$2" mode version recorded issue
+  [ -f "$report" ] || return 1
+  mode="$(report_evidence_mode "$report" 2>/dev/null)" || return 1
+  version="$(report_gate_query "$report" "$mode" version 2>/dev/null)" || return 1
+  recorded="$(json_get "$task" last_baseline_report_version)"
+  if [ -n "$recorded" ]; then
+    [ "$version" = "$recorded" ] || return 1
+  else
+    [ "$version" = "1" ] || return 1
+  fi
+  if [ "$version" = "2" ]; then
+    issue="$(json_get "$task" issue)"
+    report_gate_query "$report" "$mode" mode "$issue" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
 # 校验报告结构完整（唯一 GATES 行、必需门禁齐全、无越权门禁）。
 report_validate() { # <报告> <模式>
   report_gate_query "$1" "${2:-required}" mode >/dev/null
@@ -480,28 +548,33 @@ require_refresh_authorization() { # <issue> <当前 HEAD>
 
 task_has_valid_gate_evidence() { # task_has_valid_gate_evidence <task file> <sha>
   local task="$1" sha="$2" report verified state failed exception baseline_report report_fails baseline_fails
-  local report_kinds baseline_kinds mode
+  local report_kinds baseline_kinds mode issue
   report="$(json_get "$task" last_report)"; verified="$(json_get "$task" last_verified_sha)"
-  state="$(json_get "$task" verification_state)"
+  state="$(json_get "$task" verification_state)"; issue="$(json_get "$task" issue)"
   [ -f "$report" ] && report_has_commit "$report" "$sha" || return 1
   mode="$(report_evidence_mode "$report")" || return 1
   # 真实上下文不接受合成门禁报告。
   if [ "$mode" = "synthetic" ] && ! synthetic_gate_allowed; then return 1; fi
-  report_validate "$report" "$mode" || return 1
-  report_fails="$(report_failed_gates "$report" "$mode")" || return 1
+  # #226：版本 + 任务绑定（新任务必须 v2；旧任务无版本记录才接受 v1 五门报告）。
+  report_contract_check "$report" "$task" || return 1
+  report_validate "$report" "$mode" "$issue" || return 1
+  report_fails="$(report_failed_gates "$report" "$mode" "$issue")" || return 1
   if [ "$state" = "passed" ] && [ "$verified" = "$sha" ] && [ -z "$report_fails" ]; then return 0; fi
   failed="$(json_get "$task" last_failed_sha)"; exception="$(json_get "$task" authorizations.exception.granted_sha)"
   baseline_report="$(json_get "$task" authorizations.exception.baseline_report)"
   [ -f "$baseline_report" ] || return 1
   [ "$(report_evidence_mode "$baseline_report")" = "$mode" ] || return 1
-  report_validate "$baseline_report" "$mode" || return 1
-  baseline_fails="$(report_failed_gates "$baseline_report" "$mode")" || return 1
+  report_baseline_contract_check "$baseline_report" "$task" || return 1
+  report_validate "$baseline_report" "$mode" "$issue" || return 1
+  baseline_fails="$(report_failed_gates "$baseline_report" "$mode" "$issue")" || return 1
+  # 例外必须同一门禁契约版本（v1 五门与 v2 六门不可混用作基线红线）。
+  [ "$(report_gate_query "$report" "$mode" version)" = "$(report_gate_query "$baseline_report" "$mode" version)" ] || return 1
   [ "$(json_get "$task" baseline_verification_state)" = "complete" ] && \
     [ "$(json_get "$task" baseline_attempt_sha)" = "$(json_get "$task" baseline)" ] && \
     report_has_commit "$baseline_report" "$(json_get "$task" baseline)" || return 1
   # 关键：失败门禁必须"真的执行过并失败"（kind=executed）。跳过/缺失不可用基线红灯顶替。
-  report_kinds="$(report_gate_query "$report" "$mode" kinding)" || return 1
-  baseline_kinds="$(report_gate_query "$baseline_report" "$mode" kinding)" || return 1
+  report_kinds="$(report_gate_query "$report" "$mode" kinding "$issue")" || return 1
+  baseline_kinds="$(report_gate_query "$baseline_report" "$mode" kinding "$issue")" || return 1
   [ -n "$report_kinds" ] && [ "$report_kinds" = "$baseline_kinds" ] || return 1
   case "$report_kinds" in *skipped*|*missing*|*not-run*|*lock-timeout*|*source-changed*) return 1 ;; esac
   [ "$state" = "failed" ] && [ "$failed" = "$sha" ] && [ "$exception" = "$sha" ] && \
@@ -742,7 +815,9 @@ cmd_init() {
   export FLUTTER_STORAGE_BASE_URL="${FLUTTER_STORAGE_BASE_URL:-https://storage.flutter-io.cn}"
 
   info "1/3 安装服务端依赖（本树独立 node_modules，共享下载缓存）"
-  ( exec 7>&-; cd "$wt" && npm install --no-audit --no-fund --no-package-lock --loglevel=error ) || die "npm install 失败"
+  # #226：显式 NODE_ENV=development，避免继承调用方的 NODE_ENV=production 导致 devDependencies
+  # （如 semver，测试 host-compat 用例需要）被跳过、node-tests 门禁在干净环境缺依赖。
+  ( exec 7>&-; cd "$wt" && env NODE_ENV=development npm install --no-audit --no-fund --no-package-lock --loglevel=error ) || die "npm install 失败"
   [ -e "$wt/node_modules/@deepseek-ai/schemastery" ] || warn "node_modules 里没有 @deepseek-ai/schemastery，服务端契约测试可能无法导入 lib/index.js"
 
   info "2/3 解析 Flutter 依赖（PUB_CACHE=$PUB_CACHE）"
@@ -816,8 +891,100 @@ task_file_for_path() {
 
 # ── verify ──
 # 门禁分两类（见 AGENT-RULES）：隔离测试进任务门禁；真实服务测试不进自动门禁。
-run_gates() { # run_gates <工作树> <报告临时文件> <required|synthetic>
-  local wt="$1" report="$2" synthetic="${3:-0}"
+
+# #226：Node 门禁依赖完整性检查（只读 clone；输出缺失的 dependencies/devDependencies 名）。
+node_deps_missing() { # <目录> <node_bin>
+  "$2" -e '
+const fs=require("fs"),path=require("path");
+const dir=process.argv[1];
+let pkg={};
+try{pkg=JSON.parse(fs.readFileSync(path.join(dir,"package.json"),"utf8"));}catch{process.exit(0);}
+const deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{});
+const missing=[];
+for(const name of Object.keys(deps)){
+  if(name.startsWith("npm:")) continue;
+  if(!fs.existsSync(path.join(dir,"node_modules",...name.split("/")))) missing.push(name);
+}
+process.stdout.write(missing.join(" "));
+' "$1"
+}
+
+# #226：node-tests 门禁探针。只读原工作树，不在原树写文件：
+#   - 非 root：直接在工作树内执行（run_gates 已导出隔离 HOME/DSH_HOME/XDG）；
+#   - root：setpriv 降到 UID/GID 1000，在 /tmp 独立干净 clone（固定 HEAD、排除 ignored
+#     产物如 dsh-mobile-app/dist）中执行；只对 /tmp 临时目录 chown，不递归 chmod/chown 原树。
+#     node_modules 从工作树复制（受控依赖），缺失的依赖在 clone 内以 NODE_ENV=development 补齐。
+# 退出码：0=全部通过；1=测试失败（executed）；86=环境不支持（调用方记为 fail+skipped）。
+run_node_tests_probe() { # <工作树>
+  local wt="$1" node_bin npm_bin head tmp clone run_rc=0 missing
+  node_bin="$(command -v node 2>/dev/null || true)"
+  if [ -z "$node_bin" ]; then echo "NODE_TESTS_SKIPPED: node-not-found"; return 86; fi
+  if [ ! -d "$wt/test" ]; then echo "NODE_TESTS_SKIPPED: test-dir-missing"; return 86; fi
+  head="$(gitq -C "$wt" rev-parse HEAD 2>/dev/null)" || { echo "NODE_TESTS_SKIPPED: head-unreadable"; return 86; }
+  if [ "$(id -u)" -eq 0 ]; then
+    if ! command -v setpriv >/dev/null 2>&1; then
+      echo "NODE_TESTS_SKIPPED: setpriv-missing（root 环境无法降权到 UID 1000，禁止以 root 跑 Node 门禁）"
+      return 86
+    fi
+    if ! setpriv --reuid=1000 --regid=1000 --clear-groups true >/dev/null 2>&1; then
+      echo "NODE_TESTS_SKIPPED: nonroot-uid1000-unavailable（setpriv 无法切换到 UID/GID 1000）"
+      return 86
+    fi
+    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dsh-wt-node-tests.XXXXXX")" || { echo "NODE_TESTS_SKIPPED: tmp-dir-create-failed"; return 86; }
+    trap "rm -rf -- '$tmp'" EXIT
+    clone="$tmp/repo"
+    if ! git clone --quiet --no-hardlinks "$wt" "$clone" >/dev/null 2>&1; then
+      echo "NODE_TESTS_SKIPPED: clean-clone-failed"; return 86
+    fi
+    if ! git -C "$clone" checkout --quiet --detach "$head" >/dev/null 2>&1; then
+      echo "NODE_TESTS_SKIPPED: clean-clone-checkout-failed"; return 86
+    fi
+    # 受控依赖：复制工作树 node_modules（若存在），不改动原树。
+    if [ -d "$wt/node_modules" ]; then
+      cp -a "$wt/node_modules" "$clone/node_modules" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: node-modules-copy-failed"; return 86; }
+    fi
+    mkdir -p "$tmp/home/.config" "$tmp/home/.cache" "$tmp/home/.local/share" "$tmp/.npm-cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: tmp-home-create-failed"; return 86; }
+    chown -R 1000:1000 "$tmp" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: chown-tmp-failed"; return 86; }
+    missing="$(node_deps_missing "$clone" "$node_bin" 2>/dev/null || true)"
+    if [ -n "$missing" ]; then
+      echo "clone 缺少依赖（$missing）：以 NODE_ENV=development 在隔离 clone 内安装..."
+      npm_bin="$(command -v npm 2>/dev/null || true)"
+      if [ -z "$npm_bin" ]; then echo "NODE_TESTS_SKIPPED: npm-not-found（clone 缺依赖且无法安装）"; return 86; fi
+      if ! ( cd "$clone" && setpriv --reuid=1000 --regid=1000 --clear-groups \
+          env -u NODE_ENV HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_CACHE_HOME="$tmp/home/.cache" \
+          XDG_DATA_HOME="$tmp/home/.local/share" npm_config_cache="$tmp/.npm-cache" \
+          PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
+          "$npm_bin" install --no-audit --no-fund --no-package-lock --ignore-scripts --loglevel=error ) >/dev/null 2>&1; then
+        echo "NODE_TESTS_SKIPPED: dependency-install-failed（clone 缺依赖：$missing）"
+        return 86
+      fi
+    fi
+    echo "root → setpriv uid/gid 1000 在 /tmp 干净 clone 执行（HEAD=$head）"
+    (
+      cd "$clone" || exit 1
+      exec setpriv --reuid=1000 --regid=1000 --clear-groups \
+        env HOME="$tmp/home" DSH_HOME="$tmp/home/.dsh" XDG_CONFIG_HOME="$tmp/home/.config" \
+        XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
+        npm_config_cache="$tmp/.npm-cache" PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
+        bash -c 'shopt -s nullglob; files=(test/*.mjs test/*.js); shopt -u nullglob; if [ "${#files[@]}" -eq 0 ]; then echo "NODE_TESTS_SKIPPED: no-test-files"; exit 86; fi; echo "node --test ${files[*]}"; exec "$1" --test "${files[@]}"' _ "$node_bin"
+    )
+    run_rc=$?
+    return "$run_rc"
+  fi
+  # 非 root：直接在工作树内隔离执行（不复制、不改树）。仍覆盖 test/*.mjs 与 test/*.js。
+  export npm_config_cache="${HOME:-/tmp}/.npm-cache"
+  (
+    cd "$wt" || exit 1
+    shopt -s nullglob; files=(test/*.mjs test/*.js); shopt -u nullglob
+    if [ "${#files[@]}" -eq 0 ]; then echo "NODE_TESTS_SKIPPED: no-test-files"; exit 86; fi
+    echo "node --test ${files[*]}"
+    exec "$node_bin" --test "${files[@]}"
+  )
+  run_rc=$?
+  return "$run_rc"
+}
+run_gates() { # run_gates <工作树> <报告临时文件> <required|synthetic> [issue]
+  local wt="$1" report="$2" synthetic="${3:-0}" issue="${4:-}"
   local -a results=()
   local pass=0 fail=0 report_error=0
   # 结构化门禁结果：唯一权威来源，文本摘要仅供人读。
@@ -890,7 +1057,31 @@ run_gates() { # run_gates <工作树> <报告临时文件> <required|synthetic>
       json+="\"$name\":{\"status\":\"${GATE_STATUS[$name]}\",\"kind\":\"${GATE_KIND[$name]:-not-run}\"}"
     done
     json+="}"
-    report_printf '%s{"mode":"%s","results":%s}-->\n' "$GATES_MARK_PREFIX" "$mode" "$json" || { report_error=1; return 1; }
+    # #226：新报告带版本 + 任务（issue）+ 提交绑定；旧 v1 报告只作为历史证据读取。
+    local doc_issue="$issue"; [ -n "$doc_issue" ] || doc_issue="0"
+    report_printf '%s{"version":%s,"issue":"%s","commit":"%s","mode":"%s","results":%s}-->\n' \
+      "$GATES_MARK_PREFIX" "$REPORT_VERSION" "$doc_issue" "$current_head" "$mode" "$json" || { report_error=1; return 1; }
+  }
+
+  # #226：node-tests 必需门禁的包装：区分「测试真的跑了并失败」(executed) 与
+  # 「当前环境无法以非 root 隔离执行」(fail + kind=skipped，禁止交付与基线例外)。
+  node_gate() { # node_gate <工作树>
+    local nwt="$1" nrc=0 outfile skip_reason
+    outfile="$(mktemp "${TMPDIR:-/tmp}/dsh-wt-node-tests-gate.XXXXXX")" || { report_error=1; outfile=/dev/null; }
+    report_printf '### node-tests\n\n```\n$ run_node_tests_probe %s\n' "$nwt" || true
+    ( run_node_tests_probe "$nwt" ) >"$outfile" 2>&1 || nrc=$?
+    tail -n 2000 "$outfile" >>"$report" 2>/dev/null || { report_error=1; }
+    skip_reason="$(sed -n 's/^NODE_TESTS_SKIPPED: //p' "$outfile" | head -1)"
+    rm -f "$outfile" 2>/dev/null || true
+    report_printf '\n```\n\n退出码：%s\n\n' "$nrc" || true
+    if [ "$nrc" -eq 0 ]; then
+      record "node-tests" pass executed
+    elif [ "$nrc" -eq 86 ]; then
+      [ -n "$skip_reason" ] || skip_reason="环境不支持（未给出原因）"
+      record "node-tests" fail skipped "$skip_reason"
+    else
+      record "node-tests" fail executed "exit=$nrc"
+    fi
   }
 
   local current_head; current_head="$(gitq -C "$wt" rev-parse HEAD)"
@@ -922,6 +1113,13 @@ run_gates() { # run_gates <工作树> <报告临时文件> <required|synthetic>
     if [ -f "$wt/tools/account-usage-check.mjs" ]; then
       gate "account-usage" - 600 bash -c 'cd "$1" && node tools/account-usage-check.mjs' _ "$wt"
     else report_fail "account-usage" "当前树缺少必需脚本" missing; fi
+    # #226：Node 套件成为必需门禁（覆盖 test/*.mjs 与 test/*.js）。root 时在 /tmp 干净
+    # clone 里以 UID/GID 1000 执行；无法非 root 执行 → fail + kind=skipped（明示原因）。
+    if [ ! -d "$wt/test" ]; then
+      report_fail "node-tests" "当前树缺少 test/ 目录" missing
+    else
+      node_gate "$wt"
+    fi
     # gradlew 与显式跳过是"未执行"，必须与"执行后失败"区分：下游例外只接受 executed。
     if [ ! -x "$wt/dsh-mobile-app/android/gradlew" ]; then
       report_fail "kotlin-usage-panel" "缺少 gradlew；必须先运行 init" missing
@@ -971,7 +1169,7 @@ cmd_verify() {
 
   info "运行门禁（报告：$report）"
   local rc=0 gate_out=""
-  gate_out="$(run_gates "$wt" "$report_tmp" "$synthetic")" || rc=$?
+  gate_out="$(run_gates "$wt" "$report_tmp" "$synthetic" "$issue")" || rc=$?
   local head_end dirty_end
   head_end="$(gitq -C "$wt" rev-parse HEAD)"
   dirty_end="$(gitq -C "$wt" status --porcelain)"
@@ -1005,14 +1203,15 @@ cmd_verify() {
   local gate_mode; if [ "$synthetic" = "1" ]; then gate_mode=synthetic; else gate_mode=required; fi
   if [ "$rc" -eq 0 ]; then
     # 双重校验：报告结构必须合法，且每项必需门禁都是"真的跑过并通过"。
-    report_validate "$report" "$gate_mode" || die "验证报告结构不合法，拒绝标记 verified"
-    report_gate_query "$report" "$gate_mode" all-pass || die "报告未包含全部必需门禁通过结果，拒绝标记 verified"
+    report_validate "$report" "$gate_mode" "$issue" || die "验证报告结构不合法，拒绝标记 verified"
+    report_contract_check "$report" "$task" || die "验证报告版本/任务绑定不合法，拒绝标记 verified"
+    report_gate_query "$report" "$gate_mode" all-pass "$issue" || die "报告未包含全部必需门禁通过结果，拒绝标记 verified"
     json_task_transition "$task" verify-pass "$head_start" "$report" "$run_id" || die "无法原子完成验证状态事务；保持 running"
     audit verify "issue=$issue sha=$sha result=pass mode=$gate_mode"
     ok "门禁全绿：$report"
     task_lock_release
   else
-    local failed; failed="$(report_failed_gates "$report" "$gate_mode")" || die "无法从验证报告解析失败门禁"
+    local failed; failed="$(report_failed_gates "$report" "$gate_mode" "$issue")" || die "无法从验证报告解析失败门禁"
     json_task_transition "$task" verify-fail "$head_start" "$report" "$failed" "$run_id" || die "无法原子记录验证失败；保持 running"
     audit verify "issue=$issue sha=$sha result=fail gates=$failed"
     warn "门禁失败，未标记为 verified：$report"
@@ -1077,12 +1276,16 @@ cmd_deliver() {
   if [ "$evidence_mode" = "synthetic" ] && ! synthetic_gate_allowed; then
     die "验证报告来自合成门禁，不能用于真实仓库交付"
   fi
-  report_validate "$report_path" "$evidence_mode" || die "验证报告结构不完整（缺少唯一门禁结果块），拒绝交付"
-  report_fails="$(report_failed_gates "$report_path" "$evidence_mode")" || die "无法核对验证报告结果"
-  report_kinds="$(report_gate_query "$report_path" "$evidence_mode" kinding)" || die "无法核对验证报告门禁类别"
+  # #226：新脚本 verify 登记 last_report_version=2，报告必须同为 v2 且绑定 issue；
+  # 剥掉 node-tests 或把报告降级成 v1 五门格式都会被拒绝（旧任务无版本记录才走 v1 兼容）。
+  report_contract_check "$report_path" "$task" || \
+    die "验证报告版本/任务绑定不匹配（要求 v2 + 本任务 issue；旧五门 v1 报告仅兼容历史任务），拒绝交付"
+  report_validate "$report_path" "$evidence_mode" "$issue" || die "验证报告结构不完整（缺少唯一门禁结果块），拒绝交付"
+  report_fails="$(report_failed_gates "$report_path" "$evidence_mode" "$issue")" || die "无法核对验证报告结果"
+  report_kinds="$(report_gate_query "$report_path" "$evidence_mode" kinding "$issue")" || die "无法核对验证报告门禁类别"
 
   if [ "$verification_state" = "passed" ] && [ -n "$verified_sha" ] && [ "$verified_sha" = "$head" ] && [ -z "$report_fails" ]; then
-    report_gate_query "$report_path" "$evidence_mode" all-pass || die "报告未显示全部必需门禁通过，拒绝交付"
+    report_gate_query "$report_path" "$evidence_mode" all-pass "$issue" || die "报告未显示全部必需门禁通过，拒绝交付"
   elif [ "$verification_state" = "failed" ] && [ -n "$failed_sha" ] && [ "$failed_sha" = "$head" ] && \
        [ -n "$exc_sha" ] && [ "$exc_sha" = "$head" ] && [ "$report_fails" = "$failed_gates" ] && \
        [ "$exc_baseline_report" = "$(json_get "$task" last_baseline_report)" ] && \
@@ -1090,15 +1293,19 @@ cmd_deliver() {
        [ "$baseline_gates" = "$failed_gates" ] && [ "$baseline_state" = "complete" ]; then
     # 例外只对"确实执行过并失败"的门禁成立；跳过/缺失不构成基线红灯等价物。
     [ "$(report_evidence_mode "$exc_baseline_report")" = "$evidence_mode" ] || die "基线报告模式与验证报告不一致，拒绝例外交付"
-    report_validate "$exc_baseline_report" "$evidence_mode" || die "基线报告结构不完整，拒绝例外交付"
-    baseline_kinds="$(report_gate_query "$exc_baseline_report" "$evidence_mode" kinding)" || die "无法核对基线报告门禁类别"
+    report_baseline_contract_check "$exc_baseline_report" "$task" || \
+      die "基线报告版本/任务绑定不匹配（旧基线报告需用新脚本重跑 verify-baseline），拒绝例外交付"
+    report_validate "$exc_baseline_report" "$evidence_mode" "$issue" || die "基线报告结构不完整，拒绝例外交付"
+    [ "$(report_gate_query "$report_path" "$evidence_mode" version)" = "$(report_gate_query "$exc_baseline_report" "$evidence_mode" version)" ] || \
+      die "基线报告与当前验证报告的门禁契约版本不一致，拒绝例外交付"
+    baseline_kinds="$(report_gate_query "$exc_baseline_report" "$evidence_mode" kinding "$issue")" || die "无法核对基线报告门禁类别"
     [ -n "$report_kinds" ] && [ "$report_kinds" = "$baseline_kinds" ] || \
       die "当前失败与基线失败的执行类别不一致（$report_kinds vs $baseline_kinds），拒绝例外交付"
     case "$report_kinds" in
       *skipped*|*missing*|*not-run*|*lock-timeout*|*source-changed*)
         die "存在未实际执行的门禁（$report_kinds）：跳过或缺失不能借基线红灯开例外" ;;
     esac
-    baseline_report_fails="$(report_failed_gates "$exc_baseline_report" "$evidence_mode")" || die "无法核对基线报告结果"
+    baseline_report_fails="$(report_failed_gates "$exc_baseline_report" "$evidence_mode" "$issue")" || die "无法核对基线报告结果"
     [ "$baseline_report_fails" = "$failed_gates" ] && report_has_commit "$exc_baseline_report" "$baseline" || \
       die "基线报告内容不匹配登记的失败集合/SHA"
     case ",$exc_gates," in
@@ -1210,7 +1417,7 @@ cmd_integrate() {
     report_tmp="$(mktemp "$REPORTS_DIR/.$issue-integration.XXXXXX.tmp")" || die "无法创建集成报告临时文件"
     if synthetic_gate_allowed; then synthetic=1; else synthetic=0; fi
     local gate_out="" rc=0
-    gate_out="$(run_gates "$MAIN_DIR" "$report_tmp" "$synthetic")" || rc=$?
+    gate_out="$(run_gates "$MAIN_DIR" "$report_tmp" "$synthetic" "$issue")" || rc=$?
     if [ "$rc" -ne 0 ] || [ "$(gitq rev-parse HEAD)" != "$integrated_sha" ] || [ -n "$(gitq status --porcelain)" ]; then
       rm -f "$report_tmp"
       audit integrate "issue=$issue target=$target pr=$pr develop=$integrated_sha result=fail"
@@ -1220,8 +1427,8 @@ cmd_integrate() {
     mv -f "$report_tmp" "$report" || { rm -f "$report_tmp"; die "集成报告发布失败，状态未更新"; }
     [ -f "$report" ] || die "集成报告缺失，拒绝标记 integrated"
     local gate_mode; if [ "$synthetic" = "1" ]; then gate_mode=synthetic; else gate_mode=required; fi
-    report_validate "$report" "$gate_mode" || die "集成报告结构不完整，拒绝标记 integrated"
-    report_gate_query "$report" "$gate_mode" all-pass || die "集成报告未包含全部必需门禁通过结果，拒绝标记 integrated"
+    report_validate "$report" "$gate_mode" "$issue" || die "集成报告结构不完整，拒绝标记 integrated"
+    report_gate_query "$report" "$gate_mode" all-pass "$issue" || die "集成报告未包含全部必需门禁通过结果，拒绝标记 integrated"
   else
     # upstream-main：PR merge 是上游 CI/review 的集成凭证；仅更新本地 main 镜像，
     # 不把上游 main 自动合入 develop（该同步由独立的「上游同步」流程决定）。
@@ -1591,7 +1798,7 @@ cmd_verify_baseline() {
     local lock="$base_wt/dsh-mobile-app/pubspec.lock"
     if grep -q 'pub\.dev' "$lock"; then export PUB_HOSTED_URL=https://pub.dev
     else export PUB_HOSTED_URL=https://pub.flutter-io.cn; fi
-    (exec 7>&-; cd "$base_wt" && npm install --no-audit --no-fund --no-package-lock --loglevel=error) || setup_rc=1
+    (exec 7>&-; cd "$base_wt" && env NODE_ENV=development npm install --no-audit --no-fund --no-package-lock --loglevel=error) || setup_rc=1
     [ "$setup_rc" -ne 0 ] || (exec 7>&-; cd "$base_wt/dsh-mobile-app" && flutter pub get >/dev/null) || setup_rc=1
     local wrapper_dir="$base_wt/dsh-mobile-app/android/gradle/wrapper"
     local sdk_wrapper="${DSH_GRADLE_WRAPPER:-$DSH_FLUTTER_BIN/cache/artifacts/gradle_wrapper}"
@@ -1615,7 +1822,7 @@ cmd_verify_baseline() {
     rc=2
   fi
   if [ "$rc" -eq 0 ]; then
-    gate_out="$(cd "$base_wt" && run_gates "$base_wt" "$report_tmp" "$synthetic")" || rc=$?
+    gate_out="$(cd "$base_wt" && run_gates "$base_wt" "$report_tmp" "$synthetic" "$issue")" || rc=$?
   elif [ "$rc" -ne 2 ]; then
     printf 'baseline source tree changed before gates\n' >"$report_tmp" || rc=2
     gate_out="FAIL  baseline-source-integrity"
@@ -1652,8 +1859,8 @@ cmd_verify_baseline() {
   fi
   report_has_commit "$final_report" "$baseline" || die "baseline 报告提交 SHA 不匹配；证据状态保持 running"
   local baseline_mode; if [ "$synthetic" = "1" ]; then baseline_mode=synthetic; else baseline_mode=required; fi
-  report_validate "$final_report" "$baseline_mode" || die "baseline 报告结构不完整；证据状态保持 running"
-  local failed; failed="$(report_failed_gates "$final_report" "$baseline_mode")" || die "无法从 baseline 报告解析失败门禁"
+  report_validate "$final_report" "$baseline_mode" "$issue" || die "baseline 报告结构不完整；证据状态保持 running"
+  local failed; failed="$(report_failed_gates "$final_report" "$baseline_mode" "$issue")" || die "无法从 baseline 报告解析失败门禁"
   json_task_transition "$task" baseline-finish "$baseline" "$final_report" "$failed" "$run_id" || die "无法原子登记 baseline 报告，状态保持 running"
   audit verify-baseline "issue=$issue baseline=$baseline gates=$failed"
   ok "基线门禁证据已保存：$final_report（失败：${failed:-无}）"
@@ -1684,10 +1891,11 @@ cmd_authorize_exception() {
   [ -f "$current_report" ] && report_has_commit "$current_report" "$sha" || die "最近失败报告缺失或 SHA 不匹配"
   local exc_mode; exc_mode="$(report_evidence_mode "$current_report")" || die "最近失败报告结构不完整"
   if [ "$exc_mode" = "synthetic" ] && ! synthetic_gate_allowed; then die "合成门禁报告不能用于真实仓库例外"; fi
-  report_validate "$current_report" "$exc_mode" || die "最近失败报告结构不完整"
-  current_gates="$(report_failed_gates "$current_report" "$exc_mode")" || die "无法解析失败报告"
+  report_contract_check "$current_report" "$task" || die "最近失败报告的版本/任务绑定不匹配（#226）"
+  report_validate "$current_report" "$exc_mode" "$issue" || die "最近失败报告结构不完整"
+  current_gates="$(report_failed_gates "$current_report" "$exc_mode" "$issue")" || die "无法解析失败报告"
   [ "$current_gates" = "$gates" ] || die "失败报告实际门禁集合与登记失败集合不一致"
-  current_kinds="$(report_gate_query "$current_report" "$exc_mode" kinding)" || die "无法解析失败报告门禁类别"
+  current_kinds="$(report_gate_query "$current_report" "$exc_mode" kinding "$issue")" || die "无法解析失败报告门禁类别"
   # 跳过或缺失的门禁不属于"基线红灯"，不能靠同名基线失败开例外。
   case "$current_kinds" in
     *skipped*|*missing*|*not-run*|*lock-timeout*|*source-changed*)
@@ -1699,11 +1907,14 @@ cmd_authorize_exception() {
   baseline_sha="$(json_get "$task" last_baseline_sha)"; baseline_gates="$(json_get "$task" last_baseline_failed_gates)"
   [ "$baseline_sha" = "$baseline" ] && [ "$(json_get "$task" baseline_attempt_sha)" = "$baseline" ] || die "基线报告 SHA 与任务创建基线不一致"
   [ "$baseline_gates" = "$gates" ] || die "基线失败门禁（$baseline_gates）与当前失败（$gates）不完全一致"
-  report_validate "$baseline_report" "$exc_mode" || die "baseline 报告结构不完整"
-  baseline_kinds="$(report_gate_query "$baseline_report" "$exc_mode" kinding)" || die "无法解析 baseline 报告门禁类别"
+  report_baseline_contract_check "$baseline_report" "$task" || die "baseline 报告的版本/任务绑定不匹配（#226）"
+  report_validate "$baseline_report" "$exc_mode" "$issue" || die "baseline 报告结构不完整"
+  [ "$(report_gate_query "$current_report" "$exc_mode" version)" = "$(report_gate_query "$baseline_report" "$exc_mode" version)" ] || \
+    die "当前失败报告与基线报告的门禁契约版本不一致（请用新脚本重跑 verify-baseline）"
+  baseline_kinds="$(report_gate_query "$baseline_report" "$exc_mode" kinding "$issue")" || die "无法解析 baseline 报告门禁类别"
   [ -n "$current_kinds" ] && [ "$current_kinds" = "$baseline_kinds" ] || \
     die "当前失败与基线失败的执行类别不一致（$current_kinds vs $baseline_kinds）"
-  [ "$(report_failed_gates "$baseline_report" "$exc_mode")" = "$gates" ] && report_has_commit "$baseline_report" "$baseline" || die "baseline 报告实际失败集合/SHA 不匹配"
+  [ "$(report_failed_gates "$baseline_report" "$exc_mode" "$issue")" = "$gates" ] && report_has_commit "$baseline_report" "$baseline" || die "baseline 报告实际失败集合/SHA 不匹配"
   python3 - "$task" "$sha" "$gates" "$baseline_report" "$baseline" "$note" "$WHOAMI_ID" <<'PY' | atomic_json_write "$task"
 import datetime,json,sys
 f,sha,gates,report,baseline,note,by=sys.argv[1:8]
