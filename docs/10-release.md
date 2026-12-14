@@ -613,7 +613,11 @@ NODE
   | `converge` | `converge-tag` | 本人确认只补落后指针/结案，不发布任何制品 |
   | `terminate` | `terminate-tag` | 本人确认终止该 tag、改用新版本、永不复用 |
 
-  该值随 `record-intent` 写入账本审计（`recovery.history[].confirm`），后续可复核。
+  三种 action 的 `confirmation` 都是**必填 dispatch 输入 + 按 action 精确校验**；但只有
+  `resume-plugin` / `terminate` 的文本会随 `record-intent` 写入账本审计
+  （`recovery.history[].confirm`，后续可复核）。`converge` 没有 confirm flag：它的
+  `confirmation=converge-tag` 只在 dispatch/workflow 层校验，**不进入**账本的 confirm 字段，
+  converge 的账本记录只含 `operator` / `reason`。
 - 恢复绝不执行 fresh 发布：`recovery-plan` 在「无意图 / legacy / 终态 / fresh / 其它 tag 未结 /
   在途 arm」时一律拒绝。每次动作都会往账本 `recovery.history` 追加一次性许可（重复 dispatch 报
   `recovery-already-consumed`）。
@@ -648,7 +652,10 @@ NODE
 4. `prepare --mode repair` 给出**只前推**的 app/channel/latest 决策（落后才 move；指针已不低于候选时 keep；
    channel 比候选新时保持不动，绝不回退），随后只执行 `npm dist-tag add`（**不 publish**）→
    `mark-intent --status published`（它自己复核双端身份 + 通道收敛）。
-5. 双包已见时**不得**再发任何制品；`mark-intent --status failed` 也不能把可见发布“退休”。
+5. 双包已见时**不得**再发任何制品。注意：当前 CLI 在「双端 verified 且都可见」时仍会接受
+   `mark-intent --status failed`（它只能关闭意图，不发布也不动标签），但这**不是** R05/R06 的
+   受权出口——把可见发布退休应走受权 `terminate`/`converge`；把 failed 当捷径会绕开 dispatch
+   授权与证据。该行为是 #220 遗留边界，代码收口另立（本手册不把它写成操作步骤）。
    收敛动作本身也要一次性：同一 tag 的收敛授权被消费后再次 dispatch 会被拒绝；新的异常需要新的授权。
    如果指针已经收敛、只差结案，converge 只做 `mark-intent --status published` 这一步，不做任何标签移动。
 
@@ -686,8 +693,11 @@ NODE
   `armed`；此时 fresh 状态无法用 resume/converge/terminate 自动恢复（三者都要求已可见或已核验），
   新的 tag 也会被 `requireNoOtherOpenIntents` 挡住。
 - 这是 #220 遗留的已知边界（arm 是写前账，拒绝码无法区分「请求未发出」与「发出后被拒」的中间态）。
-  **当前唯一出口是人工核销**：维护者用只读 `npm view` 确认该版本确实不存在且 `time` 无条目后，
-  在受保护的 release-meta 上人工把该意图关闭为 `failed`（保留坐标与审计）或按平台流程清槽；
+  **没有现成 CLI 能从这个状态出去**：`mark-intent --status failed` 会因为没有结算（arm 仍
+  `armed`）而以 `arm-unsettled` 拒绝；`recovery-plan` 的三个 action 也都拒绝（fresh/未核验）。
+  维护者只能：先用只读 `npm view` 确认该版本确实不存在且 `time` 无条目，然后**直接编辑受保护的
+  `release-meta` 分支**（保留原有坐标与审计字段，另获维护者授权，并在发布记录里写明
+  operator、UTC 时间、所用命令与只读证据），把该意图人工核销/清槽；或按平台流程处理。
   不得自动重发、不得放宽 fail-closed。后续如要给代码出口，必须先设计「rejected 结算证据」，
   不在本手册承诺。
 - 若拒绝发生在 **arm 之前**（构建/预检/身份校验），意图未创建、无 armed 臂，修因后可用同一 tag 重跑。
