@@ -45,15 +45,26 @@ function blockByName(name, document = WORKFLOW, jobId = "publish") {
 
 test("workflow: YAML parses and keeps required triggers/permissions/concurrency", () => {
 	assert.equal(WORKFLOW.name, "Publish npm release");
-	assert.deepEqual(WORKFLOW.on, { push: { tags: ["v*"] } });
-	assert.deepEqual(WORKFLOW.permissions, { contents: "write", "id-token": "write" });
+	// #221 R04/R06：恢复入口合并进同一 workflow（Trusted Publisher 绑定文件名），
+	// 因此 trigger 同时有 tag push 与 workflow_dispatch。
+	assert.deepEqual(Object.keys(WORKFLOW.on).sort(), ["push", "workflow_dispatch"]);
+	assert.deepEqual(WORKFLOW.on.push, { tags: ["v*"] });
+	const dispatchInputs = WORKFLOW.on.workflow_dispatch.inputs;
+	assert.deepEqual(Object.keys(dispatchInputs).sort(), ["action", "operator", "reason", "run_id", "tag", "tools_ref"]);
+	assert.equal(dispatchInputs.action.type, "choice");
+	assert.deepEqual(dispatchInputs.action.options, ["resume-plugin", "converge", "terminate"]);
+	assert.equal(dispatchInputs.tools_ref.required, "true");
+	assert.equal(dispatchInputs.registry, undefined, "不得允许 registry override");
+	// 两个 job 的写身份/审计权限都在同一个受信 workflow 内。
+	assert.deepEqual(WORKFLOW.permissions, { contents: "write", "id-token": "write", actions: "read" });
+	// 恢复读首发 run 的 artifact 需要 actions:read。
 	assert.equal(WORKFLOW.concurrency.group, "npm-publish");
 	assert.equal(WORKFLOW.concurrency["cancel-in-progress"], "false");
 	assert.ok(STEPS.length >= 25, `步骤数量异常: ${STEPS.length}`);
 	const names = STEPS.map((step) => step.name);
 	assert.equal(new Set(names).size, names.length, "步骤名不得重复");
 	for (const step of STEPS) assert.ok(step.name, "每个步骤必须有 name");
-	assert.deepEqual(Object.keys(WORKFLOW.jobs ?? {}), ["publish"]);
+	assert.deepEqual(Object.keys(WORKFLOW.jobs ?? {}), ["publish", "recovery"]);
 });
 
 test("workflow: B1 regression — no run block references GITHUB_ENV keys written in the same block", () => {
@@ -308,60 +319,88 @@ test("#220 S2-lite：每次 npm publish 之前先 arm（写不进就不发），
 	assert.match(GATE, /CARRIER_PUBLISH_TAG: "app-staging"/);
 });
 
-test("#220 S2-lite 收口：resume workflow 只发原封存插件字节（不重建、不重记 carrier、输入白名单）", () => {
-	const file = path.join(ROOT, ".github", "workflows", "resume-release.yml");
-	assert.ok(fs.existsSync(file), "缺少恢复入口 workflow");
-	const text = fs.readFileSync(file, "utf8");
-	const workflow = parseWorkflowFile(file);
-	assert.deepEqual(workflow.on && Object.keys(workflow.on), ["workflow_dispatch"], "恢复入口必须是 workflow_dispatch");
-	assert.equal(workflow.permissions?.contents, "read", "恢复入口不需要 contents:write");
-	assert.equal(workflow.permissions?.["id-token"], "write", "npm OIDC 发布需要 id-token");
-	// 输入白名单 + 固定工具 ref + 无 registry override。
-	const inputs = workflow.on.workflow_dispatch.inputs;
-	assert.ok(inputs.tools_ref?.required, "必须要求 tools_ref（固定受信工具提交）");
-	assert.match(String(inputs.tools_ref.description ?? ""), /40 位 SHA/);
-	assert.equal(inputs.registry, undefined, "不得允许 registry override");
-	assert.match(text, /IN_TOOLS_REF.*\^\[0-9a-f\]\{40\}/s);
-	assert.match(text, /operator-mismatch/);
-	assert.match(text, /invalid-reason/);
-	// run: 块里不得直接插值 inputs（防 shell 注入）；只允许通过 env。
-	const blocks = runBlocks(workflow, "resume");
+test("#221 R04/R06：恢复入口并入 publish-npm.yml（旧 resume-release.yml 退役），只发原封存插件一次", () => {
+	// 旧入口已退役：npm Trusted Publisher 按 workflow 文件名绑定，新增 workflow 很可能拿不到写身份；
+	// 保留旧文件会让「无写身份却看起来能恢复」的入口长期存在。
+	assert.equal(fs.existsSync(path.join(ROOT, ".github", "workflows", "resume-release.yml")), false, "旧恢复入口必须退役");
+
+	const publishJob = WORKFLOW.jobs.publish;
+	const recoveryJob = WORKFLOW.jobs.recovery;
+	assert.ok(recoveryJob, "缺少受权恢复 job");
+	// 正常路径与恢复互斥：push 只跑 publish，dispatch 只跑 recovery。
+	assert.equal(publishJob.if, "${{ github.event_name == 'push' }}");
+	assert.equal(recoveryJob.if, "${{ github.event_name == 'workflow_dispatch' }}");
+	// 同一 workflow 顶层 concurrency → 正常与恢复（含跨 tag）天然串行。
+	assert.equal(WORKFLOW.concurrency.group, "npm-publish");
+	assert.equal(WORKFLOW.concurrency["cancel-in-progress"], "false");
+
+	// 只看 recovery job 自己的 run 块（整体文件里 publish job 当然有 carrier arm）。
+	const blocks = runBlocks(WORKFLOW, "recovery");
+	const recoveryText = blocks.map((block) => block.run).join("\n");
 	for (const block of blocks) {
 		assert.doesNotMatch(block.run, /\$\{\{\s*inputs\./, `步骤「${block.name}」直接插值 inputs`);
 	}
-	const steps = workflowSteps(workflow, "resume");
+	const steps = workflowSteps(WORKFLOW, "recovery");
 	const names = steps.map((step) => step.name);
 	const indexOf = (name) => {
 		const index = names.indexOf(name);
-		assert.ok(index >= 0, `恢复 workflow 缺少步骤 ${name}`);
+		assert.ok(index >= 0, `恢复 job 缺少步骤 ${name}`);
 		return index;
 	};
-	const verify = indexOf("Verify original plugin bytes against the sealed expectation (before arm)");
-	const verifyCarrier = indexOf("Verify carrier arm (no rebuild, no re-record)");
-	const authorize = indexOf("Authorize recovery from the arm ledger");
-	const prepare = indexOf("Decide publish state (read latest policy from worktree)");
+	const plan = indexOf("Decide what this dispatch is allowed to do (plan)");
+	const evidence = indexOf("Collect read-only recovery evidence (CI history + artifacts + tag binding)");
+	const carrierVerify = indexOf("Verify carrier arm and persist it (no rebuild, no re-record)");
+	const download = indexOf("Download original sealed plugin bytes and verify against sealed expectation");
+	const authorizeResume = indexOf("Authorize resume (evidence + maintainer confirmation, one-shot)");
+	const prepareResume = indexOf("Decide publish state (resume mode, latest ledger only)");
 	const armPlugin = indexOf("Arm plugin before publish (write-ahead ledger)");
-	const publish = indexOf("Publish original plugin bytes (staging only, once)");
-	const verified = indexOf("Record plugin verified (registry SRI)");
-	const tags = indexOf("Converge channel / app / latest (after identity verification)");
-	const close = indexOf("Close intent as published (channel convergence required)");
-	assert.ok(verify < verifyCarrier, "先校验原字节（对照封存期望），再核销 carrier");
-	assert.ok(verifyCarrier < authorize, "carrier 核销后才能授权恢复");
-	assert.ok(authorize < prepare, "授权后才能 prepare");
-	assert.ok(prepare < armPlugin && armPlugin < publish, "arm 必须早于发布");
-	assert.ok(publish < verified && verified < tags && tags < close);
-	// 不重建：不得出现构建/打包步骤（否则 SRI 必不同）。
-	assert.doesNotMatch(text, /flutter|gradle|build-app-carrier|package-release\.sh/);
-	// 不重新 record carrier：恢复只发插件。
-	assert.doesNotMatch(text, /--kind carrier[\s\S]{0,80}record-arm|record-arm[\s\S]{0,120}--kind carrier/);
-	assert.match(text, /--kind plugin/);
-	assert.match(text, /verify-artifact/);
-	assert.match(text, /gh run download/);
-	assert.match(text, /release-artifacts-/);
-	// 发布前断言 staging；prepare 读 worktree 的最新台账（修复陈旧快照）。
-	assert.match(blockByName("Publish original plugin bytes (staging only, once)", workflow, "resume").run, /assert-staging --publish-tag "\$PLUGIN_PUBLISH_TAG"/);
-	assert.match(blockByName("Decide publish state (read latest policy from worktree)", workflow, "resume").run, /--policy "\$RELEASE_META_WT\/build-policy\.json"/);
-	assert.doesNotMatch(blockByName("Decide publish state (read latest policy from worktree)", workflow, "resume").run, /RUNNER_TEMP\/build-policy\.json/);
+	const publishPlugin = indexOf("Publish original plugin bytes (staging only, exactly once)");
+	const verifiedPlugin = indexOf("Record plugin verified (registry SRI) and persist");
+	const authorizeConverge = indexOf("Authorize pointer convergence (one-shot, needs separate dispatch)");
+	const prepareRepair = indexOf("Prepare repair decisions (fully visible, latest ledger, zero publish)");
+	const tags = indexOf("Converge channel / app / latest (forward-only, never publish)");
+	const markPublished = indexOf("Mark release intent published (both verified + channel convergence)");
+	const terminate = indexOf("Terminate tag with evidence (no publish, no dist-tag move)");
+
+	// 证据先于 plan；plan 先于任何写动作。
+	assert.ok(evidence < plan, "证据采集必须先于 plan");
+	assert.ok(plan < carrierVerify && plan < authorizeResume && plan < authorizeConverge && plan < terminate);
+	assert.ok(carrierVerify < authorizeResume, "carrier 核销必须先于 resume 授权");
+	assert.ok(download < authorizeResume, "先校验原封存字节再授权");
+	assert.ok(authorizeResume < prepareResume && prepareResume < armPlugin && armPlugin < publishPlugin);
+	assert.ok(publishPlugin < verifiedPlugin && verifiedPlugin < tags && tags < markPublished);
+	assert.ok(authorizeConverge < prepareRepair && prepareRepair < tags, "converge 先授权/决策再动标签");
+	assert.ok(tags < markPublished);
+	// 只发插件：恢复 job 不得出现载体制品构建或 carrier 的 record-arm。
+	assert.doesNotMatch(recoveryText, /--kind carrier[\s\S]{0,80}record-arm|record-arm[\s\S]{0,120}--kind carrier/);
+	assert.doesNotMatch(recoveryText, /flutter|gradle|build-app-carrier|package-release\.sh/);
+	assert.match(recoveryText, /--kind plugin/);
+	assert.match(recoveryText, /verify-artifact/);
+	assert.match(recoveryText, /gh run download/);
+	assert.match(recoveryText, /release-artifacts-/);
+	// 证据 + 独立授权 + 本人确认；tools_ref 是受信工具版本，不能是任意 SHA。
+	assert.match(recoveryText, /--resume --operator "\$RECOVERY_OPERATOR"/);
+	assert.match(recoveryText, /--evidence "\$RUNNER_TEMP\/recovery-evidence\.json"/);
+	assert.match(recoveryText, /--confirm-no-manual-publish/);
+	assert.match(recoveryText, /--converge --operator/);
+	assert.match(recoveryText, /--abandon --operator/);
+	assert.match(recoveryText, /--confirm-terminate/);
+	assert.match(recoveryText, /--tools-ref "\$TOOLS_REF"/);
+	assert.match(recoveryText, /recovery-plan/);
+	assert.match(recoveryText, /tools-ref-not-trusted/);
+	assert.match(recoveryText, /tag-data-checkout-mismatch/);
+	// 恢复同样走只读等待（R03）与 staging-only publish。
+	const publishBlock = blockByName("Publish original plugin bytes (staging only, exactly once)", WORKFLOW, "recovery");
+	assert.match(publishBlock.run, /assert-staging --publish-tag "\$PLUGIN_PUBLISH_TAG"/);
+	assert.match(publishBlock.run, /wait-visible[\s\S]*--requested-at "\$requested_at"/);
+	assert.match(publishBlock.run, /--budget-started-at "\$RELEASE_BUDGET_STARTED_AT"/);
+	// carrier 核销必须持久推送（旧实现只写 worktree，下一步 reset 就丢了）。
+	const carrierBlock = blockByName("Verify carrier arm and persist it (no rebuild, no re-record)", WORKFLOW, "recovery");
+	assert.match(carrierBlock.run, /record-verified[\s\S]*--kind carrier/);
+	assert.match(carrierBlock.run, /release_meta_push "verified-carrier"/);
+	// 每次读账本前都同步权威 ref（最新台账）。
+	assert.match(recoveryText, /fetch origin '\+refs\/heads\/release-meta:refs\/remotes\/origin\/release-meta' --no-tags/);
+	assert.match(recoveryText, /reset --hard refs\/remotes\/origin\/release-meta/);
 });
 
 test("workflow: m8 asserts BUILD vs manifest.app.version/carrier before publish", () => {
