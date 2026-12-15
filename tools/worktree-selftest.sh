@@ -1036,11 +1036,13 @@ test("node-tests gate isolates HOME/XDG/TMPDIR and points plugin at its own tree
   assert.equal(process.env.DSH_MOBILE_PLUGIN, path.join(repoRoot, "lib", "index.js"));
   const home = process.env.HOME;
   assert.ok(home && home !== "/home/mark", "HOME must be an isolated temp dir");
-  for (const key of ["DSH_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"]) {
+  for (const key of ["DSH_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) {
     const value = process.env[key];
     assert.ok(value, `${key} must be set`);
     assert.ok(value.startsWith(home), `${key}=${value} must be under isolated HOME=${home}`);
   }
+  // TMPDIR 显式固定 /tmp（host-canary / turn-tail 用例把 /tmp 当约定），不得继承外部毒值。
+  assert.equal(process.env.TMPDIR, "/tmp");
 });
 EOF
     git add -A && git commit -qm "fixture init"

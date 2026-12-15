@@ -773,8 +773,10 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
   目录 chown，**不递归 chmod/chown 原工作树**。这样避免 root 可写 `chmod 000` 目录造成的
   root-only 假红（`app-carrier-routes`、`host-canary-smoke` 的 UID 0 门禁）。
 - **隔离**：两条路径都把 `HOME`/`DSH_HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`/
-  `XDG_STATE_HOME`/`XDG_RUNTIME_DIR`/`TMPDIR` 指向隔离临时目录（不继承调用方外部值）；root 的
+  `XDG_STATE_HOME`/`XDG_RUNTIME_DIR` 指向隔离临时目录（不继承调用方外部值）；root 的
   clean clone 路径把 `DSH_MOBILE_PLUGIN` 重指到该 clone 的 `lib/index.js`（非原工作树）。
+  `TMPDIR` 显式固定为 `/tmp`（host-canary 的 `/tmp/canary-test-*` 白名单与 turn-tail 的
+  「工作区外只给 basename」用例都把 `/tmp` 当约定，不能继承外部毒值也不能藏在隔离 HOME 下）。
   临时 clone 固定建在 `/tmp`（不跟随可能含单引号的 `TMPDIR`），清理用变量引用而非路径插值；
   依赖完整性核对失败不吞错，按环境不支持处理。
 - **环境不支持**（没有 `setpriv`、无法切到 UID/GID 1000、clean clone/依赖核对或安装失败、找不到

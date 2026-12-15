@@ -941,7 +941,7 @@ run_node_tests_probe() { # <工作树>
     if [ -d "$wt/node_modules" ]; then
       cp -a "$wt/node_modules" "$clone/node_modules" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: node-modules-copy-failed"; return 86; }
     fi
-    mkdir -p "$tmp/home/.config" "$tmp/home/.cache" "$tmp/home/.local/share" "$tmp/home/.local/state" "$tmp/home/run" "$tmp/home/tmp" "$tmp/.npm-cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: tmp-home-create-failed"; return 86; }
+    mkdir -p "$tmp/home/.config" "$tmp/home/.cache" "$tmp/home/.local/share" "$tmp/home/.local/state" "$tmp/home/run" "$tmp/.npm-cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: tmp-home-create-failed"; return 86; }
     chmod 700 "$tmp/home/run" 2>/dev/null || true
     chown -R 1000:1000 "$tmp" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: chown-tmp-failed"; return 86; }
     # 依赖核对失败不得吞掉：直接按环境不支持（skipped）处理，避免带着缺依赖跑出误导性失败。
@@ -956,7 +956,7 @@ run_node_tests_probe() { # <工作树>
       if ! ( cd "$clone" && setpriv --reuid=1000 --regid=1000 --clear-groups \
           env -u NODE_ENV HOME="$tmp/home" DSH_HOME="$tmp/home/.dsh" XDG_CONFIG_HOME="$tmp/home/.config" \
           XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
-          XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="$tmp/home/tmp" \
+          XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="/tmp" \
           npm_config_cache="$tmp/.npm-cache" PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
           "$npm_bin" install --no-audit --no-fund --no-package-lock --ignore-scripts --loglevel=error ) >/dev/null 2>&1; then
         echo "NODE_TESTS_SKIPPED: dependency-install-failed（clone 缺依赖：$missing）"
@@ -970,7 +970,7 @@ run_node_tests_probe() { # <工作树>
       exec setpriv --reuid=1000 --regid=1000 --clear-groups \
         env HOME="$tmp/home" DSH_HOME="$tmp/home/.dsh" XDG_CONFIG_HOME="$tmp/home/.config" \
         XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
-        XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="$tmp/home/tmp" \
+        XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="/tmp" \
         DSH_MOBILE_PLUGIN="$clone/lib/index.js" \
         npm_config_cache="$tmp/.npm-cache" PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
         bash -c 'shopt -s nullglob; files=(test/*.mjs test/*.js); shopt -u nullglob; if [ "${#files[@]}" -eq 0 ]; then echo "NODE_TESTS_SKIPPED: no-test-files"; exit 86; fi; echo "node --test ${files[*]}"; exec "$1" --test "${files[@]}"' _ "$node_bin"
@@ -982,9 +982,12 @@ run_node_tests_probe() { # <工作树>
   # XDG_STATE_HOME/XDG_RUNTIME_DIR/TMPDIR 不能继承调用方外部值；全部收进隔离 HOME。
   local iso_home="${HOME:-/tmp}"
   export DSH_MOBILE_PLUGIN="$wt/lib/index.js"
-  export XDG_STATE_HOME="$iso_home/.local/state" XDG_RUNTIME_DIR="$iso_home/run" TMPDIR="$iso_home/tmp"
+  export XDG_STATE_HOME="$iso_home/.local/state" XDG_RUNTIME_DIR="$iso_home/run"
+  # TMPDIR 显式固定 /tmp：部分用例（host-canary 的 /tmp/canary-test-* 白名单、turn-tail 的
+  # 工作区外 basename）把 /tmp 当约定；不能继承调用方外部 TMPDIR，也不藏在 HOME 下。
+  export TMPDIR="/tmp"
   export npm_config_cache="$iso_home/.npm-cache"
-  mkdir -p "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$npm_config_cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: iso-home-create-failed"; return 86; }
+  mkdir -p "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$npm_config_cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: iso-home-create-failed"; return 86; }
   chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
   (
     cd "$wt" || exit 1
