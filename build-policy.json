@@ -822,6 +822,14 @@
           "verifiedAt": "2026-12-15T23:35:27.230Z",
           "runId": 49671372308,
           "runAttempt": 1
+        },
+        {
+          "kind": "plugin",
+          "sri": "sha512-7PtAD1RqKb3QETtPahLVDgoAKHvwQsurWj1FsRDZfKpjf8FMuqmocOklpGwc3StUWoqku0ed4HMTIYAHk0elUQ==",
+          "sha256": "4ee35219dca5fdf5356612465fd50aecb982c2639ec2e258b3c62d3702505a8d",
+          "verifiedAt": "2026-12-15T23:39:01.689Z",
+          "runId": 49671372308,
+          "runAttempt": 1
         }
       ]
     }
