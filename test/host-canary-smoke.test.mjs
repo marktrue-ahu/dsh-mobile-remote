@@ -8,7 +8,7 @@ import { mkdtemp, mkdir, writeFile, readFile, realpath, rm, symlink, lstat, chmo
 import { readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join } from 'node:path';
-import { DOCKER_IMAGE, HINT_CODES, MISSING_DEPENDENCY_SPECIFIERS, RUNTIME_LIFECYCLE_MS, checkHostedRunner, createChildExitObserver, createDockerExecutor, createLinuxChildMonitor, createSourceArchive, createStderrCollector, dockerCliDriver, dockerCreatePlan, dockerModelAdapter, evaluateResponses, gitArchiveArgs, hostedDockerAdapter, libSnapshot, makeInstallWorker, makeRuntimeWorker, managedDocker, parseWorkerOutput, probeMobile, profileFiles, prepareContainerProfile, removeSourceArchive, readLinuxProcessStat, resolveExitedChildHint, runCanary, stderrExitHint, validateDockerMounts, verifyDockerInspection, verifyInstalled, verifyPluginSource, verifyRequiredBundles } from '../tools/host-canary/smoke.mjs';
+import { DOCKER_IMAGE, HINT_CODES, MISSING_DEPENDENCY_SPECIFIERS, RUNTIME_LIFECYCLE_MS, checkHostedRunner, createChildExitObserver, createDockerExecutor, createLinuxChildMonitor, createSourceArchive, createStderrCollector, dockerCliDriver, dockerCreatePlan, dockerModelAdapter, evaluateResponses, gitArchiveArgs, hostedDockerAdapter, libSnapshot, makeInstallWorker, makeRuntimeWorker, managedDocker, parseWorkerOutput, probeMobile, profileFiles, prepareContainerProfile, removeSourceArchive, readLinuxProcessStat, resolveExitedChildHint, runCanary, stderrExitHint, validateDockerMounts, verifyDockerInspection, verifyInstalled, verifyPluginSource, verifyRequiredBundles } from '../tools/gates/host-canary/smoke.mjs';
 
 const imageEnv = ['PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin','NODE_VERSION=24.1.0','YARN_VERSION=1.22.22'];
 const profileEnvFor = phase => { const base = phase === 'install' ? '/profile' : '/tmp/canary'; return [`HOME=${base}/home`,`DSH_HOME=${base}/dsh`,`XDG_CONFIG_HOME=${base}/xdg-config`,`XDG_CACHE_HOME=${base}/xdg-cache`,`XDG_DATA_HOME=${base}/xdg-data`,`XDG_STATE_HOME=${base}/xdg-state`,`XDG_RUNTIME_DIR=${base}/xdg-runtime`,`NPM_CONFIG_USERCONFIG=${base}/npmrc`,`NPM_CONFIG_GLOBALCONFIG=${base}/npm-globalrc`]; };
@@ -558,7 +558,7 @@ else if (cmd === 'rm') { fs.unlinkSync(file); fs.writeFileSync(marker,'cleaned')
 else if (cmd === 'ps') output(''); else process.exitCode=1;
 `;
   await writeFile(mock,mockScript,{mode:0o700}); await chmod(mock,0o700);
-  const moduleUrl = new URL('../tools/host-canary/smoke.mjs',import.meta.url).href;
+  const moduleUrl = new URL('../tools/gates/host-canary/smoke.mjs',import.meta.url).href;
   const harness = `import {runCanary,hostedDockerAdapter,installCanarySignalHandlers,runMockDockerCommand} from ${JSON.stringify(moduleUrl)};
 const [root,sha,mock] = process.argv.slice(1); const controller = new AbortController();
 const off = installCanarySignalHandlers(controller);
@@ -1294,7 +1294,7 @@ test('unpinned version is rejected before any operation', async () => {
 test('CLI runs the real backend but stays fail-closed outside a hosted runner', async t => {
   const root = await mkdtemp(join(tmpdir(),'canary-test-'));
   t.after(() => rm(root,{recursive:true,force:true}));
-  const file = new URL('../tools/host-canary/smoke.mjs', import.meta.url).pathname;
+  const file = new URL('../tools/gates/host-canary/smoke.mjs', import.meta.url).pathname;
   const help = execFileSync(process.execPath,[file,'--help'],{encoding:'utf8'});
   assert.match(help,/--host-version VERSION/);
   // The backend is implemented now; help must no longer claim it is not.

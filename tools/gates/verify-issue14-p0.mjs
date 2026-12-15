@@ -8,8 +8,8 @@
 //   ⑤ 成对清理：手机应答、对端先答（cancel 帧）之后，条目与回放帧一起消失（不留"幽灵审批卡"）
 //   ⑥ 离线期间**不结算**（不得擅自 postEventsValue，桌面端流程不受干扰）
 //
-// 用法：node tools/verify-issue14-p0.mjs
-//      DSH_MOBILE_PLUGIN=<绝对路径> node tools/verify-issue14-p0.mjs
+// 用法：node tools/gates/verify-issue14-p0.mjs
+//      DSH_MOBILE_PLUGIN=<绝对路径> node tools/gates/verify-issue14-p0.mjs
 import { createServer } from "node:http";
 import { pathToFileURL } from "node:url";
 
@@ -45,7 +45,7 @@ const candidates = [
 	process.env.DSH_MOBILE_PLUGIN,
 	"C:/Users/30623/.dsh/profiles/desktop/node_modules/dsh-mobile-remote/lib/index.js",
 	"C:/Users/30623/.dsh/profiles/web/node_modules/dsh-mobile-remote/lib/index.js",
-	new URL("../lib/index.js", import.meta.url).pathname,
+	new URL("../../lib/index.js", import.meta.url).pathname,
 ].filter(Boolean).map((p) => (/^[a-zA-Z]:[\\/]/.test(p) ? pathToFileURL(p).href : p));
 let mod = null;
 for (const p of candidates) {

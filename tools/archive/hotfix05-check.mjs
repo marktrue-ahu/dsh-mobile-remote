@@ -1,7 +1,7 @@
 // v3.0.0 热修 05 服务端自检：requestId 幂等回执 + 64MB 传输上限
 // 用法：
-//   DSH_MOBILE_TOKEN=<口令> node tools/hotfix05-check.mjs          # 仅无投递用例（安全）
-//   DSH_MOBILE_TOKEN=<口令> DSH_MOBILE_LIVE=1 node tools/hotfix05-check.mjs  # 含 2 次真实投递
+//   DSH_MOBILE_TOKEN=<口令> node tools/archive/hotfix05-check.mjs          # 仅无投递用例（安全）
+//   DSH_MOBILE_TOKEN=<口令> DSH_MOBILE_LIVE=1 node tools/archive/hotfix05-check.mjs  # 含 2 次真实投递
 // 前置：DSH 已重启并加载热修 05 插件（旧插件无 requestId 语义，断言会失败）。
 // LIVE 用例会向 bootstrap 的首个 agent 各投递一条消息（文本 1 次 + 图片 1 次），
 // 用于验证「同 requestId 重试返回第一次结果、不二次投递」；会真实触发 agent 处理，谨慎使用。

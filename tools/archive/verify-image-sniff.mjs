@@ -1,7 +1,7 @@
 // 从 lib/index.js 提取真实的 sniffImageType 并做单元验证
 import fs from "node:fs";
 
-const src = fs.readFileSync(new URL("../lib/index.js", import.meta.url), "utf8");
+const src = fs.readFileSync(new URL("../../lib/index.js", import.meta.url), "utf8");
 const m = src.match(/function sniffImageType\(data\) \{[\s\S]*?\n\}/);
 if (!m) { console.error("FAIL: cannot extract sniffImageType"); process.exit(1); }
 const sniff = new Function("return (" + m[0] + ")")();

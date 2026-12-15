@@ -4,7 +4,7 @@
  * 背景：0.2.3-alpha.4 从 `@deepseek-ai/dsh-api-remotes` 里删除了 `session/modelCatalog`，
  * 改名为 `models/catalog`。这类破坏在运行时是**静默**的（`/m/api/catalog` 返回 200 + 空列表），
  * 而 canary 在无浏览器的隔离容器里无法调用模型目录（进程内 Peer 缺失，见
- * `tools/host-canary/smoke.mjs` 的 session-gated 说明），所以真正的回归护栏必须离线可跑。
+ * `tools/gates/host-canary/smoke.mjs` 的 session-gated 说明），所以真正的回归护栏必须离线可跑。
  *
  * 夹具 `test/fixtures/host-endpoints.json` 是三代宿主 `dsh-api-remotes` 端点描述符表的
  * **端点名全集**（从 npm tarball 的 `lib/client.js` 抽取；条数与 issue #211 记录一致：

@@ -1,5 +1,5 @@
 # tools/proxy-env.sh — 环境特定配置（代理 + 工具链路径）的唯一实现
-# （由 tools/worktree.sh source，issue #57/#51）。
+# （由 tools/worktree/worktree.sh source，issue #57/#51）。
 #
 # 这些值属于本机/本容器信息，**不进版本库**：放在主目录的 .env（已 gitignore）。
 # 支持的键（值可带引号）：

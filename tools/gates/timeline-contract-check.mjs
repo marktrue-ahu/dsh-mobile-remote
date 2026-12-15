@@ -6,7 +6,7 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 
 const configuredPath = process.env.DSH_MOBILE_PLUGIN;
-const selectedPath = configuredPath ?? fileURLToPath(new URL("../lib/index.js", import.meta.url));
+const selectedPath = configuredPath ?? fileURLToPath(new URL("../../lib/index.js", import.meta.url));
 const importPath = /^[a-zA-Z]:[\\/]/.test(selectedPath) ? pathToFileURL(selectedPath).href : selectedPath;
 let mod;
 try {
@@ -435,7 +435,7 @@ check(
   JSON.stringify(toolCardsCaps),
 );
 // issue #68（M3 Batch 2-C）：PTC 子调用投影（真实夹具）+ 50 上限 + 安全白名单。
-const ptcFixture = JSON.parse(readFileSync(new URL("../test/fixtures/ptc/dispatch-events.json", import.meta.url), "utf8"));
+const ptcFixture = JSON.parse(readFileSync(new URL("../../test/fixtures/ptc/dispatch-events.json", import.meta.url), "utf8"));
 const PTC_TEST_CWD = "/home/mark/proj";
 const ptcOuterCallId = ptcFixture.capture.outerCallId;
 const ptcSummarize = (event, options = {}) => mod.summarizeEvent(event, { cwd: PTC_TEST_CWD, ...options });

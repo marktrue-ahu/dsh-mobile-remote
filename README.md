@@ -250,7 +250,7 @@ pushUrls:
 lib/index.js    服务端：路由、认证、事件桥、catalog、会话、通知、动作、推送、默认配置
 lib/client.js   桌面 GUI 客户端模块（设置页「连接移动端设备」）
 dsh-mobile-app/ Flutter 原生 App（扫码连接 + 全部移动界面）
-tools/          验证脚本（e2e-check / phase1-check / push-test）
+tools/          验证脚本（gates/、worktree/、archive/ 与根部的 e2e-check / phase1-check / push-test）
 prototype/      界面原型（v7 定稿，设计参考）
 ```
 

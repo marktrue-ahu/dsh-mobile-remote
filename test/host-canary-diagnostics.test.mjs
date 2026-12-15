@@ -6,9 +6,9 @@ import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PassThrough } from 'node:stream';
-import { HINT_CODES, INSTALL_ERROR_CODES } from '../tools/host-canary/diagnostics.mjs';
-import { makeRuntimeWorker, makeInstallWorker, runMockDockerCommand, dockerCliDriver, parseWorkerOutput, createStderrCollector } from '../tools/host-canary/smoke.mjs';
-import { buildReports } from '../tools/host-canary/collect.mjs';
+import { HINT_CODES, INSTALL_ERROR_CODES } from '../tools/gates/host-canary/diagnostics.mjs';
+import { makeRuntimeWorker, makeInstallWorker, runMockDockerCommand, dockerCliDriver, parseWorkerOutput, createStderrCollector } from '../tools/gates/host-canary/smoke.mjs';
+import { buildReports } from '../tools/gates/host-canary/collect.mjs';
 const repo = dirname(dirname(fileURLToPath(import.meta.url)));
 const id = 'c'.repeat(64);
 const privateText = "credential='synthetic-private-token' hostname='internal.example' authToken='" + 'a'.repeat(64) + "' /private/path";
@@ -55,7 +55,7 @@ test('Docker warnings never contaminate stdout IDs/statuses or ordinary command 
 
 test('real command capture ignores stderr and relays only fixed worker result', async t => {
   const root=await fixture(t), binary=await generatedDocker(root,privateText);
-  const harness=`import {runMockDockerCommand,dockerCliDriver} from ${JSON.stringify(new URL('../tools/host-canary/smoke.mjs',import.meta.url).href)};
+  const harness=`import {runMockDockerCommand,dockerCliDriver} from ${JSON.stringify(new URL('../tools/gates/host-canary/smoke.mjs',import.meta.url).href)};
     const driver=dockerCliDriver(args=>runMockDockerCommand(${JSON.stringify(binary)},args,{env:{PATH:process.env.PATH},timeout:3000}));
     const result=await driver.wait(${JSON.stringify(id)},undefined,'runtime');process.stdout.write(JSON.stringify(result));`;
   const r=spawnSync(process.execPath,['--input-type=module','--eval',harness],{encoding:'utf8',timeout:10000});
@@ -140,7 +140,7 @@ test('stdout finishing first does not discard later stderr during the shared dra
 });
 
 test('actual workflow Bash retries without logging or uploading diagnostic text', async t => {
-  const root=await fixture(t),tool=join(root,'tools/host-canary'),runner=join(root,'runner');
+  const root=await fixture(t),tool=join(root,'tools/gates/host-canary'),runner=join(root,'runner');
   await mkdir(tool,{recursive:true});await mkdir(runner);
   await writeFile(join(tool,'smoke.mjs'),`import {writeFileSync} from 'node:fs';
     const out=process.argv[process.argv.indexOf('--out')+1];

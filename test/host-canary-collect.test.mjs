@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { buildReports, publishReports, recoverGlobalHealth, summary, validateMatrix } from '../tools/host-canary/collect.mjs';
-import { classify } from '../tools/host-canary/report.mjs';
+import { buildReports, publishReports, recoverGlobalHealth, summary, validateMatrix } from '../tools/gates/host-canary/collect.mjs';
+import { classify } from '../tools/gates/host-canary/report.mjs';
 
 const sha = 'a'.repeat(40), version = '0.2.2-alpha.2';
 const ctx = { runId: '123', runAttempt: '1', pluginSha: sha };
@@ -133,7 +133,7 @@ test('完整报告 CLI 严格消费 artifact 并以模拟 GitHub API 输出版�
   const preload = `data:text/javascript,${encodeURIComponent(source)}`;
   const env = { ...process.env, GITHUB_RUN_ID:'123', GITHUB_RUN_ATTEMPT:'1', RELEASE_SHA:sha, CANARY_MODE:'daily', CANARY_MATRIX:JSON.stringify(matrix), CANARY_ARTIFACTS:root, RESOLVE_RESULT:'success', SMOKE_RESULT:'success', GH_TOKEN:'mock-secret' };
   delete env.GITHUB_STEP_SUMMARY;
-  const p = spawnSync(process.execPath, ['--import', preload, 'tools/host-canary/collect.mjs'], {cwd:new URL('..', import.meta.url),env,encoding:'utf8',timeout:5000});
+  const p = spawnSync(process.execPath, ['--import', preload, 'tools/gates/host-canary/collect.mjs'], {cwd:new URL('..', import.meta.url),env,encoding:'utf8',timeout:5000});
   assert.equal(p.status,0); assert.ok(p.stdout.includes(version)); assert.ok(p.stdout.includes(sha)); assert.ok(p.stdout.includes('created #77')); assert.ok(!(p.stdout+p.stderr).includes('mock-secret'));
 }));
 test('解析失败时通过模拟 API 创建全局 health，运行失败且不伪造宿主版本', () => {
@@ -144,7 +144,7 @@ test('解析失败时通过模拟 API 创建全局 health，运行失败且不�
   };`;
   const env = {...process.env,GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',RELEASE_SHA:sha,CANARY_MODE:'',CANARY_MATRIX:'',CANARY_ARTIFACTS:'/tmp/no-artifacts',RESOLVE_RESULT:'failure',SMOKE_RESULT:'skipped',GH_TOKEN:'mock-secret'};
   delete env.GITHUB_STEP_SUMMARY;
-  const p=spawnSync(process.execPath,['--import',`data:text/javascript,${encodeURIComponent(source)}`,'tools/host-canary/collect.mjs'],{cwd:new URL('..',import.meta.url),env,encoding:'utf8',timeout:5000});
+  const p=spawnSync(process.execPath,['--import',`data:text/javascript,${encodeURIComponent(source)}`,'tools/gates/host-canary/collect.mjs'],{cwd:new URL('..',import.meta.url),env,encoding:'utf8',timeout:5000});
   assert.equal(p.status,1); assert.ok(p.stdout.includes('版本未解析')); assert.ok(p.stdout.includes('created #88')); assert.ok(!(p.stdout+p.stderr).includes('mock-secret'));
 });
 test('真实报告链遇到已关闭的全局健康议题时不写入且在摘要标明未通知', () => {
@@ -155,7 +155,7 @@ test('真实报告链遇到已关闭的全局健康议题时不写入且在摘�
   };`;
   const env = {...process.env,GITHUB_RUN_ID:'123',GITHUB_RUN_ATTEMPT:'1',RELEASE_SHA:sha,CANARY_MODE:'',CANARY_MATRIX:'',CANARY_ARTIFACTS:'/tmp/no-artifacts',RESOLVE_RESULT:'failure',SMOKE_RESULT:'skipped',GH_TOKEN:'mock-secret'};
   delete env.GITHUB_STEP_SUMMARY;
-  const p=spawnSync(process.execPath,['--import',`data:text/javascript,${encodeURIComponent(source)}`,'tools/host-canary/collect.mjs'],{cwd:new URL('..', import.meta.url),env,encoding:'utf8',timeout:5000});
+  const p=spawnSync(process.execPath,['--import',`data:text/javascript,${encodeURIComponent(source)}`,'tools/gates/host-canary/collect.mjs'],{cwd:new URL('..', import.meta.url),env,encoding:'utf8',timeout:5000});
   assert.equal(p.status,1);
   assert.match(p.stdout,/health-unreported #99/);
   assert.match(p.stdout,/全局健康议题已关闭.*未自动重开或向议题追加通知/);

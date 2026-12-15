@@ -34,7 +34,7 @@
 
 在 `/tmp` 独立安装 0.2.2-alpha.3 与其依赖，直接运行真实 Session 构造器：无标记、继承一条后追加的合成日志在 snapshot 路径失败；fromRestore 成功；带 inherited end-seed 标记的 snapshot 成功；源数据未变化。没有读取或改写用户 `.zstd` 日志，也没有改动桌面宿主。
 
-可复现命令：`node tools/verify-seeded-session-upstream.mjs <隔离安装的 dsh-session/lib/index.js>`。插件 17 项休眠读取/恢复回归通过，继续保留错误分类、degraded/current-surface 和 configDegraded。贡献者最新反馈是 3.2.0 后未再遇到 session-not-found；它说明插件误报已缓解，不能证明老日志核心缺陷已消失。issue 保持开放跟踪上游。
+可复现命令：`node tools/archive/verify-seeded-session-upstream.mjs <隔离安装的 dsh-session/lib/index.js>`。插件 17 项休眠读取/恢复回归通过，继续保留错误分类、degraded/current-surface 和 configDegraded。贡献者最新反馈是 3.2.0 后未再遇到 session-not-found；它说明插件误报已缓解，不能证明老日志核心缺陷已消失。issue 保持开放跟踪上游。
 
 ## issue #60：npm
 

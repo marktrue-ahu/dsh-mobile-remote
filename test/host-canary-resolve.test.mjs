@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { test } from 'node:test';
-import { FIXED_HOSTS, isExactVersion, resolveMatrix, resolveSnapshot } from '../tools/host-canary/resolve.mjs';
+import { FIXED_HOSTS, isExactVersion, resolveMatrix, resolveSnapshot } from '../tools/gates/host-canary/resolve.mjs';
 
 const tags = { latest: '0.2.1-rc.5', next: '0.2.1-rc.5', alpha: '0.2.2-alpha.2' };
 test('每日只解析各标签一次并按精确版本去重', () => {
@@ -67,7 +67,7 @@ test('网络/registry/数据错误是基础设施失败，不伪造兼容性结�
   await assert.rejects(resolveSnapshot({ mode: 'daily', fetchImpl: async () => new Response('not json') }), /invalid-dist-tags-json/);
 });
 test('CLI 非法模式不查询任何远端', () => {
-  const p = spawnSync(process.execPath, ['tools/host-canary/resolve.mjs', 'invalid'], { cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 5000 });
+  const p = spawnSync(process.execPath, ['tools/gates/host-canary/resolve.mjs', 'invalid'], { cwd: new URL('..', import.meta.url), encoding: 'utf8', timeout: 5000 });
   // 不允许无效模式进入网络请求：该断言要求 CLI 在联网前校验参数。
   assert.equal(p.status, 1);
   assert.match(p.stderr, /invalid-mode/);
