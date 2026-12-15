@@ -688,7 +688,7 @@
       "carrierVersion": "3.4.2-alpha.2-app",
       "build": 83,
       "integrity": "sha512-XHcK5pvZkZ4fuRWwM4I2e12y7HPqY2InAGz+5Ii8Id6rdg79y1sQlu+YP//a7b7D9FOIVW+I/GtoffDleIUF9Q==",
-      "status": "submitted",
+      "status": "published",
       "createdAt": "2026-12-15T09:16:09.241Z",
       "pluginContentSha256": "9dc139476859970a6d4a196f29f6c1fce49c0a60b28d4297770cfe8127965aad",
       "appVersion": "3.4.2+83",
@@ -754,7 +754,10 @@
           "runId": 49503679078,
           "runAttempt": 1
         }
-      ]
+      ],
+      "note": "dist-tags verified",
+      "updatedAt": "2026-12-15T09:24:00.165Z",
+      "pluginIntegrity": "sha512-yavqybqMN97Ce4VL0c56Xkm0ApcPMhgDxWoOKHgGFViXs5ivEDgUl54DzqT1sMjE2rTRV/f7dFOPUxv/nIzjAA=="
     }
   ]
 }
