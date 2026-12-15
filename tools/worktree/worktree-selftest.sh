@@ -1192,7 +1192,12 @@ cp -p "$FIX_MAIN/tools/proxy-env.sh" "$FIX/old/tools/proxy-env.sh"
 OLD_WT_SHA=""
 while read -r sha; do
   git -C "$CLONE" cat-file -e "$sha:tools/worktree.sh" 2>/dev/null || continue
-  git -C "$CLONE" show "$sha:tools/worktree.sh" | grep -q 'node-tests' && continue
+  # 不要用 `git show ... | grep -q`：grep -q 命中即早退，git show 收到 SIGPIPE(141)，
+  # 在 pipefail 下 `&& continue` 永不生效（#228 review P2-1）。先取内容再匹配。
+  content="$(git -C "$CLONE" show "$sha:tools/worktree.sh" 2>/dev/null)" || continue
+  case "$content" in
+    *node-tests*) continue ;;
+  esac
   OLD_WT_SHA="$sha"; break
 done < <(git -C "$CLONE" rev-list --all -- tools/worktree.sh)
 [ -n "$OLD_WT_SHA" ] && git -C "$CLONE" show "$OLD_WT_SHA:tools/worktree.sh" > "$FIX/old/tools/old-worktree.sh" 2>/dev/null || true
