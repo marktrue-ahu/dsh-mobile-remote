@@ -1119,13 +1119,13 @@ jobs:
           }
           release_meta_push() {
             local action="$1"
-            cd "$RELEASE_META_WT"
-            if git status --porcelain -- build-policy.json | grep -q .; then
-              git config user.name "dsh-release-bot"
-              git config user.email "release-bot@users.noreply.github.com"
-              git add build-policy.json
-              git commit -m "release: recovery ${action} ${TAG:-unknown}"
-              if ! git push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta; then
+            # 不要 cd：helper 被 source 到调用者 shell，cd 会污染 converge 循环后续迭代的 cwd。
+            if git -C "$RELEASE_META_WT" status --porcelain -- build-policy.json | grep -q .; then
+              git -C "$RELEASE_META_WT" config user.name "dsh-release-bot"
+              git -C "$RELEASE_META_WT" config user.email "release-bot@users.noreply.github.com"
+              git -C "$RELEASE_META_WT" add build-policy.json
+              git -C "$RELEASE_META_WT" commit -m "release: recovery ${action} ${TAG:-unknown}"
+              if ! git -C "$RELEASE_META_WT" push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta; then
                 echo '::error::release-meta-cas-conflict: 权威 release-meta 已前进；重读后重跑，不得强推'
                 exit 1
               fi

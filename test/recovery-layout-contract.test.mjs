@@ -12,6 +12,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { parseWorkflow, workflowSteps } from "./helpers/workflow-yaml.mjs";
@@ -103,6 +104,65 @@ function makeWorkspace(t) {
 	return workspace;
 }
 
+/** 从 recovery job 的 heredoc 中取出真实被 source 的 helper 源码。 */
+function recoveryHelperText(document = parseWorkflow(WORKFLOW_TEXT)) {
+	const step = workflowSteps(document, "recovery").find(
+		(candidate) => candidate.name === "Prepare release-meta helpers (always read the latest authority)",
+	);
+	assert.ok(step && typeof step.run === "string", "recovery job 缺少 release-meta helper 步骤");
+	const match = step.run.match(/cat > "\$RUNNER_TEMP\/recovery-meta-helpers\.sh" <<'SH'\n([\s\S]*?)\nSH\n/);
+	assert.ok(match, "无法从 recovery helper 步骤中抽取 heredoc 源码");
+	return match[1];
+}
+
+/**
+ * 在最小模拟布局里跑双臂 converge 核销循环：
+ *   release_meta_checkout → node tools/release-gate.mjs record-verified → release_meta_push
+ * 使用真实 helper 源码 + 假 git（status 恒有改动、push 恒成功），不联网。
+ * 返回 spawnSync 结果；若 helper 在调用者 shell 中 cd，第二次迭代的 node 会 MODULE_NOT_FOUND。
+ */
+function runConvergeLoop(t, helperText) {
+	const workspace = makeWorkspace(t);
+	const runnerTemp = fs.mkdtempSync(path.join(os.tmpdir(), "recovery-runner-"));
+	t.after(() => fs.rmSync(runnerTemp, { recursive: true, force: true }));
+	fs.mkdirSync(path.join(runnerTemp, "release-meta-wt", ".git"), { recursive: true });
+	// 用 stub 替换 release-gate，只验证“第二次迭代在正确 cwd 下能解析并执行到工具”。
+	fs.writeFileSync(
+		path.join(workspace, "tools", "tools", "release-gate.mjs"),
+		'console.log("stub release-gate", process.argv.slice(2).join(" "));\n',
+		"utf8",
+	);
+	const helperFile = path.join(workspace, "recovery-meta-helpers.sh");
+	fs.writeFileSync(helperFile, helperText, "utf8");
+	const script = `set -euo pipefail
+export RELEASE_META_TOKEN=test-token
+export GITHUB_REPOSITORY=marktrue-ahu/dsh-mobile-remote
+export TAG=v1.2.3
+export RUNNER_TEMP=${JSON.stringify(runnerTemp)}
+export GITHUB_WORKSPACE=${JSON.stringify(workspace)}
+git() {
+  case " $* " in
+    *" status "*) printf ' M build-policy.json\\n' ;;
+  esac
+  return 0
+}
+source ${JSON.stringify(helperFile)}
+IFS=',' read -ra kinds <<< "carrier,plugin"
+for kind in "\${kinds[@]}"; do
+  release_meta_checkout
+  node tools/release-gate.mjs record-verified --kind "$kind"
+  release_meta_push "verified-\${kind}"
+done
+test "$PWD" = ${JSON.stringify(path.join(workspace, "tools"))}
+`;
+	return spawnSync("bash", ["--noprofile", "--norc", "-euo", "pipefail", "-c", script], {
+		cwd: path.join(workspace, "tools"),
+		encoding: "utf8",
+		env: { PATH: process.env.PATH, HOME: workspace, TMPDIR: process.env.TMPDIR ?? "/tmp" },
+		timeout: 10000,
+	});
+}
+
 test("recovery job: path: tools checkout is the repository root, and all 19 tool steps use it", () => {
 	const document = parseWorkflow(WORKFLOW_TEXT);
 	const steps = workflowSteps(document, "recovery");
@@ -168,4 +228,29 @@ test("recovery job: layout contract rejects the pre-#229 paths (negative control
 			`负例未抓住 ${expected}: ${JSON.stringify(violations)}`,
 		);
 	}
+});
+
+test("recovery helper: release_meta_push keeps caller cwd so two-arm converge loop survives", (t) => {
+	const helper = recoveryHelperText();
+	// helper 被 source 到调用者 shell：任何裸 cd 都会污染 converge 循环后续迭代的 cwd。
+	assert.doesNotMatch(helper, /^\s*cd\s+/m, "sourced helper 不得在调用者 shell 中 cd");
+	assert.match(helper, /git -C "\$RELEASE_META_WT" status/);
+	assert.match(helper, /git -C "\$RELEASE_META_WT" config/);
+	assert.match(helper, /git -C "\$RELEASE_META_WT" add/);
+	assert.match(helper, /git -C "\$RELEASE_META_WT" commit/);
+	assert.match(helper, /git -C "\$RELEASE_META_WT" push/);
+
+	const ok = runConvergeLoop(t, helper);
+	assert.equal(ok.status, 0, ok.stderr || ok.stdout);
+	assert.match(ok.stdout, /stub release-gate record-verified --kind carrier/);
+	assert.match(ok.stdout, /stub release-gate record-verified --kind plugin/);
+
+	// 负例：把 git -C 改回旧写法（先 cd 到 release-meta-wt，再裸 git），第二次迭代必须失败。
+	const legacy = helper
+		.replace('local action="$1"\n', 'local action="$1"\n  cd "$RELEASE_META_WT"\n')
+		.replaceAll('git -C "$RELEASE_META_WT" ', "git ");
+	assert.match(legacy, /^\s*cd "\$RELEASE_META_WT"$/m);
+	const bad = runConvergeLoop(t, legacy);
+	assert.notEqual(bad.status, 0, "旧写法应在第二次迭代因 cwd 污染失败");
+	assert.match(`${bad.stdout}\n${bad.stderr}`, /release-gate\.mjs|Cannot find module|MODULE_NOT_FOUND/);
 });
