@@ -721,6 +721,20 @@
           "tag": "v3.4.2-alpha.2",
           "build": 83,
           "toolsCommit": "04b38a654126a1c82fcb24f3f83fc2b1a64e4fda"
+        },
+        {
+          "eventId": "49503679078-1-plugin",
+          "attemptId": "49503679078-1-plugin",
+          "kind": "plugin",
+          "sri": "sha512-yavqybqMN97Ce4VL0c56Xkm0ApcPMhgDxWoOKHgGFViXs5ivEDgUl54DzqT1sMjE2rTRV/f7dFOPUxv/nIzjAA==",
+          "sha256": "8ce04ce3f82ea8b5e7a0eef638ef66978e17d191b7166be926ee6df3d318b86d",
+          "bytes": 4214837,
+          "armedAt": "2026-12-15T09:20:52.771Z",
+          "runId": 49503679078,
+          "runAttempt": 1,
+          "tag": "v3.4.2-alpha.2",
+          "build": 83,
+          "toolsCommit": "04b38a654126a1c82fcb24f3f83fc2b1a64e4fda"
         }
       ],
       "verified": [
