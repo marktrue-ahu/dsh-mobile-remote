@@ -772,7 +772,12 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
   dependencies/devDependencies 在 clone 内以 `NODE_ENV=development` 补齐；只对 `/tmp` 临时
   目录 chown，**不递归 chmod/chown 原工作树**。这样避免 root 可写 `chmod 000` 目录造成的
   root-only 假红（`app-carrier-routes`、`host-canary-smoke` 的 UID 0 门禁）。
-- **环境不支持**（没有 `setpriv`、无法切到 UID/GID 1000、clean clone/依赖安装失败、找不到
+- **隔离**：两条路径都把 `HOME`/`DSH_HOME`/`XDG_CONFIG_HOME`/`XDG_CACHE_HOME`/`XDG_DATA_HOME`/
+  `XDG_STATE_HOME`/`XDG_RUNTIME_DIR`/`TMPDIR` 指向隔离临时目录（不继承调用方外部值）；root 的
+  clean clone 路径把 `DSH_MOBILE_PLUGIN` 重指到该 clone 的 `lib/index.js`（非原工作树）。
+  临时 clone 固定建在 `/tmp`（不跟随可能含单引号的 `TMPDIR`），清理用变量引用而非路径插值；
+  依赖完整性核对失败不吞错，按环境不支持处理。
+- **环境不支持**（没有 `setpriv`、无法切到 UID/GID 1000、clean clone/依赖核对或安装失败、找不到
   `node`/测试文件）→ 门禁记为 `status=fail, kind=skipped` 并在报告里写明 `NODE_TESTS_SKIPPED:
   <原因>`；**不能交付、也不能作为基线例外**（例外只接受 `kind=executed` 的失败）。
 - `init` 与 `verify-baseline` 的 `npm install` 显式 `NODE_ENV=development`，保证 devDependencies
