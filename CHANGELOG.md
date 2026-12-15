@@ -1,5 +1,27 @@
 # Changelog
 
+## v3.4.2-alpha.2（build 83，issues #221/#226/#228/#229）— 发布与门禁链路加固
+
+> 插件 `3.4.2-alpha.2` / App `3.4.2+83` / 载体 `3.4.2-alpha.2-app`。
+
+### 发布链路（不影响用户面）
+
+- **#221 单人发布与异常恢复**：恢复入口（`resume-plugin` / `converge` / `terminate`）并入受信 `publish-npm.yml`，退役 `resume-release.yml`；发布 arm/verified 账本、只读恢复证据、每制品独立只读等待 60 分钟、受权恢复/收敛/终止入口及恢复手册（ADR 0046）；修复插件已发布未核销的恢复死锁与恢复 job 收口校验。
+- **#229 修复 recovery job 工具路径**：`path: tools` 检出布局下 19 处工具调用统一前缀（此前首个工具步骤即失败、恢复入口不可用）；`release_meta_push` 改用 `git -C`，避免双臂 converge 循环 cwd 污染；新增布局契约回归测试。
+- **#226 六项必需门禁**：`verify` / `verify-baseline` / develop `integrate` 新增 `node-tests`（覆盖 `test/*.mjs test/*.js`，隔离 HOME/DSH_HOME/XDG，root 下在 `/tmp` 干净 clone 降权 UID 1000 执行）；报告 v2 绑定 issue/commit 防删减或降级，旧五项报告仅按原范围兼容；手册同步。
+- **#224 / #228 tools 目录整理 PR-1**：`tools/` 按性质归位到 `tools/gates/`、`tools/worktree/`、`tools/archive/`（保留脚本原名），删除 3 个零引用历史取证脚本，同步工作流/测试/文档路径；release 链归位（PR-2）留待后续。
+
+### 说明
+
+- 本版无插件/App 用户面行为变更（`lib/index.js` 仅注释路径更新）；插件功能与 `3.4.2-alpha.1` 相同，App 以 build 83 重新配对（`3.4.2+83`）。
+- 本机/外部脚本路径已迁移：工作树入口改为 `tools/worktree/worktree.sh`，门禁检查位于 `tools/gates/`；仍写旧路径的脚本需同步更新。
+
+### 未验证 / 边界
+
+- 真实 GitHub Actions `workflow_dispatch` 恢复入口仍未在 CI 实跑（本次为静态布局契约 + 本地模拟验证）；如需真实恢复演练另行授权。
+- `tools/` release 链（PR-2）尚未迁移；Windows 未验证。
+
+
 ## v3.4.2-alpha.1（build 82，issues #220/#222）— 支持 DSH 0.3.0 系列
 
 > 插件 `3.4.2-alpha.1` / App `3.4.2+82` / 载体 `3.4.2-alpha.1-app`。
