@@ -1,5 +1,35 @@
 # Changelog
 
+## v3.4.2（build 84，issues #220/#222/#221/#226/#228/#229）— 3.4.2 稳定版
+
+> 插件 `3.4.2` / App `3.4.2+84` / 载体 `3.4.2-app`。
+
+`3.4.2` 稳定版，内容等于 `3.4.2-alpha.2`（build 83）——**无功能代码变更**，仅版本号与 CHANGELOG。
+
+**验收**：本稳定版相对 `3.4.2-alpha.2` 无功能代码变更；**build 84 的 APK 未单独装机验证**。本次发布依据维护者明确要求发布 `3.4.2` 正式版。
+
+### 本版相对 3.4.1 的变化
+
+- 插件 `3.4.1` → `3.4.2`；App `3.4.1+81` → `3.4.2+84`；载体 `3.4.2-app`。
+- 兼容性与用户面（来自 `3.4.2-alpha.1`）：
+  - **#222 支持 DSH 0.3.0 全系**（`0.3.0-alpha.1` / `0.3.0-rc.1` / `0.3.0`）：四个 peer 包范围放宽到 `<=0.3.0` 并显式接纳 0.3.0 预发布分支（`0.2.4` stable 因范围表达一并被接纳；`0.3.1` 与 `0.4.0` 仍被拒）。
+  - **#222 会话投影能力探测跨代**：DSH 0.3.0 把 `sessionProjections.registrations` 收成私有 `viewCells`，插件改为按形状探测（`registrations.has` → `viewCells` 条目 `refs` 为安全正整数 → 否则降级），修复 0.3.0 宿主下轮次大纲与 Team 开关被静默隐藏；畸形投影条目不再误报已注册；0.2.x 判定语义不变。
+  - **#220 发布状态机**：每次 `npm publish` 之前先写 arm（写不进即停，fail-closed），可见后写 verified；公开指针只经 staging 发布后由 `dist-tag` 移动；载体包内默认 `app-staging`。
+- 发布链路加固（不影响用户面，来自 `3.4.2-alpha.2`）：
+  - **#221 单人发布与异常恢复**：恢复入口（`resume-plugin` / `converge` / `terminate`）并入受信 `publish-npm.yml`，退役 `resume-release.yml`；发布 arm/verified 账本、只读恢复证据、每制品独立只读等待 60 分钟、受权恢复/收敛/终止入口及恢复手册（ADR 0046）。
+  - **#229 修复 recovery job 工具路径**：`path: tools` 检出布局下 19 处工具调用统一前缀（此前首个工具步骤即失败、恢复入口不可用）；`release_meta_push` 改用 `git -C`，避免双臂 converge 循环 cwd 污染；新增布局契约回归测试。
+  - **#226 六项必需门禁**：`verify` / `verify-baseline` / develop `integrate` 新增 `node-tests`（隔离 HOME/DSH_HOME/XDG，root 下在 `/tmp` 干净 clone 降权 UID 1000 执行）；报告 v2 绑定 issue/commit 防删减或降级；手册同步。
+  - **#228 / #224 tools 目录整理 PR-1**：`tools/` 按性质归位到 `tools/gates/`、`tools/worktree/`、`tools/archive/`（保留脚本原名），删除 3 个零引用历史取证脚本，同步工作流/测试/文档路径；release 链归位（PR-2）未做。
+- 本机/外部脚本路径已迁移：工作树入口改为 `tools/worktree/worktree.sh`，门禁检查位于 `tools/gates/`；仍写旧路径的脚本需同步更新。
+
+### 已知边界 / 未验证
+
+- **0.3.0-rc.1 的浏览器验收未做**：隔离宿主已实测 bootstrap、会话列表与读取、模型目录端点回退、`host-settings`、`plugin-inventory`、SSE hello；Web 设置页渲染、双 tab 槽位注册、二维码页、非空真实模型目录、合成审批 SSE→respond、subagent interrupt 均未验证（清单见 GitLab #222）。
+- `0.3.1` / `0.4.0` 未声明支持；`0.2.4` stable 因范围表达一并被接纳；`0.2.2` 真宿主加载本版本未实测。
+- **真实 GitHub Actions `workflow_dispatch` 恢复入口仍未在 CI 实跑**（仅静态布局契约 + 本地模拟验证）；如需真实恢复演练另行授权。
+- `tools/` release 链（PR-2）尚未迁移；Windows 未验证；真机安装与 App/宿主升级未在本次稳定版发布中单独验证。
+
+
 ## v3.4.2-alpha.2（build 83，issues #221/#226/#228/#229）— 发布与门禁链路加固
 
 > 插件 `3.4.2-alpha.2` / App `3.4.2+83` / 载体 `3.4.2-alpha.2-app`。
