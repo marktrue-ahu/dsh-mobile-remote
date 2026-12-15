@@ -1026,6 +1026,23 @@ import test from "node:test";
 import assert from "node:assert/strict";
 test("fixture js passes", () => { assert.equal(2 + 2, 4); });
 EOF
+    cat > test/isolation.test.mjs <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+test("node-tests gate isolates HOME/XDG/TMPDIR and points plugin at its own tree", () => {
+  assert.equal(process.env.DSH_MOBILE_PLUGIN, path.join(repoRoot, "lib", "index.js"));
+  const home = process.env.HOME;
+  assert.ok(home && home !== "/home/mark", "HOME must be an isolated temp dir");
+  for (const key of ["DSH_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR", "TMPDIR"]) {
+    const value = process.env[key];
+    assert.ok(value, `${key} must be set`);
+    assert.ok(value.startsWith(home), `${key}=${value} must be under isolated HOME=${home}`);
+  }
+});
+EOF
     git add -A && git commit -qm "fixture init"
     git branch main
     git init -q --bare "$b/github.git"
@@ -1041,14 +1058,17 @@ EOF
     printf 'fake-jar' > dsh-mobile-app/android/gradle/wrapper/gradle-wrapper.jar
   )
 }
-fix_env() { # 夹具命令环境：真实门禁（无合成开关）
+fix_env() { # 夹具命令环境：真实门禁（无合成开关）；故意注入外部 XDG/插件/临时目录值验证隔离
   env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES \
     DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" \
-    DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" "$@"
+    DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" \
+    DSH_MOBILE_PLUGIN="$FIX/poison-plugin.js" XDG_STATE_HOME="$FIX/poison-state" \
+    XDG_RUNTIME_DIR="$FIX/poison-run" TMPDIR="$FIX/tmp" "$@"
 }
 FIX="$TMP/nodefix"; FIX_MAIN="$FIX/fix"; FIX_WT_ROOT="$FIX/wt"; FIX_STATE="$FIX/state"
 FIX_PATH_PREFIX="$FIX/fakebin:"
 make_node_fixture "$FIX" 0
+mkdir -p "$FIX/tmp"
 FIX_TASK="$FIX_WT_ROOT/issue-950-fixture-one"
 cd "$FIX_MAIN"
 run "真实夹具：create" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" create 950 fixture-one
@@ -1068,6 +1088,9 @@ assert set(d["results"])=={"flutter-analyze","flutter-test","timeline-contract",
 PYR
 run "任务登记记录 last_report_version=2" 0 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last_report_version"]==2' "$FIX_STATE/tasks/950.json"
 run "真实 verify 后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+# TMPDIR 路径含单引号：node-tests 的临时 clone 固定 /tmp + 变量式 trap 清理，不得因引号出错。
+mkdir -p "$TMP/quote' tmp"
+run "TMPDIR 含单引号时真实 verify 仍通过（node-tests 安全清理）" 0 fix_env env TMPDIR="$TMP/quote' tmp" bash "$FIX_MAIN/tools/worktree.sh" verify
 # root 路径下 node-tests 在 /tmp 干净 clone 执行：工作树里的 ignored 失败测试不应被执行。
 if [ "$(id -u)" -eq 0 ]; then
   printf 'import test from "node:test"; test("ignored", () => { throw new Error("ignored file must not run in clean clone"); });\n' > "$FIX_TASK/test/ignored-fail.test.mjs"
