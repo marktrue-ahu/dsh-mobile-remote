@@ -208,7 +208,6 @@ PY
 # #226：node-tests 进入必需门禁（verify / verify-baseline / integrate 共用）。旧版（v1）
 # 五门报告仍可读以兼容历史已交付证据；新脚本 verify 一律写版本 2 报告并登记任务版本，
 # 版本/任务绑定不匹配（例如把 v2 报告改成 v1 或剥掉 node-tests）一律拒绝。
-REQUIRED_GATES_V1=(flutter-analyze flutter-test timeline-contract account-usage kotlin-usage-panel)
 REQUIRED_GATES=(flutter-analyze flutter-test timeline-contract account-usage kotlin-usage-panel node-tests)
 SYNTHETIC_GATES=(synthetic-pass synthetic-plugin-path synthetic-flutter synthetic-heavy-a synthetic-heavy-b)
 REPORT_VERSION=2
@@ -899,7 +898,6 @@ try{pkg=JSON.parse(fs.readFileSync(path.join(dir,"package.json"),"utf8"));}catch
 const deps=Object.assign({},pkg.dependencies||{},pkg.devDependencies||{});
 const missing=[];
 for(const name of Object.keys(deps)){
-  if(name.startsWith("npm:")) continue;
   if(!fs.existsSync(path.join(dir,"node_modules",...name.split("/")))) missing.push(name);
 }
 process.stdout.write(missing.join(" "));
@@ -912,6 +910,7 @@ process.stdout.write(missing.join(" "));
 #     产物如 dsh-mobile-app/dist）中执行；只对 /tmp 临时目录 chown，不递归 chmod/chown 原树。
 #     node_modules 从工作树复制（受控依赖），缺失的依赖在 clone 内以 NODE_ENV=development 补齐。
 # 退出码：0=全部通过；1=测试失败（executed）；86=环境不支持（调用方记为 fail+skipped）。
+NODE_TESTS_TMP=""
 run_node_tests_probe() { # <工作树>
   local wt="$1" node_bin npm_bin head tmp clone run_rc=0 missing
   node_bin="$(command -v node 2>/dev/null || true)"
@@ -927,8 +926,10 @@ run_node_tests_probe() { # <工作树>
       echo "NODE_TESTS_SKIPPED: nonroot-uid1000-unavailable（setpriv 无法切换到 UID/GID 1000）"
       return 86
     fi
-    tmp="$(mktemp -d "${TMPDIR:-/tmp}/dsh-wt-node-tests.XXXXXX")" || { echo "NODE_TESTS_SKIPPED: tmp-dir-create-failed"; return 86; }
-    trap "rm -rf -- '$tmp'" EXIT
+    # 固定 /tmp（不跟随可含单引号的 TMPDIR）；清理用变量引用而非路径插值，避免引号注入。
+    tmp="$(mktemp -d /tmp/dsh-wt-node-tests.XXXXXX)" || { echo "NODE_TESTS_SKIPPED: tmp-dir-create-failed"; return 86; }
+    NODE_TESTS_TMP="$tmp"
+    trap 'rm -rf -- "$NODE_TESTS_TMP"' EXIT
     clone="$tmp/repo"
     if ! git clone --quiet --no-hardlinks "$wt" "$clone" >/dev/null 2>&1; then
       echo "NODE_TESTS_SKIPPED: clean-clone-failed"; return 86
@@ -940,17 +941,23 @@ run_node_tests_probe() { # <工作树>
     if [ -d "$wt/node_modules" ]; then
       cp -a "$wt/node_modules" "$clone/node_modules" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: node-modules-copy-failed"; return 86; }
     fi
-    mkdir -p "$tmp/home/.config" "$tmp/home/.cache" "$tmp/home/.local/share" "$tmp/.npm-cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: tmp-home-create-failed"; return 86; }
+    mkdir -p "$tmp/home/.config" "$tmp/home/.cache" "$tmp/home/.local/share" "$tmp/home/.local/state" "$tmp/home/run" "$tmp/home/tmp" "$tmp/.npm-cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: tmp-home-create-failed"; return 86; }
+    chmod 700 "$tmp/home/run" 2>/dev/null || true
     chown -R 1000:1000 "$tmp" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: chown-tmp-failed"; return 86; }
-    missing="$(node_deps_missing "$clone" "$node_bin" 2>/dev/null || true)"
+    # 依赖核对失败不得吞掉：直接按环境不支持（skipped）处理，避免带着缺依赖跑出误导性失败。
+    if ! missing="$(node_deps_missing "$clone" "$node_bin" 2>/dev/null)"; then
+      echo "NODE_TESTS_SKIPPED: dependency-check-failed（无法核对 clone 的依赖完整性）"
+      return 86
+    fi
     if [ -n "$missing" ]; then
       echo "clone 缺少依赖（$missing）：以 NODE_ENV=development 在隔离 clone 内安装..."
       npm_bin="$(command -v npm 2>/dev/null || true)"
       if [ -z "$npm_bin" ]; then echo "NODE_TESTS_SKIPPED: npm-not-found（clone 缺依赖且无法安装）"; return 86; fi
       if ! ( cd "$clone" && setpriv --reuid=1000 --regid=1000 --clear-groups \
-          env -u NODE_ENV HOME="$tmp/home" XDG_CONFIG_HOME="$tmp/home/.config" XDG_CACHE_HOME="$tmp/home/.cache" \
-          XDG_DATA_HOME="$tmp/home/.local/share" npm_config_cache="$tmp/.npm-cache" \
-          PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
+          env -u NODE_ENV HOME="$tmp/home" DSH_HOME="$tmp/home/.dsh" XDG_CONFIG_HOME="$tmp/home/.config" \
+          XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
+          XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="$tmp/home/tmp" \
+          npm_config_cache="$tmp/.npm-cache" PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
           "$npm_bin" install --no-audit --no-fund --no-package-lock --ignore-scripts --loglevel=error ) >/dev/null 2>&1; then
         echo "NODE_TESTS_SKIPPED: dependency-install-failed（clone 缺依赖：$missing）"
         return 86
@@ -959,9 +966,12 @@ run_node_tests_probe() { # <工作树>
     echo "root → setpriv uid/gid 1000 在 /tmp 干净 clone 执行（HEAD=$head）"
     (
       cd "$clone" || exit 1
+      # 隔离全部可写的用户/运行时目录，并把插件路径重指到临时 clone（不是原工作树）。
       exec setpriv --reuid=1000 --regid=1000 --clear-groups \
         env HOME="$tmp/home" DSH_HOME="$tmp/home/.dsh" XDG_CONFIG_HOME="$tmp/home/.config" \
         XDG_CACHE_HOME="$tmp/home/.cache" XDG_DATA_HOME="$tmp/home/.local/share" \
+        XDG_STATE_HOME="$tmp/home/.local/state" XDG_RUNTIME_DIR="$tmp/home/run" TMPDIR="$tmp/home/tmp" \
+        DSH_MOBILE_PLUGIN="$clone/lib/index.js" \
         npm_config_cache="$tmp/.npm-cache" PATH="$(dirname "$node_bin"):/usr/local/bin:/usr/bin:/bin" \
         bash -c 'shopt -s nullglob; files=(test/*.mjs test/*.js); shopt -u nullglob; if [ "${#files[@]}" -eq 0 ]; then echo "NODE_TESTS_SKIPPED: no-test-files"; exit 86; fi; echo "node --test ${files[*]}"; exec "$1" --test "${files[@]}"' _ "$node_bin"
     )
@@ -969,7 +979,13 @@ run_node_tests_probe() { # <工作树>
     return "$run_rc"
   fi
   # 非 root：直接在工作树内隔离执行（不复制、不改树）。仍覆盖 test/*.mjs 与 test/*.js。
-  export npm_config_cache="${HOME:-/tmp}/.npm-cache"
+  # XDG_STATE_HOME/XDG_RUNTIME_DIR/TMPDIR 不能继承调用方外部值；全部收进隔离 HOME。
+  local iso_home="${HOME:-/tmp}"
+  export DSH_MOBILE_PLUGIN="$wt/lib/index.js"
+  export XDG_STATE_HOME="$iso_home/.local/state" XDG_RUNTIME_DIR="$iso_home/run" TMPDIR="$iso_home/tmp"
+  export npm_config_cache="$iso_home/.npm-cache"
+  mkdir -p "$XDG_STATE_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" "$npm_config_cache" 2>/dev/null || { echo "NODE_TESTS_SKIPPED: iso-home-create-failed"; return 86; }
+  chmod 700 "$XDG_RUNTIME_DIR" 2>/dev/null || true
   (
     cd "$wt" || exit 1
     shopt -s nullglob; files=(test/*.mjs test/*.js); shopt -u nullglob
