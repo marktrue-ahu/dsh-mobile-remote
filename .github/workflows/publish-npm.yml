@@ -1086,7 +1086,7 @@ jobs:
           git show refs/remotes/origin/release-meta:build-policy.json > "$RUNNER_TEMP/build-policy.json"
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
-            import { parseBuildPolicy } from "./lib/release-policy.mjs";
+            import { parseBuildPolicy } from "./tools/lib/release-policy.mjs";
             const parsed = parseBuildPolicy(readFileSync(process.argv[1], "utf8"));
             if (!parsed.ok) {
               for (const item of parsed.reasons) console.error(`::error::${item.code}: ${item.detail}`);
@@ -1136,7 +1136,7 @@ jobs:
           release_meta_mark_unknown() {
             local note="$1"
             release_meta_checkout
-            node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
+            node "$GITHUB_WORKSPACE/tools/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
               --tag "$TAG" --status unknown --note "$note"
             release_meta_push "intent-unknown"
@@ -1161,7 +1161,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          node release-recovery-evidence.mjs collect \
+          node tools/release-recovery-evidence.mjs collect \
             --repo "$GITHUB_REPOSITORY" --tag "$TAG" --run-id "$ORIGINAL_RUN_ID" \
             --out "$RUNNER_TEMP/recovery-evidence.json" \
             --root . --tools-commit "$TOOLS_REF" --json
@@ -1186,7 +1186,7 @@ jobs:
           if [[ "$REQUESTED_ACTION" != "converge" ]]; then
             args+=(--evidence "$RUNNER_TEMP/recovery-evidence.json")
           fi
-          node release-gate.mjs "${args[@]}"
+          node tools/release-gate.mjs "${args[@]}"
 
       # ── resume-plugin：只补发首次封存的插件字节一次（零载体重发）──────────────────
       - name: Verify carrier arm and persist it (no rebuild, no re-record)
@@ -1199,7 +1199,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-verified \
+          node tools/release-gate.mjs record-verified \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --kind carrier --run-id "$ORIGINAL_RUN_ID" \
             --root ../release --registry "$REGISTRY"
@@ -1225,7 +1225,7 @@ jobs:
           plugin_file="$(find "$RUNNER_TEMP/recovery-artifacts" -name "dsh-mobile-remote-v${PLUGIN_VERSION}.tgz" -print -quit)"
           test -s "$plugin_file"
           # 恢复不得重建：只接受与**首次发布封存期望**完全一致的原始字节。
-          node release-gate.mjs verify-artifact \
+          node tools/release-gate.mjs verify-artifact \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --kind plugin --plugin-file "$plugin_file"
           echo "RECOVERY_PLUGIN_FILE=$plugin_file" >> "$GITHUB_ENV"
@@ -1240,7 +1240,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-intent \
+          node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --resume --operator "$RECOVERY_OPERATOR" \
             --reason "$RECOVERY_REASON" \
@@ -1259,7 +1259,7 @@ jobs:
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
           # prepare 必须读核销/授权之后的最新 worktree 台账，不能读启动快照。
-          node release-gate.mjs prepare \
+          node tools/release-gate.mjs prepare \
             --tag "$TAG" \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --root ../release \
@@ -1277,7 +1277,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-arm \
+          node tools/release-gate.mjs record-arm \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --kind plugin \
             --plugin-file "$RECOVERY_PLUGIN_FILE" \
@@ -1291,7 +1291,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          node release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
+          node tools/release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
           publish_log="$RUNNER_TEMP/npm-publish-resume.log"
           requested_at="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           set +e
@@ -1301,7 +1301,7 @@ jobs:
           publish_status=$?
           set -e
           if [[ "$publish_status" -ne 0 ]]; then
-            classification="$(node lib/release-log.mjs classify --log "$publish_log" --format env)"
+            classification="$(node tools/lib/release-log.mjs classify --log "$publish_log" --format env)"
             npm_code="$(printf '%s\n' "$classification" | sed -n 's/^NPM_CODE=//p')"
             category="$(printf '%s\n' "$classification" | sed -n 's/^CATEGORY=//p')"
             case "$category" in
@@ -1310,7 +1310,7 @@ jobs:
             esac
           fi
           # #221 R03：恢复的插件等待同样从它自己的请求时刻独立 60 分钟（受总预算约束）。
-          if ! node release-gate.mjs wait-visible \
+          if ! node tools/release-gate.mjs wait-visible \
             --version "$PLUGIN_VERSION" \
             --requested-at "$requested_at" \
             --wait-minutes "$RELEASE_ARTIFACT_WAIT_MINUTES" \
@@ -1333,7 +1333,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-verified \
+          node tools/release-gate.mjs record-verified \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --kind plugin --run-id "$GITHUB_RUN_ID" \
             --root ../release --registry "$REGISTRY"
@@ -1356,7 +1356,7 @@ jobs:
           for kind in "${kinds[@]}"; do
             [[ "$kind" == "carrier" || "$kind" == "plugin" ]] || { echo "::error::recovery-armed-kind-invalid: $kind"; exit 1; }
             release_meta_checkout
-            node release-gate.mjs record-verified \
+            node tools/release-gate.mjs record-verified \
               --policy "$RELEASE_META_WT/build-policy.json" \
               --tag "$TAG" --kind "$kind" --run-id "$ORIGINAL_RUN_ID" \
               --root ../release --registry "$REGISTRY"
@@ -1373,7 +1373,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-intent \
+          node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --converge --operator "$RECOVERY_OPERATOR" \
             --reason "$RECOVERY_REASON" \
@@ -1388,7 +1388,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs prepare \
+          node tools/release-gate.mjs prepare \
             --tag "$TAG" \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --root ../release \
@@ -1434,7 +1434,7 @@ jobs:
           set -euo pipefail
           verified=0
           for attempt in $(seq 1 24); do
-            if node release-gate.mjs verify-tags \
+            if node tools/release-gate.mjs verify-tags \
               --root ../release --registry "$REGISTRY" --state "$STATE" \
               --plugin-tag "$PLUGIN_TAG" --plugin-version "$PLUGIN_VERSION" \
               --carrier-version "$CARRIER_VERSION" \
@@ -1459,7 +1459,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs mark-intent \
+          node tools/release-gate.mjs mark-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --status published \
             --note "recovery ${RECOVERY_PLAN} by ${RECOVERY_OPERATOR} (${RECOVERY_REASON})" \
@@ -1479,7 +1479,7 @@ jobs:
           set -euo pipefail
           source "$RUNNER_TEMP/recovery-meta-helpers.sh"
           release_meta_checkout
-          node release-gate.mjs record-intent \
+          node tools/release-gate.mjs record-intent \
             --policy "$RELEASE_META_WT/build-policy.json" \
             --tag "$TAG" --abandon --operator "$RECOVERY_OPERATOR" \
             --reason "$RECOVERY_REASON" \
