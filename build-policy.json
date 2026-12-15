@@ -706,7 +706,23 @@
           "sha256": "8ce04ce3f82ea8b5e7a0eef638ef66978e17d191b7166be926ee6df3d318b86d",
           "bytes": 4214837
         }
-      }
+      },
+      "arms": [
+        {
+          "eventId": "49503679078-1-carrier",
+          "attemptId": "49503679078-1-carrier",
+          "kind": "carrier",
+          "sri": "sha512-XHcK5pvZkZ4fuRWwM4I2e12y7HPqY2InAGz+5Ii8Id6rdg79y1sQlu+YP//a7b7D9FOIVW+I/GtoffDleIUF9Q==",
+          "sha256": "3b2a11dab594c16b8cd22287dd24d21f5bbbb0abef1c61049391c8457ab8fcb7",
+          "bytes": 49447422,
+          "armedAt": "2026-12-15T09:16:11.678Z",
+          "runId": 49503679078,
+          "runAttempt": 1,
+          "tag": "v3.4.2-alpha.2",
+          "build": 83,
+          "toolsCommit": "04b38a654126a1c82fcb24f3f83fc2b1a64e4fda"
+        }
+      ]
     }
   ]
 }
