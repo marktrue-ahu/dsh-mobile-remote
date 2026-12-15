@@ -507,11 +507,11 @@ make_report() { # <路径> <sha> <kotlin-kind>
   python3 - "$1" "$2" "$3" <<'PY'
 import json,sys
 p,sha,kind=sys.argv[1:4]
-names=["flutter-analyze","flutter-test","timeline-contract","account-usage"]
+names=["flutter-analyze","flutter-test","timeline-contract","account-usage","node-tests"]
 res={n:{"status":"pass","kind":"executed"} for n in names}
 res["kotlin-usage-panel"]={"status":"fail","kind":kind}
 with open(p,"w",encoding="utf-8") as f:
-    f.write(f"# 验证报告\n\n- 提交：`{sha}`\n\n<!--GATES {{\"mode\":\"required\",\"results\":{json.dumps(res)}}}-->\n")
+    f.write(f"# 验证报告\n\n- 提交：`{sha}`\n\n<!--GATES {{\"version\":2,\"issue\":\"900\",\"commit\":\"{sha}\",\"mode\":\"required\",\"results\":{json.dumps(res)}}}-->\n")
 PY
 }
 make_report "$SKIP_CURRENT" "$SKIP_SHA" skipped
@@ -522,10 +522,10 @@ p,cur,base,bsha=sys.argv[1:5]
 with open(p,encoding="utf-8") as f: d=json.load(f)
 d["verification_state"]="failed"; d["status"]="verify-failed"
 d["last_failed_sha"]=d.get("last_failed_sha") or ""
-d["last_report"]=cur; d["last_failed_gates"]="kotlin-usage-panel"
+d["last_report"]=cur; d["last_report_version"]=2; d["last_failed_gates"]="kotlin-usage-panel"
 d.pop("last_verified_sha",None)
 d["baseline_verification_state"]="complete"; d["baseline_attempt_sha"]=bsha
-d["last_baseline_report"]=base; d["last_baseline_sha"]=bsha; d["last_baseline_failed_gates"]="kotlin-usage-panel"
+d["last_baseline_report"]=base; d["last_baseline_report_version"]=2; d["last_baseline_sha"]=bsha; d["last_baseline_failed_gates"]="kotlin-usage-panel"
 with open(p,"w",encoding="utf-8") as f: json.dump(d,f,ensure_ascii=False,indent=2)
 PY
 SKIP_SHA="$(git -C "$WT1" rev-parse HEAD)"
@@ -973,6 +973,288 @@ cd "$WT_RV"
 run "同步 github/develop 到 B2" 0 git fetch --quiet github develop
 run "登记授权（第三祖先用例）" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 908 refresh-baseline "第三祖先用例"
 run_fail_with "新基线不是 HEAD 祖先时被拒（第三祖先）" "不是当前 HEAD 的祖先" bash "$WT" refresh-baseline 908 "$B2"
+
+section "#226 node-tests 必需门禁：真实 verify / 证据契约 / 集成引导（隔离夹具）"
+# 在独立最小仓库夹具里跑**真实** verify（required 模式，不使用合成门禁开关）：
+#   - node-tests 真实执行 node --test test/*.mjs test/*.js（夹具自带 tiny 用例）；
+#   - 其余五项门禁由夹具里的平凡脚本 / 假 flutter / 假 gradlew 执行（生产路径的门禁集合、
+#     fail-closed 规则与报告契约不变，不绕过任何仓库门禁逻辑）。
+make_node_fixture() { # <base> <failing-baseline: 0|1>
+  local b="$1" failing="${2:-0}"
+  mkdir -p "$b/fix/tools" "$b/fix/dsh-mobile-app/android/gradle/wrapper" "$b/fix/test" \
+    "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradle/wrapper" "$b/fakebin" "$b/fakebin-nosuid"
+  printf '#!/usr/bin/env bash\necho "[fake flutter] $*"\nexit 0\n' > "$b/fake-sdk/bin/flutter"
+  chmod +x "$b/fake-sdk/bin/flutter"
+  printf '#!/usr/bin/env bash\necho "[fake gradlew] $*"\nexit 0\n' > "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradlew"
+  chmod +x "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradlew"
+  printf 'fake-jar' > "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradle/wrapper/gradle-wrapper.jar"
+  printf 'distributionUrl=https://example.invalid/gradle.zip\n' > "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradle/wrapper/gradle-wrapper.properties"
+  # 假 curl：仅用于 integrate 的 PR 合并核验（返回 FAKE_PR_JSON，不走网络）。
+  printf '#!/usr/bin/env bash\nif [ -n "${FAKE_PR_JSON:-}" ]; then printf "%%s" "$FAKE_PR_JSON"; exit 0; fi\nexit 22\n' > "$b/fakebin/curl"
+  chmod +x "$b/fakebin/curl"
+  cp -p "$b/fakebin/curl" "$b/fakebin-nosuid/curl"
+  # 假 setpriv：模拟"环境不支持降权"（只有 root 路径会调用 setpriv）。
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$b/fakebin-nosuid/setpriv"
+  chmod +x "$b/fakebin-nosuid/setpriv"
+  local repo="$b/fix"
+  (
+    cd "$repo" || exit 1
+    git init -q -b develop; git config user.email selftest@local; git config user.name selftest
+    cp -p "$REPO_SRC/tools/worktree.sh" "$REPO_SRC/tools/worktree-selftest.sh" "$REPO_SRC/tools/proxy-env.sh" tools/
+    printf 'console.log("fixture timeline ok");\n' > tools/timeline-contract-check.mjs
+    printf 'console.log("fixture account usage ok");\n' > tools/account-usage-check.mjs
+    printf 'distributionUrl=https://example.invalid/gradle.zip\n' > dsh-mobile-app/android/gradle/wrapper/gradle-wrapper.properties
+    printf 'name: fixture\nversion: 1.0.0+1\n' > dsh-mobile-app/pubspec.yaml
+    printf 'name: fixture\nversion: 1.0.0+1\n' > dsh-mobile-app/pubspec.lock
+    printf '{"name":"fixture","version":"0.0.0"}\n' > package.json
+    printf '.env\nnode_modules/\ndsh-mobile-app/android/gradlew\ndsh-mobile-app/android/gradle/wrapper/gradle-wrapper.jar\ndsh-mobile-app/android/.gradle/\ntest/ignored-fail.test.mjs\n' > .gitignore
+    if [ "$failing" = "1" ]; then
+      cat > test/alpha.test.mjs <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+test("fixture baseline failing node test", () => { assert.equal(1, 2); });
+EOF
+    else
+      cat > test/alpha.test.mjs <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+test("fixture mjs passes", () => { assert.equal(1 + 1, 2); });
+EOF
+    fi
+    cat > test/beta.test.js <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+test("fixture js passes", () => { assert.equal(2 + 2, 4); });
+EOF
+    cat > test/isolation.test.mjs <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+test("node-tests gate isolates HOME/XDG/TMPDIR and points plugin at its own tree", () => {
+  assert.equal(process.env.DSH_MOBILE_PLUGIN, path.join(repoRoot, "lib", "index.js"));
+  const home = process.env.HOME;
+  assert.ok(home && home !== "/home/mark", "HOME must be an isolated temp dir");
+  for (const key of ["DSH_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"]) {
+    const value = process.env[key];
+    assert.ok(value, `${key} must be set`);
+    assert.ok(value.startsWith(home), `${key}=${value} must be under isolated HOME=${home}`);
+  }
+  // TMPDIR 显式固定 /tmp（host-canary / turn-tail 用例把 /tmp 当约定），不得继承外部毒值。
+  assert.equal(process.env.TMPDIR, "/tmp");
+});
+EOF
+    git add -A && git commit -qm "fixture init"
+    git branch main
+    git init -q --bare "$b/github.git"
+    git remote add github "$b/github.git"
+    git push -q github main:refs/heads/main develop:refs/heads/develop
+    git fetch -q github
+    printf 'DSH_FLUTTER_SDK=%s\nDSH_PROXY_ENABLED=0\n' "$b/fake-sdk" > .env
+    # 主目录 develop 也有被 ignore 的 gradlew/wrapper（与真实主目录一致，供 integrate 的
+    # develop 集成门禁使用；不进入 git 视野）。
+    printf '#!/usr/bin/env bash\necho "[fake gradlew main] $*"\nexit 0\n' > dsh-mobile-app/android/gradlew
+    chmod +x dsh-mobile-app/android/gradlew
+    mkdir -p dsh-mobile-app/android/gradle/wrapper
+    printf 'fake-jar' > dsh-mobile-app/android/gradle/wrapper/gradle-wrapper.jar
+  )
+}
+fix_env() { # 夹具命令环境：真实门禁（无合成开关）；故意注入外部 XDG/插件/临时目录值验证隔离
+  env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES \
+    DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" \
+    DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" \
+    DSH_MOBILE_PLUGIN="$FIX/poison-plugin.js" XDG_STATE_HOME="$FIX/poison-state" \
+    XDG_RUNTIME_DIR="$FIX/poison-run" TMPDIR="$FIX/tmp" "$@"
+}
+FIX="$TMP/nodefix"; FIX_MAIN="$FIX/fix"; FIX_WT_ROOT="$FIX/wt"; FIX_STATE="$FIX/state"
+FIX_PATH_PREFIX="$FIX/fakebin:"
+make_node_fixture "$FIX" 0
+mkdir -p "$FIX/tmp"
+FIX_TASK="$FIX_WT_ROOT/issue-950-fixture-one"
+cd "$FIX_MAIN"
+run "真实夹具：create" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" create 950 fixture-one
+cd "$FIX_TASK"
+run "真实夹具：init（假 SDK 下）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" init
+run "真实夹具：任务提交" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit --allow-empty -qm "task change"
+run "真实 verify：六项必需门禁全绿（node-tests 实际执行）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+FIX_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
+FIX_SHA="$(git -C "$FIX_TASK" rev-parse HEAD)"
+run "报告 v2 绑定 issue/commit 且 node-tests=pass/executed" 0 python3 - "$FIX_REPORT" "$FIX_SHA" <<'PYR'
+import json,re,sys
+rep,sha=sys.argv[1:3]; text=open(rep,encoding="utf-8").read()
+m=re.search(r"<!--GATES (\{.*\})-->", text); d=json.loads(m.group(1))
+assert d["version"]==2 and d["issue"]=="950" and d["commit"]==sha and d["mode"]=="required", d
+assert d["results"]["node-tests"]=={"status":"pass","kind":"executed"}, d["results"]
+assert set(d["results"])=={"flutter-analyze","flutter-test","timeline-contract","account-usage","kotlin-usage-panel","node-tests"}
+PYR
+run "任务登记记录 last_report_version=2" 0 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last_report_version"]==2' "$FIX_STATE/tasks/950.json"
+run "真实 verify 后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+# TMPDIR 路径含单引号：node-tests 的临时 clone 固定 /tmp + 变量式 trap 清理，不得因引号出错。
+mkdir -p "$TMP/quote' tmp"
+run "TMPDIR 含单引号时真实 verify 仍通过（node-tests 安全清理）" 0 fix_env env TMPDIR="$TMP/quote' tmp" bash "$FIX_MAIN/tools/worktree.sh" verify
+# root 路径下 node-tests 在 /tmp 干净 clone 执行：工作树里的 ignored 失败测试不应被执行。
+if [ "$(id -u)" -eq 0 ]; then
+  printf 'import test from "node:test"; test("ignored", () => { throw new Error("ignored file must not run in clean clone"); });\n' > "$FIX_TASK/test/ignored-fail.test.mjs"
+  run "root verify 忽略工作树 ignored 文件（干净 clone 固定 HEAD）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+  rm -f "$FIX_TASK/test/ignored-fail.test.mjs"
+fi
+# 故意让 Node 测试失败：verify 必须红，且报告记录 node-tests executed 失败；deliver 拒绝。
+cat > "$FIX_TASK/test/alpha.test.mjs" <<'EOF'
+import test from "node:test";
+import assert from "node:assert/strict";
+test("fixture failing on purpose", () => { assert.equal(1, 2); });
+EOF
+run "故意失败：提交失败用例" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit -qam "fail node test"
+run "故意让 Node 测试失败 → verify 必须红" fail fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+FAIL_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
+run "失败被归因到 node-tests（executed）" 0 python3 - "$FAIL_REPORT" "$FIX_STATE/tasks/950.json" <<'PYF'
+import json,re,sys
+rep,task=sys.argv[1:3]; text=open(rep,encoding="utf-8").read()
+d=json.loads(re.search(r"<!--GATES (\{.*\})-->", text).group(1))
+assert d["results"]["node-tests"]=={"status":"fail","kind":"executed"}, d["results"]["node-tests"]
+t=json.load(open(task,encoding="utf-8"))
+assert t["last_failed_gates"]=="node-tests" and t["verification_state"]=="failed", (t.get("last_failed_gates"),t.get("verification_state"))
+PYF
+run_fail_with "node-tests 失败时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+# 修复测试 → verify 通过；再做报告篡改（剥掉 node / 降级 v1 / 改 issue）必须被拒。
+git -C "$FIX_TASK" checkout -q HEAD~1 -- test/alpha.test.mjs
+run "修复 Node 测试" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit -qm "fix node test"
+run "修复后 verify 恢复全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+GOOD_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
+cp "$GOOD_REPORT" "$TMP/fix-report-good.md"
+python3 - "$GOOD_REPORT" <<'PYT'
+import json,re,sys
+p=sys.argv[1]; t=open(p,encoding="utf-8").read()
+m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1)); d["results"].pop("node-tests",None)
+open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
+PYT
+run_fail_with "剥掉 node-tests 的 v2 报告被拒（不得少跑门禁）" "验证报告结构不完整" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
+python3 - "$GOOD_REPORT" <<'PYT'
+import json,re,sys
+p=sys.argv[1]; t=open(p,encoding="utf-8").read()
+m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1))
+d.pop("version",None); d.pop("issue",None); d.pop("commit",None); d["results"].pop("node-tests",None)
+open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
+PYT
+run_fail_with "把新报告降级成 v1 五门格式被拒（禁止旧版本绕过）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
+python3 - "$GOOD_REPORT" <<'PYT'
+import json,re,sys
+p=sys.argv[1]; t=open(p,encoding="utf-8").read()
+m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1)); d["issue"]="951"
+open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
+PYT
+run_fail_with "换 issue 的报告被拒（任务绑定）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
+run "报告恢复原样后可交付" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+# 环境不支持非 root 执行（root 环境模拟 setpriv 失效）→ node-tests fail+skipped，不可交付/开例外。
+if [ "$(id -u)" -eq 0 ]; then
+  FIX_PATH_PREFIX="$FIX/fakebin-nosuid:"
+  run_fail_with "环境不支持降权时 node-tests 记 skipped 并使 verify 失败" "node-tests (skipped" fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+  SKIP_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
+  run "skipped 报告结构：status=fail kind=skipped（不得冒充 pass）" 0 python3 - "$SKIP_REPORT" <<'PYS'
+import json,re,sys
+text=open(sys.argv[1],encoding="utf-8").read()
+d=json.loads(re.search(r"<!--GATES (\{.*\})-->", text).group(1))
+assert d["results"]["node-tests"]=={"status":"fail","kind":"skipped"}, d["results"]["node-tests"]
+PYS
+  run_fail_with "skipped 时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+  run "环境不支持时仍可留基线证据（记录 skipped）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify-baseline 950
+  FIX_SKIP_BR="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_baseline_report"])' "$FIX_STATE/tasks/950.json")"
+  FIX_HEAD="$(git -C "$FIX_TASK" rev-parse HEAD)"
+  run_fail_with "skipped 不能开基线例外" "未实际执行的门禁" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" bash "$FIX_MAIN/tools/worktree.sh" authorize-exception 950 "$FIX_HEAD" node-tests "$FIX_SKIP_BR" "selftest 尝试用 skipped 开例外"
+  FIX_PATH_PREFIX="$FIX/fakebin:"
+  run "恢复正常门禁环境后重新 verify 全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+  run "恢复后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+fi
+# 旧主树脚本（未含 #226）不认 v2 报告 → integrate 被拒；从已验证的任务脚本执行 integrate 成功。
+FIX_DELIVERED="$(git -C "$FIX_TASK" rev-parse HEAD)"
+run "夹具登记 integrate 授权" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX/fakebin:$PATH" bash "$FIX_MAIN/tools/worktree.sh" authorize 950 integrate "selftest 批准"
+(
+  cd "$FIX_MAIN" || exit 1
+  base_tip="$(git rev-parse develop)"
+  git merge --no-ff --no-edit feature/fixture-one >/dev/null 2>&1 || exit 1
+  git push -q github develop
+  fix_merge="$(git rev-parse HEAD)"
+  git reset --hard -q "$base_tip"
+  git fetch -q github develop
+  printf '%s' "$fix_merge" > "$TMP/fix-merge-sha"
+)
+FIX_MERGE="$(cat "$TMP/fix-merge-sha")"
+FIX_PR_JSON="$(python3 -c 'import json,sys; print(json.dumps({"merged_at":"2026-12-14T00:00:00Z","state":"closed","base":{"ref":"develop","repo":{"full_name":"marktrue-ahu/dsh-mobile-remote"}},"head":{"repo":{"full_name":"marktrue-ahu/dsh-mobile-remote"},"ref":"feature/fixture-one","sha":sys.argv[1]},"merge_commit_sha":sys.argv[2]}))' "$FIX_DELIVERED" "$FIX_MERGE")"
+# 旧脚本：从临时克隆的历史取 #226 之前的 worktree.sh（当前 working copy 尚未提交）放进夹具 tools/。
+mkdir -p "$FIX/old/tools"
+cp -p "$FIX_MAIN/tools/proxy-env.sh" "$FIX/old/tools/proxy-env.sh"
+git -C "$CLONE" show "$(git -C "$CLONE" rev-parse develop^):tools/worktree.sh" > "$FIX/old/tools/old-worktree.sh" 2>/dev/null || true
+if [ -s "$FIX/old/tools/old-worktree.sh" ] && ! grep -q 'node-tests' "$FIX/old/tools/old-worktree.sh"; then
+  cd "$FIX_MAIN"
+  run_fail_with "旧主树脚本不认 v2 报告：integrate 被拒" "缺少有效验证证据" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer DSH_WT_ROLE=integrator PATH="$FIX/fakebin:$PATH" FAKE_PR_JSON="$FIX_PR_JSON" bash "$FIX/old/tools/old-worktree.sh" integrate 950 777
+fi
+run "从已验证的任务脚本执行 integrate 成功（fast-forward develop + 真实门禁）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer DSH_WT_ROLE=integrator PATH="$FIX/fakebin:$PATH" FAKE_PR_JSON="$FIX_PR_JSON" bash "$FIX_TASK/tools/worktree.sh" integrate 950 777
+run "夹具 develop 已快进到 PR merge SHA" 0 bash -c '[ "$(git -C "$1" rev-parse develop)" = "$2" ]' _ "$FIX_MAIN" "$FIX_MERGE"
+run "夹具任务状态 integrated" 0 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="integrated"' "$FIX_STATE/tasks/950.json"
+
+section "#226 例外：基线/当前同为 node-tests executed 失败才可批准；skipped 不可"
+FIX2="$TMP/nodefix2"; FIX2_MAIN="$FIX2/fix"; FIX2_WT_ROOT="$FIX2/wt"; FIX2_STATE="$FIX2/state"
+make_node_fixture "$FIX2" 1
+cd "$FIX2_MAIN"
+run "夹具2：create" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" create 951 fixture-two
+FIX2_TASK="$FIX2_WT_ROOT/issue-951-fixture-two"
+cd "$FIX2_TASK"
+run "夹具2：init" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" init
+run "夹具2：提交（不修基线失败测试）" 0 git -C "$FIX2_TASK" -c user.email=t@t -c user.name=t commit --allow-empty -qm "task change with baseline failure"
+run "基线失败 + 当前失败：verify 红" fail env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" verify
+FIX2_SHA="$(git -C "$FIX2_TASK" rev-parse HEAD)"
+run_fail_with "无例外时 deliver 被拒" "verify 失败" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" deliver
+run "夹具2：真实 verify-baseline（基线同样 node-tests executed 失败）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" verify-baseline 951
+FIX2_BR="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_baseline_report"])' "$FIX2_STATE/tasks/951.json")"
+run "同门禁集且同为 executed 失败 → 登记例外成功" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" authorize-exception 951 "$FIX2_SHA" node-tests "$FIX2_BR" "selftest 批准基线例外"
+run "有基线例外证据后可交付" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" deliver
+
+section "#226 旧五门（v1）已交付证据仍可验证"
+cd "$CLONE"
+# 把本地 develop 同步到夹具的 github/develop（前面各节只在临时克隆内推进过本地/远端）。
+git push -q --force "$GITHUB_BARE" develop:refs/heads/develop
+git fetch -q github develop
+run "创建旧证据兼容任务" 0 bash "$WT" create 960 legacy-one
+LEGACY_WT="$DSH_WT_ROOT/issue-960-legacy-one"
+git -C "$LEGACY_WT" -c user.email=t@t -c user.name=t commit --allow-empty -qm "legacy change"
+LEGACY_SHA="$(git -C "$LEGACY_WT" rev-parse HEAD)"
+LEGACY_REPORT="$DSH_WT_STATE/reports/960-legacy-$LEGACY_SHA.md"
+python3 - "$LEGACY_REPORT" "$LEGACY_SHA" <<'PYL'
+import json,sys
+p,sha=sys.argv[1:3]
+names=["flutter-analyze","flutter-test","timeline-contract","account-usage","kotlin-usage-panel"]
+res={n:{"status":"pass","kind":"executed"} for n in names}
+with open(p,"w",encoding="utf-8") as f:
+    f.write(f"# 验证报告：feature/legacy-one\n\n- 提交：`{sha}`\n\n<!--GATES {{\"mode\":\"required\",\"results\":{json.dumps(res)}}}-->\n")
+PYL
+python3 - "$DSH_WT_STATE/tasks/960.json" "$LEGACY_REPORT" "$LEGACY_SHA" <<'PYL'
+import json,sys
+p,rep,sha=sys.argv[1:4]
+d=json.load(open(p,encoding="utf-8"))
+d["verification_state"]="passed"; d["status"]="verified"; d["last_verified_sha"]=sha; d["last_report"]=rep
+d.pop("last_report_version",None)
+json.dump(d,open(p,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+PYL
+cd "$LEGACY_WT"
+run "旧 v1 五门报告可交付（无版本记录的历史任务）" 0 bash "$WT" deliver
+run "登记旧任务 integrate 授权" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 960 integrate "selftest 旧证据批准"
+cd "$CLONE"
+(
+  cd "$CLONE" || exit 1
+  base_tip="$(git rev-parse develop)"
+  git merge --no-ff --no-edit feature/legacy-one >/dev/null 2>&1 || exit 1
+  git push -q --force "$GITHUB_BARE" develop:refs/heads/develop
+  legacy_merge="$(git rev-parse HEAD)"
+  git reset --hard -q "$base_tip"
+  git fetch -q github develop
+  printf '%s' "$legacy_merge" > "$TMP/legacy-merge-sha"
+)
+LEGACY_MERGE="$(cat "$TMP/legacy-merge-sha")"
+run "旧证据任务 integrate 成功（task_has_valid_gate_evidence 接受 v1）" 0 env DSH_WT_ROLE=integrator DSH_WT_TEST_MERGED_PR="778:$LEGACY_SHA:feature/legacy-one:develop:$LEGACY_MERGE" bash "$WT" integrate 960 778
 
 section "结果"
 say "通过 $PASS / 失败 $FAIL"
