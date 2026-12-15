@@ -71,7 +71,7 @@ test('宿主job无issue写权限或可选token；仅独立报告job拥有issue�
   assert.match(smoke,/if \[ "\$first" -ne 0 \]/);
   assert.match(reporter,/issues: write/);
   assert.match(reporter,/GH_TOKEN: \$\{\{ github\.token \}\}/);
-  assert.match(reporter,/run: node tools\/host-canary\/collect\.mjs/);
+  assert.match(reporter,/run: node tools\/gates\/host-canary\/collect\.mjs/);
   for(const line of workflow.split('\n').filter(l=>l.includes('uses:'))) assert.match(line,/uses: actions\/[a-z-]+@[0-9a-f]{40} # v[0-9]+/);
   assert.match(workflow,/persist-credentials: false/);
 });

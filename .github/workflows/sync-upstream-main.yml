@@ -69,7 +69,7 @@ jobs:
       - name: Preview without write permissions or optional PAT
         env:
           GH_TOKEN: ${{ github.token }}
-        run: node tools/sync-upstream-main.mjs --dry-run
+        run: node tools/worktree/sync-upstream-main.mjs --dry-run
 
   sync:
     name: Fast-forward the upstream mirror
@@ -94,4 +94,4 @@ jobs:
       - name: Synchronize upstream main
         env:
           GH_TOKEN: ${{ secrets.UPSTREAM_SYNC_TOKEN || github.token }}
-        run: node tools/sync-upstream-main.mjs --apply
+        run: node tools/worktree/sync-upstream-main.mjs --apply

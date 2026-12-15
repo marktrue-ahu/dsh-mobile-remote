@@ -566,11 +566,11 @@ NODE
 | 1 | Flutter 静态检查 | `cd dsh-mobile-app && flutter analyze --no-pub --no-fatal-infos` |
 | 2 | Flutter 单测 | `cd dsh-mobile-app && flutter test --no-pub` |
 | 3 | **Node 测试套件** | `node --test test/*.mjs test/*.js`（隔离 HOME/DSH_HOME/XDG；`worktree.sh verify` 的 `node-tests` 必需门禁覆盖同一集合） |
-| 4 | 时间线契约 | `node tools/timeline-contract-check.mjs` |
-| 5 | 用量归一化 | `node tools/account-usage-check.mjs` |
+| 4 | 时间线契约 | `node tools/gates/timeline-contract-check.mjs` |
+| 5 | 用量归一化 | `node tools/gates/account-usage-check.mjs` |
 | 6 | Kotlin 用量面板 | `cd dsh-mobile-app/android && ./gradlew :app:testDebugUnitTest --tests "com.dsh.remote.UsagePanelModelTest" --offline` |
 
-- `tools/worktree.sh verify` 的必需门禁自 #226 起**包含 `node-tests`**（共 6 项：
+- `tools/worktree/worktree.sh verify` 的必需门禁自 #226 起**包含 `node-tests`**（共 6 项：
   flutter-analyze / flutter-test / timeline-contract / account-usage / kotlin-usage-panel /
   node-tests）；`verify` / `verify-baseline` / `integrate` 共用同一集合与证据报告格式，
   细节见 §10.4。
@@ -749,7 +749,7 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
 
 ### 10.4 工作树 verify 证据与 `node-tests` 必需门禁（#226）
 
-`tools/worktree.sh verify` 是 `deliver` / `integrate` / `cleanup` 唯一认可的证据来源。自 #226
+`tools/worktree/worktree.sh verify` 是 `deliver` / `integrate` / `cleanup` 唯一认可的证据来源。自 #226
 起，**必需门禁集合**为 6 项（`verify`、`verify-baseline`、`integrate` 的 develop 集成门禁共用）：
 
 1. `flutter-analyze`
@@ -814,13 +814,13 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
 ```bash
 # 在包含已验证/已交付任务树的那台机器上，用**任务工作树（已交付且通过门禁）里的脚本**执行集成：
 cd /home/mark/projects/dsh-mobile-remote          # 主目录（仍在 develop；脚本从任务树读取）
-DSH_WT_ROLE=integrator bash /path/to/issue-<N>-<slug>/tools/worktree.sh integrate <issue> <PR>
-# 或者：从已交付 SHA 检出/归档一个临时副本，用其中的 tools/worktree.sh 执行同样的命令
+DSH_WT_ROLE=integrator bash /path/to/issue-<N>-<slug>/tools/worktree/worktree.sh integrate <issue> <PR>
+# 或者：从已交付 SHA 检出/归档一个临时副本，用其中的 tools/worktree/worktree.sh 执行同样的命令
 ```
 
 - 该脚本会自行识别主目录（`git worktree list` 第一项），核验 PR 并快进本地 `develop`，随后用
   **新脚本**在快进后的 develop 上重新跑 6 项门禁（`integrate` 报告同样为 v2）。
-- 本地 `develop` 快进后，主目录的 `tools/worktree.sh` 自动更新为新脚本，之后的 `cleanup` 等
+- 本地 `develop` 快进后，主目录的 `tools/worktree/worktree.sh` 自动更新为新脚本，之后的 `cleanup` 等
   可直接从主目录执行。**不要**为绕过旧脚本的拒绝而手工编辑报告/删 `node-tests` 或提前 `git pull` 跳过 PR 核验。
 
 ---
@@ -897,7 +897,7 @@ node tools/next-build.mjs --remotes github
 node tools/prepare-release.mjs --version 3.2.4-alpha.N --build <next>
 git diff --check
 
-# 4) 本地门禁：node --test test/*.mjs test/*.js + flutter analyze/test（或 tools/worktree.sh verify）
+# 4) 本地门禁：node --test test/*.mjs test/*.js + flutter analyze/test（或 tools/worktree/worktree.sh verify）
 #    （产物预检与演练不在本机做：CI 在 tag 触发后执行 package-release.sh --drill 并阻断失败；
 #      仅人工兜底链路或本机自查时才在本地构建产物并跑预检/演练）
 # 5) 提交 bump；经授权打 annotated tag 并推送 develop 与 tag 到双远端
@@ -1020,7 +1020,7 @@ DSH_PROXY_HTTP=http://<proxy-host>:<port>
 DSH_PROXY_SOCKS=socks5://<proxy-host>:<port>
 ```
 
-`tools/worktree.sh init/verify` 会自动读取它并导出：
+`tools/worktree/worktree.sh init/verify` 会自动读取它并导出：
 
 - `HTTP_PROXY` / `HTTPS_PROXY`（来自 `DSH_PROXY_HTTP`）
 - `ALL_PROXY`，以及给 Gradle/JVM 用的 `-DsocksProxyHost/-DsocksProxyPort`（来自 `DSH_PROXY_SOCKS`；JVM **不认** `ALL_PROXY`）
@@ -1029,7 +1029,7 @@ DSH_PROXY_SOCKS=socks5://<proxy-host>:<port>
 
 #### A.4.1 手动构建（不经 worktree.sh）
 
-如果直接调用 Flutter/Gradle 而非 `tools/worktree.sh`，需自己导出等价变量：
+如果直接调用 Flutter/Gradle 而非 `tools/worktree/worktree.sh`，需自己导出等价变量：
 
 ```bash
 # HTTP 代理（Flutter/pub 走这个）

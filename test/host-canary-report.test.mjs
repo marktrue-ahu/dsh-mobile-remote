@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { classify, report, validateReport } from '../tools/host-canary/report.mjs';
+import { classify, report, validateReport } from '../tools/gates/host-canary/report.mjs';
 
 const bot = { id: 41898282, login: 'github-actions[bot]', type: 'Bot' };
 const withBot = item => item && typeof item === 'object' && !Object.hasOwn(item, 'user') ? { ...item, user: bot } : item;
@@ -133,7 +133,7 @@ test('candidate history spans trusted bot comments only across pages', async () 
 test('closed global health CLI exits nonzero with fixed non-secret status', () => {
   const preload = `globalThis.fetch = async () => ({ok: true, json: async () => [{number: 10, state: 'closed', state_reason: 'completed', body: '<!-- host-canary:health:global -->', user: {id: 41898282, login: 'github-actions[bot]', type: 'Bot'}}]})`;
   const data = sample(['infrastructure-failure'], { hostVersion: null, candidate: false });
-  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, 'tools/host-canary/report.mjs'], {
+  const result = spawnSync(process.execPath, ['--import', `data:text/javascript,${encodeURIComponent(preload)}`, 'tools/gates/host-canary/report.mjs'], {
     input: JSON.stringify(data), encoding: 'utf8', env: { PATH: process.env.PATH, GH_TOKEN: 'test-token' },
   });
   assert.equal(result.status, 1);
@@ -474,7 +474,7 @@ test('write failures are not retried and hide response details', async () => {
 
 test('CLI never echoes malicious input or token and never executes input', () => {
   const input = JSON.stringify(sample(['passed'], { hostVersion: '$(touch x) token-secret' }));
-  const result = spawnSync(process.execPath, ['tools/host-canary/report.mjs'], { input, encoding: 'utf8', env: { ...process.env, GH_TOKEN: 'token-secret' } });
+  const result = spawnSync(process.execPath, ['tools/gates/host-canary/report.mjs'], { input, encoding: 'utf8', env: { ...process.env, GH_TOKEN: 'token-secret' } });
   assert.equal(result.status, 1);
   assert.doesNotMatch(result.stdout + result.stderr, /token-secret|touch x/);
 });

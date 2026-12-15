@@ -1839,7 +1839,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   - 旧宿主（无能力位、无 `sourceLabel`）→ App 回退 `sourceKind` 粗标签（如「系统指令注入」）/ 固定「上下文注入」标题，不崩、不出现空行；
   - 旧 App（不认识该字段）→ 忽略 `sourceLabel` 与能力位，行为与今天完全一致；
   - 新增字段/能力位**本身**不扩大可见面（它们只影响标题上的生产者短名）；普通模式可见面的唯一变更来自上面 Q1 的裁定。#184 的 64 项 / 300 字符 / 控制字符降级与 `/event-detail` fail-closed 原样保留。
-- **契约自检**：`tools/timeline-contract-check.mjs` 覆盖白名单派生、120 字符边界、控制字符、形状异常整字段省略、opaque 只增 `sourceLabel`、能力位同形与 SSE hello；宿主 `node --test` 另有等价用例。
+- **契约自检**：`tools/gates/timeline-contract-check.mjs` 覆盖白名单派生、120 字符边界、控制字符、形状异常整字段省略、opaque 只增 `sourceLabel`、能力位同形与 SSE hello；宿主 `node --test` 另有等价用例。
 - **未验证**：真机视觉、DSH Web 截图基准（#188 Q6 待用户提供）。
 
 ### 6.31 GET /m/api/voice/catalog（语音识别方式能力投影，v3.3.2 契约补记，issue #192；#196 原因细分）

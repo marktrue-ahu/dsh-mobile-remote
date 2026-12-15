@@ -46,7 +46,7 @@ export async function resolveSnapshot({ mode, fetchImpl = fetch } = {}) {
 
 async function main() {
   const [mode, ...extra] = process.argv.slice(2);
-  if (!mode || extra.length) { console.error('usage: node tools/host-canary/resolve.mjs daily|weekly'); process.exitCode = 1; return; }
+  if (!mode || extra.length) { console.error('usage: node tools/gates/host-canary/resolve.mjs daily|weekly'); process.exitCode = 1; return; }
   try {
     const matrix = await resolveSnapshot({ mode });
     const compact = JSON.stringify(matrix);

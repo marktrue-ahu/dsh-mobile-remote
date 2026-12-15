@@ -6,7 +6,7 @@ const candidates = [
   process.env.DSH_MOBILE_PLUGIN,
   "C:/Users/30623/.dsh/profiles/desktop/node_modules/dsh-mobile-remote/lib/index.js",
   "C:/Users/30623/.dsh/profiles/web/node_modules/dsh-mobile-remote/lib/index.js",
-  new URL("../lib/index.js", import.meta.url).pathname,
+  new URL("../../lib/index.js", import.meta.url).pathname,
 ].filter(Boolean).map((p) => (/^[a-zA-Z]:[\\/]/.test(p) ? pathToFileURL(p).href : p));
 
 let mod = null;

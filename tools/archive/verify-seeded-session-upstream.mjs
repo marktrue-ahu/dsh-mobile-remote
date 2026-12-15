@@ -1,5 +1,5 @@
 // Read-only reproduction for issue #20 against an isolated upstream npm install.
-// node tools/verify-seeded-session-upstream.mjs /tmp/repro/node_modules/@deepseek-ai/dsh-session/lib/index.js
+// node tools/archive/verify-seeded-session-upstream.mjs /tmp/repro/node_modules/@deepseek-ai/dsh-session/lib/index.js
 import assert from "node:assert/strict";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";

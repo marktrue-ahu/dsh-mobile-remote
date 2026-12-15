@@ -1,5 +1,5 @@
 // 用量与额度服务端纯函数自检：不触发真实 provider 请求，不读取凭据。
-import { normalizeCodexUsage, normalizeDeepSeekBalance, normalizeOpenCodeUsage, usageWindowLabel } from "../lib/account-usage.js";
+import { normalizeCodexUsage, normalizeDeepSeekBalance, normalizeOpenCodeUsage, usageWindowLabel } from "../../lib/account-usage.js";
 
 let pass = 0;
 let fail = 0;

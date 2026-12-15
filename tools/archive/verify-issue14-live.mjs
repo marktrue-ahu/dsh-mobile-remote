@@ -1,7 +1,7 @@
 // v3.1.4 真机验收（issue #14 P0）——对着**运行中**的插件跑，验证修复在真实宿主 + 真机链路下生效。
 //
 // 用法：
-//   $env:DSH_MOBILE_TOKEN="<cordis.patch.yml 里的 authToken>"; node tools/verify-issue14-live.mjs
+//   $env:DSH_MOBILE_TOKEN="<cordis.patch.yml 里的 authToken>"; node tools/archive/verify-issue14-live.mjs
 //   （可选 DSH_MOBILE_BASE，默认 http://127.0.0.1:3080/m）
 //
 // 覆盖：

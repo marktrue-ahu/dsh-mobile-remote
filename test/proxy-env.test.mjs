@@ -145,7 +145,7 @@ test('the scripts no longer bake machine-specific SDK paths into repeated blocks
   const occurrences = (text.match(/\$\{[A-Z_]+:-\/home\/mark\/sdk\//g) ?? []).length;
   assert.equal(occurrences, 3, `expected exactly 3 SDK fallback defaults, found ${occurrences}`);
   assert.match(text, /apply_toolchain_env/);
-  const worktree = readFileSync(new URL('../tools/worktree.sh', import.meta.url).pathname, 'utf8');
+  const worktree = readFileSync(new URL('../tools/worktree/worktree.sh', import.meta.url).pathname, 'utf8');
   assert.equal((worktree.match(/\/home\/mark\/sdk\//g) ?? []).length, 0, 'worktree.sh must not hardcode SDK paths');
   assert.match(worktree, /apply_toolchain_env "\$MAIN_DIR\/\.env"/);
 });

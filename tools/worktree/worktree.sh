@@ -6,16 +6,16 @@
 # 所有 agent 以同一系统用户运行，脚本无法阻止绕过——绕过即违规（见 AGENT-RULES）。
 #
 # 用法（在主目录 /home/mark/projects/dsh-mobile-remote 调用；init/verify 在任何树里调用）：
-#   tools/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]
-#   tools/worktree.sh init                     # 当前树：装依赖、补构建环境
-#   tools/worktree.sh verify                   # 当前树：仅干净树验证，报告原子落盘
-#   tools/worktree.sh verify-baseline <issue>  # 临时检出登记基线，同环境复跑门禁留证
-#   tools/worktree.sh deliver                  # 当前树：必须有对应 SHA 的验证/批准例外证据
-#   tools/worktree.sh integrate <issue> <PR>   # 按 target 核验 PR；develop 快进集成线，upstream-main 更新 main 镜像
-#   tools/worktree.sh cleanup <issue> <PR>     # 核验 develop PR/head/merge SHA 后清理
-#   tools/worktree.sh authorize <issue> <动作> <批准理由> # 记录人工批准意向并绑定当前 SHA
-#   tools/worktree.sh authorize-exception <issue> <sha> <门禁> <基线报告> <批准理由>
-#   tools/worktree.sh status [issue|--all]     # 查看任务登记与授权
+#   tools/worktree/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]
+#   tools/worktree/worktree.sh init                     # 当前树：装依赖、补构建环境
+#   tools/worktree/worktree.sh verify                   # 当前树：仅干净树验证，报告原子落盘
+#   tools/worktree/worktree.sh verify-baseline <issue>  # 临时检出登记基线，同环境复跑门禁留证
+#   tools/worktree/worktree.sh deliver                  # 当前树：必须有对应 SHA 的验证/批准例外证据
+#   tools/worktree/worktree.sh integrate <issue> <PR>   # 按 target 核验 PR；develop 快进集成线，upstream-main 更新 main 镜像
+#   tools/worktree/worktree.sh cleanup <issue> <PR>     # 核验 develop PR/head/merge SHA 后清理
+#   tools/worktree/worktree.sh authorize <issue> <动作> <批准理由> # 记录人工批准意向并绑定当前 SHA
+#   tools/worktree/worktree.sh authorize-exception <issue> <sha> <门禁> <基线报告> <批准理由>
+#   tools/worktree/worktree.sh status [issue|--all]     # 查看任务登记与授权
 #
 # 环境变量（一般不设）：
 #   DSH_WT_MAIN          主仓库工作树（默认：git 报告的 main worktree；分支必须是 develop）
@@ -23,7 +23,7 @@
 #   DSH_WT_UPSTREAM_GITHUB_REPO  upstream-main PR 目标仓库（默认 201222-L/dsh-mobile-remote）
 #   DSH_WT_ROOT          新工作树存放目录（默认 <主目录父级>/dsh-mobile-remote-worktrees）
 #   DSH_WT_STATE         运行状态目录（默认 ~/.local/state/dsh-mobile-remote-workflow）
-#   DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁（仅供 tools/worktree-selftest.sh 使用）
+#   DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁（仅供 tools/worktree/worktree-selftest.sh 使用）
 set -uo pipefail
 
 REAL_HOME="${HOME}"
@@ -45,9 +45,10 @@ gitq() { git --no-optional-locks "$@"; }
 # 本脚本用绝对路径 source 它；NO_PROXY 会自动补本机回环（flutter_tester / Gradle / Node
 # 的本机回连不能走代理，否则 verify 门禁会永久卡死）。
 TOOLS_DIR="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
-[ -f "$TOOLS_DIR/proxy-env.sh" ] || die "缺少 tools/proxy-env.sh；无法解析代理环境"
+PROXY_ENV="$TOOLS_DIR/../proxy-env.sh"
+[ -f "$PROXY_ENV" ] || die "缺少 tools/proxy-env.sh；无法解析代理环境"
 # shellcheck source=tools/proxy-env.sh
-. "$TOOLS_DIR/proxy-env.sh"
+. "$PROXY_ENV"
 
 # 主目录：git worktree list 的第一项恒为主工作树
 detect_main() {
@@ -204,7 +205,7 @@ except OSError: raise SystemExit(1)
 raise SystemExit(0 if f"- 提交：`{sys.argv[2]}`" in text.splitlines() else 1)
 PY
 }
-# 门禁集合：required 为真实门禁，synthetic 仅供 tools/worktree-selftest.sh 的临时克隆。
+# 门禁集合：required 为真实门禁，synthetic 仅供 tools/worktree/worktree-selftest.sh 的临时克隆。
 # #226：node-tests 进入必需门禁（verify / verify-baseline / integrate 共用）。旧版（v1）
 # 五门报告仍可读以兼容历史已交付证据；新脚本 verify 一律写版本 2 报告并登记任务版本，
 # 版本/任务绑定不匹配（例如把 v2 报告改成 v1 或剥掉 node-tests）一律拒绝。
@@ -536,7 +537,7 @@ require_refresh_authorization() { # <issue> <当前 HEAD>
   scope="$(json_get "$f" authorizations.refresh-baseline.scope_sha)"
   used="$(json_get "$f" authorizations.refresh-baseline.used_at)"
   if [ -z "$granted" ] || [ "$scope" != "$2" ]; then
-    die "缺少或过期授权：refresh-baseline（issue #$1，要求绑定当前提交 $2）。先取得用户明确批准并登记：tools/worktree.sh authorize <issue> refresh-baseline <理由>"
+    die "缺少或过期授权：refresh-baseline（issue #$1，要求绑定当前提交 $2）。先取得用户明确批准并登记：tools/worktree/worktree.sh authorize <issue> refresh-baseline <理由>"
   fi
   [ -z "$used" ] || \
     die "refresh-baseline 授权已于 $used 使用过；再次刷新基线需要新的用户授权（绑定当前提交 $2）"
@@ -666,7 +667,7 @@ cmd_create() {
       *) die "未知参数：$1" ;;
     esac
   done
-  [ -n "$issue" ] && [ -n "$short" ] || die "用法：tools/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]"
+  [ -n "$issue" ] && [ -n "$short" ] || die "用法：tools/worktree/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   case "$kind" in feature|fix) ;; *) die "--kind 只能是 feature 或 fix" ;; esac
   case "$target" in develop|upstream-main) ;; *) die "--target 只能是 develop 或 upstream-main" ;; esac
@@ -1123,11 +1124,11 @@ run_gates() { # run_gates <工作树> <报告临时文件> <required|synthetic> 
     gate "flutter-analyze" - 900 bash -c 'cd "$1/dsh-mobile-app" && flutter analyze --no-pub --no-fatal-infos' _ "$wt"
     gate "flutter-test" "flutter-test:slots:5,gradle-build:shared" 1800 \
       bash -c 'cd "$1/dsh-mobile-app" && flutter test --no-pub' _ "$wt"
-    if [ -f "$wt/tools/timeline-contract-check.mjs" ]; then
-      gate "timeline-contract" - 600 bash -c 'cd "$1" && DSH_MOBILE_PLUGIN="$1/lib/index.js" node tools/timeline-contract-check.mjs' _ "$wt"
+    if [ -f "$wt/tools/gates/timeline-contract-check.mjs" ]; then
+      gate "timeline-contract" - 600 bash -c 'cd "$1" && DSH_MOBILE_PLUGIN="$1/lib/index.js" node tools/gates/timeline-contract-check.mjs' _ "$wt"
     else report_fail "timeline-contract" "当前树缺少必需脚本" missing; fi
-    if [ -f "$wt/tools/account-usage-check.mjs" ]; then
-      gate "account-usage" - 600 bash -c 'cd "$1" && node tools/account-usage-check.mjs' _ "$wt"
+    if [ -f "$wt/tools/gates/account-usage-check.mjs" ]; then
+      gate "account-usage" - 600 bash -c 'cd "$1" && node tools/gates/account-usage-check.mjs' _ "$wt"
     else report_fail "account-usage" "当前树缺少必需脚本" missing; fi
     # #226：Node 套件成为必需门禁（覆盖 test/*.mjs 与 test/*.js）。root 时在 /tmp 干净
     # clone 里以 UID/GID 1000 执行；无法非 root 执行 → fail + kind=skipped（明示原因）。
@@ -1367,14 +1368,14 @@ cmd_deliver() {
   audit deliver "issue=$issue target=$target sha=$head_short commits=$count"
   ok "交付记录已原子生成：$summary"
   [ "$behind" != "0" ] && [ "$behind" != "?" ] && warn "分支落后 github/$baseline_ref $behind 个提交；rebase 需用户批准"
-  info "下一步：取得用户授权后推送双远端（tools/worktree.sh authorize $issue push <理由>）"
+  info "下一步：取得用户授权后推送双远端（tools/worktree/worktree.sh authorize $issue push <理由>）"
   task_lock_release
 }
 
 # ── integrate ──
 cmd_integrate() {
   local issue="${1:-}" pr="${2:-}"
-  [ -n "$issue" ] && [ -n "$pr" ] || die "用法：tools/worktree.sh integrate <issue> <已合入目标分支的 PR>"
+  [ -n "$issue" ] && [ -n "$pr" ] || die "用法：tools/worktree/worktree.sh integrate <issue> <已合入目标分支的 PR>"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   [[ "$pr" =~ ^[1-9][0-9]{0,8}$ ]] || die "PR 编号必须是正整数"
   require_role_integrator
@@ -1514,7 +1515,7 @@ print(sha)' "$expected_sha" "$branch" "$base_ref" "$repo" "$head_repo")" || retu
 # ── cleanup ──
 cmd_cleanup() {
   local issue="${1:-}" pr="${2:-}"
-  [ -n "$issue" ] && [ -n "$pr" ] || die "用法：tools/worktree.sh cleanup <issue> <已合并 PR 编号>"
+  [ -n "$issue" ] && [ -n "$pr" ] || die "用法：tools/worktree/worktree.sh cleanup <issue> <已合并 PR 编号>"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   require_role_integrator
   require_task "$issue"
@@ -1588,7 +1589,7 @@ cmd_cleanup() {
 # ── authorize / status ──
 cmd_authorize() {
   local issue="${1:-}" action="${2:-}" note="${3:-}"
-  [ -n "$issue" ] && [ -n "$action" ] && [ -n "$note" ] || die "用法：tools/worktree.sh authorize <issue> <动作> <用户批准理由>\n授权是人工批准的审计记录，不是身份验证；理由必填并绑定当前分支 SHA。"
+  [ -n "$issue" ] && [ -n "$action" ] && [ -n "$note" ] || die "用法：tools/worktree/worktree.sh authorize <issue> <动作> <用户批准理由>\n授权是人工批准的审计记录，不是身份验证；理由必填并绑定当前分支 SHA。"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   [[ "$note" != *$'\n'* && "$note" != *$'\r'* && "$note" != *$'\t'* ]] || die "理由不能包含换行或控制分隔符"
   case "$action" in
@@ -1637,9 +1638,9 @@ PY
 # 刷新会清空全部验证/交付证据（等同 create 后未验证），必须重新 verify 才能 deliver。
 cmd_refresh_baseline() {
   local issue="${1:-}" candidate="${2:-}"
-  [ -n "$issue" ] || die "用法：tools/worktree.sh refresh-baseline <issue> [新基线 SHA]
+  [ -n "$issue" ] || die "用法：tools/worktree/worktree.sh refresh-baseline <issue> [新基线 SHA]
 新基线省略时取 fetch 后的 github/<目标分支> 最新提交；新基线必须是目标远端分支历史内、旧基线的后代、当前 HEAD 的祖先。
-必须先由用户批准并登记：tools/worktree.sh authorize <issue> refresh-baseline <理由>"
+必须先由用户批准并登记：tools/worktree/worktree.sh authorize <issue> refresh-baseline <理由>"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   [ -z "$candidate" ] || [[ "$candidate" =~ ^[0-9a-f]{40}$ ]] || \
     die "新基线必须是完整 40 位提交 SHA（或省略以采用 github/<目标分支> 最新）"
@@ -1777,13 +1778,13 @@ PY
   fi
   ok "已刷新基线：${old_baseline:0:12} → ${new_baseline:0:12}（github/$baseline_ref，绑定当前 HEAD ${head_start:0:12}）"
   warn "旧验证/交付证据已清空、交付状态回到未验证/未交付；必须重新 verify 才能 deliver"
-  info "下一步：tools/worktree.sh verify（若新基线有红灯，再 verify-baseline + authorize-exception）"
+  info "下一步：tools/worktree/worktree.sh verify（若新基线有红灯，再 verify-baseline + authorize-exception）"
   task_lock_release
 }
 
 # 在任务创建时记录的 baseline SHA 上重跑同一门禁，作为基线例外的可核验证据。
 cmd_verify_baseline() {
-  local issue="${1:-}"; [ -n "$issue" ] || die "用法：tools/worktree.sh verify-baseline <issue>"
+  local issue="${1:-}"; [ -n "$issue" ] || die "用法：tools/worktree/worktree.sh verify-baseline <issue>"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   require_task "$issue"
   task_lock_acquire "$issue"
@@ -1887,7 +1888,7 @@ cmd_verify_baseline() {
 cmd_authorize_exception() {
   local issue="${1:-}" sha="${2:-}" gates="${3:-}" baseline_report="${4:-}" note="${5:-}"
   [ -n "$issue" ] && [ -n "$sha" ] && [ -n "$gates" ] && [ -n "$baseline_report" ] && [ -n "$note" ] || \
-    die "用法：tools/worktree.sh authorize-exception <issue> <提交SHA> <失败门禁> <baseline-report路径> <用户批准理由>"
+    die "用法：tools/worktree/worktree.sh authorize-exception <issue> <提交SHA> <失败门禁> <baseline-report路径> <用户批准理由>"
   [[ "$issue" =~ ^[1-9][0-9]{0,9}$ ]] || die "issue 必须是正整数"
   [[ "$note" != *$'\n'* && "$note" != *$'\r'* && "$note" != *$'\t'* ]] || die "理由不能包含换行或控制分隔符"
   require_task "$issue"
@@ -1981,20 +1982,20 @@ usage() {
 
 用法（create/integrate 在主目录调用；init/verify/deliver 在任何工作树里调用）：
 
-  tools/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]
-  tools/worktree.sh init                     # 当前树：装依赖、补构建环境（不共享生成物）
-  tools/worktree.sh verify                   # 当前树：干净树跑门禁，原子写证据
-  tools/worktree.sh verify-baseline <issue>  # 登记的基线 SHA 同环境复跑门禁留证
-  tools/worktree.sh refresh-baseline <issue> [新基线 SHA]
+  tools/worktree/worktree.sh create <issue> <短名> [--target develop|upstream-main] [--kind feature|fix] [--writer <身份>] [--base <分支>]
+  tools/worktree/worktree.sh init                     # 当前树：装依赖、补构建环境（不共享生成物）
+  tools/worktree/worktree.sh verify                   # 当前树：干净树跑门禁，原子写证据
+  tools/worktree/worktree.sh verify-baseline <issue>  # 登记的基线 SHA 同环境复跑门禁留证
+  tools/worktree/worktree.sh refresh-baseline <issue> [新基线 SHA]
                                              # rebase 后刷新登记基线（需 authorize 授权；清空旧证据）
-  tools/worktree.sh deliver                  # 必须有对应当前 SHA 的验证/批准例外证据
-  tools/worktree.sh integrate <issue> <PR>   # 按任务 target 核验 PR；develop 快进，upstream-main 仅更新本地 main 镜像
-  tools/worktree.sh cleanup <issue> <PR>     # 核验目标 repo/base/head/merge SHA 后清理工作树
-  tools/worktree.sh authorize <issue> <动作> <批准理由>
+  tools/worktree/worktree.sh deliver                  # 必须有对应当前 SHA 的验证/批准例外证据
+  tools/worktree/worktree.sh integrate <issue> <PR>   # 按任务 target 核验 PR；develop 快进，upstream-main 仅更新本地 main 镜像
+  tools/worktree/worktree.sh cleanup <issue> <PR>     # 核验目标 repo/base/head/merge SHA 后清理工作树
+  tools/worktree/worktree.sh authorize <issue> <动作> <批准理由>
                                              # 记录人工批准意向，绑定当前分支 SHA
-  tools/worktree.sh authorize-exception <issue> <提交> <失败门禁> <基线报告> <批准理由>
+  tools/worktree/worktree.sh authorize-exception <issue> <提交> <失败门禁> <基线报告> <批准理由>
                                              # 基线报告同门禁实测后，记录指定 SHA 的例外
-  tools/worktree.sh status [issue|--all]     # 查看任务登记与授权
+  tools/worktree/worktree.sh status [issue|--all]     # 查看任务登记与授权
 
 授权动作：push force-push rebase refresh-baseline integrate cleanup branch-delete release deploy restart takeover
 
@@ -2005,7 +2006,7 @@ usage() {
   DSH_WT_UPSTREAM_GITHUB_REPO  upstream-main PR 目标仓库（默认 201222-L/dsh-mobile-remote）
   DSH_WT_ROOT               新工作树存放目录（默认 <主目录父级>/dsh-mobile-remote-worktrees）
   DSH_WT_STATE              运行状态目录（默认 ~/.local/state/dsh-mobile-remote-workflow）
-  DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁（仅供 tools/worktree-selftest.sh 使用）
+  DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁（仅供 tools/worktree/worktree-selftest.sh 使用）
 USAGE
 }
 

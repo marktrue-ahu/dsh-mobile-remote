@@ -88,7 +88,7 @@ jobs:
         id: resolve
         env:
           MODE: ${{ steps.mode.outputs.mode }}
-        run: node tools/host-canary/resolve.mjs "$MODE"
+        run: node tools/gates/host-canary/resolve.mjs "$MODE"
 
   smoke:
     name: DSH ${{ matrix.hostVersion }}
@@ -125,10 +125,10 @@ jobs:
           umask 077
           mkdir -p "$RUNNER_TEMP/canary-results"
           # Never log or upload raw worker or host output; only structured JSON artifacts.
-          node tools/host-canary/smoke.mjs --host-version "$HOST_VERSION" --plugin-root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/canary-results/first.json" > /dev/null 2>&1
+          node tools/gates/host-canary/smoke.mjs --host-version "$HOST_VERSION" --plugin-root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/canary-results/first.json" > /dev/null 2>&1
           first=$?
           if [ "$first" -ne 0 ]; then
-            node tools/host-canary/smoke.mjs --host-version "$HOST_VERSION" --plugin-root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/canary-results/second.json" > /dev/null 2>&1
+            node tools/gates/host-canary/smoke.mjs --host-version "$HOST_VERSION" --plugin-root "$GITHUB_WORKSPACE" --out "$RUNNER_TEMP/canary-results/second.json" > /dev/null 2>&1
             second=$?
           else
             second='not-attempted'
@@ -183,4 +183,4 @@ jobs:
           RESOLVE_RESULT: ${{ needs.resolve.result }}
           SMOKE_RESULT: ${{ needs.smoke.result }}
           RELEASE_SHA: ${{ github.sha }}
-        run: node tools/host-canary/collect.mjs
+        run: node tools/gates/host-canary/collect.mjs

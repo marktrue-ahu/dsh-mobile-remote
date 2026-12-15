@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# tools/worktree.sh 自测（AGENT-RULES「工作树生命周期」）。
+# tools/worktree/worktree.sh 自测（AGENT-RULES「工作树生命周期」）。
 #
 # 在**临时克隆**里跑完整生命周期，不触碰真实仓库、不推送任何远端：
 #   create → init（独立安装）→ verify（合成门禁）→ deliver → integrate → cleanup
 # 覆盖输入注入、并发 create/verify、身份/分支归属、脏树、报告失败、重任务限额、基线例外与 PR 清理。
 #
-# 用法：bash tools/worktree-selftest.sh [-v]
+# 用法：bash tools/worktree/worktree-selftest.sh [-v]
 set -uo pipefail
 
-REPO_SRC="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_SRC="$(cd "$(dirname "$0")/../.." && pwd)"
 VERBOSE="${1:-}"
 PASS=0; FAIL=0
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/dsh-wt-selftest.XXXXXX")"
@@ -64,10 +64,11 @@ git init --bare --quiet "$GITHUB_BARE"
 if git remote | grep -qx github; then git remote set-url github "$GITHUB_BARE"
 else git remote add github "$GITHUB_BARE"; fi
 
-# 被测脚本可能是尚未提交的新文件：拷进克隆的 tools/ 并提交到 **develop**（不是 main）
-mkdir -p "$CLONE/tools"
-cp -p "$REPO_SRC/tools/worktree.sh" "$REPO_SRC/tools/worktree-selftest.sh" "$REPO_SRC/tools/proxy-env.sh" "$CLONE/tools/"
-git add tools/worktree.sh tools/worktree-selftest.sh tools/proxy-env.sh >/dev/null 2>&1
+# 被测脚本可能是尚未提交的新文件：拷进克隆的 tools/worktree/ 并提交到 **develop**（不是 main）
+mkdir -p "$CLONE/tools/worktree"
+cp -p "$REPO_SRC/tools/worktree/worktree.sh" "$REPO_SRC/tools/worktree/worktree-selftest.sh" "$CLONE/tools/worktree/"
+cp -p "$REPO_SRC/tools/proxy-env.sh" "$CLONE/tools/proxy-env.sh"
+git add tools/worktree/worktree.sh tools/worktree/worktree-selftest.sh tools/proxy-env.sh >/dev/null 2>&1
 git -c user.email=selftest@local -c user.name=selftest commit -qm "test: selftest fixture" >/dev/null 2>&1
 
 # main 始终只是 origin/main 的镜像；生命周期工具只从 develop 版本化与运行。
@@ -90,7 +91,7 @@ export DSH_WT_STATE="$TMP/state"
 export DSH_WT_ALLOW_SYNTHETIC=1
 export DSH_WT_SYNTHETIC_GATES=1
 export DSH_SESSION_ID="selftest-writer"
-WT="$CLONE/tools/worktree.sh"
+WT="$CLONE/tools/worktree/worktree.sh"
 
 say "worktree.sh 自测（临时克隆：$CLONE）"
 say "feature 基线 develop = $(git rev-parse --short develop)"
@@ -721,7 +722,7 @@ WT_RULES="$DSH_WT_ROOT/issue-902-rules-base"
 printf 'feature-change\n' >> "$WT_RULES/AGENT-RULES.md"
 git -C "$WT_RULES" add -f AGENT-RULES.md >/dev/null 2>&1
 git -C "$WT_RULES" -c user.email=t@t -c user.name=t commit -qm "test: modify inherited agent rules"
-run "feature PR 修改继承的 Agent-Rules 被拒" fail bash -c 'cd "$1" && bash "$2" deliver' _ "$WT_RULES" "$WT_RULES/tools/worktree.sh"
+run "feature PR 修改继承的 Agent-Rules 被拒" fail bash -c 'cd "$1" && bash "$2" deliver' _ "$WT_RULES" "$WT_RULES/tools/worktree/worktree.sh"
 
 section "本地 develop 与 github/develop 不一致时拒绝建树"
 git checkout --quiet -b github-develop-advanced develop
@@ -981,7 +982,7 @@ section "#226 node-tests 必需门禁：真实 verify / 证据契约 / 集成引
 #     fail-closed 规则与报告契约不变，不绕过任何仓库门禁逻辑）。
 make_node_fixture() { # <base> <failing-baseline: 0|1>
   local b="$1" failing="${2:-0}"
-  mkdir -p "$b/fix/tools" "$b/fix/dsh-mobile-app/android/gradle/wrapper" "$b/fix/test" \
+  mkdir -p "$b/fix/tools/worktree" "$b/fix/tools/gates" "$b/fix/dsh-mobile-app/android/gradle/wrapper" "$b/fix/test" \
     "$b/fake-sdk/bin/cache/artifacts/gradle_wrapper/gradle/wrapper" "$b/fakebin" "$b/fakebin-nosuid"
   printf '#!/usr/bin/env bash\necho "[fake flutter] $*"\nexit 0\n' > "$b/fake-sdk/bin/flutter"
   chmod +x "$b/fake-sdk/bin/flutter"
@@ -1000,9 +1001,10 @@ make_node_fixture() { # <base> <failing-baseline: 0|1>
   (
     cd "$repo" || exit 1
     git init -q -b develop; git config user.email selftest@local; git config user.name selftest
-    cp -p "$REPO_SRC/tools/worktree.sh" "$REPO_SRC/tools/worktree-selftest.sh" "$REPO_SRC/tools/proxy-env.sh" tools/
-    printf 'console.log("fixture timeline ok");\n' > tools/timeline-contract-check.mjs
-    printf 'console.log("fixture account usage ok");\n' > tools/account-usage-check.mjs
+    cp -p "$REPO_SRC/tools/worktree/worktree.sh" "$REPO_SRC/tools/worktree/worktree-selftest.sh" tools/worktree/
+    cp -p "$REPO_SRC/tools/proxy-env.sh" tools/proxy-env.sh
+    printf 'console.log("fixture timeline ok");\n' > tools/gates/timeline-contract-check.mjs
+    printf 'console.log("fixture account usage ok");\n' > tools/gates/account-usage-check.mjs
     printf 'distributionUrl=https://example.invalid/gradle.zip\n' > dsh-mobile-app/android/gradle/wrapper/gradle-wrapper.properties
     printf 'name: fixture\nversion: 1.0.0+1\n' > dsh-mobile-app/pubspec.yaml
     printf 'name: fixture\nversion: 1.0.0+1\n' > dsh-mobile-app/pubspec.lock
@@ -1073,11 +1075,11 @@ make_node_fixture "$FIX" 0
 mkdir -p "$FIX/tmp"
 FIX_TASK="$FIX_WT_ROOT/issue-950-fixture-one"
 cd "$FIX_MAIN"
-run "真实夹具：create" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" create 950 fixture-one
+run "真实夹具：create" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" create 950 fixture-one
 cd "$FIX_TASK"
-run "真实夹具：init（假 SDK 下）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" init
+run "真实夹具：init（假 SDK 下）" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" init
 run "真实夹具：任务提交" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit --allow-empty -qm "task change"
-run "真实 verify：六项必需门禁全绿（node-tests 实际执行）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+run "真实 verify：六项必需门禁全绿（node-tests 实际执行）" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
 FIX_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
 FIX_SHA="$(git -C "$FIX_TASK" rev-parse HEAD)"
 run "报告 v2 绑定 issue/commit 且 node-tests=pass/executed" 0 python3 - "$FIX_REPORT" "$FIX_SHA" <<'PYR'
@@ -1089,14 +1091,14 @@ assert d["results"]["node-tests"]=={"status":"pass","kind":"executed"}, d["resul
 assert set(d["results"])=={"flutter-analyze","flutter-test","timeline-contract","account-usage","kotlin-usage-panel","node-tests"}
 PYR
 run "任务登记记录 last_report_version=2" 0 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["last_report_version"]==2' "$FIX_STATE/tasks/950.json"
-run "真实 verify 后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run "真实 verify 后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 # TMPDIR 路径含单引号：node-tests 的临时 clone 固定 /tmp + 变量式 trap 清理，不得因引号出错。
 mkdir -p "$TMP/quote' tmp"
-run "TMPDIR 含单引号时真实 verify 仍通过（node-tests 安全清理）" 0 fix_env env TMPDIR="$TMP/quote' tmp" bash "$FIX_MAIN/tools/worktree.sh" verify
+run "TMPDIR 含单引号时真实 verify 仍通过（node-tests 安全清理）" 0 fix_env env TMPDIR="$TMP/quote' tmp" bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
 # root 路径下 node-tests 在 /tmp 干净 clone 执行：工作树里的 ignored 失败测试不应被执行。
 if [ "$(id -u)" -eq 0 ]; then
   printf 'import test from "node:test"; test("ignored", () => { throw new Error("ignored file must not run in clean clone"); });\n' > "$FIX_TASK/test/ignored-fail.test.mjs"
-  run "root verify 忽略工作树 ignored 文件（干净 clone 固定 HEAD）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+  run "root verify 忽略工作树 ignored 文件（干净 clone 固定 HEAD）" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
   rm -f "$FIX_TASK/test/ignored-fail.test.mjs"
 fi
 # 故意让 Node 测试失败：verify 必须红，且报告记录 node-tests executed 失败；deliver 拒绝。
@@ -1106,7 +1108,7 @@ import assert from "node:assert/strict";
 test("fixture failing on purpose", () => { assert.equal(1, 2); });
 EOF
 run "故意失败：提交失败用例" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit -qam "fail node test"
-run "故意让 Node 测试失败 → verify 必须红" fail fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+run "故意让 Node 测试失败 → verify 必须红" fail fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
 FAIL_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
 run "失败被归因到 node-tests（executed）" 0 python3 - "$FAIL_REPORT" "$FIX_STATE/tasks/950.json" <<'PYF'
 import json,re,sys
@@ -1116,11 +1118,11 @@ assert d["results"]["node-tests"]=={"status":"fail","kind":"executed"}, d["resul
 t=json.load(open(task,encoding="utf-8"))
 assert t["last_failed_gates"]=="node-tests" and t["verification_state"]=="failed", (t.get("last_failed_gates"),t.get("verification_state"))
 PYF
-run_fail_with "node-tests 失败时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run_fail_with "node-tests 失败时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 # 修复测试 → verify 通过；再做报告篡改（剥掉 node / 降级 v1 / 改 issue）必须被拒。
 git -C "$FIX_TASK" checkout -q HEAD~1 -- test/alpha.test.mjs
 run "修复 Node 测试" 0 git -C "$FIX_TASK" -c user.email=t@t -c user.name=t commit -qm "fix node test"
-run "修复后 verify 恢复全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+run "修复后 verify 恢复全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
 GOOD_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
 cp "$GOOD_REPORT" "$TMP/fix-report-good.md"
 python3 - "$GOOD_REPORT" <<'PYT'
@@ -1129,7 +1131,7 @@ p=sys.argv[1]; t=open(p,encoding="utf-8").read()
 m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1)); d["results"].pop("node-tests",None)
 open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
 PYT
-run_fail_with "剥掉 node-tests 的 v2 报告被拒（不得少跑门禁）" "验证报告结构不完整" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run_fail_with "剥掉 node-tests 的 v2 报告被拒（不得少跑门禁）" "验证报告结构不完整" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
 python3 - "$GOOD_REPORT" <<'PYT'
 import json,re,sys
@@ -1138,7 +1140,7 @@ m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1))
 d.pop("version",None); d.pop("issue",None); d.pop("commit",None); d["results"].pop("node-tests",None)
 open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
 PYT
-run_fail_with "把新报告降级成 v1 五门格式被拒（禁止旧版本绕过）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run_fail_with "把新报告降级成 v1 五门格式被拒（禁止旧版本绕过）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
 python3 - "$GOOD_REPORT" <<'PYT'
 import json,re,sys
@@ -1146,13 +1148,13 @@ p=sys.argv[1]; t=open(p,encoding="utf-8").read()
 m=re.search(r"<!--GATES (\{.*\})-->", t); d=json.loads(m.group(1)); d["issue"]="951"
 open(p,"w",encoding="utf-8").write(t[:m.start()]+"<!--GATES "+json.dumps(d)+"-->"+t[m.end():])
 PYT
-run_fail_with "换 issue 的报告被拒（任务绑定）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run_fail_with "换 issue 的报告被拒（任务绑定）" "版本/任务绑定不匹配" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 cp "$TMP/fix-report-good.md" "$GOOD_REPORT"
-run "报告恢复原样后可交付" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+run "报告恢复原样后可交付" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 # 环境不支持非 root 执行（root 环境模拟 setpriv 失效）→ node-tests fail+skipped，不可交付/开例外。
 if [ "$(id -u)" -eq 0 ]; then
   FIX_PATH_PREFIX="$FIX/fakebin-nosuid:"
-  run_fail_with "环境不支持降权时 node-tests 记 skipped 并使 verify 失败" "node-tests (skipped" fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
+  run_fail_with "环境不支持降权时 node-tests 记 skipped 并使 verify 失败" "node-tests (skipped" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
   SKIP_REPORT="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_report"])' "$FIX_STATE/tasks/950.json")"
   run "skipped 报告结构：status=fail kind=skipped（不得冒充 pass）" 0 python3 - "$SKIP_REPORT" <<'PYS'
 import json,re,sys
@@ -1160,18 +1162,18 @@ text=open(sys.argv[1],encoding="utf-8").read()
 d=json.loads(re.search(r"<!--GATES (\{.*\})-->", text).group(1))
 assert d["results"]["node-tests"]=={"status":"fail","kind":"skipped"}, d["results"]["node-tests"]
 PYS
-  run_fail_with "skipped 时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
-  run "环境不支持时仍可留基线证据（记录 skipped）" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify-baseline 950
+  run_fail_with "skipped 时 deliver 被拒" "verify 失败" fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
+  run "环境不支持时仍可留基线证据（记录 skipped）" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify-baseline 950
   FIX_SKIP_BR="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_baseline_report"])' "$FIX_STATE/tasks/950.json")"
   FIX_HEAD="$(git -C "$FIX_TASK" rev-parse HEAD)"
-  run_fail_with "skipped 不能开基线例外" "未实际执行的门禁" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" bash "$FIX_MAIN/tools/worktree.sh" authorize-exception 950 "$FIX_HEAD" node-tests "$FIX_SKIP_BR" "selftest 尝试用 skipped 开例外"
+  run_fail_with "skipped 不能开基线例外" "未实际执行的门禁" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX_PATH_PREFIX${PATH}" bash "$FIX_MAIN/tools/worktree/worktree.sh" authorize-exception 950 "$FIX_HEAD" node-tests "$FIX_SKIP_BR" "selftest 尝试用 skipped 开例外"
   FIX_PATH_PREFIX="$FIX/fakebin:"
-  run "恢复正常门禁环境后重新 verify 全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" verify
-  run "恢复后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree.sh" deliver
+  run "恢复正常门禁环境后重新 verify 全绿" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" verify
+  run "恢复后 deliver 成功" 0 fix_env bash "$FIX_MAIN/tools/worktree/worktree.sh" deliver
 fi
 # 旧主树脚本（未含 #226）不认 v2 报告 → integrate 被拒；从已验证的任务脚本执行 integrate 成功。
 FIX_DELIVERED="$(git -C "$FIX_TASK" rev-parse HEAD)"
-run "夹具登记 integrate 授权" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX/fakebin:$PATH" bash "$FIX_MAIN/tools/worktree.sh" authorize 950 integrate "selftest 批准"
+run "夹具登记 integrate 授权" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX/fakebin:$PATH" bash "$FIX_MAIN/tools/worktree/worktree.sh" authorize 950 integrate "selftest 批准"
 (
   cd "$FIX_MAIN" || exit 1
   base_tip="$(git rev-parse develop)"
@@ -1184,15 +1186,26 @@ run "夹具登记 integrate 授权" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SY
 )
 FIX_MERGE="$(cat "$TMP/fix-merge-sha")"
 FIX_PR_JSON="$(python3 -c 'import json,sys; print(json.dumps({"merged_at":"2026-12-14T00:00:00Z","state":"closed","base":{"ref":"develop","repo":{"full_name":"marktrue-ahu/dsh-mobile-remote"}},"head":{"repo":{"full_name":"marktrue-ahu/dsh-mobile-remote"},"ref":"feature/fixture-one","sha":sys.argv[1]},"merge_commit_sha":sys.argv[2]}))' "$FIX_DELIVERED" "$FIX_MERGE")"
-# 旧脚本：从临时克隆的历史取 #226 之前的 worktree.sh（当前 working copy 尚未提交）放进夹具 tools/。
+# 旧脚本：从临时克隆的历史取 #226 之前的 worktree.sh（旧扁平路径）放进夹具 tools/。
 mkdir -p "$FIX/old/tools"
 cp -p "$FIX_MAIN/tools/proxy-env.sh" "$FIX/old/tools/proxy-env.sh"
-git -C "$CLONE" show "$(git -C "$CLONE" rev-parse develop^):tools/worktree.sh" > "$FIX/old/tools/old-worktree.sh" 2>/dev/null || true
+OLD_WT_SHA=""
+while read -r sha; do
+  git -C "$CLONE" cat-file -e "$sha:tools/worktree.sh" 2>/dev/null || continue
+  # 不要用 `git show ... | grep -q`：grep -q 命中即早退，git show 收到 SIGPIPE(141)，
+  # 在 pipefail 下 `&& continue` 永不生效（#228 review P2-1）。先取内容再匹配。
+  content="$(git -C "$CLONE" show "$sha:tools/worktree.sh" 2>/dev/null)" || continue
+  case "$content" in
+    *node-tests*) continue ;;
+  esac
+  OLD_WT_SHA="$sha"; break
+done < <(git -C "$CLONE" rev-list --all -- tools/worktree.sh)
+[ -n "$OLD_WT_SHA" ] && git -C "$CLONE" show "$OLD_WT_SHA:tools/worktree.sh" > "$FIX/old/tools/old-worktree.sh" 2>/dev/null || true
 if [ -s "$FIX/old/tools/old-worktree.sh" ] && ! grep -q 'node-tests' "$FIX/old/tools/old-worktree.sh"; then
   cd "$FIX_MAIN"
   run_fail_with "旧主树脚本不认 v2 报告：integrate 被拒" "缺少有效验证证据" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer DSH_WT_ROLE=integrator PATH="$FIX/fakebin:$PATH" FAKE_PR_JSON="$FIX_PR_JSON" bash "$FIX/old/tools/old-worktree.sh" integrate 950 777
 fi
-run "从已验证的任务脚本执行 integrate 成功（fast-forward develop + 真实门禁）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer DSH_WT_ROLE=integrator PATH="$FIX/fakebin:$PATH" FAKE_PR_JSON="$FIX_PR_JSON" bash "$FIX_TASK/tools/worktree.sh" integrate 950 777
+run "从已验证的任务脚本执行 integrate 成功（fast-forward develop + 真实门禁）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX_MAIN" DSH_WT_ROOT="$FIX_WT_ROOT" DSH_WT_STATE="$FIX_STATE" DSH_SESSION_ID=selftest-writer DSH_WT_ROLE=integrator PATH="$FIX/fakebin:$PATH" FAKE_PR_JSON="$FIX_PR_JSON" bash "$FIX_TASK/tools/worktree/worktree.sh" integrate 950 777
 run "夹具 develop 已快进到 PR merge SHA" 0 bash -c '[ "$(git -C "$1" rev-parse develop)" = "$2" ]' _ "$FIX_MAIN" "$FIX_MERGE"
 run "夹具任务状态 integrated" 0 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="integrated"' "$FIX_STATE/tasks/950.json"
 
@@ -1200,18 +1213,18 @@ section "#226 例外：基线/当前同为 node-tests executed 失败才可批�
 FIX2="$TMP/nodefix2"; FIX2_MAIN="$FIX2/fix"; FIX2_WT_ROOT="$FIX2/wt"; FIX2_STATE="$FIX2/state"
 make_node_fixture "$FIX2" 1
 cd "$FIX2_MAIN"
-run "夹具2：create" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" create 951 fixture-two
+run "夹具2：create" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" create 951 fixture-two
 FIX2_TASK="$FIX2_WT_ROOT/issue-951-fixture-two"
 cd "$FIX2_TASK"
-run "夹具2：init" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" init
+run "夹具2：init" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" init
 run "夹具2：提交（不修基线失败测试）" 0 git -C "$FIX2_TASK" -c user.email=t@t -c user.name=t commit --allow-empty -qm "task change with baseline failure"
-run "基线失败 + 当前失败：verify 红" fail env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" verify
+run "基线失败 + 当前失败：verify 红" fail env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" verify
 FIX2_SHA="$(git -C "$FIX2_TASK" rev-parse HEAD)"
-run_fail_with "无例外时 deliver 被拒" "verify 失败" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" deliver
-run "夹具2：真实 verify-baseline（基线同样 node-tests executed 失败）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" verify-baseline 951
+run_fail_with "无例外时 deliver 被拒" "verify 失败" env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" deliver
+run "夹具2：真实 verify-baseline（基线同样 node-tests executed 失败）" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" verify-baseline 951
 FIX2_BR="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["last_baseline_report"])' "$FIX2_STATE/tasks/951.json")"
-run "同门禁集且同为 executed 失败 → 登记例外成功" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" authorize-exception 951 "$FIX2_SHA" node-tests "$FIX2_BR" "selftest 批准基线例外"
-run "有基线例外证据后可交付" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree.sh" deliver
+run "同门禁集且同为 executed 失败 → 登记例外成功" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_ROLE=integrator DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" authorize-exception 951 "$FIX2_SHA" node-tests "$FIX2_BR" "selftest 批准基线例外"
+run "有基线例外证据后可交付" 0 env -u DSH_WT_ALLOW_SYNTHETIC -u DSH_WT_SYNTHETIC_GATES DSH_WT_MAIN="$FIX2_MAIN" DSH_WT_ROOT="$FIX2_WT_ROOT" DSH_WT_STATE="$FIX2_STATE" DSH_SESSION_ID=selftest-writer PATH="$FIX2/fakebin:$PATH" bash "$FIX2_MAIN/tools/worktree/worktree.sh" deliver
 
 section "#226 旧五门（v1）已交付证据仍可验证"
 cd "$CLONE"

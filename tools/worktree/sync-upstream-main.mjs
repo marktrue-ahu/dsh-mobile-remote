@@ -309,7 +309,7 @@ export function parseMode(args) {
 	if (args.length === 0) return true;
 	if (args.length === 1 && args[0] === "--dry-run") return true;
 	if (args.length === 1 && args[0] === "--apply") return false;
-	throw new SyncError("invalid-arguments", "用法：node tools/sync-upstream-main.mjs [--dry-run|--apply]（默认预演）。");
+	throw new SyncError("invalid-arguments", "用法：node tools/worktree/sync-upstream-main.mjs [--dry-run|--apply]（默认预演）。");
 }
 
 async function main() {

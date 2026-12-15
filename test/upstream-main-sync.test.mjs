@@ -6,7 +6,7 @@ import { test } from "node:test";
 import {
 	TARGET_REPOSITORY, UPSTREAM_REPOSITORY, synchronizeMain, workflowChanges,
 	parseMode, safeFailure, formatSummary,
-} from "../tools/sync-upstream-main.mjs";
+} from "../tools/worktree/sync-upstream-main.mjs";
 
 const BEFORE = "a".repeat(40);
 const UPSTREAM = "b".repeat(40);
@@ -251,7 +251,7 @@ test("schedule 真实模式与 408/5xx 写后确认不重发", async () => {
 });
 
 test("真实 CLI 拒绝本地 apply/非法参数：退出码非零、stdout完整JSON、不输出token", () => {
-	const script = new URL("../tools/sync-upstream-main.mjs", import.meta.url);
+	const script = new URL("../tools/worktree/sync-upstream-main.mjs", import.meta.url);
 	const env = { ...process.env, GH_TOKEN: TOKEN };
 	for (const key of ["GITHUB_ACTIONS", "GITHUB_REPOSITORY", "GITHUB_REF", "GITHUB_EVENT_NAME", "GITHUB_STEP_SUMMARY"]) delete env[key];
 	for (const [args, reason] of [[["--apply"], "invalid-ci-context"], [["--force"], "invalid-arguments"]]) {
@@ -273,11 +273,11 @@ test("工作流分离读写 job：手动默认只读，不向预演发放 PAT，
 	const preview = workflow.slice(workflow.indexOf("  preview:"), workflow.indexOf("  sync:"));
 	const apply = workflow.slice(workflow.indexOf("  sync:"));
 	assert.match(preview, /permissions:\s+contents: read/);
-	assert.match(preview, /run: node tools\/sync-upstream-main\.mjs --dry-run/);
+	assert.match(preview, /run: node tools\/worktree\/sync-upstream-main\.mjs --dry-run/);
 	assert.doesNotMatch(preview, /secrets\.|contents: write|--apply/);
 	assert.match(apply, /permissions:\s+contents: write/);
 	assert.match(apply, /secrets\.UPSTREAM_SYNC_TOKEN \|\| github\.token/);
-	assert.match(apply, /run: node tools\/sync-upstream-main\.mjs --apply/);
+	assert.match(apply, /run: node tools\/worktree\/sync-upstream-main\.mjs --apply/);
 	for (const line of workflow.split("\n").filter((line) => line.includes("uses:"))) {
 		assert.match(line, /uses: actions\/(checkout|setup-node)@[a-f0-9]{40} # v6/);
 	}
@@ -314,7 +314,7 @@ function runMockCli(responses, mode = "--apply") {
 		// 现有目录无法作为 Summary 文件打开：稳定复现摘要写失败，不创建任何文件。
 		GITHUB_STEP_SUMMARY: process.cwd(),
 	};
-	const child = spawnSync(process.execPath, ["--import", preload, fileURLToPath(new URL("../tools/sync-upstream-main.mjs", import.meta.url)), mode], {
+	const child = spawnSync(process.execPath, ["--import", preload, fileURLToPath(new URL("../tools/worktree/sync-upstream-main.mjs", import.meta.url)), mode], {
 		env, encoding: "utf8", timeout: 5000,
 	});
 	assert.equal(child.error, undefined);
