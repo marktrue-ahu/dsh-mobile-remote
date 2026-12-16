@@ -1,6 +1,6 @@
 # Mobile usage and allowance sources
 
-Status: accepted
+Status: accepted（多账号只读投影与活动账号语义由 [ADR 0047](0047-mobile-usage-multi-account-projection.md) 补充）
 
 （原编号 0001；与 git 系列撞号后于 2026-09-20 顺延为 0007）
 
