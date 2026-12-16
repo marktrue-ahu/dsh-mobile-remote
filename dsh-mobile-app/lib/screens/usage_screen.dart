@@ -452,6 +452,7 @@ class UsageDetailViewState extends State<UsageDetailView> {
   }
 
   void _selectAccount(String sourceId, String accountId) {
+    // 已知边界（design-spec §7）：选中后不强制把键盘焦点移回选择字段（移动端优先，读屏由 liveRegion 播报）。
     setState(() {
       _selectedAccountBySource[sourceId] = accountId;
       _openAccountSourceId = null;
@@ -647,13 +648,8 @@ class UsageDetailViewState extends State<UsageDetailView> {
         color: surface,
         borderRadius: BorderRadius.circular(10),
         border: Border.all(color: line),
-        boxShadow: [
-          BoxShadow(
-            color: dark ? const Color(0x40000000) : const Color(0x141F2329),
-            blurRadius: 12,
-            offset: const Offset(0, 4),
-          ),
-        ],
+        // 复用现有卡片阴影 token，避免其它皮肤不一致（issue #230 复核 P3）。
+        boxShadow: dark ? DshTheme.shadowDark : DshTheme.shadow,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,

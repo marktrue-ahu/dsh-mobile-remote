@@ -21,6 +21,8 @@ import {
 	sanitizeMaskedEmail,
 } from "../lib/account-usage.js";
 import {
+	OPENCODE_ACCOUNT_TIMEOUT_MS,
+	OPENCODE_MULTI_ACCOUNT_BUDGET_MS,
 	queryAccountUsage,
 	queryCodexUsage,
 	queryDeepSeekUsage,
@@ -119,7 +121,7 @@ test("#230 sanitizeMaskedEmail：保留已脱敏投影，兜底遮罩完整邮�
 	assert.equal(sanitizeMaskedEmail("a\nb@example.com"), "ab••@example.com");
 });
 
-test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；非法配置返回 error", () => {
+test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；对齐插件 accountsOf/assertAccounts；非法配置返回 error", () => {
 	assert.deepEqual(parseOpenCodeAccounts(undefined), { multi: false });
 	assert.deepEqual(parseOpenCodeAccounts(null), { multi: false });
 	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "OPENCODE_API_KEY" }), { multi: false });
@@ -144,20 +146,87 @@ test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；非法配置返�
 	assert.deepEqual(parseOpenCodeAccounts({
 		accounts: [{ id: "X_KEY", name: "A", apiKeyEnv: "X_KEY" }],
 	}), { error: true });
+	// legacy id 必须精确等于 legacy:<apiKeyEnv>；非 legacy 条目不允许空 name（对齐 assertAccounts）。
 	assert.deepEqual(parseOpenCodeAccounts({
 		accounts: [{ id: "legacy:OPENCODE_API_KEY", name: "A", apiKeyEnv: "X_KEY" }],
 	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({
+		accounts: [{ id: "a", name: "  ", apiKeyEnv: "X_KEY" }],
+	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({
+		accounts: [{ id: "a", name: 42, apiKeyEnv: "X_KEY" }],
+	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({
+		accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", plan: "invalid-plan" }],
+	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({
+		accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", participateInSubagentPool: "yes" }],
+	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({
+		accounts: Array.from({ length: 21 }, (_, i) => ({ id: `acc-${i}`, name: `A${i}`, apiKeyEnv: `X_KEY_${i}` })),
+	}), { error: true });
+	// 恰好 20 个且 activeRef 不在其中：插件合成 legacy 后会超限，assertAccounts 拒绝。
+	assert.deepEqual(parseOpenCodeAccounts({
+		apiKeyEnv: "OPENCODE_API_KEY",
+		accounts: Array.from({ length: 20 }, (_, i) => ({ id: `acc-${i}`, name: `A${i}`, apiKeyEnv: `X_KEY_${i}` })),
+	}), { error: true });
+
+	// A：已存 legacy 条目（空 name 允许）被接受，id 映射为不含 ref 的不透明稳定键。
+	const legacyRef = "OPENCODE_API_KEY";
+	const storedLegacy = parseOpenCodeAccounts({
+		apiKeyEnv: legacyRef,
+		accounts: [
+			{ id: `legacy:${legacyRef}`, name: "", apiKeyEnv: legacyRef },
+			{ id: "acc-work", name: "work-main", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_WORK", plan: "go" },
+		],
+	});
+	assert.equal(storedLegacy.multi, true);
+	assert.equal(storedLegacy.activeRef, legacyRef);
+	assert.equal(storedLegacy.accounts.length, 2);
+	assert.match(storedLegacy.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
+	assert.equal(storedLegacy.accounts[0].id.includes(legacyRef), false);
+	assert.equal(storedLegacy.accounts[0].id.includes("legacy:"), false);
+	assert.equal(storedLegacy.accounts[0].label, "Account 1");
+	assert.equal(storedLegacy.accounts[0].apiKeyEnv, legacyRef);
+	assert.equal(storedLegacy.accounts[1].id, "acc-work");
+	assert.equal(storedLegacy.accounts[1].label, "work-main");
+	// 同一 ref 的已存 legacy 与合成 legacy 映射到同一稳定 id。
+	const synthesizedLegacy = parseOpenCodeAccounts({
+		apiKeyEnv: legacyRef,
+		accounts: [
+			{ id: "acc-work", name: "work-main", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_WORK" },
+		],
+	});
+	assert.equal(synthesizedLegacy.multi, true);
+	assert.equal(synthesizedLegacy.accounts.length, 2);
+	assert.equal(/^legacy-[0-9a-f]{32}$/.test(synthesizedLegacy.accounts[0].id), true);
+	assert.equal(synthesizedLegacy.accounts[0].id.includes(legacyRef), false);
+	assert.equal(synthesizedLegacy.accounts[0].label, "Account 1");
+	assert.deepEqual(
+		synthesizedLegacy.accounts.map((a) => a.apiKeyEnv),
+		[legacyRef, "DSH_OPENCODE_GO_ACCOUNT_WORK"],
+	);
+	// 已存 legacy 名称即使包含 ref 也不得泄露到 label。
+	const safeLegacyLabel = parseOpenCodeAccounts({
+		apiKeyEnv: legacyRef,
+		accounts: [{ id: `legacy:${legacyRef}`, name: legacyRef, apiKeyEnv: legacyRef }],
+	});
+	assert.equal(safeLegacyLabel.multi, true);
+	assert.equal(safeLegacyLabel.accounts[0].label, "Account 1");
+	assert.equal(safeLegacyLabel.accounts[0].id.includes(legacyRef), false);
+	// 活动账号命中时置首，其余保持设置顺序。
 	const parsed = parseOpenCodeAccounts({
 		apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_B",
 		accounts: [
 			{ id: "acc-a", name: "work-main", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_A" },
-			{ id: "acc-b", name: "  ", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_B" },
+			{ id: "acc-b", name: "personal-lab", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_B" },
+			{ id: "acc-c", name: "team-shared", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_C" },
 		],
 	});
 	assert.equal(parsed.multi, true);
 	assert.equal(parsed.activeRef, "DSH_OPENCODE_GO_ACCOUNT_B");
-	assert.deepEqual(parsed.accounts.map((a) => a.id), ["acc-a", "acc-b"]);
-	assert.deepEqual(parsed.accounts.map((a) => a.label), ["work-main", "Account 2"]);
+	assert.deepEqual(parsed.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
+	assert.deepEqual(parsed.accounts.map((a) => a.label), ["personal-lab", "work-main", "team-shared"]);
 });
 
 // ───────────────────── Codex 多账号适配层 ─────────────────────
@@ -302,7 +371,7 @@ test("#230 Codex：旧插件无 accounts() 退化为现有来源级语义（不�
 	assert.equal(JSON.stringify(failed).includes("secret"), false);
 });
 
-test("#230 Codex：accounts() 为空 / 未登录 / 插件缺失均不返回来源", async () => {
+test("#230 Codex：accounts() 为空退化为无 accounts 来源；未登录/插件缺失按未配置处理", async () => {
 	const ctx = makeCtx({ settings: modernSettings() });
 	const empty = await queryCodexUsage(ctx, { loadCodexConnect: async () => fakeCodexModule({ accounts: [] }) });
 	assert.equal(empty.configured, true);
@@ -354,6 +423,90 @@ test("#230 Codex：来源级失败仍支持 proxy 语义与旧插件错误脱敏
 	assert.equal(result.failed, true);
 	assert.equal(result.failedId, "codex");
 	assert.match(result.failedReason, /宿主未提供代理管理器/);
+});
+
+test("#230 Codex P3：多账号 + 宿主级代理配置错误保持来源级失败（不计缓存），账号级网络失败仍为账号级码", async () => {
+	const settings = settingsWithRows([["llm-openai-codex", { enableProxy: true, proxyUrl: "http://127.0.0.1:7890" }]]);
+	const ctx = makeCtx({ settings });
+	// 多账号可枚举，但宿主未提供 OpenAICodexProxyManager：来源级失败，不返回 accounts。
+	const noManager = fakeCodexModule({ accounts: CODEX_SUMMARIES });
+	const result = await queryCodexUsage(ctx, { loadCodexConnect: async () => noManager });
+	assert.equal(result.configured, true);
+	assert.equal(result.failed, true);
+	assert.equal(result.failedId, "codex");
+	assert.equal(result.source, undefined);
+	assert.match(result.failedReason, /宿主未提供代理管理器/);
+	const body = await queryAccountUsage(ctx, {
+		loadCodexConnect: async () => noManager,
+		fetch: async () => { throw new Error("unexpected fetch"); },
+	});
+	assert.equal(body.failedCount, 1, "代理配置错误计入 failedCount（来源级失败，不缓存）");
+	assert.equal(body.availableCount, 0);
+	assert.equal(body.failures[0].id, "codex");
+	assert.match(body.failures[0].reason, /宿主未提供代理管理器/);
+	// 来源级失败（failedCount>0）不进入 60s 缓存：连续两次都重新查询。
+	let proxyQueryCalls = 0;
+	const cache = createAccountUsageCache({
+		query: async () => {
+			proxyQueryCalls += 1;
+			return queryAccountUsage(ctx, {
+				loadCodexConnect: async () => noManager,
+				fetch: async () => { throw new Error("unexpected fetch"); },
+			});
+		},
+	});
+	await cache.get(false);
+	await cache.get(false);
+	assert.equal(proxyQueryCalls, 2, "来源级 proxy 失败不得缓存");
+
+	// 代理已启用但地址缺失：同样是来源级失败。
+	const noUrlSettings = settingsWithRows([["llm-openai-codex", { enableProxy: true }]]);
+	const noUrl = await queryCodexUsage(makeCtx({ settings: noUrlSettings }), { loadCodexConnect: async () => noManager });
+	assert.equal(noUrl.failed, true);
+	assert.match(noUrl.failedReason, /代理已启用但未配置代理地址/);
+	assert.equal(noUrl.source, undefined);
+
+	// 设置读取异常 → 代理配置 unreadable：来源级失败且保留具体原因。
+	const unreadableCtx = makeCtx({ settings: { describe: () => { throw new Error("boom"); } } });
+	const unreadable = await queryCodexUsage(unreadableCtx, { loadCodexConnect: async () => noManager });
+	assert.equal(unreadable.failed, true);
+	assert.match(unreadable.failedReason, /读不到宿主设置/);
+	assert.equal(unreadable.source, undefined);
+
+	// 对照：无代理配置时活动账号额度读取失败仍是账号级 provider-unavailable（保留来源、不计 failedCount）。
+	const normalMod = fakeCodexModule({
+		accounts: CODEX_SUMMARIES,
+		readError: Object.assign(new Error("HTTP 503"), { status: 503 }),
+	});
+	const normal = await queryCodexUsage(makeCtx({ settings: modernSettings() }), { loadCodexConnect: async () => normalMod });
+	assert.equal(normal.failed, undefined);
+	assert.equal(normal.source.accounts[0].failure, "provider-unavailable");
+});
+
+test("#230 Codex P3：旧插件形状 accounts()（无合法 accountKey）在 legacy 分支保留顶层 account 标签", async () => {
+	const ctx = makeCtx({ settings: modernSettings() });
+	const legacyShape = fakeCodexModule({
+		accounts: [{ displayName: "Old Planner", maskedEmail: "o***@example.com", active: true }],
+	});
+	const result = await queryCodexUsage(ctx, { loadCodexConnect: async () => legacyShape });
+	assert.equal(result.configured, true);
+	assert.equal(result.source.accounts, undefined);
+	assert.equal(result.source.windows.length, 1);
+	assert.deepEqual(result.source.account, { displayName: "Old Planner", maskedEmail: "o***@example.com" });
+
+	const fullEmailShape = fakeCodexModule({
+		accounts: [{ displayName: "Old Planner", maskedEmail: "planner@example.com", active: true }],
+	});
+	const masked = await queryCodexUsage(ctx, { loadCodexConnect: async () => fullEmailShape });
+	assert.equal(masked.source.account.maskedEmail, "pl••@example.com");
+	assert.equal(JSON.stringify(masked).includes("planner@example.com"), false, "完整邮箱不得泄露");
+
+	// 非 active 条目或无 displayName/maskedEmail 时不附加空标签。
+	const noActiveShape = fakeCodexModule({
+		accounts: [{ displayName: "Old Planner", maskedEmail: "o***@example.com", active: false }],
+	});
+	const noLabel = await queryCodexUsage(ctx, { loadCodexConnect: async () => noActiveShape });
+	assert.equal(noLabel.source.account, undefined);
 });
 
 // ───────────────────── OpenCode Go 多账号 ─────────────────────
@@ -481,29 +634,234 @@ test("#230 OpenCode Go：活动账号失败但其它可用仍保留来源，不�
 	assert.equal(JSON.stringify(result).includes("boom"), false);
 });
 
-test("#230 OpenCode Go：activeRef 无匹配时回退首个可用，否则首个，且 active 唯一", async () => {
+test("#230 OpenCode Go P1-A：已存 legacy 条目被接受并参与全量账号查询（整来源不失败）", async () => {
+	const legacyRef = "OPENCODE_API_KEY";
+	const workRef = "DSH_OPENCODE_GO_ACCOUNT_WORK";
+	const settings = settingsWithRows([[
+		"llm-opencode-go",
+		{
+			apiKeyEnv: legacyRef,
+			accounts: [
+				{ id: `legacy:${legacyRef}`, name: "", apiKeyEnv: legacyRef },
+				{ id: "0123456789abcdef0123456789abcdef", name: "work-main", apiKeyEnv: workRef, plan: "go" },
+			],
+		},
+	]]);
+	const credentials = credentialsFor(new Map([[legacyRef, SECRET_A], [workRef, SECRET_B]]));
+	const seenAuth = [];
+	const fetchImpl = async (url, init) => {
+		assert.equal(url, "https://opencode.ai/zen/go/v1/usage");
+		const auth = init.headers.authorization;
+		seenAuth.push(auth);
+		if (auth === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
+		if (auth === `Bearer ${SECRET_B}`) return jsonResponse(openCodeUsage(40, 50, 60));
+		throw new Error("unexpected credential");
+	};
+	const ctx = makeCtx({ settings, credentials });
+	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
+	assert.equal(result.configured, true);
+	assert.equal(result.failed, undefined, "合法 legacy 条目不得导致来源级失败");
+	const source = result.source;
+	assert.equal(source.accounts.length, 2);
+	assertSingleActive(source);
+	assert.equal(source.accounts[0].active, true);
+	assert.match(source.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
+	assert.equal(source.accounts[0].id.includes(legacyRef), false);
+	assert.equal(source.accounts[0].id.includes("legacy:"), false);
+	assert.equal(source.accounts[0].label, "Account 1");
+	assert.equal(source.accounts[0].available, true);
+	assert.equal(source.accounts[0].windows[0].remainingPercent, 90);
+	assert.equal(source.accounts[1].id, "0123456789abcdef0123456789abcdef");
+	assert.equal(source.accounts[1].label, "work-main");
+	assert.equal(source.accounts[1].available, true);
+	assert.equal(source.accounts[1].windows[0].remainingPercent, 60);
+	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [90, 80, 70], "top-level 为 legacy 活动账号摘要");
+	assert.equal(seenAuth.length, 2, "legacy 与普通账号都按各自 apiKeyEnv 解析凭据并查询");
+	const text = JSON.stringify(result);
+	for (const secret of [SECRET_A, SECRET_B, legacyRef, workRef, "DSH_OPENCODE_GO_ACCOUNT_", "legacy:"]) {
+		assert.equal(text.includes(secret), false, `响应不得包含 ${secret}`);
+	}
+	assert.equal(seenAuth.includes(`Bearer ${SECRET_A}`), true);
+	assert.equal(seenAuth.includes(`Bearer ${SECRET_B}`), true);
+});
+
+test("#230 OpenCode Go P1-B：activeRef 不在 accounts 时合成 legacy 活跃账号置首并正确解析凭据", async () => {
+	const legacyRef = "OPENCODE_API_KEY";
+	const workRef = "DSH_OPENCODE_GO_ACCOUNT_WORK";
+	const settings = settingsWithRows([[
+		"llm-opencode-go",
+		{
+			apiKeyEnv: legacyRef,
+			accounts: [
+				{ id: "0123456789abcdef0123456789abcdef", name: "work-main", apiKeyEnv: workRef, plan: "go" },
+			],
+		},
+	]]);
 	const fetchImpl = async (_url, init) => {
-		if (init.headers.authorization === `Bearer ${SECRET_A}`) {
-			return jsonResponse({ error: "nope" }, { ok: false, status: 500 });
-		}
+		if (init.headers.authorization === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
+		if (init.headers.authorization === `Bearer ${SECRET_B}`) return jsonResponse(openCodeUsage(40, 50, 60));
+		throw new Error("unexpected credential");
+	};
+	const ctx = makeCtx({ settings, credentials: credentialsFor(new Map([[legacyRef, SECRET_A], [workRef, SECRET_B]])) });
+	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
+	assert.equal(result.configured, true);
+	assert.equal(result.failed, undefined);
+	const source = result.source;
+	assert.equal(source.accounts.length, 2, "合成 legacy 账号 + 已存普通账号");
+	assertSingleActive(source);
+	assert.equal(source.accounts[0].active, true);
+	assert.match(source.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
+	assert.equal(source.accounts[0].id.includes(legacyRef), false);
+	assert.equal(source.accounts[0].label, "Account 1");
+	assert.equal(source.accounts[0].available, true);
+	assert.equal(source.accounts[0].windows[0].remainingPercent, 90);
+	assert.equal(source.accounts[1].label, "work-main");
+	assert.equal(source.accounts[1].active, false);
+	assert.equal(source.accounts[1].available, true);
+	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [90, 80, 70], "top-level 为合成 legacy 活动账号摘要");
+	const text = JSON.stringify(result);
+	for (const secret of [SECRET_A, SECRET_B, legacyRef, workRef, "DSH_OPENCODE_GO_ACCOUNT_", "legacy:"]) {
+		assert.equal(text.includes(secret), false, `响应不得包含 ${secret}`);
+	}
+
+	// 合成 legacy 账号缺凭据：账号级 missing-credential，来源保留、普通账号可用、不计 failedCount。
+	const missingLegacy = credentialsFor(new Map([[workRef, SECRET_B]]));
+	const result2 = await queryOpenCodeUsage(makeCtx({ settings, credentials: missingLegacy }), { fetch: fetchImpl });
+	assert.equal(result2.configured, true);
+	assert.equal(result2.failed, undefined);
+	assertSingleActive(result2.source);
+	assert.equal(result2.source.accounts.length, 2);
+	assert.equal(result2.source.accounts[0].active, true);
+	assert.equal(result2.source.accounts[0].available, false);
+	assert.equal(result2.source.accounts[0].failure, "missing-credential");
+	assert.equal(result2.source.accounts[1].available, true);
+	assert.equal(result2.source.windows, undefined);
+	const body = await queryAccountUsage(makeCtx({ settings, credentials: missingLegacy }), {
+		fetch: fetchImpl,
+		loadCodexConnect: async () => { throw new Error("missing"); },
+	});
+	assert.equal(body.failedCount, 0);
+	assert.equal(body.availableCount, 1);
+	assert.equal(body.failures, undefined);
+	assert.equal(JSON.stringify(body).includes(legacyRef), false);
+});
+
+test("#230 OpenCode Go：单账号 legacy 路径先尊重 llm-opencode-go.apiKeyEnv，再回退旧 llm-pi-ai/record/env 链", async () => {
+	const newRef = "DSH_OPENCODE_GO_ACCOUNT_LEGACY_SINGLE";
+	const oldRef = "OPENCODE_GO_LEGACY_TEST_KEY";
+	let authSeen;
+	const fetchImpl = async (_url, init) => {
+		authSeen = init.headers.authorization;
 		return jsonResponse(openCodeUsage(10, 20, 30));
 	};
-	const ctx = makeCtx({
-		settings: goSettings(undefined, "DSH_OPENCODE_GO_ACCOUNT_MISSING"),
-		credentials: goCredentials(),
-	});
-	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
-	const source = result.source;
-	assertSingleActive(source);
-	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
-	assert.deepEqual(source.accounts.map((a) => a.active), [true, false, false]);
-	assert.equal(source.accounts[0].available, true);
+	const settings = settingsWithRows([
+		["llm-opencode-go", { apiKeyEnv: newRef, accounts: [] }],
+		["llm-pi-ai", { providers: { "opencode-go": { apiKeyEnv: oldRef } } }],
+	]);
+	// 两个 ref 都有凭据时优先用 llm-opencode-go.apiKeyEnv。
+	const both = await queryOpenCodeUsage(makeCtx({
+		settings,
+		credentials: credentialsFor(new Map([[newRef, SECRET_A], [oldRef, SECRET_B]])),
+	}), { fetch: fetchImpl });
+	assert.equal(both.configured, true);
+	assert.equal(both.source.accounts, undefined);
+	assert.equal(authSeen, `Bearer ${SECRET_A}`);
+	assert.deepEqual(both.source.windows.map((w) => w.remainingPercent), [90, 80, 70]);
 
-	const allFail = async () => jsonResponse({ error: "nope" }, { ok: false, status: 500 });
-	const result2 = await queryOpenCodeUsage(ctx, { fetch: allFail });
-	assertSingleActive(result2.source);
-	assert.deepEqual(result2.source.accounts.map((a) => a.active), [true, false, false], "全部失败回退首个账号");
-	assert.equal(result2.source.windows, undefined);
+	// 首选 ref 缺凭据时回退旧 llm-pi-ai 链。
+	const fallback = await queryOpenCodeUsage(makeCtx({
+		settings,
+		credentials: credentialsFor(new Map([[oldRef, SECRET_B]])),
+	}), { fetch: fetchImpl });
+	assert.equal(fallback.configured, true);
+	assert.equal(fallback.source.accounts, undefined);
+	assert.equal(authSeen, `Bearer ${SECRET_B}`, "首选 ref 不可用时回退旧链");
+
+	// llm-opencode-go 存在但省略 apiKeyEnv：按插件 accountRefOf 默认 OPENCODE_API_KEY。
+	const defaultSettings = settingsWithRows([["llm-opencode-go", { accounts: null }]]);
+	const defaultRef = await queryOpenCodeUsage(makeCtx({
+		settings: defaultSettings,
+		credentials: credentialsFor(new Map([["OPENCODE_API_KEY", SECRET_C]])),
+	}), { fetch: fetchImpl });
+	assert.equal(defaultRef.source.accounts, undefined);
+	assert.equal(authSeen, `Bearer ${SECRET_C}`);
+
+	// 仅靠旧链（无 llm-opencode-go 配置）时仍兼容旧行为。
+	const oldOnlySettings = settingsWithRows([[
+		"llm-pi-ai",
+		{ providers: { "opencode-go": { apiKeyEnv: oldRef } } },
+	]]);
+	const oldOnly = await queryOpenCodeUsage(makeCtx({
+		settings: oldOnlySettings,
+		credentials: credentialsFor(new Map([[oldRef, SECRET_B]])),
+	}), { fetch: fetchImpl });
+	assert.equal(oldOnly.source.accounts, undefined);
+	assert.equal(authSeen, `Bearer ${SECRET_B}`);
+});
+
+test("#230 OpenCode Go P2：整体预算可配置，超预算未完成账号按账号级 timeout 收口且不拖死整源", async () => {
+	assert.equal(OPENCODE_ACCOUNT_TIMEOUT_MS, 15_000);
+	assert.equal(OPENCODE_MULTI_ACCOUNT_BUDGET_MS, 60_000);
+	const settings = goSettings();
+	const credentials = goCredentials();
+	// 活动账号 B 与 team-shared C 挂起且忽略 abort；A 立即成功。
+	const fetchImpl = async (_url, init) => {
+		if (init.headers.authorization === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
+		return new Promise(() => {});
+	};
+	const started = Date.now();
+	const result = await queryOpenCodeUsage(makeCtx({ settings, credentials }), {
+		fetch: fetchImpl,
+		budgetMs: 60,
+		timeoutMs: 5_000,
+	});
+	const elapsed = Date.now() - started;
+	assert.ok(elapsed < 1_000, `到预算应及时收口（实际 ${elapsed}ms）`);
+	assert.equal(result.configured, true);
+	assert.equal(result.failed, undefined, "账号级 timeout 不计来源级失败");
+	assertSingleActive(result.source);
+	// 活动账号 B 在前且 timeout；A 可用；C timeout。
+	assert.deepEqual(result.source.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
+	assert.equal(result.source.accounts[0].active, true);
+	assert.equal(result.source.accounts[0].available, false);
+	assert.equal(result.source.accounts[0].failure, "timeout");
+	assert.equal(result.source.accounts[1].available, true);
+	assert.equal(result.source.accounts[1].windows[0].remainingPercent, 90);
+	assert.equal(result.source.accounts[2].available, false);
+	assert.equal(result.source.accounts[2].failure, "timeout");
+	assert.equal(result.source.windows, undefined, "活动账号失败时 top-level 配额字段省略");
+	const body = await queryAccountUsage(makeCtx({ settings, credentials }), {
+		fetch: fetchImpl,
+		budgetMs: 60,
+		timeoutMs: 5_000,
+		loadCodexConnect: async () => { throw new Error("missing"); },
+	});
+	assert.equal(body.failedCount, 0, "预算超时属于账号级失败：来源保留、可缓存");
+	assert.equal(body.availableCount, 1);
+
+	// 单账号超时独立于整体预算：6 个账号、并发 4，前 4 个挂起；预算 80ms 内排队账号也按 timeout 收口。
+	const accounts = Array.from({ length: 6 }, (_, i) => ({
+		id: `acc-hang-${i}`,
+		name: `hang-${i}`,
+		apiKeyEnv: `DSH_OPENCODE_GO_ACCOUNT_HANG${i}`,
+	}));
+	const hangMap = new Map(accounts.map((a, i) => [a.apiKeyEnv, `secret-hang-${i}`]));
+	const allHang = async () => new Promise(() => {});
+	const startedAll = Date.now();
+	const allResult = await queryOpenCodeUsage(makeCtx({
+		settings: goSettings(accounts, "DSH_OPENCODE_GO_ACCOUNT_HANG0"),
+		credentials: credentialsFor(hangMap),
+	}), { fetch: allHang, budgetMs: 80, timeoutMs: 5_000 });
+	const allElapsed = Date.now() - startedAll;
+	assert.ok(allElapsed < 1_000, `排队账号也应被预算收口（实际 ${allElapsed}ms）`);
+	assert.equal(allResult.configured, true);
+	assert.equal(allResult.failed, undefined);
+	assertSingleActive(allResult.source);
+	assert.equal(allResult.source.accounts.length, 6);
+	for (const account of allResult.source.accounts) {
+		assert.equal(account.available, false);
+		assert.equal(account.failure, "timeout");
+	}
 });
 
 test("#230 OpenCode Go：并发有界（≤4）且保持设置顺序", async () => {

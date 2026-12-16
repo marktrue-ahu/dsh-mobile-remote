@@ -382,6 +382,8 @@ void main() {
     // 点击字段展开：仅内联面板出现、边框 brand、chevron expand_less。
     await _tapVisible(tester, _trigger('opencode-go'));
     expect(_panel('opencode-go'), findsOneWidget);
+    final panelDecoration = tester.widget<Container>(_panel('opencode-go')).decoration! as BoxDecoration;
+    expect(panelDecoration.boxShadow, DshTheme.shadow, reason: '面板阴影复用卡片主题 token');
     expect(
       find.descendant(
         of: _trigger('opencode-go'),
@@ -910,6 +912,8 @@ void main() {
     final backend = _UsageBackend();
     await _pumpUsage(tester, backend, theme: DshTheme.dark());
     await _tapVisible(tester, _trigger('opencode-go'));
+    final darkPanelDecoration = tester.widget<Container>(_panel('opencode-go')).decoration! as BoxDecoration;
+    expect(darkPanelDecoration.boxShadow, DshTheme.shadowDark);
     final palette = DshPalette.of(DshSkin.dsh, Brightness.dark);
     final triggerContainer = tester.widget<Container>(
       find
@@ -1151,5 +1155,33 @@ void main() {
     expect(_inTrigger('opencode-go', '当前'), findsOneWidget);
     expect(find.byKey(const ValueKey('usage-account-readonly-opencode-go')), findsNothing);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('P2：accountUsage 默认超时 90s（晚于服务端 60s 整体预算），30s 不再提前失败', (tester) async {
+    final api = Api(
+      client: MockClient((request) => Completer<http.Response>().future),
+    )..baseUrl = 'http://issue230-timeout.test'
+      ..path = '/m'
+      ..token = '';
+    Object? error;
+    var done = false;
+    final future = api.accountUsage().then(
+      (_) {
+        done = true;
+      },
+      onError: (Object e) {
+        error = e;
+      },
+    );
+    await tester.pump(const Duration(seconds: 30));
+    expect(error, isNull, reason: '旧 30s 默认超时不应再先于服务端预算触发');
+    expect(done, isFalse);
+    await tester.pump(const Duration(seconds: 59));
+    expect(error, isNull, reason: '89s 时仍未超时');
+    expect(done, isFalse);
+    await tester.pump(const Duration(seconds: 2));
+    await future;
+    expect(error, isA<TimeoutException>());
+    expect(done, isFalse);
   });
 }
