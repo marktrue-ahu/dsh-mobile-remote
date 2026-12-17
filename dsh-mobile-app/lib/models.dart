@@ -430,6 +430,8 @@ class UsageSourceAccount {
   final String? maskedEmail;
   final bool active;
   final bool available;
+  /// issue #235：电脑端停用的账号（dsh-opencode-go 0.7.3 `enabled:false` 投影）；仅 JSON true 生效。
+  final bool disabled;
   final String? failure;
   final List<UsageWindow> windows;
   final UsageCredits? credits;
@@ -441,6 +443,7 @@ class UsageSourceAccount {
     this.maskedEmail,
     this.active = false,
     this.available = true,
+    this.disabled = false,
     this.failure,
     this.windows = const [],
     this.credits,
@@ -466,6 +469,7 @@ class UsageSourceAccount {
       available: j['available'] is bool
           ? j['available'] as bool
           : failure == null,
+      disabled: j['disabled'] == true,
       failure: failure,
       windows: rawWindows is List
           ? rawWindows

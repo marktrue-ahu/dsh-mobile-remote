@@ -317,6 +317,8 @@ class UsageDetailViewState extends State<UsageDetailView> {
     final selected = accounts.isEmpty ? null : _selectedAccountOf(source);
     final active = accounts.isEmpty ? null : _activeAccountOf(source);
     final isOpen = multiSelector && _openAccountSourceId == source.id;
+    // issue #235：停用账号优先于「不可用」等状态；单账号停用不显示选择器，改显示非交互身份行。
+    final allAccountsDisabled = accounts.isNotEmpty && accounts.every((account) => account.disabled);
     final viewingNonActive = multiSelector &&
         selected != null &&
         active != null &&
@@ -347,7 +349,7 @@ class UsageDetailViewState extends State<UsageDetailView> {
                   ),
                 ),
               ),
-              if (!source.available)
+              if (!source.available && !allAccountsDisabled)
                 _statusChip(
                   L10n.t('不可用', 'Unavailable'),
                   DshColors.warn(context),
@@ -373,7 +375,10 @@ class UsageDetailViewState extends State<UsageDetailView> {
             const SizedBox(height: 14),
             _accountBody(source, selected),
           ] else ...[
-            if (source.account != null) ...[
+            if (!multiSelector && selected != null && selected.disabled && source.kind != 'balance') ...[
+              const SizedBox(height: 10),
+              _singleDisabledIdentity(source, selected),
+            ] else if (source.account != null) ...[
               const SizedBox(height: 5),
               Text(
                 [source.account!.displayName, source.account!.maskedEmail]
@@ -396,15 +401,51 @@ class UsageDetailViewState extends State<UsageDetailView> {
     );
   }
 
+  /// 单一停用账号（无下拉选择器）：标题下非交互身份行，label + 中性「已停用」徽标（issue #235 §3/§4）。
+  Widget _singleDisabledIdentity(UsageSource source, UsageSourceAccount account) {
+    final ink = DshColors.ink(context);
+    final ink2 = DshColors.ink2(context);
+    final rawLabel = account.label.trim();
+    final label = rawLabel.isEmpty ? '—' : rawLabel;
+    return Semantics(
+      key: ValueKey('usage-account-identity-${source.id}'),
+      container: true,
+      label: L10n.lang == 'en' ? '$label, disabled' : '$label，已停用',
+      excludeSemantics: true,
+      child: Row(
+        children: [
+          Expanded(
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              softWrap: false,
+              style: TextStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: ink,
+                height: 1.25,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          _statusChip(L10n.t('已停用', 'Disabled'), ink2, alpha: 0.10),
+        ],
+      ),
+    );
+  }
+
   // ── issue #230：多账号选择器（内联展开列表；仅页面内状态，不写宿主/不持久化） ──
 
   UsageSourceAccount? _defaultAccount(List<UsageSourceAccount> accounts) {
     if (accounts.isEmpty) return null;
     for (final account in accounts) {
-      if (account.active) return account;
+      if (!account.disabled && account.active) return account;
     }
     for (final account in accounts) {
-      if (account.failure == null && account.available) return account;
+      if (!account.disabled && account.failure == null && account.available) {
+        return account;
+      }
     }
     return accounts.first;
   }
@@ -423,7 +464,8 @@ class UsageDetailViewState extends State<UsageDetailView> {
 
   UsageSourceAccount? _activeAccountOf(UsageSource source) {
     for (final account in source.accounts) {
-      if (account.active) return account;
+      // 停用账号永远不作为当前账号（优先于矛盾数据 active:true）。
+      if (!account.disabled && account.active) return account;
     }
     return null;
   }
@@ -443,7 +485,7 @@ class UsageDetailViewState extends State<UsageDetailView> {
   }
 
   bool _accountFailed(UsageSourceAccount account) =>
-      account.failure != null || !account.available;
+      !account.disabled && (account.failure != null || !account.available);
 
   void _toggleAccountPanel(String sourceId) {
     setState(() {
@@ -464,25 +506,33 @@ class UsageDetailViewState extends State<UsageDetailView> {
     String label,
     String? email,
     bool isActive,
+    bool disabled,
   ) {
     if (L10n.lang == 'en') {
       return '${source.title} account selector, viewing $label'
           '${email != null ? ', $email' : ''}'
-          '${isActive ? ', current account' : ''}. '
+          '${disabled ? ', disabled' : (isActive ? ', current account' : '')}. '
           'Double-tap to expand/collapse the account list.';
     }
     return '${source.title} 账号选择器，正在查看 $label'
         '${email != null ? '，$email' : ''}'
-        '${isActive ? '，当前账号' : ''}。双击展开/收起账号列表。';
+        '${disabled ? '，已停用' : (isActive ? '，当前账号' : '')}。双击展开/收起账号列表。';
   }
 
   String _optionSemantics(
     String label,
     String? email,
     bool isActive,
+    bool disabled,
     String? failure,
     bool available,
   ) {
+    if (disabled) {
+      if (L10n.lang == 'en') {
+        return '$label${email != null ? ', $email' : ''}, disabled';
+      }
+      return '$label${email != null ? '，$email' : ''}，已停用';
+    }
     final unsupported = failure == 'unsupported-multi-account';
     final failed = failure != null || !available;
     if (L10n.lang == 'en') {
@@ -510,13 +560,15 @@ class UsageDetailViewState extends State<UsageDetailView> {
     final bg = Theme.of(context).scaffoldBackgroundColor;
     final label = _accountLabel(source, account);
     final email = _accountEmail(account);
+    final disabled = account.disabled;
+    final showActive = !disabled && isActive;
     void toggle() => _toggleAccountPanel(source.id);
     return Semantics(
       key: ValueKey('usage-account-trigger-${source.id}'),
       container: true,
       button: true,
       expanded: isOpen,
-      label: _triggerSemantics(source, label, email, isActive),
+      label: _triggerSemantics(source, label, email, showActive, disabled),
       onTap: toggle,
       excludeSemantics: true,
       child: Container(
@@ -568,7 +620,14 @@ class UsageDetailViewState extends State<UsageDetailView> {
                     ],
                   ),
                 ),
-                if (isActive) ...[
+                if (disabled) ...[
+                  const SizedBox(width: 6),
+                  _statusChip(
+                    L10n.t('已停用', 'Disabled'),
+                    ink2,
+                    alpha: 0.10,
+                  ),
+                ] else if (showActive) ...[
                   const SizedBox(width: 6),
                   _statusChip(L10n.t('当前', 'Current'), DshColors.ok(context)),
                 ],
@@ -679,13 +738,17 @@ class UsageDetailViewState extends State<UsageDetailView> {
     final brandSoft = DshColors.brandSoft(context);
     final label = _accountLabel(source, account);
     final email = _accountEmail(account);
-    final isActive = active != null && account.id == active.id;
+    final disabled = account.disabled;
+    final isActive = !disabled && active != null && account.id == active.id;
     final failure = account.failure;
     final isUnsupported = failure == 'unsupported-multi-account';
     final failed = _accountFailed(account);
     final chips = <Widget>[
-      if (isActive) _statusChip(L10n.t('当前', 'Current'), DshColors.ok(context)),
-      if (failed)
+      if (disabled)
+        _statusChip(L10n.t('已停用', 'Disabled'), ink2, alpha: 0.10),
+      if (!disabled && isActive)
+        _statusChip(L10n.t('当前', 'Current'), DshColors.ok(context)),
+      if (!disabled && failed)
         isUnsupported
             ? _statusChip(
                 L10n.t('暂不可查看', 'Not viewable yet'),
@@ -705,7 +768,7 @@ class UsageDetailViewState extends State<UsageDetailView> {
       container: true,
       button: true,
       selected: selected,
-      label: _optionSemantics(label, email, isActive, failure, account.available),
+      label: _optionSemantics(label, email, isActive, disabled, failure, account.available),
       onTap: onTap,
       excludeSemantics: true,
       child: Container(
@@ -820,6 +883,8 @@ class UsageDetailViewState extends State<UsageDetailView> {
   };
 
   Widget _accountBody(UsageSource source, UsageSourceAccount account) {
+    // issue #235：停用优先于 failure/不可用/配额字段；显示固定中性文案，无进度条/额度/窗口。
+    if (account.disabled) return _disabledBlock();
     final failure = account.failure;
     final effectiveFailure = failure ?? (!account.available ? '' : null);
     if (effectiveFailure != null) {
@@ -843,12 +908,12 @@ class UsageDetailViewState extends State<UsageDetailView> {
     );
   }
 
-  Widget _unsupportedBlock() {
+  Widget _neutralAccountBlock({required Key key, required String text}) {
     final ink2 = DshColors.ink2(context);
     final line = DshColors.line(context);
     final bg = Theme.of(context).scaffoldBackgroundColor;
     return Semantics(
-      key: const ValueKey('usage-account-unsupported'),
+      key: key,
       container: true,
       liveRegion: true,
       child: Container(
@@ -871,7 +936,7 @@ class UsageDetailViewState extends State<UsageDetailView> {
             const SizedBox(width: 8),
             Expanded(
               child: Text(
-                _failureCopy('unsupported-multi-account'),
+                text,
                 style: TextStyle(fontSize: 12.5, height: 1.4, color: ink2),
               ),
             ),
@@ -880,6 +945,19 @@ class UsageDetailViewState extends State<UsageDetailView> {
       ),
     );
   }
+
+  Widget _unsupportedBlock() => _neutralAccountBlock(
+        key: const ValueKey('usage-account-unsupported'),
+        text: _failureCopy('unsupported-multi-account'),
+      );
+
+  Widget _disabledBlock() => _neutralAccountBlock(
+        key: const ValueKey('usage-account-disabled-body'),
+        text: L10n.t(
+          '此账号已在电脑端停用，不查询额度。',
+          'This account is disabled on your computer; its quota is not queried.',
+        ),
+      );
 
   Widget _failureBlock(String code) {
     final ink = DshColors.ink(context);
