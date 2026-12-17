@@ -256,6 +256,18 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "ownSignatureSha256" -> result.success(signatureSha256(packageName))
+                    // GitLab #236：读取当前已安装 base APK 的文件 SHA-256（流式，后台线程）。
+                    "installedApkSha256" -> {
+                        fileIoExecutor.execute {
+                            val hash = installedApkSha256()
+                            mainHandler.post {
+                                try {
+                                    result.success(hash)
+                                } catch (_: Exception) {
+                                }
+                            }
+                        }
+                    }
                     "apkSignatureSha256" -> {
                         val path = call.argument<String>("path")
                         if (path.isNullOrBlank()) {
@@ -745,6 +757,36 @@ class MainActivity : FlutterActivity() {
 
     private fun sha256Hex(bytes: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+
+    /**
+     * 本机已安装 base APK（applicationInfo.sourceDir）的文件 SHA-256，GitLab #236。
+     * 流式计算，不整包读入内存；不记录/返回路径或内容，失败保守返回 null。
+     */
+    private fun installedApkSha256(): String? = try {
+        val source = applicationInfo.sourceDir
+        if (source.isNullOrBlank()) null else fileSha256Hex(File(source))
+    } catch (_: Exception) {
+        null
+    }
+
+    private fun fileSha256Hex(file: File): String? = try {
+        if (!file.isFile) {
+            null
+        } else {
+            val digest = MessageDigest.getInstance("SHA-256")
+            file.inputStream().use { input ->
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = input.read(buffer)
+                    if (read < 0) break
+                    if (read > 0) digest.update(buffer, 0, read)
+                }
+            }
+            digest.digest().joinToString("") { "%02x".format(it) }
+        }
+    } catch (_: Exception) {
+        null
+    }
 
     private fun installApkFile(path: String) {
         val updateDir = File(cacheDir, "dsh-update").canonicalFile

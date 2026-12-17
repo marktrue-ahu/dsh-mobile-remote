@@ -106,6 +106,53 @@ UpdateVerdict verdictFor({required AppVersion local, required AppVersion remote}
   return UpdateVerdict.upToDate;
 }
 
+/// 归一化 SHA-256：去空白并转小写，仅接受 64 位十六进制；其余返回 null（保守不用于更新判定）。
+String? normalizeSha256Hex(String? value) {
+  if (value == null) return null;
+  final normalized = value.trim().toLowerCase();
+  if (!_digest.hasMatch(normalized)) return null;
+  return normalized;
+}
+
+/// 配对插件版本是否为预发布/本地通道（含 SemVer prerelease `-`，如 `-alpha.N`/`-rc.N`）。
+/// 非法/空版本与稳定版一律 false（stable 永久不因同版本不同内容提示更新）。
+bool isPrereleasePluginVersion(String version) {
+  var s = version.trim();
+  if (s.startsWith('v')) s = s.substring(1).trim();
+  if (!_pluginVersionPattern.hasMatch(s)) return false;
+  final plus = s.indexOf('+');
+  final core = plus >= 0 ? s.substring(0, plus) : s;
+  return core.contains('-');
+}
+
+/// 同版本内容哈希更新判定（GitLab #236，仅本地/预发布通道）。
+///
+/// 版本优先：`local < remote` → updateAvailable；`local > remote` → remoteOlder（防降级优先）。
+/// 仅当 local/remote 的 core 与 build **完全相等**且显式带 build、配对插件版本为预发布、
+/// 远端 App sha256 与本机已安装 APK sha256 均为合法 64 hex 时：
+/// - 二者不同 → updateAvailable（同版本、不同内容）；
+/// - 相同 / 本机 hash 读取失败或非法 / 非预发布 / 远端 sha 非法 → upToDate（保守）。
+///
+/// 不伪造 manifest 版本；下载后的 size/sha256/签名校验与既有安装确认流程保持不变。
+UpdateVerdict verdictForContentHash({
+  required AppVersion local,
+  required AppVersion remote,
+  required String pluginVersion,
+  required String? remoteAppSha256,
+  required String? installedApkSha256,
+}) {
+  final base = verdictFor(local: local, remote: remote);
+  if (base != UpdateVerdict.upToDate) return base;
+  if (!local.buildSet || !remote.buildSet) return UpdateVerdict.upToDate;
+  if (!isPrereleasePluginVersion(pluginVersion)) return UpdateVerdict.upToDate;
+  final remoteHash = normalizeSha256Hex(remoteAppSha256);
+  final installedHash = normalizeSha256Hex(installedApkSha256);
+  if (remoteHash == null || installedHash == null) return UpdateVerdict.upToDate;
+  return remoteHash == installedHash
+      ? UpdateVerdict.upToDate
+      : UpdateVerdict.updateAvailable;
+}
+
 /// Immutable identities from one normalized publishing manifest, not a source/latest pointer.
 @immutable
 class ReleaseArtifact {

@@ -837,6 +837,10 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
     // App 回到前台：主动探测电脑端在线状态（PC 退出/恢复实时反映，无需清后台重进）
     if (state == AppLifecycleState.resumed && _configured) {
       _store.resume().then((_) {
+        // GitLab #236：回到前台且连接确认后静默检查一次 App 更新（未连上不触发）。
+        if (mounted && _store.connState == 'connected') {
+          unawaited(_store.autoCheckAppUpdate());
+        }
         // v2.7.1：错过的也提醒——悬浮球跳转/切回 App 时若有未读（后台期间错过的），
         // 强制弹横幅（绕过防抖；后台时横幅已触发过但用户没看到，基线已同步所以增量不触发）
         if (_store.unread > 0) {
@@ -848,7 +852,20 @@ class _RootScreenState extends State<RootScreen> with WidgetsBindingObserver {
 
   void _boot() {
     _store.connect();
-    _store.refreshAll();
+    unawaited(_autoCheckAfterStartupBootstrap());
+  }
+
+  /// GitLab #236：启动后等 bootstrap 拉取成功（连接就绪）再静默检查 App 更新；
+  /// 连接未就绪/失败/页面已销毁时静默跳过，不阻断启动。
+  Future<void> _autoCheckAfterStartupBootstrap() async {
+    bool ok = false;
+    try {
+      ok = await _store.refreshAll();
+    } catch (_) {
+      return;
+    }
+    if (!ok || !mounted) return;
+    await _store.autoCheckAppUpdate();
   }
 
   /// 首装/无有效主机时的根壳内容：保留 AppBar/Drawer，用户能通过 Drawer

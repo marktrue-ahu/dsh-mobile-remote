@@ -95,6 +95,18 @@
 
 > GitHub 源不经过本插件（App 直连 `api.github.com/repos/201222-L/dsh-mobile-remote/releases/latest`，取首个 `DSH-Remote-*.apk` 资产，`browser_download_url` 直连下载）。
 
+### 2.2 App 更新判定、同版本内容更新与自动检查（issue #236）
+
+本节描述 **App 客户端**的更新判定与确认行为；`manifest.json`、固定发布快照（`currentRelease`/`updateTarget`/`pluginUpdate.release`）的字段契约不变，也不为同版本更新伪造版本号/build 或跳过大小、sha256、签名校验。
+
+- **版本判定不变**：`verdictFor` 先比较 `major.minor.patch` 与 `build`（远端仅显式带 `+build` 时参与）；`local < remote` → `updateAvailable`；`local > remote` → `remoteOlder`（防降级优先，绝不自动降级）；主版本相等且远端未显式带 build 时维持 `upToDate`。
+- **同版本内容更新（仅本地/预发布通道）**：仅当本机与远端的 core（`major.minor.patch`）和 build **完全相等**且均显式带 build、宿主固定发布的配对插件版本 `release.plugin.version` 为**预发布**（含 SemVer prerelease `-`，如 `-alpha.N`/`-rc.N`；stable 版本永不因同版本不同内容提示更新）、且远端 `release.app.sha256` 为合法 64 位十六进制时，读取**本机已安装 base APK 的 SHA-256** 与 `release.app.sha256` 比较：不同 → `updateAvailable`（候选仍为同一 App 版本与 build、携带远端 sha、size、url 与完整固定快照）；相同 → `upToDate`；本机 hash 读取失败/非法/非预发布/远端 sha 非法 → 保守 `upToDate`；`remoteOlder` 优先级高于上述比较。正常版本更新（远端版本更高）与防降级判定不使用本机 hash，也不因该通道受限。
+- **本机 APK 哈希来源**：Android 原生 `MainActivity` 的 `dsh/update` 通道新增 `installedApkSha256`：对 `applicationInfo.sourceDir` 做**流式计算** SHA-256，返回小写 hex；文件不存在/IO 异常/旧原生实现未提供时返回 `null`，不打印也不返回路径或内容。Dart `NativeUpdate.installedApkSha256()` 在非 Android/异常时返回 `null`；`AppStore` 支持注入本机 hash provider（测试用），默认走 `NativeUpdate`。只有版本相等且满足预发布/远端摘要合法条件时才读取本机 hash（避免每次检查都对大 APK 做哈希）。
+- **候选与安装流程沿用**：同版本候选仍带 `sha256`，`containsCandidate`/`appUpdateGate`/journal 固定快照身份继续生效；下载缓存键使用候选 sha（各内容各自一份）；下载后仍校验 `size`、`sha256`、APK 签名与自身一致，并经 `NativeUpdate.installApk` 拉起系统安装器（Android 仍弹确认，非静默安装）；`beforeInstall` 复核插件状态不变。
+- **安装后内容确认**：`_verifyInstalledApp` 在本机 `core/build == target` 时不再仅凭 `compareAppVersion == 0` 判成功：必须同时确认（a）当前已安装 APK SHA-256 与 `release.app.sha256` 相同且（b）配对插件健康（与既有健康/回滚门禁一致），才进入 `done` 并清除 journal/candidate；hash 不同或读取失败时保留 journal/candidate，并提示“安装尚未完成…可重试”（取消/失败/未完成安装不得误判为已更新）。普通版本更新同样执行内容确认；安装器取消/失败后的重试、App 重启后的确认与插件健康/回滚语义保持既有行为（不产生自动弹窗循环，用户可从横幅/设置重试或选择取消并重新检查）。
+- **自动静默检查接线**：生产触发点为（1）App 启动且 bootstrap 拉取成功（`RootScreen` 等待 `refreshAll()` 返回成功）后；（2）App 回到前台且 `store.resume()` 确认连接 `connected` 后。由 `AppStore.autoCheckAppUpdate` 统一守卫（未配置连接、已销毁、手动/自动检查进行中、并发已存在在飞任务、10 秒内已自动检查均跳过；失败静默且不改变 `updateChecking` 残留），调用 `Updater.autoCheckSilent`；仅命中 `updateAvailable` 时写入 `updateCandidate` 供首页「发现新版本」横幅展示（同版本候选显示同一 App 版本号）；不递归触发 bootstrap/刷新、不改变手动「检查 App 更新」、两端门禁或更新接续语义。旧宿主无固定发布且主机清单不可用时静默无候选。
+- **边界**：同版本内容更新只在已安装构建包含本判定逻辑且宿主提供预发布固定发布时生效；首次需手动安装包含本逻辑的 APK。Android 系统安装器是否允许同 versionCode 覆盖由系统决定，App 不伪造版本号绕过；若被拒需手动重装或后续改为递增版本策略。上述更新判定/确认/自动检查不改变任何服务端端点字段。
+
 ## 3. 端点详述（v1 既有端点）
 ### 3.1 GET /m/api/bootstrap
 

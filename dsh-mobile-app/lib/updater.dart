@@ -267,10 +267,16 @@ class Updater {
   static Future<void> autoCheckSilent(AppStore store) async {
     if (store.updateChecking) return;
     store.updateChecking = true;
-    final o = await check(store);
-    store.updateChecking = false;
-    if (o.verdict == UpdateVerdict.updateAvailable && o.candidate != null) {
-      store.setUpdateCandidate(o.candidate);
+    try {
+      final o = await check(store);
+      if (o.verdict == UpdateVerdict.updateAvailable && o.candidate != null) {
+        store.setUpdateCandidate(o.candidate);
+      }
+    } catch (e) {
+      // 自动检查不得阻断启动/回前台/连接恢复：异常只记日志并静默跳过。
+      AppLog.instance.warn('Update: 自动检查失败（已忽略）$e');
+    } finally {
+      store.updateChecking = false;
     }
   }
 
