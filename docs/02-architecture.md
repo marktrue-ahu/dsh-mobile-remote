@@ -69,6 +69,7 @@ graph TB
 | 认证 | 口令比对（常量时间，`X-Mobile-Token` 头）→ 401 语义 |
 | 二维码 | `qrcode` 生成 PNG（桌面设置页扫码用） |
 | 地址发现 | `os.networkInterfaces()` 枚举 IPv4（含虚拟组网段，过滤 VMware 等虚拟网卡），port 取自 `lanBridge.port`（桥监听成功时）否则 `ctx.webServer.port` |
+| 会话文件浏览·关联检出（#233） | `lib/session-file-roots.js` + `lib/index.js`：从会话 cwd 用宿主可信 Git 发现主检出/链接工作树（含仓库外），根 id 不透明、每次读取重验；`/file-roots`、`/session-directories`、`/session-files`、`/session-image` 只读端点；目录/文件/图片读取走句柄绑定路径守卫（逐段 lstat 拒符号链接、`/proc/self/fd` 身份复核、同 fd 读取）；旧 `/directories`、`/files`、`/workspace-image` 不接 rootId |
 
 ### 4.2 客户端（`dsh-mobile-app` Flutter + `lib/client.js` 桌面模块）
 | 模块 | 职责 |
@@ -78,6 +79,7 @@ graph TB
 | App 通知页 | turn/end 分类通知（完成/失败/需回答）、已读持久化、未读角标 |
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |
 | App 设置 | 用量与额度（DeepSeek / Codex / OpenCode Go）、充值/DeepSeek 金额预警、默认预设、深色模式、诊断、重新配置 |
+| App 会话文件浏览（#233） | `session_file_roots.dart` 根 DTO/展示名/选择结果转换；`session_files_controller.dart` 双读链（旧单根 cwd 协议 / 新 `{rootId, relativePath}` 根坐标协议）与根切换/回退/迟到响应丢弃；`screens/session_files_screen.dart` 多根切换字段+内联列表、只读提示、失效回退错误条；下载记录 v2 按 `{hostId,sessionId,rootId,relativePath}` 隔离断点；图片缓存按 rootId 隔离 |
 | 桌面客户端模块（`client.js`） | dsh 设置页「连接移动端设备」：拉取 `/m/api/qr-config` 展示二维码 |
 
 ## 5. 核心时序
@@ -247,3 +249,32 @@ sequenceDiagram
 - 连接自愈（v2.4.1~v2.5.1）：bootstrap `server.urls` 收集全部地址（局域网 + 蒲公英/虚拟组网，排除 169.254/16 链路本地与 VMware 虚拟网卡）；SSE 心跳看门狗（45s 无心跳强制重建）+ 超时即轮换（黑洞地址约 10s 故障切换）；下拉刷新「探测 → 自愈 → 拉数据」；SSE 周期断连经实测系手机息屏 Doze（屏亮自动重连+唤醒重同步，非缺陷）
 - 通知：App 内通知中心实时角标（SSE 推送）；后台系统级提醒依赖 Phase 2 推送桥（App 不保活长连接）
 - 用量与额度：设置页进入时调用 `/m/api/account-usage`；服务端并发查询 DeepSeek、dsh-codex-connect Codex 账户（当前活动账户有额度，其余账号仅列出占位；宿主级代理配置错误保持来源级失败）、OpenCode Go（对齐 dsh-opencode-go 0.7.3 账号契约：多账号按设置顺序只读查看全部账号；停用账号 `disabled:true/available:false/active:false` 不查询、不占凭据与预算，全停用仍返回来源且无 active/顶层配额、不计 failedCount；活动账号镜像 previewRefOf（命中非首项/未命中回退首账号/命中停用回退首个启用/全停用无 active），不合成 legacy 账号；读取 profile 插件条目 id `opencode-go` 设置行，缺失时兼容回退 `llm-opencode-go`；账号显示名内完整邮箱脱敏后返回；单账号 15s、并发 ≤4、整体预算 60s，到预算按账号级 timeout 收口），并只返回本轮成功来源（账号级失败保留来源、不计来源级失败）。额度查询为只读投影，凭据停留在电脑端；App 端仅运行期缓存/复用初始快照与页面内账号查看选择（不持久化、不切换宿主活动账号），`accountUsage` 客户端默认超时 90s（大于服务端预算），配额窗口不聚合。
+
+## 15. 会话文件浏览·关联检出（GitLab #233）
+
+**问题**：会话文件浏览此前只以「会话 cwd」为浏览根；同一仓库的其它工作树（常位于仓库外，如 `dsh-mobile-remote-worktrees/*`）无法只读浏览。需求要求在不改变会话 cwd/Git 导航/写操作的前提下，提供**文件浏览根切换**：会话目录 + 主检出 + 全部已登记链接工作树。完整 API 契约见 `docs/03-api.md` §6.33。
+
+**服务端分层**
+- `lib/session-file-roots.js`（新增 helper，纯 Node + `node:child_process`/`node:fs`）：
+  - 根发现：以 canonical 会话 cwd 运行受控 Git（固定参数、`shell:false`、清理覆盖环境、禁 pager/可选锁/fsmonitor、不绕过 safe.directory；单条 2s/1MiB、总预算 6s、并发 ≤4、可取消；同会话同轮在途发现合并，不缓存已完成结果）；严格解析 `worktree list --porcelain -z`；逐候选做真实目录/可读可遍历/重查 `show-toplevel`/common-dir/`.git` 回指校验；产出 `cwd` 根 + 主根 + 链接根（含 detached/locked，跳过 prunable/缺失/不可读）。根 id = base64url(SHA256(规范元组))，不含分支/序号，是选择器不是授权令牌。
+  - 根内安全浏览：`validateBrowseRelativePath`（单次解码后拒残余编码、绝对/盘符/反斜杠/冒号/空段/`.`/`..`/`.git` 别名）；`openBoundDirectory` / `listBrowseDirectory` / `openBrowseFile` / `readOpenedFileBytes`（逐段 lstat + `O_NOFOLLOW|O_DIRECTORY` 打开子目录，核对 fstat 身份与 `/proc/self/fd/N` 实际路径；目录列举经已验证目录 fd 枚举、子项 nofollow、回包前复验身份/路径；文件读取绑定同一打开 fd 流式输出；图片从同一 fd 有界读取）。
+  - 平台门控：仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 宣告 `files.checkoutRoots=1` 并开放端点；其它平台 fail-closed（`503 file-roots-unavailable`）。
+- `lib/index.js` 接入：
+  - `FILES_CAPABILITIES` 经 `filesCapabilityObject` 附带 `checkoutRoots: 1`（bootstrap 与 SSE hello 共用）。
+  - `resolveSessionFileContext` 复用既有会话解析（live/dormant/corrupt/read-failed/workspace-not-found）并 canonicalize cwd；`resolveBrowseRoot` 每次读取重解会话与根成员资格（`cwd` 只重验 cwd；其它根只核验「目标 + 当前」）。
+  - 四个只读端点：`GET /file-roots`、`GET /session-directories`、`GET/HEAD /session-files`（复用 `serveFileBytes` 的 Range/If-Range/ETag/206/416/HEAD/下载头语义）、`GET/HEAD /session-image`（复用 `/workspace-image` 的类型/尺寸/像素/大小/ETag 语义，不接受 consentId）。
+  - 旧 `/directories`（含 POST）、`/files`、`/workspace-image`（含 consent）不扩权：带 `rootId` 明拒；新契约绝不回落旧端点/无绝对路径兜底。
+
+**App 分层**
+- `api.dart`：解析 `files.checkoutRoots === 1`；新增 `fileRoots`/`sessionDirectories`/`sessionImage`；`downloadFilePrefix/ToFile` 新增 `rootId`（与绝对路径兼容参数互斥），带 `rootId` 时只构造 `/api/session-files` 请求。
+- `session_file_roots.dart`：`FileRoot` 严格解析、同名同分支/游离顺序号、`SessionFilePickTarget`（cwd→绝对路径交宿主归一化；main/linked→检出相对路径）、`BrowseTarget`（legacy 绝对 / root 坐标）。
+- `session_files_controller.dart`：双读链；新读链把「会话 cwd 展示/旧 cwd 断点恢复」与「`{rootId, relativePath}` 根坐标」分离；状态机覆盖默认当前根、切换回顶层、刷新保持 token/相对目录、预览刷新绑定原根、迟到响应忽略（请求代号 + session/root/path 比对 + 能力位重置）、非 cwd 根失效回退 cwd 顶层并提示一次（清预览/目录，不重放原文件）、网络/5xx 保留选择可重试；`dispose` 清空内存状态，不写 store/偏好/会话 cwd。
+- `screens/session_files_screen.dart`：多根时显示全宽切换字段 + 内联面板（限高约屏高 50% 内部滚动），单根/旧宿主保持 `sf-root` 现有根栏；字段/列表/面包屑只使用 DTO 展示名与分支/游离态，不显示绝对路径；只读提示、回退错误条（`重试` 重拉根列表并重载会话目录）；系统返回先收面板；320px/1.5×/2.0×/深色/英文无溢出，大字号徽标换行；选择模式返回统一映射后的检出相对路径（cwd 根保留绝对路径转换），无法映射禁确认并提示。
+- 下载：`ResumableDownloads` v2 记录以 `{hostId,sessionId,rootId,relativePath}` 派生存储键并写入元数据；`SessionFileDownloadController` 新增 `startRoot`，暂停/重试/Range/If-Range 冻结同一坐标元组，切根不重定向在途任务；不同根同路径断点完全隔离、ETag 不跨根复用（If-Range 不匹配回 200 重置）；旧 v1 无根断点仅在旧 cwd 包含规则下以 `legacyResumePath` 升级恢复且请求仍走 `/api/session-files`，不推断为外部根。
+- 图片预览：`SessionImagePreviewScreen` 在根坐标下走 `sessionImage`，缓存键加入 rootId；读取遇 `file-root-unavailable` 通知父页回退会话目录顶层并提示。
+
+**兼容/降级与边界**
+- 旧 App（无能力位）→ 继续旧协议；新 App 连旧宿主 → 不发新端点、保持旧单根行为；新 App 在新宿主 → 只用 `/api/session-*`，`rootId=cwd` 也走新端点（旧路由带 rootId 被拒）。
+- 不依赖 workspaceRegistry 登记关联检出（允许仓库外链接工作树，但根必须来自会话 cwd 同仓库的 Git 元数据并经校验）；不把本次隔离宣称为整个宿主沙箱（旧目录选择器仍允许主机绝对路径，属既有契约，不在 #233 改动）。
+- 信任边界：只信任宿主维护的 Git 管理数据；不声称抗拥有宿主任意写权限者。根 id 不是秘密/令牌；权限由每次读取的会话重解析 + 成员资格重验 + 根内路径守卫共同约束。
+- 与 #235（用量/停用账号）完全独立：不触碰 `lib/account-usage.js`、`screens/usage_screen.dart`、`models.dart` 等。

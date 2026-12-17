@@ -20,6 +20,7 @@ import '../l10n.dart';
 import '../logger.dart';
 import '../resumable_download.dart';
 import '../session_file_download.dart';
+import '../session_file_roots.dart';
 import '../session_files_controller.dart';
 import '../session_files_logic.dart';
 import '../store.dart';
@@ -205,23 +206,21 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     if (!mounted) return;
     final controller = _downloader;
     if (controller == null) return;
-    if (controller.root != _c.root && _c.root.isNotEmpty) {
-      controller.root = _c.root;
-    }
     setState(() {});
     if (controller.phase == SessionFileDownloadPhase.paused ||
         controller.phase == SessionFileDownloadPhase.failed) {
       unawaited(_refreshPending());
     }
+    final taskKey = controller.taskKey;
     if (controller.phase == SessionFileDownloadPhase.done &&
-        controller.absolutePath != null &&
-        _doneDialogFor != controller.absolutePath) {
-      _doneDialogFor = controller.absolutePath;
+        taskKey != null &&
+        _doneDialogFor != taskKey) {
+      _doneDialogFor = taskKey;
       unawaited(_showDoneDialog(controller));
     } else if (controller.phase == SessionFileDownloadPhase.failed &&
         controller.failure != null &&
-        controller.absolutePath != null) {
-      final key = '${controller.absolutePath}|${controller.failure!.detail}';
+        taskKey != null) {
+      final key = '$taskKey|${controller.failure!.detail}';
       if (_failureDialogFor != key) {
         _failureDialogFor = key;
         unawaited(_showFailureDialog(controller));
@@ -333,10 +332,23 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   /// 复用 Git 浏览器：history tab 已启用则打开该 tab，否则显示无 TabBar 的独立
   /// 历史视图；返回时回到当前文件预览（本页面未被替换）。
   Future<void> _openFileHistory() async {
-    final path = _c.previewPath;
-    if (path.isEmpty || !_fileHistoryAvailable) return;
+    if (!_fileHistoryAvailable) return;
+    final historyPath = _c.historyPathForPreview();
+    if (historyPath == null || historyPath.isEmpty) {
+      // 无法映射为仓库相对路径：禁确认并提示，不猜绝对路径、不切分支。
+      showToast(
+        context,
+        L10n.t(
+          '无法映射到仓库相对路径，无法使用提交历史',
+          'Cannot map this file to a repository-relative path for commit history',
+        ),
+      );
+      return;
+    }
+    final path = historyPath;
     if (widget.selectionMode) {
-      // 选择模式：把当前预览文件的绝对路径返回给文件历史页，由它 selectFile。
+      // 选择模式：cwd 根返回 cwd 绝对路径（宿主转仓库相对）；main/linked 根返回
+      // 检出相对路径（与 Git 历史入口统一转换）。
       Navigator.of(context).pop(path);
       return;
     }
@@ -398,14 +410,19 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   /// 「返回是往回走一层，而不是直接离开」范式；此前没有这层拦截，右滑会在
   /// 任意深度直接退出整个页面，用户丢掉已下钻的层级。
   bool get _hasInnerLevel =>
-      _c.stage == BrowseStage.preview || (_c.root.isNotEmpty && !_c.atRoot);
+      _c.rootsOpen ||
+      _c.stage == BrowseStage.preview ||
+      (_c.root.isNotEmpty && !_c.atRoot);
 
   /// 系统返回（手势/返回键）触发的"往回走一层"。
   ///
   /// 只在 [_hasInnerLevel] 为真时被调用：退出预览 → 逐级返回上级目录。
   /// 已经在浏览根时 canPop 为真，交给系统正常退出，不会走到这里。
   void _handleBack() {
-    if (_c.stage == BrowseStage.preview) {
+    if (_c.rootsOpen) {
+      // 根列表面板展开时：先收起面板（不返回上级、不离开页面）。
+      _c.closeRoots();
+    } else if (_c.stage == BrowseStage.preview) {
       _c.closePreview();
     } else if (_c.root.isNotEmpty && !_c.atRoot) {
       _c.goUp();
@@ -484,7 +501,7 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       key: const Key('sf-listing'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        _rootBar(),
+        _rootArea(),
         _breadcrumbBar(),
         if (_pendingDownloads.isNotEmpty &&
             !widget.selectionMode &&
@@ -525,7 +542,397 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     );
   }
 
-  /// 浏览根提示：会话工作目录。只读展示——浏览范围由会话决定，不在这里切换。
+  // ── 浏览根区域（GitLab #233）：多根切换控件 / 单根与旧宿主现有根栏 ──
+
+  /// 顶部根区域：仅关联检出根数 >1 时显示切换字段+内联列表；
+  /// 单根/无根/旧宿主保留现有根栏（`sf-root`）；回退错误条在根数降到 1 时仍显示。
+  Widget _rootArea() {
+    final notice = _c.rootNoticeName;
+    if (!_c.showRootSwitcher) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _rootBar(),
+          if (notice != null) _rootFallbackNotice(notice),
+        ],
+      );
+    }
+    final selected = _c.selectedRoot;
+    final viewingCurrent = selected?.current ?? true;
+    final label = _c.selectedRootLabel;
+    final branchText = _rootBranchText(selected);
+    final expanded = _c.rootsOpen;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            button: true,
+            expanded: expanded,
+            label: L10n.t(
+              '文件浏览根：${_rootSemantics(label, branchText, viewingCurrent)}。双击展开或收起关联检出列表。',
+              'Browsing root: ${_rootSemantics(label, branchText, viewingCurrent)}. Double-tap to expand or collapse the checkout list.',
+            ),
+            excludeSemantics: true,
+            child: Material(
+              color: DshColors.surface(context),
+              borderRadius: BorderRadius.circular(DshTheme.radiusSm),
+              child: InkWell(
+                key: const Key('sf-root-switcher'),
+                borderRadius: BorderRadius.circular(DshTheme.radiusSm),
+                onTap: _c.toggleRootsOpen,
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  padding: const EdgeInsets.fromLTRB(10, 8, 8, 8),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(DshTheme.radiusSm),
+                    border: Border.all(
+                      color: expanded
+                          ? DshColors.brand(context)
+                          : DshColors.line(context),
+                      width: expanded ? 1.5 : 1,
+                    ),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(
+                        Icons.work_outline,
+                        size: 16,
+                        color: DshColors.ink3(context),
+                      ),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              label.isEmpty ? '—' : label,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: DshColors.ink(context),
+                                height: 1.25,
+                              ),
+                            ),
+                            if (branchText != null)
+                              Padding(
+                                padding: const EdgeInsets.only(top: 2),
+                                child: _rootBranchLine(
+                                  branchText,
+                                  selected?.detached == true,
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                      if (viewingCurrent) _currentRootBadge(context),
+                      const SizedBox(width: 2),
+                      Icon(
+                        expanded ? Icons.expand_less : Icons.expand_more,
+                        size: 20,
+                        color: DshColors.ink2(context),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          if (expanded) ...[
+            const SizedBox(height: 8),
+            _rootPanel(context),
+          ] else if (!viewingCurrent) ...[
+            const SizedBox(height: 6),
+            _rootHint(context),
+          ],
+          if (notice != null) ...[
+            const SizedBox(height: 6),
+            _rootFallbackNotice(notice),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _rootPanel(BuildContext context) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      key: const Key('sf-root-panel'),
+      decoration: BoxDecoration(
+        color: DshColors.surface(context),
+        borderRadius: BorderRadius.circular(DshTheme.radiusSm),
+        border: Border.all(color: DshColors.line(context)),
+        boxShadow: [
+          BoxShadow(
+            color: dark ? const Color(0x40000000) : const Color(0x141F2329),
+            blurRadius: 12,
+            offset: const Offset(0, 4),
+          ),
+        ],
+      ),
+      padding: const EdgeInsets.all(4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.5,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  for (var i = 0; i < _c.roots.length; i++)
+                    _rootRow(context, _c.roots[i], _c.rootLabels[i]),
+                ],
+              ),
+            ),
+          ),
+          if (_c.isViewingNonCurrentRoot) ...[
+            Divider(height: 1, color: DshColors.line(context)),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 8, 10, 8),
+              child: _rootHintRow(context, key: const Key('sf-root-hint')),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _rootRow(BuildContext context, FileRoot root, String label) {
+    final selected = root.id == _c.selectedRootId;
+    final largeText = MediaQuery.textScalerOf(context).scale(1.0) >= 1.3;
+    final branchText = _rootBranchText(root);
+    final nameText = label.isEmpty ? '—' : label;
+    final nameWidget = Text(
+      nameText,
+      maxLines: 2,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 13.5,
+        fontWeight: FontWeight.w600,
+        color: DshColors.ink(context),
+        height: 1.25,
+      ),
+    );
+    return Semantics(
+      button: true,
+      selected: selected,
+      label:
+          '${_rootSemantics(nameText, branchText, root.current)}，${L10n.t('切换文件浏览根', 'Switch browsing root')}',
+      excludeSemantics: true,
+      child: Material(
+        color: selected ? DshColors.brandSoft(context) : Colors.transparent,
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          key: ValueKey('sf-root-option-${root.id}'),
+          borderRadius: BorderRadius.circular(8),
+          onTap: () => unawaited(_c.selectRoot(root.id)),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 56),
+            child: Padding(
+              padding: const EdgeInsets.all(8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SizedBox(
+                    width: 22,
+                    child: selected
+                        ? Icon(
+                            Icons.check,
+                            size: 18,
+                            color: DshColors.brand(context),
+                          )
+                        : null,
+                  ),
+                  const SizedBox(width: 2),
+                  Expanded(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (largeText && root.current) ...[
+                          nameWidget,
+                          if (branchText != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: _rootBranchLine(
+                                branchText,
+                                root.detached,
+                              ),
+                            ),
+                          Padding(
+                            padding: const EdgeInsets.only(top: 4),
+                            child: _currentRootBadge(context),
+                          ),
+                        ] else ...[
+                          Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Expanded(child: nameWidget),
+                              if (root.current)
+                                Padding(
+                                  padding: const EdgeInsets.only(left: 6),
+                                  child: _currentRootBadge(context),
+                                ),
+                            ],
+                          ),
+                          if (branchText != null)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 2),
+                              child: _rootBranchLine(
+                                branchText,
+                                root.detached,
+                              ),
+                            ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  String? _rootBranchText(FileRoot? root) {
+    if (root == null) return null;
+    if (root.detached) return L10n.t('游离 HEAD', 'Detached HEAD');
+    final branch = root.branch;
+    if (branch == null || branch.isEmpty) return null;
+    return branch;
+  }
+
+  String _rootSemantics(String label, String? branch, bool current) {
+    final parts = <String>[label];
+    if (branch != null && branch.isNotEmpty) parts.add(branch);
+    if (current) parts.add(L10n.t('当前会话目录', 'current session directory'));
+    return parts.join('，');
+  }
+
+  Widget _rootBranchLine(String text, bool detached) {
+    return Row(
+      children: [
+        Icon(
+          Icons.call_split,
+          size: 13,
+          color: DshColors.ink3(context),
+        ),
+        const SizedBox(width: 3),
+        Expanded(
+          child: Text(
+            text,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: DshColors.ink2(context),
+              height: 1.3,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _currentRootBadge(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: DshColors.ok(context).withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(99),
+      ),
+      child: Text(
+        L10n.t('当前', 'Current'),
+        style: TextStyle(
+          fontSize: 10.5,
+          fontWeight: FontWeight.w600,
+          color: DshColors.ok(context),
+        ),
+      ),
+    );
+  }
+
+  Widget _rootHint(BuildContext context) => _rootHintRow(
+    context,
+    key: const Key('sf-root-hint'),
+  );
+
+  Widget _rootHintRow(BuildContext context, {Key? key}) {
+    return Row(
+      key: key,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Icon(
+          Icons.info_outline,
+          size: 14,
+          color: DshColors.ink2(context),
+        ),
+        const SizedBox(width: 5),
+        Expanded(
+          child: Text(
+            L10n.t(
+              '仅查看此关联检出，会话工作目录仍为 ${_c.currentRootLabel}。',
+              'Viewing this checkout only; the session working directory is still ${_c.currentRootLabel}.',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              color: DshColors.ink2(context),
+              height: 1.35,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 回退/切换失败错误条：沿用现有错误条视觉（全宽 brandSoft + 右侧「重试」），
+  /// 重试重新拉取根列表并重载会话目录（不自动跳回失败根）。
+  Widget _rootFallbackNotice(String name) {
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        key: const Key('sf-root-fallback'),
+        width: double.infinity,
+        color: DshColors.brandSoft(context),
+        padding: const EdgeInsets.fromLTRB(12, 4, 4, 4),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(
+                L10n.t(
+                  '“$name”已不可用，已回到会话目录',
+                  'The checkout "$name" is no longer available; back to the session directory',
+                ),
+                style: TextStyle(
+                  fontSize: 12.5,
+                  color: DshColors.ink2(context),
+                  height: 1.35,
+                ),
+              ),
+            ),
+            TextButton(
+              key: const Key('sf-root-retry'),
+              style: TextButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: () => unawaited(_c.retryRootNotice()),
+              child: Text(L10n.t('重试', 'Retry')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// 浏览根提示（单根/旧宿主）：会话工作目录。只读展示——保持现有根栏样式与行为。
   Widget _rootBar() {
     return Padding(
       padding: const EdgeInsets.fromLTRB(12, 10, 12, 2),
@@ -613,31 +1020,75 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       await _c.openFile(name);
       return;
     }
-    final path = joinBrowsePath(_c.currentPath, name, _c.sep);
-    final relative = relativePathWithinRoot(_c.root, path);
-    if (relative == null) {
-      // 词法上不在会话 cwd 内：不进图片预览（也不请求宿主）。
-      await _c.openFile(name);
-      return;
-    }
     final unsupported = isSupportedImagePreviewName(name)
         ? null
         : L10n.t(
             '此格式暂不支持预览',
             'This format is not previewable yet',
           );
-    // 选择模式（文件历史「选择文件」）：查看器里给「选择此文件」，选中后把绝对
-    // 路径一路 pop 回调用方——与文本查看器 `sf-history` 的确认语义一致。
+    if (!_c.checkoutMode) {
+      final path = joinBrowsePath(_c.currentPath, name, _c.sep);
+      final relative = relativePathWithinRoot(_c.root, path);
+      if (relative == null) {
+        // 词法上不在会话 cwd 内：不进图片预览（也不请求宿主）。
+        await _c.openFile(name);
+        return;
+      }
+      final pick = widget.selectionMode
+          ? _c.selectionTargetForRelative(relative)
+          : null;
+      final selected = await Navigator.of(context).push<String?>(
+        MaterialPageRoute<String?>(
+          builder: (_) => SessionImagePreviewScreen(
+            api: _api,
+            sessionId: widget.sessionId,
+            name: name,
+            relativePath: relative,
+            unsupportedReason: unsupported,
+            onDownload: _imageDownloadActionFor(BrowseTarget.legacy(path)),
+            selectResult: widget.selectionMode ? pick?.historyPath : null,
+          ),
+        ),
+      );
+      if (!mounted || selected == null || selected.isEmpty) return;
+      if (widget.selectionMode) Navigator.of(context).pop(selected);
+      return;
+    }
+    // 关联检出协议：图片坐标 = 所选根 id + 根内相对路径（/api/session-image）。
+    final rootId = _c.selectedRootId;
+    final relative = _c.relativeForFile(name);
+    if (relative == null) {
+      await _c.openFile(name);
+      return;
+    }
+    final target = BrowseTarget.root(rootId: rootId, relativePath: relative);
+    final pick = widget.selectionMode
+        ? _c.selectionTargetForRelative(relative)
+        : null;
+    if (widget.selectionMode && pick == null) {
+      showToast(
+        context,
+        L10n.t(
+          '无法选择此文件：不在同一仓库或无法映射为仓库相对路径',
+          'Cannot choose this file: not in the same repository or cannot be mapped to a repository-relative path',
+        ),
+      );
+    }
+    final currentRootId = _c.currentRootId;
     final selected = await Navigator.of(context).push<String?>(
       MaterialPageRoute<String?>(
         builder: (_) => SessionImagePreviewScreen(
           api: _api,
           sessionId: widget.sessionId,
           name: name,
+          rootId: rootId,
           relativePath: relative,
           unsupportedReason: unsupported,
-          onDownload: _imageDownloadAction(path),
-          selectResult: widget.selectionMode ? path : null,
+          onDownload: _imageDownloadActionFor(target),
+          selectResult: widget.selectionMode ? pick?.historyPath : null,
+          onRootUnavailable: rootId != currentRootId
+              ? () => unawaited(_c.handleRootUnavailable(rootId))
+              : null,
         ),
       ),
     );
@@ -648,37 +1099,37 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   /// 该文件是否走会话图片预览（能力位 + 扩展名双向门控）。
   bool _imagePreviewAvailableFor(String name) {
     if (!_api.filesImagePreviewSupported) return false;
-    // `/workspace-image` 的 path 是会话 cwd 相对路径；旧宿主只有绝对路径契约。
+    // `/workspace-image` / `/session-image` 的 path 是相对路径；旧宿主只有绝对路径契约。
     if (!_api.sessionRelativeFilesSupported) return false;
     return isSupportedImagePreviewName(name) ||
         isUnsupportedImagePreviewName(name);
   }
 
-  /// 查看器内的下载回调：复用 #138 的 [_startDownload]（同一控制器/进度条）。
+  /// 查看器内的下载回调：复用 #138 的下载控制器（同一控制器/进度条）。
   ///
   /// 不做「控制器还没就绪就隐藏按钮」的时序判断——那会让先进查看器的用户永远
   /// 看不到下载入口。未就绪时抛错，由查看器统一提示「下载失败：…」，避免
   /// 外层再叠一句「已开始下载原图」的错误成功提示。
-  Future<void> Function()? _imageDownloadAction(String path) {
+  Future<void> Function()? _imageDownloadActionFor(BrowseTarget target) {
     if (widget.selectionMode) return null;
     if (!_api.sessionRelativeFilesSupported) return null;
     return () async {
       if (_downloader == null) {
         throw StateError(L10n.t('下载组件尚未就绪', 'Download is not ready yet'));
       }
-      await _startDownload(path);
+      await _startTargetDownload(target);
     };
   }
 
-  // ── 下载（#138） ──
-
-  String _filePathOf(String name) => joinBrowsePath(_c.currentPath, name, _c.sep);
+  // ── 下载（#138 + GitLab #233 根坐标） ──
 
   Widget? _fileDownloadAction(String name) {
     if (widget.selectionMode || !_api.sessionRelativeFilesSupported) return null;
     final downloader = _downloader;
     if (downloader == null) return null;
-    return _downloadActionButton(_filePathOf(name), keyName: name);
+    final target = _c.targetForFile(name);
+    if (target == null) return null;
+    return _downloadActionButton(target, keyName: name);
   }
 
   List<Widget> _previewDownloadActions() {
@@ -688,9 +1139,6 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       // issue #97：断点续传组件未就绪（私有目录不可用）或旧宿主没有
       // session-relative 能力时，仍给一个「直接保存到手机」入口，避免预览页
       // 完全没有下载动作。
-      //
-      // GitLab #204：新宿主（能力存在）且组件未就绪时，这个入口的请求仍是
-      // sessionId + cwd 相对路径；只有旧宿主才回退绝对路径契约。
       return [
         IconButton(
           key: const Key('sf-download'),
@@ -706,8 +1154,10 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
         ),
       ];
     }
+    final target = _c.previewTarget;
+    if (target == null) return const [];
     final button = _downloadActionButton(
-      _c.previewPath,
+      target,
       keyName: 'preview',
     );
     return button == null ? const [] : [button];
@@ -717,30 +1167,49 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   ///
   /// 新宿主且断点续传控制器就绪时走 #138 的下载链路（可暂停/续传）。否则退回
   /// `savePreviewFileToPhone` 的流式下载 → 原生 `saveFileFromPath`：
-  /// - 能力存在（新宿主）时**仍带 sessionId + 会话 cwd 相对路径**（GitLab #204）；
-  ///   路径不在 cwd 内则 fail-closed 提示，绝不退回无 sessionId 绝对路径；
-  /// - 旧宿主没有 session-relative 能力时维持 F1 的绝对路径契约。
+  /// - 关联检出协议：只带 `sessionId + rootId + 根内相对路径`（`/api/session-files`），
+  ///   绝不退回绝对路径；
+  /// - 旧宿主/旧协议：维持既有 sessionId + cwd 相对路径 / 绝对路径契约（GitLab #204）。
   Future<void> _downloadPreview() async {
-    final path = _c.previewPath;
-    if (path.isEmpty) return;
+    final target = _c.previewTarget;
+    if (target == null) {
+      showToast(
+        context,
+        L10n.t(
+          '无法下载：文件不在当前文件浏览根内',
+          'Cannot download: file is outside the current browsing root',
+        ),
+      );
+      return;
+    }
     final downloader = _downloader;
     if (downloader != null && _api.sessionRelativeFilesSupported) {
-      await _startDownload(path);
+      await _startTargetDownload(target);
       return;
     }
     if (_downloading) return;
     setState(() => _downloading = true);
     try {
-      // GitLab #204：宿主在「无 sessionId」时按所有已登记 workspace 放行，
-      // 降级 fallback 绝不能把会话文件当绝对路径发出去：能力存在 → sessionId
-      // + cwd 相对路径；路径越界 → fail-closed 提示。
-      final target = previewDownloadTarget(
+      if (target.isRoot) {
+        await savePreviewFileToPhone(
+          context,
+          api: _c.apiClient,
+          relativePath: target.relativePath,
+          sessionId: widget.sessionId,
+          rootId: target.rootId,
+          name: _c.previewName,
+        );
+        return;
+      }
+      // GitLab #204：旧协议下能力存在 → sessionId + cwd 相对路径；路径越界 → fail-closed。
+      final legacyPath = target.absolutePath ?? '';
+      final legacy = previewDownloadTarget(
         sessionRelative: _api.sessionRelativeFilesSupported,
         sessionId: widget.sessionId,
         root: _c.root,
-        path: path,
+        path: legacyPath,
       );
-      if (target == null) {
+      if (legacy == null) {
         showToast(
           context,
           L10n.t(
@@ -753,9 +1222,9 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       await savePreviewFileToPhone(
         context,
         api: _c.apiClient,
-        absolutePath: target.absolutePath,
-        relativePath: target.relativePath,
-        sessionId: target.sessionId,
+        absolutePath: legacy.absolutePath,
+        relativePath: legacy.relativePath,
+        sessionId: legacy.sessionId,
         name: _c.previewName,
       );
     } finally {
@@ -766,18 +1235,28 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   /// 预览页是否正在下载（文件信息卡按钮据此转圈并禁用）。
   bool get _previewDownloading {
     final downloader = _downloader;
-    if (downloader == null || !_api.sessionRelativeFilesSupported) {
+    final target = _c.previewTarget;
+    if (downloader == null ||
+        !_api.sessionRelativeFilesSupported ||
+        target == null) {
       return _downloading;
     }
-    if (!downloader.isCurrent(_c.previewPath)) return false;
+    if (!_downloaderCurrent(downloader, target)) return false;
     return downloader.phase == SessionFileDownloadPhase.downloading ||
         downloader.phase == SessionFileDownloadPhase.saving;
   }
 
-  Widget? _downloadActionButton(String path, {required String keyName}) {
+  bool _downloaderCurrent(
+    SessionFileDownloadController downloader,
+    BrowseTarget target,
+  ) => target.isRoot
+      ? downloader.isCurrentRoot(target.rootId!, target.relativePath!)
+      : downloader.isCurrent(target.absolutePath!);
+
+  Widget? _downloadActionButton(BrowseTarget target, {required String keyName}) {
     final downloader = _downloader;
     if (downloader == null) return null;
-    final current = downloader.isCurrent(path);
+    final current = _downloaderCurrent(downloader, target);
     final phase = current ? downloader.phase : SessionFileDownloadPhase.idle;
     final Widget icon;
     VoidCallback? onPressed;
@@ -792,16 +1271,16 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
         onPressed = null;
       case SessionFileDownloadPhase.paused:
         icon = const Icon(Icons.play_arrow, size: 20);
-        onPressed = () => unawaited(_startDownload(path));
+        onPressed = () => unawaited(_startTargetDownload(target));
       case SessionFileDownloadPhase.failed:
         icon = Icon(Icons.error_outline, size: 20, color: DshColors.warn(context));
-        onPressed = () => unawaited(_startDownload(path));
+        onPressed = () => unawaited(_startTargetDownload(target));
       case SessionFileDownloadPhase.done:
         icon = Icon(Icons.check, size: 20, color: DshColors.ok(context));
         onPressed = null;
       case SessionFileDownloadPhase.idle:
         icon = const Icon(Icons.download_outlined, size: 20);
-        onPressed = () => unawaited(_startDownload(path));
+        onPressed = () => unawaited(_startTargetDownload(target));
     }
     final isPreview = keyName == 'preview';
     return IconButton(
@@ -816,13 +1295,17 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     );
   }
 
-  Future<void> _startDownload(String path) async {
+  Future<void> _startTargetDownload(
+    BrowseTarget target, {
+    String? legacyResumePath,
+  }) async {
     final downloader = _downloader;
     if (downloader == null) {
       showToast(context, L10n.t('下载组件尚未就绪', 'Download is not ready yet'));
       return;
     }
-    if (downloader.busy && !downloader.isCurrent(path)) {
+    final current = _downloaderCurrent(downloader, target);
+    if (downloader.busy && !current) {
       showToast(
         context,
         L10n.t(
@@ -832,16 +1315,27 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       );
       return;
     }
-    if (downloader.isCurrent(path) &&
+    if (current &&
         (downloader.phase == SessionFileDownloadPhase.downloading ||
             downloader.phase == SessionFileDownloadPhase.saving)) {
       return;
     }
+    void onBackgroundUnavailable(String message) {
+      if (mounted) showToast(context, message);
+    }
+
+    if (target.isRoot) {
+      await downloader.startRoot(
+        rootId: target.rootId!,
+        relativePath: target.relativePath!,
+        legacyResumePath: legacyResumePath,
+        onBackgroundUnavailable: onBackgroundUnavailable,
+      );
+      return;
+    }
     await downloader.start(
-      path,
-      onBackgroundUnavailable: (message) {
-        if (mounted) showToast(context, message);
-      },
+      target.absolutePath!,
+      onBackgroundUnavailable: onBackgroundUnavailable,
     );
   }
 
@@ -875,17 +1369,75 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   Future<void> _openPendingPicker() async {
     final downloads = _downloads;
     if (downloads == null) return;
-    final path = await showDownloadResumePicker(
+    final token = await showDownloadResumePicker(
       context,
       downloads,
       _pendingDownloads,
     );
-    if (!mounted || path == null || path.isEmpty) return;
+    if (!mounted || token == null || token.isEmpty) return;
+    PendingDownload? item;
+    for (final pending in _pendingDownloads) {
+      if (pending.remotePath == token) {
+        item = pending;
+        break;
+      }
+    }
+    if (item != null && item.isRootCoordinate) {
+      if (!_c.checkoutMode) {
+        showToast(
+          context,
+          L10n.t(
+            '当前宿主不支持关联检出断点，无法恢复',
+            'This host cannot resume a checkout-root download',
+          ),
+        );
+        return;
+      }
+      if (item.sessionId != widget.sessionId) {
+        showToast(
+          context,
+          L10n.t(
+            '该断点属于其他会话，无法恢复',
+            'That partial download belongs to another session',
+          ),
+        );
+        return;
+      }
+      // 任务坐标原样恢复（切根不重定向）；失根时由请求失败停止，绝不回落 cwd。
+      await _startTargetDownload(
+        BrowseTarget.root(
+          rootId: item.rootId!,
+          relativePath: item.relativePath!,
+        ),
+        legacyResumePath: item.legacyStorageKey ? item.remotePath : null,
+      );
+      return;
+    }
+    // 旧无根记录：只按旧 cwd 包含规则恢复，不得推断为外部根。
+    final path = item?.remotePath ?? token;
+    if (_c.checkoutMode) {
+      final relative = relativePathWithinRoot(_c.root, path);
+      if (relative == null) {
+        showToast(
+          context,
+          L10n.t(
+            '该断点不在当前会话工作目录内',
+            'That partial file is outside this session workspace',
+          ),
+        );
+        return;
+      }
+      await _startTargetDownload(
+        BrowseTarget.root(rootId: _c.currentRootId, relativePath: relative),
+        legacyResumePath: path,
+      );
+      return;
+    }
     if (relativePathWithinRoot(_c.root, path) == null) {
       showToast(context, L10n.t('该断点不在当前会话工作目录内', 'That partial file is outside this session workspace'));
       return;
     }
-    await _startDownload(path);
+    await _startTargetDownload(BrowseTarget.legacy(path));
   }
 
   Widget? _downloadBar() {

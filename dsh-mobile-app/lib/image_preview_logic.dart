@@ -134,6 +134,7 @@ ImagePreviewErrorKind imagePreviewErrorKind(String? code) {
     'path-outside-workspace' ||
     'workspace-not-authorized' ||
     'workspace-not-found' ||
+    'file-root-unavailable' ||
     'session-not-found' => ImagePreviewErrorKind.accessDenied,
     'image-verification-unavailable' =>
       ImagePreviewErrorKind.verificationUnavailable,

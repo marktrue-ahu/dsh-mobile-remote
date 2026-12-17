@@ -25,6 +25,7 @@ import 'plugin_update_status.dart';
 import 'update_core.dart';
 import 'version_alignment.dart';
 import 'voice_input.dart';
+import 'session_file_roots.dart';
 
 /// issue #94：/workspace-image 返回的图片字节。
 class WorkspaceImageData {
@@ -370,6 +371,12 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 旧插件缺失 → false，文件列表回退旧的文本/二进制预览路径。
   bool filesImagePreviewSupported = false;
 
+  /// GitLab #233：服务端是否声明 `files.checkoutRoots`（关联检出只读增量协议）。
+  ///
+  /// 旧宿主缺失 → false：App 不探测 `/api/file-roots`，保持旧单根协议；
+  /// 新宿主恒与 `files.sessionRelative` 同时为真（新端点都要求 sessionId + 根相对路径）。
+  bool checkoutRootsSupported = false;
+
   /// issue #53（§6.20）：轮末产出物能力位。旧插件不下发 → 三项皆假，App 隐藏两卡
   /// 与展示模式设置；`changed/changesDiff` 由电脑端按 `workspaceChanges` 服务真实存在判定。
   TurnTailCapabilities turnTailCapabilities = const TurnTailCapabilities();
@@ -699,6 +706,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
         c['files'] is Map && (c['files'] as Map)['sessionRelative'] == true;
     filesImagePreviewSupported =
         c['files'] is Map && (c['files'] as Map)['imagePreview'] == true;
+    checkoutRootsSupported =
+        c['files'] is Map && (c['files'] as Map)['checkoutRoots'] == 1;
     // issue #53：轮末产出物能力位（旧插件缺失 → available=false，两卡与设置隐藏）。
     turnTailCapabilities = TurnTailCapabilities.fromJson(
       c['turnTail'] is Map
@@ -1073,6 +1082,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       }
       if (resp.statusCode != 200 && resp.statusCode != 206) {
         var detail = 'HTTP ${resp.statusCode}';
+        String? code;
         try {
           final text = await interruptible(
             resp.stream.bytesToString(),
@@ -1080,10 +1090,13 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
           );
           final body = jsonDecode(text);
           if (body is Map && body['detail'] is String) detail = body['detail'];
+          if (body is Map && body['error'] is String) {
+            code = body['error'] as String;
+          }
         } on DownloadCancelled {
           rethrow;
         } catch (_) {}
-        throw ApiException(detail, status: resp.statusCode);
+        throw ApiException(detail, code: code, status: resp.statusCode);
       }
       final resumed = startOffset > 0 && resp.statusCode == 206;
       int? total = resp.contentLength;
@@ -1184,14 +1197,18 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       final resp = await client.send(req).timeout(connectTimeout);
       if (resp.statusCode != 200 && resp.statusCode != 206) {
         String detail = 'HTTP ${resp.statusCode}';
+        String? code;
         try {
           final text = await resp.stream.bytesToString();
           final body = jsonDecode(text);
           if (body is Map && body['detail'] is String) {
             detail = body['detail'] as String;
           }
+          if (body is Map && body['error'] is String) {
+            code = body['error'] as String;
+          }
         } catch (_) {}
-        throw ApiException(detail, status: resp.statusCode);
+        throw ApiException(detail, code: code, status: resp.statusCode);
       }
       int? total;
       if (resp.statusCode == 206) {
@@ -1242,6 +1259,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     String remotePath,
     File target, {
     String? sessionId,
+    String? rootId,
     bool absolutePathCompat = false,
     DownloadCancelToken? cancel,
     void Function(DownloadProgress)? onProgress,
@@ -1252,23 +1270,28 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     Duration connectTimeout = const Duration(seconds: 15),
     Duration idleTimeout = const Duration(seconds: 30),
     http.Client? downloadClient,
-  }) => _downloadToFileUri(
-    _uri(
-      '/api/files?path=${Uri.encodeQueryComponent(remotePath)}'
-      '${sessionId == null || sessionId.isEmpty ? '' : '&sessionId=${Uri.encodeQueryComponent(sessionId)}'}',
-    ),
-    target,
-    cancel: cancel,
-    onProgress: onProgress,
-    onMetadata: onMetadata,
-    startOffset: startOffset,
-    expectedEtag: expectedEtag,
-    keepPartialOnCancel: keepPartialOnCancel,
-    connectTimeout: connectTimeout,
-    idleTimeout: idleTimeout,
-    downloadClient: downloadClient,
-    extraHeaders: absolutePathCompat ? const {absolutePathHeader: '1'} : null,
-  );
+  }) {
+    final useRoot = rootId != null && rootId.isNotEmpty;
+    if (useRoot && absolutePathCompat) {
+      throw ArgumentError('rootId 与 absolutePathCompat 不能同时使用');
+    }
+    return _downloadToFileUri(
+      _sessionFileUri(remotePath, sessionId, useRoot ? rootId : null),
+      target,
+      cancel: cancel,
+      onProgress: onProgress,
+      onMetadata: onMetadata,
+      startOffset: startOffset,
+      expectedEtag: expectedEtag,
+      keepPartialOnCancel: keepPartialOnCancel,
+      connectTimeout: connectTimeout,
+      idleTimeout: idleTimeout,
+      downloadClient: downloadClient,
+      extraHeaders: (!useRoot && absolutePathCompat)
+          ? const {absolutePathHeader: '1'}
+          : null,
+    );
+  }
 
   /// `/api/files?path=` 的前缀读取入口（保留既有签名/语义）。
   ///
@@ -1279,21 +1302,49 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     String remotePath,
     int maxBytes, {
     String? sessionId,
+    String? rootId,
     bool absolutePathCompat = false,
     Duration connectTimeout = const Duration(seconds: 15),
     Duration idleTimeout = const Duration(seconds: 30),
     http.Client? downloadClient,
-  }) => _downloadPrefixFrom(
-    _uri(
-      '/api/files?path=${Uri.encodeQueryComponent(remotePath)}'
-      '${sessionId == null || sessionId.isEmpty ? '' : '&sessionId=${Uri.encodeQueryComponent(sessionId)}'}',
-    ),
-    maxBytes,
-    connectTimeout: connectTimeout,
-    idleTimeout: idleTimeout,
-    downloadClient: downloadClient,
-    extraHeaders: absolutePathCompat ? const {absolutePathHeader: '1'} : null,
-  );
+  }) {
+    final useRoot = rootId != null && rootId.isNotEmpty;
+    if (useRoot && absolutePathCompat) {
+      throw ArgumentError('rootId 与 absolutePathCompat 不能同时使用');
+    }
+    return _downloadPrefixFrom(
+      _sessionFileUri(remotePath, sessionId, useRoot ? rootId : null),
+      maxBytes,
+      connectTimeout: connectTimeout,
+      idleTimeout: idleTimeout,
+      downloadClient: downloadClient,
+      extraHeaders: (!useRoot && absolutePathCompat)
+          ? const {absolutePathHeader: '1'}
+          : null,
+    );
+  }
+
+  /// GitLab #233：会话文件请求 URI。
+  ///
+  /// - 带 [rootId]：只走 `/api/session-files?sessionId&rootId&path`（新契约，根相对路径），
+  ///   必须带 sessionId；绝不回落旧 `/api/files` 绝对路径端点；
+  /// - 不带 [rootId]：保持旧 `/api/files` 行为（旧宿主 / 旧客户端协议）。
+  Uri _sessionFileUri(String remotePath, String? sessionId, String? rootId) {
+    if (rootId == null || rootId.isEmpty) {
+      return _uri(
+        '/api/files?path=${Uri.encodeQueryComponent(remotePath)}'
+        '${sessionId == null || sessionId.isEmpty ? '' : '&sessionId=${Uri.encodeQueryComponent(sessionId)}'}',
+      );
+    }
+    if (sessionId == null || sessionId.isEmpty) {
+      throw ArgumentError('sessionId 不能为空：关联检出文件请求必须带 sessionId');
+    }
+    return _uri(
+      '/api/session-files?sessionId=${Uri.encodeQueryComponent(sessionId)}'
+      '&rootId=${Uri.encodeQueryComponent(rootId)}'
+      '&path=${Uri.encodeQueryComponent(remotePath)}',
+    );
+  }
 
   /// `/turn-file` 坐标 URI：客户端只给记录坐标，不给路径（§6.23）。
   Uri _turnFileUri(TurnFileCoordinate coordinate) => _uri(
@@ -2333,6 +2384,66 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     );
   }
 
+  /// GitLab #233：关联检出根内图片（`/api/session-image`）。
+  ///
+  /// 只接受 `sessionId + rootId + 根内相对路径`；不接受 consentId、不进入聊天
+  /// 外部图片授权链、不发绝对路径。响应解码/304/错误码语义与 [workspaceImage] 一致。
+  Future<WorkspaceImageData> sessionImage({
+    required String sessionId,
+    required String rootId,
+    required String path,
+    String? ifNoneMatch,
+    Duration timeout = const Duration(seconds: 20),
+  }) async {
+    if (sessionId.isEmpty || rootId.isEmpty) {
+      throw ArgumentError('sessionId/rootId 不能为空');
+    }
+    final uri = _uri(
+      '/api/session-image?sessionId=${Uri.encodeQueryComponent(sessionId)}'
+      '&rootId=${Uri.encodeQueryComponent(rootId)}'
+      '&path=${Uri.encodeQueryComponent(path)}',
+    );
+    final res = await _client
+        .get(
+          uri,
+          headers: {
+            if (token.isNotEmpty) 'x-mobile-token': token,
+            if (appVersion.isNotEmpty) 'x-mobile-app-version': appVersion,
+            'accept': 'image/*',
+            if (ifNoneMatch != null && ifNoneMatch.isNotEmpty)
+              'if-none-match': ifNoneMatch,
+          },
+        )
+        .timeout(timeout);
+    if (res.statusCode == 304) {
+      return WorkspaceImageData(
+        bytes: Uint8List(0),
+        contentType: res.headers['content-type'],
+        etag: res.headers['etag'] ?? ifNoneMatch,
+        notModified: true,
+      );
+    }
+    if (res.statusCode == 200) {
+      return WorkspaceImageData(
+        bytes: res.bodyBytes,
+        contentType: res.headers['content-type'],
+        etag: res.headers['etag'],
+      );
+    }
+    Map<String, dynamic>? body;
+    try {
+      body = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+    } catch (_) {}
+    throw ApiException(
+      (body?['detail'] as String?) ??
+          (body?['error'] as String?) ??
+          'HTTP ${res.statusCode}',
+      code: body?['error'] is String ? body!['error'] as String : null,
+      status: res.statusCode,
+      body: body,
+    );
+  }
+
   /// v2.8.0：斜杠命令目录（对齐 PC 端 ctx.commands）。
   /// v2.9.0 review(LOW#13)：返回 (命令列表, unavailable)——服务端 commands 服务缺失时
   /// unavailable=true，UI 应提示"命令服务不可用"而非"无可用命令"。
@@ -2810,6 +2921,46 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 新建文件夹。
   Future<void> createDirectory({String? path, required String name}) async {
     await postJson('/api/directories', {'path': path, 'name': name});
+  }
+
+  /// GitLab #233：会话关联检出根列表（只读；不含其它根的主机绝对路径）。
+  Future<List<FileRoot>> fileRoots(String sessionId) async {
+    final data = await getJson(
+      '/api/file-roots?sessionId=${Uri.encodeQueryComponent(sessionId)}',
+    );
+    final parsed = FileRoot.tryParseList(data['roots']);
+    if (parsed == null) {
+      throw ApiException('invalid file-roots response', code: 'bad-root-list');
+    }
+    return parsed;
+  }
+
+  /// GitLab #233：关联检出根内目录列举（`/api/session-directories`）。
+  ///
+  /// 坐标全部根相对（POSIX `/`，顶层 path 为空串）；隐藏开关只影响列表过滤。
+  Future<DirListing> sessionDirectories({
+    required String sessionId,
+    required String rootId,
+    required String path,
+    bool includeHidden = false,
+  }) async {
+    if (sessionId.isEmpty || rootId.isEmpty) {
+      throw ArgumentError('sessionId/rootId 不能为空');
+    }
+    final query = Uri(
+      queryParameters: {
+        'sessionId': sessionId,
+        'rootId': rootId,
+        'path': path,
+        if (includeHidden) 'includeHidden': '1',
+      },
+    ).query;
+    final data = await getJson('/api/session-directories?$query');
+    return (
+      dirs: (data['dirs'] as List? ?? []).map((e) => e.toString()).toList(),
+      files: (data['files'] as List? ?? []).map((e) => e.toString()).toList(),
+      sep: '/',
+    );
   }
 
   String _gitQuery(String route, Map<String, String> parameters) =>

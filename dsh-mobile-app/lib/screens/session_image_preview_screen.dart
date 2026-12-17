@@ -28,18 +28,24 @@ class SessionImagePreviewScreen extends StatefulWidget {
     required this.sessionId,
     required this.name,
     required this.relativePath,
+    this.rootId,
     this.unsupportedReason,
     this.onDownload,
     this.selectResult,
     this.cache,
+    this.onRootUnavailable,
   });
 
   final Api api;
   final String sessionId;
   final String name;
 
-  /// 会话工作目录相对路径（`/workspace-image` 的 path）。
+  /// 根内相对路径：`rootId == null` 时为旧协议 cwd 相对路径（`/api/workspace-image`）；
+  /// 非 null 时为关联检出协议根内相对路径（`/api/session-image`）。
   final String relativePath;
+
+  /// GitLab #233：关联检出根 id；null = 旧宿主单根协议。
+  final String? rootId;
 
   /// 非空表示不请求图片（SVG/HEIC/AVIF）：查看器直接给出该原因的不可预览提示。
   final String? unsupportedReason;
@@ -57,6 +63,9 @@ class SessionImagePreviewScreen extends StatefulWidget {
   /// 测试注入；生产使用进程级 LRU。
   final SessionImageCache? cache;
 
+  /// GitLab #233：所选非 cwd 根在图片读取时已不可用 → 通知父页回退会话目录顶层并提示。
+  final void Function()? onRootUnavailable;
+
   @override
   State<SessionImagePreviewScreen> createState() =>
       _SessionImagePreviewScreenState();
@@ -72,6 +81,7 @@ class _SessionImagePreviewScreenState extends State<SessionImagePreviewScreen> {
   String? _errorKindCode;
   String? _errorReason;
   bool _downloading = false;
+  bool _rootUnavailableNotified = false;
 
   @override
   void initState() {
@@ -99,19 +109,33 @@ class _SessionImagePreviewScreenState extends State<SessionImagePreviewScreen> {
       _errorKindCode = null;
       _errorReason = null;
     });
+    final cacheRootId = widget.rootId ?? '';
     final cached = _relativePath.isEmpty
         ? null
-        : _cache.lookup(widget.api, widget.sessionId, _relativePath);
+        : _cache.lookup(
+            widget.api,
+            widget.sessionId,
+            _relativePath,
+            rootId: cacheRootId,
+          );
     try {
       if (_relativePath.isEmpty) {
         // 拼不出会话 cwd 相对路径 → 不请求（不构造任意宿主路径）。
         throw ApiException('path-outside-workspace', code: 'path-outside-workspace');
       }
-      final data = await widget.api.workspaceImage(
-        widget.sessionId,
-        _relativePath,
-        ifNoneMatch: cached?.etag,
-      );
+      final rootId = widget.rootId;
+      final data = rootId != null && rootId.isNotEmpty
+          ? await widget.api.sessionImage(
+              sessionId: widget.sessionId,
+              rootId: rootId,
+              path: _relativePath,
+              ifNoneMatch: cached?.etag,
+            )
+          : await widget.api.workspaceImage(
+              widget.sessionId,
+              _relativePath,
+              ifNoneMatch: cached?.etag,
+            );
       if (!mounted) return;
       if (data.notModified) {
         if (cached == null) {
@@ -154,10 +178,18 @@ class _SessionImagePreviewScreenState extends State<SessionImagePreviewScreen> {
           etag: data.etag,
           relativePath: _relativePath,
         ),
+        rootId: cacheRootId,
       );
       _applyImage(data.bytes, contentType);
     } on ApiException catch (e) {
       if (!mounted) return;
+      final rootLost = widget.rootId != null &&
+          (e.code == 'file-root-unavailable' ||
+              e.code == 'workspace-not-found');
+      if (rootLost && !_rootUnavailableNotified) {
+        _rootUnavailableNotified = true;
+        widget.onRootUnavailable?.call();
+      }
       setState(() {
         _loading = false;
         _errorKindCode = e.code;
