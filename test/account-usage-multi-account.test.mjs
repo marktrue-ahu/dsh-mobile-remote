@@ -123,16 +123,20 @@ test("#230 sanitizeMaskedEmail：保留已脱敏投影，兜底遮罩完整邮�
 	assert.equal(sanitizeMaskedEmail("a\nb@example.com"), "ab••@example.com");
 });
 
-test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；对齐插件 accountsOf/assertAccounts；非法配置返回 error", () => {
+test("#235 parseOpenCodeAccounts 0.7.3：保留设置顺序/不合成 legacy/活动 previewRefOf/宽容旧字段/严格拒绝", () => {
 	assert.deepEqual(parseOpenCodeAccounts(undefined), { multi: false });
 	assert.deepEqual(parseOpenCodeAccounts(null), { multi: false });
 	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "OPENCODE_API_KEY" }), { multi: false });
-	assert.deepEqual(parseOpenCodeAccounts({ accounts: null }), { multi: false });
-	assert.deepEqual(parseOpenCodeAccounts({ accounts: [] }), { multi: false });
+	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "OPENCODE_API_KEY", accounts: null }), { multi: false });
+	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "OPENCODE_API_KEY", accounts: [] }), { multi: false });
 	assert.deepEqual(parseOpenCodeAccounts({ accounts: "bad" }), { error: true });
 	assert.deepEqual(parseOpenCodeAccounts("bad"), { error: true });
+	// 顶层 ref 非空非法 / 非法条目 ref / 非法 id / name / enabled / 重复 / >20 仍来源级失败。
 	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "bad-ref", accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: "DEEPSEEK_API_KEY", accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ apiKeyEnv: 42, accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
 	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "A", apiKeyEnv: "DEEPSEEK_API_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "A", apiKeyEnv: "bad ref" }] }), { error: true });
 	assert.deepEqual(parseOpenCodeAccounts({
 		accounts: [
 			{ id: "a", name: "A", apiKeyEnv: "X_KEY" },
@@ -145,78 +149,67 @@ test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；对齐插件 acco
 			{ id: "b", name: "B", apiKeyEnv: "X_KEY" },
 		],
 	}), { error: true });
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "X_KEY", name: "A", apiKeyEnv: "X_KEY" }],
-	}), { error: true });
-	// legacy id 必须精确等于 legacy:<apiKeyEnv>；非 legacy 条目不允许空 name（对齐 assertAccounts）。
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "legacy:OPENCODE_API_KEY", name: "A", apiKeyEnv: "X_KEY" }],
-	}), { error: true });
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "a", name: "  ", apiKeyEnv: "X_KEY" }],
-	}), { error: true });
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "a", name: 42, apiKeyEnv: "X_KEY" }],
-	}), { error: true });
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", plan: "invalid-plan" }],
-	}), { error: true });
-	assert.deepEqual(parseOpenCodeAccounts({
-		accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", participateInSubagentPool: "yes" }],
-	}), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "  ", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a\u0000b", name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "x".repeat(129), name: "A", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "  ", apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: 42, apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "n".repeat(81), apiKeyEnv: "X_KEY" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", enabled: "yes" }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "a", name: "A", apiKeyEnv: "X_KEY", enabled: null }] }), { error: true });
+	assert.deepEqual(parseOpenCodeAccounts({ accounts: [{ id: "legacy:OTHER_KEY", name: "", apiKeyEnv: "X_KEY" }] }), { error: true });
 	assert.deepEqual(parseOpenCodeAccounts({
 		accounts: Array.from({ length: 21 }, (_, i) => ({ id: `acc-${i}`, name: `A${i}`, apiKeyEnv: `X_KEY_${i}` })),
 	}), { error: true });
-	// 恰好 20 个且 activeRef 不在其中：插件合成 legacy 后会超限，assertAccounts 拒绝。
-	assert.deepEqual(parseOpenCodeAccounts({
+
+	// 宽容旧字段：plan / participateInSubagentPool 等异常值也接受且不透传；保留设置顺序。
+	const tolerant = parseOpenCodeAccounts({
+		accounts: [
+			{ id: "acc-a", name: "Work Main", apiKeyEnv: "A_KEY", plan: "invalid-plan", participateInSubagentPool: "yes", extra: "ignored" },
+			{ id: "acc-b", name: "Legacy Mail", apiKeyEnv: "B_KEY", enabled: true },
+		],
+	});
+	assert.equal(tolerant.multi, true);
+	assert.deepEqual(tolerant.accounts.map((a) => a.id), ["acc-a", "acc-b"]);
+	assert.deepEqual(tolerant.accounts.map((a) => a.label), ["Work Main", "Legacy Mail"]);
+	assert.deepEqual(tolerant.accounts.map((a) => a.enabled), [true, true]);
+	assert.equal(Object.prototype.hasOwnProperty.call(tolerant.accounts[0], "plan"), false);
+	// 恰好 20 项且 activeRef 未命中：0.7.3 不再合成 legacy，合法且无 active 回退（a=A[0] 启用 → active A[0]）。
+	const max20 = parseOpenCodeAccounts({
 		apiKeyEnv: "OPENCODE_API_KEY",
 		accounts: Array.from({ length: 20 }, (_, i) => ({ id: `acc-${i}`, name: `A${i}`, apiKeyEnv: `X_KEY_${i}` })),
-	}), { error: true });
+	});
+	assert.equal(max20.multi, true);
+	assert.equal(max20.accounts.length, 20, "0.7.3 不合成 legacy 活跃账号");
+	assert.equal(max20.accounts[0].active, true, "未命中时活动回退 accounts[0]");
+	assert.equal(max20.accounts.filter((a) => a.active).length, 1);
 
-	// A：已存 legacy 条目（空 name 允许）被接受，id 映射为不含 ref 的不透明稳定键。
+	// 合法历史 legacy:<自身ref> 条目（空 name 允许）沿用稳定哈希 id；不合成新 legacy 账号。
 	const legacyRef = "OPENCODE_API_KEY";
-	const storedLegacy = parseOpenCodeAccounts({
+	const legacy = parseOpenCodeAccounts({
 		apiKeyEnv: legacyRef,
 		accounts: [
 			{ id: `legacy:${legacyRef}`, name: "", apiKeyEnv: legacyRef },
-			{ id: "acc-work", name: "work-main", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_WORK", plan: "go" },
-		],
-	});
-	assert.equal(storedLegacy.multi, true);
-	assert.equal(storedLegacy.activeRef, legacyRef);
-	assert.equal(storedLegacy.accounts.length, 2);
-	assert.match(storedLegacy.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
-	assert.equal(storedLegacy.accounts[0].id.includes(legacyRef), false);
-	assert.equal(storedLegacy.accounts[0].id.includes("legacy:"), false);
-	assert.equal(storedLegacy.accounts[0].label, "Account 1");
-	assert.equal(storedLegacy.accounts[0].apiKeyEnv, legacyRef);
-	assert.equal(storedLegacy.accounts[1].id, "acc-work");
-	assert.equal(storedLegacy.accounts[1].label, "work-main");
-	// 同一 ref 的已存 legacy 与合成 legacy 映射到同一稳定 id。
-	const synthesizedLegacy = parseOpenCodeAccounts({
-		apiKeyEnv: legacyRef,
-		accounts: [
 			{ id: "acc-work", name: "work-main", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_WORK" },
 		],
 	});
-	assert.equal(synthesizedLegacy.multi, true);
-	assert.equal(synthesizedLegacy.accounts.length, 2);
-	assert.equal(/^legacy-[0-9a-f]{32}$/.test(synthesizedLegacy.accounts[0].id), true);
-	assert.equal(synthesizedLegacy.accounts[0].id.includes(legacyRef), false);
-	assert.equal(synthesizedLegacy.accounts[0].label, "Account 1");
-	assert.deepEqual(
-		synthesizedLegacy.accounts.map((a) => a.apiKeyEnv),
-		[legacyRef, "DSH_OPENCODE_GO_ACCOUNT_WORK"],
-	);
-	// 已存 legacy 名称即使包含 ref 也不得泄露到 label。
+	assert.equal(legacy.multi, true);
+	assert.equal(legacy.accounts.length, 2);
+	assert.match(legacy.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
+	assert.equal(legacy.accounts[0].id.includes(legacyRef), false);
+	assert.equal(legacy.accounts[0].label, "Account 1");
+	assert.equal(legacy.accounts[0].active, true, "命中 active ref 的启用 legacy 账号可为 active");
+	assert.equal(legacy.accounts[1].id, "acc-work");
+	assert.equal(legacy.accounts[1].active, false);
 	const safeLegacyLabel = parseOpenCodeAccounts({
 		apiKeyEnv: legacyRef,
 		accounts: [{ id: `legacy:${legacyRef}`, name: legacyRef, apiKeyEnv: legacyRef }],
 	});
-	assert.equal(safeLegacyLabel.multi, true);
 	assert.equal(safeLegacyLabel.accounts[0].label, "Account 1");
 	assert.equal(safeLegacyLabel.accounts[0].id.includes(legacyRef), false);
-	// 活动账号命中时置首，其余保持设置顺序。
+
+	// 0.7.3 活动公式 previewRefOf：保留设置顺序不移动；命中项 active；未命中回退 A[0]。
 	const parsed = parseOpenCodeAccounts({
 		apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_B",
 		accounts: [
@@ -227,8 +220,67 @@ test("#230 parseOpenCodeAccounts：缺失/空退化单凭据；对齐插件 acco
 	});
 	assert.equal(parsed.multi, true);
 	assert.equal(parsed.activeRef, "DSH_OPENCODE_GO_ACCOUNT_B");
-	assert.deepEqual(parsed.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
-	assert.deepEqual(parsed.accounts.map((a) => a.label), ["personal-lab", "work-main", "team-shared"]);
+	assert.deepEqual(parsed.accounts.map((a) => a.id), ["acc-a", "acc-b", "acc-c"], "保留设置顺序，不移动");
+	assert.deepEqual(parsed.accounts.map((a) => a.active), [false, true, false]);
+	const unmatched = parseOpenCodeAccounts({
+		apiKeyEnv: "UNUSED_TOP_REF",
+		accounts: [
+			{ id: "acc-a", name: "one", apiKeyEnv: "A_KEY" },
+			{ id: "acc-b", name: "two", apiKeyEnv: "B_KEY" },
+		],
+	});
+	assert.equal(unmatched.multi, true, "apiKeyEnv 未命中回退 accounts[0]（不合成 legacy）");
+	assert.equal(unmatched.accounts.length, 2);
+	assert.deepEqual(unmatched.accounts.map((a) => a.active), [true, false]);
+	const defaultRefParsed = parseOpenCodeAccounts({
+		accounts: [{ id: "acc-a", name: "one", apiKeyEnv: "OPENCODE_API_KEY" }],
+	});
+	assert.deepEqual(defaultRefParsed.accounts.map((a) => a.active), [true], "省略顶层 ref 默认 OPENCODE_API_KEY");
+});
+
+test("#235 parseOpenCodeAccounts 安全投影：危险 id 不透明化、危险 label 兜底、邮箱遮罩回归、全量 ref 不泄露", () => {
+	const parsed = parseOpenCodeAccounts({
+		apiKeyEnv: "UNUSED_TOP_SECRET_REF",
+		accounts: [
+			{ id: "OPENCODE_API_KEY", name: "OPENCODE_API_KEY", apiKeyEnv: "OPENCODE_API_KEY" },
+			{ id: "acct-DSH_OPENCODE_GO_ACCOUNT_MAIN-1", name: "acct DSH_OPENCODE_GO_ACCOUNT_MAIN", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_MAIN" },
+			{ id: "user@example.com", name: "ops@example.com", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_MAIL" },
+			{ id: "C:\\Users\\mark\\secret", name: "C:\\Users\\mark\\secret", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_PATH" },
+			{ id: "sk-live-secret-token", name: "sk-live-secret-token", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_TOKEN" },
+			{ id: "safe-id", name: "ahu.marktrue@qq.com", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_SAFE" },
+			{ id: "path-label-only", name: "/home/mark/private", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_PLABEL" },
+		],
+	});
+	assert.equal(parsed.multi, true);
+	assert.equal(parsed.accounts.length, 7);
+	assert.equal(new Set(parsed.accounts.map((a) => a.id)).size, 7, "投影 id 保持唯一");
+	for (const index of [0, 1, 2, 3, 4]) {
+		assert.match(parsed.accounts[index].id, /^account-[0-9a-f]{32}$/, `危险 id #${index} 应稳定不透明化`);
+	}
+	assert.equal(parsed.accounts[5].id, "safe-id");
+	assert.equal(parsed.accounts[6].id, "path-label-only");
+	assert.equal(parsed.accounts[0].label, "Account 1");
+	assert.equal(parsed.accounts[1].label, "Account 2");
+	assert.equal(parsed.accounts[2].label, "op••@example.com", "完整邮箱 label 保留 #234 遮罩而非原样");
+	assert.equal(parsed.accounts[3].label, "Account 4");
+	assert.equal(parsed.accounts[4].label, "Account 5");
+	assert.equal(parsed.accounts[5].label, "ah••@qq.com");
+	assert.equal(parsed.accounts[6].label, "Account 7");
+	// 仅检查对外投影字段（id/label）；apiKeyEnv 是供查询层内部解析凭据的字段，不进入响应。
+	const projection = JSON.stringify(parsed.accounts.map(({ id, label }) => ({ id, label })));
+	for (const sentinel of [
+		"OPENCODE_API_KEY", "DSH_OPENCODE_GO_ACCOUNT_", "UNUSED_TOP_SECRET_REF",
+		"user@example.com", "ops@example.com", "ahu.marktrue@qq.com", "ahu.marktrue",
+		"C:\\Users\\mark\\secret", "/home/mark/private", "sk-live-secret-token", "legacy:",
+	]) {
+		assert.equal(projection.includes(JSON.stringify(sentinel).slice(1, -1)), false, `投影不得包含 ${sentinel}`);
+	}
+	// 危险 id 映射稳定：重复解析得到同一不透明 id（且不依赖其它账号/顶层 ref 集合变化）。
+	const again = parseOpenCodeAccounts({
+		apiKeyEnv: "UNUSED_TOP_SECRET_REF",
+		accounts: [{ id: "user@example.com", name: "ops@example.com", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_MAIL" }],
+	});
+	assert.equal(again.accounts[0].id, parsed.accounts[2].id, "危险 id 映射稳定");
 });
 
 // ───────────────────── Codex 多账号适配层 ─────────────────────
@@ -562,14 +614,17 @@ test("#230 OpenCode Go：多账号逐账号额度、活动识别、失败隔离�
 	assert.equal(source.kind, "quota");
 	assert.equal(source.accounts.length, 3);
 	assertSingleActive(source);
-	// 与插件 accountsOf 一致：活动账号在前，其余保持设置顺序。
-	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
-	assert.deepEqual(source.accounts.map((a) => a.label), ["personal-lab", "work-main", "team-shared"]);
-	assert.deepEqual(source.accounts.map((a) => a.active), [true, false, false]);
+	// 0.7.3：保留设置顺序（不移动 active）；启用账号省略 disabled 字段。
+	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-a", "acc-b", "acc-c"]);
+	assert.deepEqual(source.accounts.map((a) => a.label), ["work-main", "personal-lab", "team-shared"]);
+	assert.deepEqual(source.accounts.map((a) => a.active), [false, true, false]);
+	for (const account of source.accounts) {
+		assert.equal(Object.prototype.hasOwnProperty.call(account, "disabled"), false, "启用账号省略 disabled 字段");
+	}
 	assert.equal(source.accounts[0].available, true);
-	assert.equal(source.accounts[0].windows[0].remainingPercent, 38);
+	assert.equal(source.accounts[0].windows[0].remainingPercent, 88);
 	assert.equal(source.accounts[1].available, true);
-	assert.equal(source.accounts[1].windows[0].remainingPercent, 88);
+	assert.equal(source.accounts[1].windows[0].remainingPercent, 38);
 	assert.equal(source.accounts[2].available, false);
 	assert.equal(source.accounts[2].failure, "provider-unavailable");
 	assert.equal(source.accounts[2].windows, undefined);
@@ -597,14 +652,14 @@ test("#230 OpenCode Go：缺凭据账号隔离为 missing-credential，其余账
 	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
 	const source = result.source;
 	assertSingleActive(source);
-	// 活动账号 B 排首位，其余保持设置顺序（A、C）。
-	assert.equal(source.accounts[0].id, "acc-b");
-	assert.equal(source.accounts[0].active, true, "活动账号为 settings.apiKeyEnv 对应账号且排在首位");
-	assert.equal(source.accounts[0].available, false);
-	assert.equal(source.accounts[0].failure, "missing-credential");
-	assert.equal(source.accounts[1].id, "acc-a");
-	assert.equal(source.accounts[1].available, true);
-	assert.equal(source.accounts[1].windows[0].remainingPercent, 80);
+	// 保留设置顺序 A、B、C；活动账号为 settings.apiKeyEnv 对应的 B。
+	assert.equal(source.accounts[0].id, "acc-a");
+	assert.equal(source.accounts[0].available, true);
+	assert.equal(source.accounts[0].windows[0].remainingPercent, 80);
+	assert.equal(source.accounts[1].id, "acc-b");
+	assert.equal(source.accounts[1].active, true, "活动账号为 settings.apiKeyEnv 对应账号");
+	assert.equal(source.accounts[1].available, false);
+	assert.equal(source.accounts[1].failure, "missing-credential");
 	assert.equal(source.accounts[2].id, "acc-c");
 	assert.equal(source.accounts[2].available, true);
 	assert.equal(source.accounts[2].windows[0].remainingPercent, 50);
@@ -627,10 +682,10 @@ test("#230 OpenCode Go：活动账号失败但其它可用仍保留来源，不�
 	assert.equal(result.configured, true);
 	assert.equal(result.failed, undefined);
 	assertSingleActive(source);
-	assert.equal(source.accounts[0].active, true);
-	assert.equal(source.accounts[0].available, false);
-	assert.equal(source.accounts[0].failure, "timeout");
-	assert.equal(source.accounts[1].available, true);
+	assert.equal(source.accounts[0].available, true);
+	assert.equal(source.accounts[1].active, true);
+	assert.equal(source.accounts[1].available, false);
+	assert.equal(source.accounts[1].failure, "timeout");
 	assert.equal(source.accounts[2].available, true);
 	assert.equal(source.windows, undefined);
 	assert.equal(JSON.stringify(result).includes("boom"), false);
@@ -687,7 +742,7 @@ test("#230 OpenCode Go P1-A：已存 legacy 条目被接受并参与全量账号
 	assert.equal(seenAuth.includes(`Bearer ${SECRET_B}`), true);
 });
 
-test("#230 OpenCode Go P1-B：activeRef 不在 accounts 时合成 legacy 活跃账号置首并正确解析凭据", async () => {
+test("#235 activeRef 未命中 accounts 时回退 accounts[0]（0.7.3 不合成 legacy 活跃账号）", async () => {
 	const legacyRef = "OPENCODE_API_KEY";
 	const workRef = "DSH_OPENCODE_GO_ACCOUNT_WORK";
 	const settings = settingsWithRows([[
@@ -695,57 +750,30 @@ test("#230 OpenCode Go P1-B：activeRef 不在 accounts 时合成 legacy 活跃�
 		{
 			apiKeyEnv: legacyRef,
 			accounts: [
-				{ id: "0123456789abcdef0123456789abcdef", name: "work-main", apiKeyEnv: workRef, plan: "go" },
+				{ id: "work-main-id", name: "work-main", apiKeyEnv: workRef, plan: "go" },
 			],
 		},
 	]]);
+	const seenAuth = [];
 	const fetchImpl = async (_url, init) => {
-		if (init.headers.authorization === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
-		if (init.headers.authorization === `Bearer ${SECRET_B}`) return jsonResponse(openCodeUsage(40, 50, 60));
-		throw new Error("unexpected credential");
+		seenAuth.push(init.headers.authorization);
+		return jsonResponse(openCodeUsage(40, 50, 60));
 	};
 	const ctx = makeCtx({ settings, credentials: credentialsFor(new Map([[legacyRef, SECRET_A], [workRef, SECRET_B]])) });
 	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
 	assert.equal(result.configured, true);
 	assert.equal(result.failed, undefined);
 	const source = result.source;
-	assert.equal(source.accounts.length, 2, "合成 legacy 账号 + 已存普通账号");
-	assertSingleActive(source);
-	assert.equal(source.accounts[0].active, true);
-	assert.match(source.accounts[0].id, /^legacy-[0-9a-f]{32}$/);
-	assert.equal(source.accounts[0].id.includes(legacyRef), false);
-	assert.equal(source.accounts[0].label, "Account 1");
+	assert.equal(source.accounts.length, 1, "不合成 legacy 活跃账号");
+	assert.deepEqual(source.accounts.map((a) => a.id), ["work-main-id"]);
+	assert.equal(source.accounts[0].active, true, "activeRef 未命中时活动回退 accounts[0]");
 	assert.equal(source.accounts[0].available, true);
-	assert.equal(source.accounts[0].windows[0].remainingPercent, 90);
-	assert.equal(source.accounts[1].label, "work-main");
-	assert.equal(source.accounts[1].active, false);
-	assert.equal(source.accounts[1].available, true);
-	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [90, 80, 70], "top-level 为合成 legacy 活动账号摘要");
+	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [60, 50, 40]);
+	assert.deepEqual(seenAuth, [`Bearer ${SECRET_B}`], "未命中的顶层 ref 不解析凭据/不查询");
 	const text = JSON.stringify(result);
-	for (const secret of [SECRET_A, SECRET_B, legacyRef, workRef, "DSH_OPENCODE_GO_ACCOUNT_", "legacy:"]) {
+	for (const secret of [legacyRef, workRef, "DSH_OPENCODE_GO_ACCOUNT_"]) {
 		assert.equal(text.includes(secret), false, `响应不得包含 ${secret}`);
 	}
-
-	// 合成 legacy 账号缺凭据：账号级 missing-credential，来源保留、普通账号可用、不计 failedCount。
-	const missingLegacy = credentialsFor(new Map([[workRef, SECRET_B]]));
-	const result2 = await queryOpenCodeUsage(makeCtx({ settings, credentials: missingLegacy }), { fetch: fetchImpl });
-	assert.equal(result2.configured, true);
-	assert.equal(result2.failed, undefined);
-	assertSingleActive(result2.source);
-	assert.equal(result2.source.accounts.length, 2);
-	assert.equal(result2.source.accounts[0].active, true);
-	assert.equal(result2.source.accounts[0].available, false);
-	assert.equal(result2.source.accounts[0].failure, "missing-credential");
-	assert.equal(result2.source.accounts[1].available, true);
-	assert.equal(result2.source.windows, undefined);
-	const body = await queryAccountUsage(makeCtx({ settings, credentials: missingLegacy }), {
-		fetch: fetchImpl,
-		loadCodexConnect: async () => { throw new Error("missing"); },
-	});
-	assert.equal(body.failedCount, 0);
-	assert.equal(body.availableCount, 1);
-	assert.equal(body.failures, undefined);
-	assert.equal(JSON.stringify(body).includes(legacyRef), false);
 });
 
 test("#230/#234 OpenCode Go：单账号 legacy 路径先尊重设置行 apiKeyEnv（opencode-go 优先、兼容回退 llm-opencode-go），再回退旧 llm-pi-ai/record/env 链", async () => {
@@ -842,13 +870,13 @@ test("#230 OpenCode Go P2：整体预算可配置，超预算未完成账号按�
 	assert.equal(result.configured, true);
 	assert.equal(result.failed, undefined, "账号级 timeout 不计来源级失败");
 	assertSingleActive(result.source);
-	// 活动账号 B 在前且 timeout；A 可用；C timeout。
-	assert.deepEqual(result.source.accounts.map((a) => a.id), ["acc-b", "acc-a", "acc-c"]);
-	assert.equal(result.source.accounts[0].active, true);
-	assert.equal(result.source.accounts[0].available, false);
-	assert.equal(result.source.accounts[0].failure, "timeout");
-	assert.equal(result.source.accounts[1].available, true);
-	assert.equal(result.source.accounts[1].windows[0].remainingPercent, 90);
+	// 保留设置顺序 A、B、C；活动账号 B（索引 1）timeout，A 可用，C timeout。
+	assert.deepEqual(result.source.accounts.map((a) => a.id), ["acc-a", "acc-b", "acc-c"]);
+	assert.equal(result.source.accounts[0].available, true);
+	assert.equal(result.source.accounts[0].windows[0].remainingPercent, 90);
+	assert.equal(result.source.accounts[1].active, true);
+	assert.equal(result.source.accounts[1].available, false);
+	assert.equal(result.source.accounts[1].failure, "timeout");
 	assert.equal(result.source.accounts[2].available, false);
 	assert.equal(result.source.accounts[2].failure, "timeout");
 	assert.equal(result.source.windows, undefined, "活动账号失败时 top-level 配额字段省略");
@@ -994,7 +1022,8 @@ test("#230 OpenCode Go：accounts 为空/缺失时退化 legacy；来源级失�
 	for (const value of [
 		{ accounts: [{ id: "dup", name: "A", apiKeyEnv: "K_A" }, { id: "dup", name: "B", apiKeyEnv: "K_B" }] },
 		{ accounts: "bad" },
-		{ accounts: [{ id: "K_A", name: "A", apiKeyEnv: "K_A" }] },
+		{ accounts: [{ id: "bad", name: "  ", apiKeyEnv: "K_A" }] },
+		{ accounts: [{ id: "bad", name: "A", apiKeyEnv: "K_A", enabled: "yes" }] },
 	]) {
 		const ctx = makeCtx({
 			settings: settingsWithRows([
@@ -1013,7 +1042,7 @@ test("#230 OpenCode Go：accounts 为空/缺失时退化 legacy；来源级失�
 	// 来源级失败不应被当作 legacy 成功（旧设置仍被读取时也不能降级吞错）
 	const mixed = await queryOpenCodeUsage(makeCtx({
 		settings: settingsWithRows([
-			["opencode-go", { accounts: [{ id: "K_A", name: "A", apiKeyEnv: "K_A" }] }],
+			["opencode-go", { accounts: [{ id: "bad", name: "", apiKeyEnv: "K_A" }] }],
 			["llm-pi-ai", { providers: { "opencode-go": { apiKeyEnv: "OPENCODE_GO_LEGACY_TEST_KEY" } } }],
 		]),
 		credentials,
@@ -1070,14 +1099,14 @@ test("#234 真实 profile 形态：ns=opencode-go 两账号 + active apiKeyEnv �
 	assert.ok(Array.isArray(source.accounts), "真实 profile 的 opencode-go 设置行必须产出 accounts[]");
 	assert.equal(source.accounts.length, 2);
 	assertSingleActive(source);
-	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-email", "acc-homepc"], "active 置首（accountsOf/moveAccountFirst）");
-	assert.deepEqual(source.accounts.map((a) => a.active), [true, false]);
-	assert.equal(source.accounts[0].label, "ah••@qq.com");
-	assert.equal(source.accounts[1].label, "Opencode-HomePC");
+	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-homepc", "acc-email"], "0.7.3 保留设置顺序，不移动 active");
+	assert.deepEqual(source.accounts.map((a) => a.active), [false, true]);
+	assert.equal(source.accounts[0].label, "Opencode-HomePC");
+	assert.equal(source.accounts[1].label, "ah••@qq.com");
 	assert.equal(source.accounts[0].available, true);
-	assert.equal(source.accounts[0].windows[0].remainingPercent, 90);
+	assert.equal(source.accounts[0].windows[0].remainingPercent, 60);
 	assert.equal(source.accounts[1].available, true);
-	assert.equal(source.accounts[1].windows[0].remainingPercent, 60);
+	assert.equal(source.accounts[1].windows[0].remainingPercent, 90);
 	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [90, 80, 70], "top-level 为活动账号窗口");
 	assert.deepEqual(seenAuth.sort(), [`Bearer ${SECRET_A}`, `Bearer ${SECRET_B}`].sort());
 	const text = JSON.stringify(result);
@@ -1260,6 +1289,377 @@ test("#234 共享 label 脱敏同样覆盖 Codex displayName 中的完整邮箱�
 	assert.equal(JSON.stringify(result).includes("owner@example.com"), false);
 });
 
+// ───────────────────── GitLab #235：dsh-opencode-go 0.7.3 停用账号与活动语义 ─────────────────────
+
+function spyCredentials(map) {
+	const resolved = [];
+	return {
+		resolved,
+		service: {
+			async resolve(ref) {
+				resolved.push(ref);
+				return map.has(ref) ? { value: map.get(ref) } : undefined;
+			},
+			async readRecord() { return undefined; },
+		},
+	};
+}
+
+test("#235 活动账号公式 previewRefOf：命中非首项/未命中回退首项/首项停用/命中停用/全停用无 active", async () => {
+	const refs = {
+		a: "DSH_OPENCODE_GO_ACCOUNT_ACT_A",
+		b: "DSH_OPENCODE_GO_ACCOUNT_ACT_B",
+		c: "DSH_OPENCODE_GO_ACCOUNT_ACT_C",
+	};
+	const baseAccounts = [
+		{ id: "act-a", name: "Account A", apiKeyEnv: refs.a },
+		{ id: "act-b", name: "Account B", apiKeyEnv: refs.b },
+		{ id: "act-c", name: "Account C", apiKeyEnv: refs.c },
+	];
+	const creds = credentialsFor(new Map([[refs.a, SECRET_A], [refs.b, SECRET_B], [refs.c, SECRET_C]]));
+	const fetchImpl = async (_url, init) => {
+		const auth = init.headers.authorization;
+		if (auth === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
+		if (auth === `Bearer ${SECRET_B}`) return jsonResponse(openCodeUsage(40, 50, 60));
+		return jsonResponse(openCodeUsage(70, 80, 90));
+	};
+	const run = async (accounts, activeRef) => {
+		const value = { accounts };
+		if (activeRef !== undefined) value.apiKeyEnv = activeRef;
+		const settings = settingsWithRows([["opencode-go", value]]);
+		return queryOpenCodeUsage(makeCtx({ settings, credentials: creds }), { fetch: fetchImpl });
+	};
+
+	// 1) apiKeyEnv 命中非首项：保持顺序，仅 B active。
+	const hit = await run(baseAccounts, refs.b);
+	assert.equal(hit.configured, true);
+	assert.deepEqual(hit.source.accounts.map((a) => a.id), ["act-a", "act-b", "act-c"]);
+	assert.deepEqual(hit.source.accounts.map((a) => a.active), [false, true, false]);
+	assert.deepEqual(hit.source.windows.map((w) => w.remainingPercent), [60, 50, 40]);
+
+	// 2) apiKeyEnv 未命中：回退 accounts[0]（A active），不合成 legacy。
+	const unmatched = await run(baseAccounts, "UNMATCHED_REF");
+	assert.equal(unmatched.source.accounts.length, 3);
+	assert.deepEqual(unmatched.source.accounts.map((a) => a.active), [true, false, false]);
+	assert.deepEqual(unmatched.source.windows.map((w) => w.remainingPercent), [90, 80, 70]);
+
+	// 3) accounts[0] 停用、顶层 ref 未命中：活动为下一启用账号（B）。
+	const firstDisabled = await run([
+		{ ...baseAccounts[0], enabled: false },
+		baseAccounts[1],
+		baseAccounts[2],
+	], "UNMATCHED_REF");
+	assert.deepEqual(firstDisabled.source.accounts.map((a) => a.active), [false, true, false]);
+	assert.equal(firstDisabled.source.accounts[0].disabled, true);
+	assert.deepEqual(firstDisabled.source.windows.map((w) => w.remainingPercent), [60, 50, 40]);
+
+	// 4) 命中的地址是停用账号：E.find 未命中 → E[0]（首个启用账号 B）active；停用账号永不 active。
+	const matchedDisabled = await run([
+		baseAccounts[0],
+		{ ...baseAccounts[1], enabled: false },
+		baseAccounts[2],
+	], refs.b);
+	assert.deepEqual(matchedDisabled.source.accounts.map((a) => a.active), [true, false, false]);
+	assert.deepEqual(matchedDisabled.source.accounts.map((a) => a.disabled === true), [false, true, false]);
+	assert.deepEqual(matchedDisabled.source.windows.map((w) => w.remainingPercent), [90, 80, 70]);
+
+	// 5) 全停用：无任何 active、无顶层配额，仍返回来源。
+	const allDisabled = await run([
+		{ ...baseAccounts[0], enabled: false },
+		{ ...baseAccounts[1], enabled: false },
+		{ ...baseAccounts[2], enabled: false },
+	], refs.a);
+	assert.equal(allDisabled.configured, true);
+	assert.equal(allDisabled.failed, undefined);
+	assert.equal(allDisabled.source.accounts.length, 3);
+	assert.equal(allDisabled.source.accounts.every((a) => a.active === false), true);
+	assert.equal(allDisabled.source.accounts.every((a) => a.disabled === true && a.available === false), true);
+	assert.equal(allDisabled.source.windows, undefined);
+	assert.equal(Object.prototype.hasOwnProperty.call(allDisabled.source, "available"), false, "不设置 source.available=false");
+});
+
+test("#235 停用账号：零凭据/零 fetch/零预算；accounts[] 字段与 source/top-level/failedCount；单停用/全停用/启用失败混用", async () => {
+	const creds = spyCredentials(new Map([
+		[GO_REFS.a, SECRET_A],
+		[GO_REFS.b, SECRET_B],
+		[GO_REFS.c, SECRET_C],
+	]));
+	const seenAuth = [];
+	const fetchImpl = async (_url, init) => {
+		seenAuth.push(init.headers.authorization);
+		if (init.headers.authorization === `Bearer ${SECRET_B}`) {
+			throw Object.assign(new Error(`fail ${SECRET_B}`), { name: "TimeoutError" });
+		}
+		return jsonResponse(openCodeUsage(10, 20, 30));
+	};
+
+	// 混用：A 启用 active；B 停用（原 activeRef 指向它，命中停用回退首个启用 A）；C 启用。
+	const mixedAccounts = [
+		{ id: "acc-a", name: "work-main", apiKeyEnv: GO_REFS.a },
+		{ id: "acc-b", name: "personal-lab", apiKeyEnv: GO_REFS.b, enabled: false },
+		{ id: "acc-c", name: "team-shared", apiKeyEnv: GO_REFS.c },
+	];
+	const mixedSettings = settingsWithRows([["opencode-go", { apiKeyEnv: GO_REFS.b, accounts: mixedAccounts }]]);
+	const mixed = await queryOpenCodeUsage(makeCtx({ settings: mixedSettings, credentials: creds.service }), { fetch: fetchImpl });
+	assert.equal(mixed.configured, true);
+	assert.equal(mixed.failed, undefined);
+	const source = mixed.source;
+	assert.equal(source.accounts.length, 3);
+	assertSingleActive(source);
+	assert.deepEqual(source.accounts.map((a) => a.id), ["acc-a", "acc-b", "acc-c"]);
+	assert.deepEqual(source.accounts.map((a) => a.active), [true, false, false]);
+	assert.deepEqual(source.accounts.map((a) => a.disabled === true), [false, true, false]);
+	assert.deepEqual(source.windows.map((w) => w.remainingPercent), [90, 80, 70], "top-level 复制 active A 的 windows");
+	// 停用项固定形状：无 failure/windows/credits/individualLimit；启用项省略 disabled 字段。
+	assert.deepEqual(Object.keys(source.accounts[1]).sort(), ["active", "available", "disabled", "id", "label"]);
+	assert.equal(source.accounts[1].disabled, true);
+	assert.equal(source.accounts[1].available, false);
+	assert.equal(source.accounts[1].active, false);
+	assert.equal(source.accounts[0].disabled, undefined);
+	assert.equal(source.accounts[2].disabled, undefined);
+	for (const key of ["failure", "windows", "credits", "individualLimit"]) {
+		assert.equal(Object.prototype.hasOwnProperty.call(source.accounts[1], key), false, `停用账号不得有 ${key}`);
+	}
+	// 零访问：停用账号的 ref 从未解析凭据；fetch 只发生给启用账号 A、C。
+	assert.equal(creds.resolved.includes(GO_REFS.b), false, "停用账号不调用 credentials.resolve");
+	assert.deepEqual(creds.resolved.sort(), [GO_REFS.a, GO_REFS.c].sort());
+	assert.deepEqual(seenAuth.sort(), [`Bearer ${SECRET_A}`, `Bearer ${SECRET_C}`].sort());
+	const text = JSON.stringify(mixed);
+	for (const secret of [SECRET_A, SECRET_B, SECRET_C, GO_REFS.a, GO_REFS.b, GO_REFS.c, "enabled"]) {
+		assert.equal(text.includes(secret), false, `响应不得包含 ${secret}`);
+	}
+
+	// 停用不耗预算/凭据：19 个停用账号 + 1 个启用账号（共 20 上限），预算 30ms，启用账号快速成功。
+	const manyAccounts = [
+		...Array.from({ length: 19 }, (_, i) => ({ id: `off-${i}`, name: `Off ${i}`, apiKeyEnv: `DSH_OPENCODE_GO_ACCOUNT_OFF${i}`, enabled: false })),
+		{ id: "on-one", name: "Only Enabled", apiKeyEnv: GO_REFS.a },
+	];
+	const manyResolved = [];
+	const manyFetch = [];
+	const manyCreds = {
+		async resolve(ref) { manyResolved.push(ref); return ref === GO_REFS.a ? { value: SECRET_A } : undefined; },
+		async readRecord() { return undefined; },
+	};
+	const many = await queryOpenCodeUsage(makeCtx({
+		settings: settingsWithRows([["opencode-go", { accounts: manyAccounts }]]),
+		credentials: manyCreds,
+	}), {
+		fetch: async (_url, init) => { manyFetch.push(init.headers.authorization); return jsonResponse(openCodeUsage(10, 20, 30)); },
+		budgetMs: 30,
+		timeoutMs: 5_000,
+	});
+	assert.equal(many.configured, true);
+	assert.equal(many.source.accounts.length, 20);
+	assert.equal(many.source.accounts.filter((a) => a.disabled === true).length, 19);
+	assert.deepEqual(many.source.accounts.map((a) => a.active), [...Array(19).fill(false), true]);
+	assert.deepEqual(manyResolved, [GO_REFS.a], "20 项中只解析唯一启用账号的凭据");
+	assert.deepEqual(manyFetch, [`Bearer ${SECRET_A}`], "只查询唯一启用账号；停用不占预算/并发槽");
+	assert.equal(many.source.windows.length, 3);
+
+	// 单停用：仍返回来源、有 accounts[]、无 active/顶层配额、零凭据零 fetch。
+	const singleResolved = [];
+	const singleFetch = [];
+	const singleCreds = {
+		async resolve(ref) { singleResolved.push(ref); return { value: SECRET_A }; },
+		async readRecord() { return undefined; },
+	};
+	const single = await queryOpenCodeUsage(makeCtx({
+		settings: settingsWithRows([["opencode-go", {
+			apiKeyEnv: GO_REFS.a,
+			accounts: [{ id: "only-off", name: "Single Disabled", apiKeyEnv: GO_REFS.a, enabled: false }],
+		}]]),
+		credentials: singleCreds,
+	}), { fetch: async (...args) => { singleFetch.push(args); return jsonResponse(openCodeUsage(10, 20, 30)); } });
+	assert.equal(single.configured, true);
+	assert.equal(single.failed, undefined);
+	assert.equal(single.source.accounts.length, 1);
+	assert.deepEqual(single.source.accounts[0], { id: "only-off", label: "Single Disabled", active: false, disabled: true, available: false });
+	assert.equal(single.source.windows, undefined);
+	assert.equal(singleResolved.length, 0);
+	assert.equal(singleFetch.length, 0);
+
+	// 启用账号失败 + 停用账号：活动启用账号仍 active 且 failure；停用项无 failure；不计 failedCount。
+	const failSeen = [];
+	const failedMixed = await queryOpenCodeUsage(makeCtx({
+		settings: settingsWithRows([["opencode-go", { apiKeyEnv: GO_REFS.a, accounts: [
+			{ id: "acc-a", name: "work-main", apiKeyEnv: GO_REFS.a },
+			{ id: "acc-b", name: "personal-lab", apiKeyEnv: GO_REFS.b, enabled: false },
+			{ id: "acc-c", name: "team-shared", apiKeyEnv: GO_REFS.c },
+		] }]]),
+		credentials: credentialsFor(new Map([[GO_REFS.a, SECRET_A], [GO_REFS.c, SECRET_C]])),
+	}), {
+		fetch: async (_url, init) => {
+			failSeen.push(init.headers.authorization);
+			if (init.headers.authorization === `Bearer ${SECRET_A}`) throw Object.assign(new Error("timeout"), { name: "TimeoutError" });
+			return jsonResponse(openCodeUsage(30, 30, 30));
+		},
+	});
+	const fm = failedMixed.source;
+	assert.equal(failedMixed.configured, true);
+	assert.equal(failedMixed.failed, undefined);
+	assert.equal(fm.accounts[0].active, true);
+	assert.equal(fm.accounts[0].available, false);
+	assert.equal(fm.accounts[0].failure, "timeout");
+	assert.equal(fm.accounts[1].disabled, true);
+	assert.equal(Object.prototype.hasOwnProperty.call(fm.accounts[1], "failure"), false);
+	assert.equal(fm.accounts[2].available, true);
+	assert.equal(fm.windows, undefined, "active 失败时省略 top-level windows");
+	assert.deepEqual(failSeen.sort(), [`Bearer ${SECRET_A}`, `Bearer ${SECRET_C}`].sort());
+	const body = await queryAccountUsage(makeCtx({ settings: mixedSettings, credentials: creds.service }), {
+		fetch: fetchImpl,
+		loadCodexConnect: async () => { throw new Error("missing"); },
+	});
+	assert.equal(body.failedCount, 0, "停用与账号级失败不计 failedCount");
+	assert.equal(body.failures, undefined);
+	assert.equal(body.availableCount, 1, "混用/停用仍计为可用来源");
+});
+
+test("#235 缓存/refresh：停用账号快照仍缓存；refresh=1 重读设置并只查启用项（旧缓存到期前可能展示上次结果）", async () => {
+	let settingsValue = {
+		apiKeyEnv: GO_REFS.b,
+		accounts: [
+			{ id: "acc-a", name: "work-main", apiKeyEnv: GO_REFS.a },
+			{ id: "acc-b", name: "personal-lab", apiKeyEnv: GO_REFS.b },
+			{ id: "acc-c", name: "team-shared", apiKeyEnv: GO_REFS.c, enabled: false },
+		],
+	};
+	const creds = spyCredentials(new Map([
+		[GO_REFS.a, SECRET_A],
+		[GO_REFS.b, SECRET_B],
+		[GO_REFS.c, SECRET_C],
+	]));
+	const ctx = makeCtx({
+		settings: { describe: () => [{ ns: "opencode-go", value: settingsValue }] },
+		credentials: creds.service,
+	});
+	const fetchedAuth = [];
+	const fetchImpl = async (_url, init) => {
+		fetchedAuth.push(init.headers.authorization);
+		if (init.headers.authorization === `Bearer ${SECRET_A}`) return jsonResponse(openCodeUsage(10, 20, 30));
+		return jsonResponse(openCodeUsage(40, 50, 60));
+	};
+	let queryCalls = 0;
+	const cache = createAccountUsageCache({
+		query: async () => {
+			queryCalls += 1;
+			return queryAccountUsage(ctx, {
+				fetch: fetchImpl,
+				loadCodexConnect: async () => { throw new Error("missing"); },
+			});
+		},
+	});
+	const first = await cache.get(false);
+	assert.equal(queryCalls, 1);
+	assert.equal(first.failedCount, 0);
+	const firstSource = first.sources.find((s) => s.id === "opencode-go");
+	assert.deepEqual(firstSource.accounts.map((a) => a.active), [false, true, false]);
+	assert.deepEqual(firstSource.accounts.map((a) => a.disabled === true), [false, false, true]);
+	assert.deepEqual(firstSource.windows.map((w) => w.remainingPercent), [60, 50, 40]);
+	assert.deepEqual(fetchedAuth.sort(), [`Bearer ${SECRET_A}`, `Bearer ${SECRET_B}`].sort(), "停用 C 不查询");
+	assert.equal(creds.resolved.includes(GO_REFS.c), false);
+
+	// 设置改为全停用；60s 快照内普通请求仍展示上次结果（不重读设置）。
+	settingsValue = {
+		apiKeyEnv: GO_REFS.a,
+		accounts: [
+			{ id: "acc-a", name: "work-main", apiKeyEnv: GO_REFS.a, enabled: false },
+			{ id: "acc-b", name: "personal-lab", apiKeyEnv: GO_REFS.b, enabled: false },
+		],
+	};
+	const stale = await cache.get(false);
+	assert.equal(queryCalls, 1, "缓存未过期不重查");
+	assert.deepEqual(stale.sources.find((s) => s.id === "opencode-go").accounts.map((a) => a.active), [false, true, false]);
+	assert.equal(fetchedAuth.length, 2);
+
+	// refresh=1：重读设置、仅查启用项（此处全停用 → OpenCode 零凭据零 fetch），新快照（failedCount=0）仍缓存。
+	const goResolvedBefore = creds.resolved.filter((ref) => ref.startsWith("DSH_OPENCODE_GO_ACCOUNT_")).length;
+	const fetchedBefore = fetchedAuth.length;
+	const refreshed = await cache.get(true);
+	assert.equal(queryCalls, 2);
+	const refreshedSource = refreshed.sources.find((s) => s.id === "opencode-go");
+	assert.equal(refreshed.failedCount, 0);
+	assert.equal(refreshedSource.accounts.length, 2);
+	assert.equal(refreshedSource.accounts.every((a) => a.disabled === true && a.active === false && a.available === false), true);
+	assert.equal(refreshedSource.windows, undefined);
+	assert.equal(
+		creds.resolved.filter((ref) => ref.startsWith("DSH_OPENCODE_GO_ACCOUNT_")).length,
+		goResolvedBefore,
+		"全停用刷新不解析任何 OpenCode 账号凭据",
+	);
+	assert.equal(fetchedAuth.length, fetchedBefore, "全停用刷新不发起 fetch");
+	const cachedAgain = await cache.get(false);
+	assert.equal(queryCalls, 2, "全停用成功快照仍进入 60s 缓存");
+	assert.equal(cachedAgain, refreshed);
+});
+
+test("#235 安全：响应/日志哨兵（ref/完整邮箱/token/路径/禁用凭据）不外泄；危险 id/label 投影", async () => {
+	const topRef = "UNUSED_TOP_REF_235";
+	const refs = {
+		a: "DSH_OPENCODE_GO_ACCOUNT_SAFE_A",
+		b: "DSH_OPENCODE_GO_ACCOUNT_SAFE_B",
+		d: "DSH_OPENCODE_GO_ACCOUNT_SAFE_D",
+	};
+	const creds = spyCredentials(new Map([[refs.a, SECRET_A], [refs.b, SECRET_B], [refs.d, SECRET_C]]));
+	const logs = [];
+	const ctx = {
+		get: (name) => name === "settings"
+			? { describe: () => [{ ns: "opencode-go", value: {
+				apiKeyEnv: topRef,
+				accounts: [
+					{ id: "OPENCODE_API_KEY", name: "OPENCODE_API_KEY", apiKeyEnv: "OPENCODE_API_KEY" },
+					{ id: "id-with-" + refs.a, name: "mail ahu.marktrue@qq.com", apiKeyEnv: refs.a },
+					{ id: "C:\\Users\\mark\\secret", name: "C:\\Users\\mark\\secret", apiKeyEnv: refs.b, enabled: false },
+					{ id: "token-id", name: "Bearer sk-live-sentinel-token", apiKeyEnv: "DSH_OPENCODE_GO_ACCOUNT_SAFE_C", enabled: false },
+					{ id: "safe-4", name: "safe name", apiKeyEnv: refs.d },
+				],
+			} }] }
+			: name === "credentials" ? creds.service : undefined,
+		logger: { warn: (...a) => logs.push(a), info: (...a) => logs.push(a) },
+	};
+	const fetchImpl = async (_url, init) => {
+		if (init.headers.authorization === `Bearer ${SECRET_B}`) throw new Error(`unexpected ${SECRET_B}`);
+		return jsonResponse(openCodeUsage(10, 20, 30));
+	};
+	const result = await queryOpenCodeUsage(ctx, { fetch: fetchImpl });
+	assert.equal(result.configured, true);
+	assert.equal(result.failed, undefined);
+	const source = result.source;
+	assert.equal(source.accounts.length, 5);
+	assertSingleActive(source);
+	for (const [index, account] of source.accounts.entries()) {
+		for (const ref of [...Object.values(refs), topRef, "OPENCODE_API_KEY"]) {
+			assert.equal(account.id.includes(ref), false, `id #${index} 不得含 ref ${ref}`);
+			assert.equal(account.label.includes(ref), false, `label #${index} 不得含 ref ${ref}`);
+		}
+	}
+	assert.match(source.accounts[0].id, /^account-[0-9a-f]{32}$/);
+	assert.equal(source.accounts[0].label, "Account 1");
+	assert.match(source.accounts[1].id, /^account-[0-9a-f]{32}$/);
+	assert.equal(source.accounts[1].label, "mail ah••@qq.com");
+	assert.match(source.accounts[2].id, /^account-[0-9a-f]{32}$/);
+	assert.equal(source.accounts[2].label, "Account 3");
+	assert.equal(source.accounts[2].disabled, true);
+	assert.equal(source.accounts[3].label, "Account 4");
+	assert.equal(source.accounts[3].disabled, true);
+	assert.equal(source.accounts[4].id, "safe-4");
+	assert.equal(source.accounts[4].label, "safe name");
+	// 仅启用账号（OPENCODE_API_KEY 对应与 refs.a 对应，且 topRef 未命中→a=accounts[0]）被解析/查询；
+	// 停用账号的 refs.b 与未使用的 refs.c/DEEPSEEK 不解析、不 fetch。
+	assert.equal(creds.resolved.includes(refs.b), false, "停用账号凭据不解析");
+	assert.equal(creds.resolved.includes("DSH_OPENCODE_GO_ACCOUNT_SAFE_C"), false, "停用账号凭据不解析");
+	assert.equal(creds.resolved.includes(refs.d), true, "启用账号凭据正常解析");
+	assert.equal(creds.resolved.includes(topRef), false, "未命中顶层 ref 不解析");
+	const text = JSON.stringify(result);
+	for (const sentinel of [
+		"OPENCODE_API_KEY", refs.a, refs.b, refs.d, topRef, "DSH_OPENCODE_GO_ACCOUNT_SAFE_",
+		SECRET_A, SECRET_B, "ahu.marktrue@qq.com", "ahu.marktrue", "C:\\Users\\mark\\secret",
+		"sk-live-sentinel-token", "Bearer ", "apiKeyEnv", "enabled",
+	]) {
+		assert.equal(text.includes(JSON.stringify(sentinel).slice(1, -1)), false, `响应不得包含 ${sentinel}`);
+	}
+	assert.equal(logs.length, 0, "日志不得包含设置/凭据/原始异常");
+});
+
 // ───────────────────── 汇总：[确保 active 唯一、DeepSeek 不变、失败计数隔离] ─────────────────────
 
 test("#230 queryAccountUsage：DeepSeek 保持现状；账号级失败不计 failedCount；响应无敏感字段", async () => {
@@ -1313,8 +1713,9 @@ test("#230 queryAccountUsage：DeepSeek 保持现状；账号级失败不计 fai
 	assert.equal(codex.accounts[0].failure, "needs-relogin");
 	const go = byId.get("opencode-go");
 	assertSingleActive(go);
-	assert.equal(go.accounts[0].failure, "timeout");
-	assert.equal(go.accounts[1].available, true);
+	assert.equal(go.accounts[0].available, true);
+	assert.equal(go.accounts[1].active, true);
+	assert.equal(go.accounts[1].failure, "timeout");
 	assert.equal(go.accounts[2].failure, "provider-unavailable");
 
 	const text = JSON.stringify(body);
