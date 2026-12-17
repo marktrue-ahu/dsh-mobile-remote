@@ -124,6 +124,7 @@ Future<String?> downloadPreviewFileToPhone(
   String? absolutePath,
   String? relativePath,
   String? sessionId,
+  String? rootId,
   required String name,
   Directory? tempDir,
   http.Client? downloadClient,
@@ -140,6 +141,11 @@ Future<String?> downloadPreviewFileToPhone(
   if (relativePath != null && (sessionId == null || sessionId.isEmpty)) {
     // fail-closed：没有 sessionId 的相对路径请求没有会话边界，不发。
     throw ArgumentError('sessionId 不能为空：会话相对路径下载必须带 sessionId');
+  }
+  if (rootId != null &&
+      (rootId.isEmpty || relativePath == null || absolutePath != null)) {
+    // GitLab #233：根坐标只与「sessionId + 根内相对路径」组合，绝不回落绝对路径。
+    throw ArgumentError('rootId 只能与 relativePath + sessionId 一起使用');
   }
   final dir = tempDir ?? await getTemporaryDirectory();
   final safeName = name.isEmpty ? 'file' : name;
@@ -158,6 +164,7 @@ Future<String?> downloadPreviewFileToPhone(
         relativePath,
         target,
         sessionId: sessionId,
+        rootId: rootId,
         downloadClient: downloadClient,
       );
     } else {
@@ -191,6 +198,7 @@ Future<void> savePreviewFileToPhone(
   String? absolutePath,
   String? relativePath,
   String? sessionId,
+  String? rootId,
   required String name,
 }) async {
   final messenger = ScaffoldMessenger.maybeOf(context);
@@ -212,6 +220,7 @@ Future<void> savePreviewFileToPhone(
       absolutePath: absolutePath,
       relativePath: relativePath,
       sessionId: sessionId,
+      rootId: rootId,
       name: name,
     );
   } catch (e) {

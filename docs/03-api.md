@@ -46,6 +46,10 @@
 | GET | `/m/api/context-stats` | 当前会话上下文四量统计（只读，issue #158） | 是 |
 | GET | `/m/api/workspaces` | 已注册工作区 | 是 |
 | GET/POST | `/m/api/directories` | 目录浏览/新建文件夹 | 是 |
+| GET | `/m/api/file-roots` | 会话关联检出根列表（只读，GitLab #233） | 是 |
+| GET | `/m/api/session-directories` | 关联检出根内目录浏览（根相对，GitLab #233） | 是 |
+| GET/HEAD | `/m/api/session-files` | 关联检出根内文件读取/预览/下载（根相对，GitLab #233） | 是 |
+| GET/HEAD | `/m/api/session-image` | 关联检出根内图片预览（根相对，GitLab #233） | 是 |
 | GET | `/m/api/diagnostics` | 环境诊断（插件运行时、services、checks） | 是 |
 | GET | `/m/api/changes/summary` | 本轮改动文件摘要（按轮查询，宿主内存态，v3.3） | 是 |
 | GET | `/m/api/changes/diff` | 本轮单文件对比（最小闭环 diff，v3.3） | 是 |
@@ -359,6 +363,11 @@
 | 403 | `workspace-not-allowed` | 仓库不在已注册工作区边界内 |
 | 404 | `not-git-repository` | 工作区不是 Git 仓库 |
 | 400 | `git-command-failed` | Git 只读命令失败 |
+| 400 | `bad-request`（带 `rootId`） | 旧 `/directories`（含 POST）、`/files`、`/workspace-image`（含 consent）不接受 `rootId`（GitLab #233） |
+| 404 | `file-root-unavailable` | 关联检出根不可用：跨会话/已移除/换仓/重建/不可读/未知 rootId（GitLab #233） |
+| 503 | `file-roots-unavailable` | 关联检出根发现临时不可用（Git 超时/取消/输出上限）或平台不支持（GitLab #233） |
+| 404 | `directory-not-found` | 关联检出根内目录不存在或不可读（GitLab #233） |
+| 400 | `not-a-directory` | 关联检出根内路径不是目录（GitLab #233） |
 
 ## 5. 版本兼容策略
 
@@ -1057,7 +1066,9 @@ fetch/push 序列化 common domain，pull/sync/abort 同时序列化 common 与 
 - App 侧断点保存在私有支持目录，按地址、API 路径与认证身份摘要隔离（不持久化口令）；恢复时核对 ETag、实际本地长度、完整区间和最终总长度，旧宿主缺标记时从头下载。暂停、断网、锁屏中断与进程退出后可从下载入口继续；保存到系统下载目录失败时保留已下载文件以便重试保存。恢复列表最多八项，七天后清理，可手动删除。
 - Android 用户发起下载后启动专用 `dataSync` 前台服务（通知提供进度与暂停，完成、失败或暂停后退出）；服务不可用或通知关闭时明确退回前台下载。服务与宠物 / 提醒保活开关独立，不传递 URL、口令或远端路径。Android 15+ 累计后台时限由系统管理，`onTimeout` 立即停止服务并通知 Dart 暂停、保留私有断点，不通过重启服务绕过预算。
 
-**能力位 `capabilities.files`（bootstrap 与 SSE hello 同形状）**：`{ "version": 1, "sessionRelative": true }`。新 App 看到 `sessionRelative=true` 才发送 `sessionId` + cwd 相对路径；旧插件缺该能力位时 App 回退旧的绝对路径契约，避免旧服务端把相对路径按宿主 cwd 解析导致 404/错文件。旧 App 忽略该字段，继续走兼容绝对路径通道。
+**能力位 `capabilities.files`（bootstrap 与 SSE hello 同形状）**：`{ "version": 1, "sessionRelative": true, "imagePreview": true, "checkoutRoots": 1 }`（`checkoutRoots` 仅 Linux/procfs 平台宣告，详见 §6.33）。新 App 看到 `sessionRelative=true` 才发送 `sessionId` + cwd 相对路径；旧插件缺该能力位时 App 回退旧的绝对路径契约，避免旧服务端把相对路径按宿主 cwd 解析导致 404/错文件。旧 App 忽略该字段，继续走兼容绝对路径通道。
+
+> GitLab #233：旧 `/directories`（含 POST 建目录）、`/files`（含历史绝对路径与 #204 header 分支）、`/workspace-image`（含 consent）**不扩权、不接 `rootId`**：请求带 `rootId`（查询参数；POST 目录/consent 的 body 亦同）一律 `400 bad-request`。新 App 在能力位存在时只走 §6.33 的 `/api/session-*` 端点，绝不回落旧端点。
 
 **POST `/m/api/files/upload`** — 上传文件到电脑（写会话工作目录）
 ```json
@@ -1360,6 +1371,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 上限：8 MiB / 8192px 单边 / 40 MP；超限 `413 image-too-large`；类型不符/无法解析尺寸 `415 unsupported-image-type`；越界/工作区未授权 `403 path-outside-workspace`；不存在 `404 image-not-found`；错误不泄露主机路径。
 - 响应：`200` 图片字节 + `content-type` + 强 ETag；`HEAD` 同 headers 无 body；`If-None-Match` 命中 `304`；`cache-control: private, max-age=86400`；`x-content-type-options: nosniff`。POST/其它方法 `405`。
 - App：只对工作区本地路径调用此端点；`http(s)` 图片本轮不自动加载（显示 alt/占位），避免第三方请求；本地图片失败显示 alt + 可读原因。
+- GitLab #233：这仍是**旧协议**端点（`path` 相对会话 cwd，需 cwd 位于已登记工作区）。关联检出根内图片改走 `GET/HEAD /m/api/session-image`（§6.33，`sessionId + rootId + 根相对路径`，不接受 `consentId`）；带 `rootId` 的本端点直接 `400 bad-request`。
 
 #### 6.19.9 Git 只读端点错误码
 
@@ -2013,3 +2025,58 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 能力只有一半（只读或只写）→ `supported=false`，App 隐藏入口。
 
 > 验证：`test/team-mode.test.mjs`（能力位三态、投影归一、事件折叠与任务去重、活/休眠/子代理读、活/休眠写、422/400/409 与内核错误码透传）、`dsh-mobile-app/test/team_mode_test.dart`（解析降级、抽屉显隐、子代理/fork/新建草稿、失败提示）。未验证：真实宿主启用 agent-team 插件后的实际 `setEnabled` 链路与真机视觉（需真机）。
+
+
+### 6.33 会话文件浏览·关联检出（GitLab #233，只读增量协议）
+
+**目的**：会话文件浏览页可在「关联检出」之间切换只读查看——当前会话工作目录（cwd 根）+ 该 Git 仓库的主检出 + 全部已登记链接工作树（允许仓库外路径，如 `dsh-mobile-remote-worktrees/*`、`.agents/worktrees/*`）。只改变文件浏览视图：不改会话 cwd/Git 导航/上下文抽屉/本地或宿主偏好；不提供新建/删除 worktree 或写操作。
+
+**能力位**：`capabilities.files.checkoutRoots = 1`（与 `version/sessionRelative/imagePreview` 同对象，bootstrap 与 SSE hello 共用）。仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 平台宣告；其它平台不宣告且四个新端点均 `503 file-roots-unavailable`（不宣告也不开放）。App 同时要求 `files.sessionRelative` 才进入新读链；旧宿主（缺失能力位）不探测 `/api/file-roots`，保持旧单根行为。
+
+#### 6.33.1 根发现与根 id（服务端 `lib/session-file-roots.js`）
+
+- **会话解析**沿用 `/files`：`sessionId` 必填唯一；`agents.session` → `sessions` → `sessionQuery`/`loadDormantSession`（`snapshot.session/header.cwd`）；错误沿用 `session-not-found` / `session-corrupt` / `session-read-failed` / `workspace-not-found`。cwd 必须 canonicalize 为目录且可读可遍历；当前不可用直接报错，不找其它仓库替代。
+- **宿主可信 Git**：`execFile`（`shell:false`、固定参数；清理 `GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES/GIT_CONFIG*/GIT_TRACE*` 等覆盖；`--no-pager`、`-c core.fsmonitor=false`、`-c core.quotepath=false`、`--no-optional-locks`；不绕过 `safe.directory`）。命令：`rev-parse --show-toplevel`、`rev-parse --path-format=absolute --git-common-dir`、`worktree list --porcelain -z`、候选复核的 `rev-parse` 两条。单条 2s / 1MiB；发现总预算 6s、并发 ≤4；同会话同一轮在途发现合并（不缓存已完成列表，避免过期授权）；等待方全部取消时终止子进程；错误与日志不含原始路径/Git stderr/异常。
+- **porcelain 解析**：NUL 字段、空字段分记录、以 `\0\0` 收尾；拒截断/畸形/未知字段/重复键/替换字符。首记录为主检出（`bare` 跳过且不把下一条提升为主检出），其余为 linked；跳 `prunable`/缺失/不可读；`locked` 可读保留；`branch` 去 `refs/heads/` 前缀；`detached` 为单标志。
+- **候选校验**：只把 Git 元数据登记当候选；逐根真实目录（根末端符号链接拒绝）、可读可遍历；从候选重查 `show-toplevel == 候选` 且 `common-dir` 同源；主根 `.git` 必须是 common dir；linked 的 `.git` 文件必须指向 `common/worktrees` 的直接真实子目录且该目录 `gitdir` 回指候选 `.git`（拒伪登记/子目录冒充/元数据链接重定向）；当前 checkout top 必须有匹配登记。非 Git/裸仓/畸形/校验失败时列表只返回 cwd 根，不报错。
+- **顺序与展示**：cwd 根 → 不同主根 → 其它按 `git worktree list` 输出顺序；按真实路径/目录身份去重；`name` = basename 过滤控制字符（空名回退 `/`）。**顺序号由 App 生成**：同名且同分支状态（`branch` 相同或同为 detached）按服务端顺序追加 ` (2)`/` (3)`；服务端返回原始 `name`，避免双重编号。响应不回传其它根的绝对路径。
+- **根 id（选择器，不是授权令牌）**：cwd 根固定保留字 `cwd`；其它根 = `base64url(SHA256(JSON.stringify(["dsh-file-root",1,sessionId,cwd真实路径,cwd dev,cwd ino,common真实路径,根真实路径,根 dev,根 ino,gitdir])))`（不含分支/序号）。服务端不解码 id 为路径、不落永久授权表；**每次读取都重解会话并重新核验成员资格**：`rootId=cwd` 只重验会话 cwd；其它 rootId 重新发现并只对「目标 + 当前」做全量校验（不逐根启动 Git）。跨会话、移除、换仓、重建、不可读或未知 id 统一 `404 file-root-unavailable`。
+
+#### 6.33.2 端点（均只读；认证沿用；前缀 `/m/api`）
+
+通用约定：查询参数仅允许白名单键，重复键或未知键 → `400 bad-request`；缺必填字段 → `400 bad-request`；写方法（POST/PUT/DELETE/PATCH 等）→ `405 method-not-allowed`。`GET /file-roots` 与 `GET /session-directories` 仅 GET；`/session-files`、`/session-image` 支持 GET/HEAD。
+
+| 端点 | 参数 | 成功响应 |
+|---|---|---|
+| `GET /file-roots` | `sessionId` | `{ok:true, roots:[{id,name,kind:'cwd'|'main'|'linked',current,branch?,detached}]}`。唯一 `current` 为 cwd 根（`id:"cwd"`）；不回传其它绝对路径。发现失败（超时/非 Git/畸形）只返回 cwd 根（200，不报错） |
+| `GET /session-directories` | `sessionId, rootId, path?（顶层空串）, includeHidden?` | `{ok:true, path, parent, dirs, files, fileEntries}`：复用 `/directories` 条目字段/排序（`localeCompare zh-CN`）/大小/mtime/MIME/隐藏开关；`path/parent/条目` 均根相对、分隔符 `/`，顶层 `parent:null`；不枚举主机盘符；`.git` 永远排除 |
+| `GET/HEAD /session-files` | `sessionId, rootId, path（非空）` | 与 `/files` 共用校验后**同一 fd** 的响应：`content-type/length/disposition`、`etag`（size-mtime-ctime）、`last-modified`、`accept-ranges: bytes`、`cache-control: no-store`、`connection: close`；`Range`/`If-Range`（不匹配回 200 完整内容）/`If-None-Match` 304/`206`/`416`/`HEAD`。**不发主机绝对路径** |
+| `GET/HEAD /session-image` | `sessionId, rootId, path（非空）` | 复用 `/workspace-image` 已授权后的类型（扩展名白名单 + magic 嗅探，按内容声明）/尺寸/像素/大小限制与响应头（强 ETag、`private,max-age=86400`、`nosniff`、304/HEAD）；**不接受 `consentId`**（未知参数 `400`），不进入聊天外部图片授权链 |
+
+稳定错误码：路径守卫失败 `403 path-outside-workspace`；普通文件缺失 `404 file-not-found`；非普通文件 `400 not-a-file`；目录缺失/不可读 `404 directory-not-found`、非目录 `400 not-a-directory`；图片不存在 `404 image-not-found`、类型不支持 `415 unsupported-image-type`、超限 `413 image-too-large`；根失效 `404 file-root-unavailable`；发现临时不可用 `503 file-roots-unavailable`；平台不支持 `503 file-roots-unavailable`。错误体不包含路径/Git stderr/异常原文。
+
+#### 6.33.3 路径守卫与句柄绑定（Linux）
+
+- **URL 只解码一次**（`URLSearchParams`）；解码后仍含残余编码的分隔符/点/百分号/控制字符（如 `%2e`、`%2f`、`%252e`）一律拒绝。
+- 禁止：NUL、绝对路径、盘符、UNC、反斜杠、冒号、空段、`.`/`..`、`.git` 任一段（含大小写与 Windows 尾点/空格别名）；**不得先 normalize 消去危险段**；用 `path.relative` 段边界校验包含关系，不用字符串前缀。
+- 只允许所选 canonical root；**逐段 lstat 拒符号链接/junction**（目录列表也不跟随链接取属性，符号链接条目直接不列出）；`realpath` 复核包含并排除 `.git`。隐藏文件开关只影响列表过滤，`.git` 永远禁止。
+- 文件读取与图片读取复用句柄守卫（`openVerifiedContainedFile` 同源约束）：从根目录 fd 起逐段用 `/proc/self/fd/<parent>/<seg>` + `O_NOFOLLOW|O_DIRECTORY` 打开并校验身份/实际路径，末段 `O_NOFOLLOW|O_NONBLOCK` 打开、`fstat` 必须普通文件、打开 fd 的真实路径与身份复核；流式读取绑定同一 fd。目录列举同样绑定已验证目录 fd（`/proc/self/fd/N` 枚举、子项 nofollow、回包前复验身份/路径）。换向/身份不符/无法验证一律拒绝。
+- 平台不支持可靠句柄校验（非 Linux、无 procfs、无 `O_NOFOLLOW`/`O_DIRECTORY`）时：不宣告 `checkoutRoots` 能力位，四个端点返回 `503 file-roots-unavailable`，不回退为路径读取。
+
+#### 6.33.4 旧路由隔离与兼容
+
+- 旧 `/directories`（含 `POST` 建目录）、`/files`（含历史绝对路径与 #204 header 分支、`x-mobile-files-absolute`）、`/workspace-image`（含 consent 申请/校验）**不扩权、不接 `rootId`**：带 `rootId`（查询参数；POST 目录/consent 的 JSON body 字段亦拒绝）→ `400 bad-request`。
+- 旧 App 无能力位继续走旧协议；新 App 连旧宿主（无 `checkoutRoots`）不发新请求、保持旧单根行为；新 App 在新宿主上只用 `/api/session-*`，**绝不回落旧端点/绝对路径兜底**。
+- 聊天、产出物（`/turn-file`）、Git 只读接口、目录选择器的 `/directories` 不迁移。
+
+#### 6.33.5 App 读链、状态机与本地模型（摘要）
+
+- `api.dart`：解析 `files.checkoutRoots === 1`；独立构造 `/file-roots`、`/session-directories`、`/session-files`（`downloadFilePrefix/ToFile` 新增 `rootId`，与 `absolutePathCompat` 互斥）、`/session-image`。
+- `session_file_roots.dart`：根 DTO（严格解析，整表非法则保持旧根列表）、展示名顺序号、`SessionFilePickTarget`（cwd 根 → cwd 绝对路径交宿主转仓库相对；main/linked → 检出相对路径）、`BrowseTarget`。
+- `session_files_controller.dart`：分离会话 cwd 展示与 `{rootId, relativePath}`；启动默认 cwd 根；切换根清预览/面包屑/目录/错误并加载新根顶层；刷新重列根、保留仍在的 token 与相对目录、预览刷新绑定原根；请求代号 + 当前 session/root/路径比对丢弃迟到响应；非 cwd 根 `404 file-root-unavailable/workspace-not-found` 时清状态、回退 cwd 顶层 + 提示一次、绝不重放原文件；网络/5xx 保留所选根可重试；`dispose` 清空内存状态、不写偏好/上下文/会话 cwd。
+- `screens/session_files_screen.dart`：根数 >1 显示全宽切换字段 + 内联列表（非弹层；面板限高约屏高 50% 内部滚动）；仅显示 DTO 的 `name/branch/detached/current`（不显示/不拼绝对路径）；「当前」徽标= `current` 根（列表始终标；字段仅当前根时标）；选中=勾选 + `brandSoft`；查看非当前根显示只读提示点名会话目录；失效回退错误条 `“根名”已不可用，已回到会话目录` + `重试`；`textScale>=1.3` 时列表「当前」徽标移到分支下方；系统返回先收面板；选择模式同一控件，返回所选检出相对仓库根路径（cwd 根保留绝对路径转换），无法映射则禁确认并提示。
+- 下载：`ResumableDownloads` 记录 v2 按 `{hostId, sessionId, rootId, relativePath}` 生成存储键/元数据；`SessionFileDownloadController.startRoot` 捕获同一坐标元组，暂停/重试/Range/If-Range 沿用该元组；切根不改写在途任务；`ETag` 绑定根与文件版本（跨根不共享断点，If-Range 不匹配 → 200 重置）；旧 v1 无根记录只按旧 cwd 包含规则升级恢复（`legacyResumePath`），请求仍走新端点，不推断为外部根。
+- 图片预览：`/session-image` 按 `rootId + 根相对路径` 读取；图片缓存键加入 rootId 隔离；查看器失根（`file-root-unavailable`）通知父页回退会话目录顶层并提示。
+- 选择模式（Git 文件历史）：文字/图片确认统一经 `SessionFilePickTarget` 转换；Git 历史入口只按原仓库/原 ref 查询映射后的相对路径（或 cwd 绝对路径），不猜绝对路径、不切分支；选择模式仍不下载。
+
+> 验证（实现交付时）：`test/file-roots-routes.test.mjs`（真实临时 Git：主/外部/嵌套/子目录/空格换行/游离/locked/prunable/裸/非 Git、各端点、路径守卫与双重编码、符号链接、跨会话/移除/伪造 rootId、旧路由拒 rootId、能力位 bootstrap+hello、超时/输出上限/取消、porcelain 严格解析）；`dsh-mobile-app/test/issue233_*`（根 DTO/展示名/选择转换、Api URI、控制器根切换/回退/迟到响应、widget 控件/只读提示/错误条/320+1.5×/2.0×/深色/英文/选择模式/图片失根、根坐标下载/断点隔离/旧断点升级/恢复选择器）。未验证：真实宿主/真机端到端与视觉截图（需真机）；Windows/macOS 平台不宣告（fail-closed）。

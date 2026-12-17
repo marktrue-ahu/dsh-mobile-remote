@@ -32,15 +32,29 @@ class SessionImageCache {
   final LinkedHashMap<String, CachedSessionImage> _entries =
       LinkedHashMap<String, CachedSessionImage>();
 
-  static String keyOf(Api api, String sessionId, String relativePath) {
+  /// [rootId] 非空表示关联检出协议（GitLab #233）：同一相对路径在不同根下
+  /// 是不同文件，必须按根隔离缓存；旧宿主调用不带 rootId，键保持原格式。
+  static String keyOf(
+    Api api,
+    String sessionId,
+    String relativePath, {
+    String rootId = '',
+  }) {
     final profile = api.profileId.isNotEmpty
         ? api.profileId
         : (api.hostIdentity.isNotEmpty ? api.hostIdentity : api.baseUrl);
-    return '$profile\u0000$sessionId\u0000$relativePath';
+    return rootId.isEmpty
+        ? '$profile\u0000$sessionId\u0000$relativePath'
+        : '$profile\u0000$sessionId\u0000$rootId\u0000$relativePath';
   }
 
-  CachedSessionImage? lookup(Api api, String sessionId, String relativePath) {
-    final key = keyOf(api, sessionId, relativePath);
+  CachedSessionImage? lookup(
+    Api api,
+    String sessionId,
+    String relativePath, {
+    String rootId = '',
+  }) {
+    final key = keyOf(api, sessionId, relativePath, rootId: rootId);
     final hit = _entries.remove(key);
     if (hit != null) {
       // 命中后放到最新位，实现简单 LRU。
@@ -53,9 +67,10 @@ class SessionImageCache {
     Api api,
     String sessionId,
     String relativePath,
-    CachedSessionImage entry,
-  ) {
-    final key = keyOf(api, sessionId, relativePath);
+    CachedSessionImage entry, {
+    String rootId = '',
+  }) {
+    final key = keyOf(api, sessionId, relativePath, rootId: rootId);
     _entries.remove(key);
     _entries[key] = entry;
     _trim();
