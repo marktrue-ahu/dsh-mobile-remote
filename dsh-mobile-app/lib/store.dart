@@ -15,6 +15,7 @@ import 'git_models.dart';
 import 'l10n.dart';
 import 'logger.dart';
 import 'models.dart';
+import 'native_update.dart';
 import 'update_core.dart';
 import 'updater.dart';
 import 'plugin_update_resume.dart';
@@ -50,12 +51,22 @@ class AppStore extends ChangeNotifier {
     Api? apiClient,
     Future<AppVersion?> Function()? localVersion,
     UpdateInstaller? installer,
+    Future<String?> Function()? installedApkSha256,
+    DateTime Function()? clock,
   }) : api = apiClient ?? _defaultStoreApi,
        _localVersion = localVersion ?? Updater.localVersion,
+       _installedApkSha256 = installedApkSha256 ?? NativeUpdate.installedApkSha256,
+       _clock = clock ?? DateTime.now,
        // ignore: prefer_initializing_formals —— 公开参数名 installer 与私有字段 _installer 不能同名
        _installer = installer;
 
   final Future<AppVersion?> Function() _localVersion;
+
+  /// #236：本机已安装 APK SHA-256 读取（默认走 NativeUpdate；测试可注入）。
+  final Future<String?> Function() _installedApkSha256;
+
+  /// #236：自动检查节流用时钟（测试可注入）。
+  final DateTime Function() _clock;
 
   /// #152：活动连接档案（main 启动时 attach；测试可为 null）。
   ConnectionManager? connections;
@@ -65,6 +76,16 @@ class AppStore extends ChangeNotifier {
   final UpdateInstaller? _installer;
 
   bool _installingApp = false;
+
+  /// #236：读取本机已安装 APK 的 SHA-256 并归一化；读取失败/非法/异常一律 null（保守）。
+  Future<String?> _readInstalledApkSha256() async {
+    try {
+      return normalizeSha256Hex(await _installedApkSha256());
+    } catch (_) {
+      return null;
+    }
+  }
+
   Future<String?> installAppUpdate(
     UpdateCandidate candidate, {
     void Function(int received, int? total)? onProgress,
@@ -161,7 +182,7 @@ class AppStore extends ChangeNotifier {
     } else if (failure?.authFailure == true) {
       pluginUpdateNotice = failure!.message; // 重扫二维码后可重试，记录保留
     } else if (result == null) {
-      pluginUpdateNotice = '已拉起安装器；更新记录保留，重开 App 后核对目标版本/build';
+      pluginUpdateNotice = '已拉起安装器；更新记录保留，重开 App 后核对目标版本/build 与已安装 APK 内容';
     } else if (result == 'cancelled') {
       pluginUpdateNotice = '已取消下载，固定更新仍待安装，可重试';
     } else {
@@ -338,6 +359,8 @@ class AppStore extends ChangeNotifier {
   bool floatingEnabled = false; // 悬浮球开关（v2.7.2：持久化，清理后台/重启后记住）
   UpdateCandidate? updateCandidate; // 最近一次检查命中的候选（null = 无）
   bool updateChecking = false; // 「检查更新」进行中（手动按钮状态）
+  Future<void>? _autoUpdateCheckFuture;
+  DateTime? _lastAutoUpdateCheckAt;
 
   /// 两端对齐提示被忽略时的判定身份（见 AppAlignment.signature）。
   /// **不持久化**：重启后重新提醒一次，避免把真实的版本失配永久藏起来。
@@ -1330,7 +1353,22 @@ class AppStore extends ChangeNotifier {
     final cmp = compareAppVersion(local, target);
     if (cmp == 0) {
       if (_pluginTargetHealthy(release)) {
-        if (!stillCurrent()) return;
+        // #236：本机 core/build 已达目标时不能仅凭版本相等判成功（同版本内容更新语义）：
+        // 必须确认当前已安装 APK 的 SHA-256 与固定快照 release.app.sha256 相同。
+        // 内容不同或读取失败 → 保留 journal/candidate 提示安装尚未完成可重试，
+        // 绝不把取消/未完成安装误判为已更新。
+        final installedHash = await _readInstalledApkSha256();
+        if (!stillCurrent() || _disposed || pluginUpdateJournal?.opId != current.opId) {
+          return;
+        }
+        final targetHash = normalizeSha256Hex(release.app.sha256);
+        if (targetHash == null || installedHash == null || installedHash != targetHash) {
+          updateCandidate = release.candidate;
+          pluginUpdateNotice =
+              '安装尚未完成：已安装 APK 与目标发布内容不一致或无法核对；请完成系统安装提示后重试，安装包已保留，可直接重试';
+          notifyListeners();
+          return;
+        }
         pluginUpdateJournal = current.copyWith(phase: UpdatePhase.done);
         await _persistPrefs(
           _kPluginUpdateJournal,
@@ -1467,10 +1505,22 @@ class AppStore extends ChangeNotifier {
           error: '无法读取或核对 App 版本/build',
         );
       }
-      return UpdateCheckOutcome(
-        verdict: verdictFor(local: local, remote: target),
-        candidate: release.candidate,
-      );
+      final baseVerdict = verdictFor(local: local, remote: target);
+      var verdict = baseVerdict;
+      // #236：仅当 core+build 相等且配对插件为预发布、远端 App 摘要合法时才读取本机 APK
+      // SHA-256（避免每次检查都对大 APK 做哈希）；stable、版本更新/防降级均不读。
+      if (baseVerdict == UpdateVerdict.upToDate &&
+          isPrereleasePluginVersion(release.plugin.version) &&
+          normalizeSha256Hex(release.app.sha256) != null) {
+        verdict = verdictForContentHash(
+          local: local,
+          remote: target,
+          pluginVersion: release.plugin.version,
+          remoteAppSha256: release.app.sha256,
+          installedApkSha256: await _readInstalledApkSha256(),
+        );
+      }
+      return UpdateCheckOutcome(verdict: verdict, candidate: release.candidate);
     } catch (error) {
       return UpdateCheckOutcome(
         verdict: UpdateVerdict.upToDate,
@@ -2133,6 +2183,39 @@ class AppStore extends ChangeNotifier {
   void setUpdateCandidate(UpdateCandidate? c) {
     updateCandidate = c;
     notifyListeners();
+  }
+
+  /// #236：自动静默检查（不弹窗、失败静默、不阻断其它功能）。
+  ///
+  /// 由 App 启动且 bootstrap 就绪后、以及回到前台连接确认后触发（RootScreen）。守卫：
+  /// 未配置连接 / 已销毁 / 手动或自动检查进行中 / 10 秒内已自动检查（启动与回前台可能相邻）
+  /// 直接跳过；并发调用共享同一在飞任务。调用 [Updater.autoCheckSilent]，
+  /// 命中 `updateAvailable` 时写入 [updateCandidate] 供首页横幅展示。
+  Future<void> autoCheckAppUpdate() {
+    if (_disposed) return Future<void>.value();
+    if (api.baseUrl.isEmpty || api.token.isEmpty) return Future<void>.value();
+    if (updateChecking) return Future<void>.value();
+    final inFlight = _autoUpdateCheckFuture;
+    if (inFlight != null) return inFlight;
+    final now = _clock();
+    final last = _lastAutoUpdateCheckAt;
+    if (last != null && now.difference(last) < const Duration(seconds: 10)) {
+      return Future<void>.value();
+    }
+    final future = _runAutoCheckAppUpdate();
+    _autoUpdateCheckFuture = future;
+    return future;
+  }
+
+  Future<void> _runAutoCheckAppUpdate() async {
+    try {
+      await Updater.autoCheckSilent(this);
+    } catch (_) {
+      // 自动检查静默失败：不得影响启动、回前台或连接恢复。
+    } finally {
+      _lastAutoUpdateCheckAt = _clock();
+      _autoUpdateCheckFuture = null;
+    }
   }
 
   /// App 启动自动恢复桌面宠物（沿用旧悬浮球恢复逻辑）：上次开启过且服务没在跑 → 自动拉起。

@@ -458,7 +458,11 @@ void main() {
     expect(store.updateCandidate?.downloadUrl, fixed.downloadUrl);
     store.dispose();
     localVersion('3.3.0', '55');
-    final restarted = AppStore(apiClient: client);
+    final restarted = AppStore(
+      apiClient: client,
+      // #236：安装后确认需核对已安装 APK 内容摘要与固定快照一致。
+      installedApkSha256: () async => apkHash,
+    );
     addTearDown(restarted.dispose);
     await restarted.loadPrefs();
     client.absorbBootstrap(await client.getJson('/api/bootstrap'));
