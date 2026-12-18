@@ -391,27 +391,59 @@ jobs:
           cat > "$RUNNER_TEMP/release-meta-helpers.sh" <<'SH'
           set -euo pipefail
           RELEASE_META_WT="$RUNNER_TEMP/release-meta-wt"
+          RELEASE_META_FAILURE_STAGE=""
           release_meta_require_token() {
             if [[ -z "${RELEASE_META_TOKEN:-}" ]]; then
+              RELEASE_META_FAILURE_STAGE="token"
               echo '::error::release-meta-write-token-missing: 未配置可写 release-meta 的 token（secret RELEASE_META_TOKEN 或允许绕过保护的 github.token）；按 fail-closed 不发布'
-              exit 1
+              return 1
             fi
           }
           release_meta_checkout() {
-            release_meta_require_token
+            release_meta_require_token || return 1
             if [[ ! -e "$RELEASE_META_WT/.git" ]]; then
-              git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta
+              if ! git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta; then
+                RELEASE_META_FAILURE_STAGE="checkout"
+                echo '::error::release-meta-checkout-failed: 无法创建 release-meta worktree；按 fail-closed 停止，不继续标记/发布'
+                return 1
+              fi
             fi
           }
           release_meta_push() {
             local action="$1"
-            cd "$RELEASE_META_WT"
-            if git status --porcelain -- build-policy.json | grep -q .; then
-              git config user.name "dsh-release-bot"
-              git config user.email "release-bot@users.noreply.github.com"
-              git add build-policy.json
-              git commit -m "release: ${action} ${TAG:-unknown}"
-              git push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta
+            release_meta_require_token || return 1
+            if ! cd "$RELEASE_META_WT"; then
+              RELEASE_META_FAILURE_STAGE="push"
+              echo '::error::release-meta-push-failed: 无法进入 release-meta worktree'
+              return 1
+            fi
+            local changed
+            if ! changed="$(git status --porcelain -- build-policy.json)"; then
+              RELEASE_META_FAILURE_STAGE="push"
+              echo '::error::release-meta-push-failed: 无法读取 release-meta 变更状态'
+              return 1
+            fi
+            if printf '%s\n' "$changed" | grep -q .; then
+              if ! git config user.name "dsh-release-bot" || ! git config user.email "release-bot@users.noreply.github.com"; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法配置 release-meta 提交身份'
+                return 1
+              fi
+              if ! git add build-policy.json; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法暂存 build-policy.json'
+                return 1
+              fi
+              if ! git commit -m "release: ${action} ${TAG:-unknown}"; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法提交 build-policy.json'
+                return 1
+              fi
+              if ! git push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-cas-conflict: 权威 release-meta 已前进或推送失败；重读后重跑，不得强推'
+                return 1
+              fi
             else
               echo "release-meta unchanged (${action}); no commit"
             fi
@@ -422,15 +454,20 @@ jobs:
           release_meta_mark() {
             local status="$1"
             local note="${2:-}"
+            RELEASE_META_FAILURE_STAGE=""
             if [[ "$status" != "unknown" ]]; then
               echo "::error::release_meta_mark 只允许 unknown（${status} 需要证据，见 docs/10-release.md §10.3）"
-              exit 1
+              return 1
             fi
-            release_meta_checkout
-            node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
+            release_meta_checkout || return 1
+            if ! node "$GITHUB_WORKSPACE/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
-              --tag "$TAG" --status "$status" --note "$note"
-            release_meta_push "intent-${status}"
+              --tag "$TAG" --status "$status" --note "$note"; then
+              RELEASE_META_FAILURE_STAGE="mark-intent"
+              echo '::error::release-meta-mark-intent-failed: mark-intent 未成功；意图未写入（保持原状态）'
+              return 1
+            fi
+            release_meta_push "intent-${status}" || return 1
           }
           SH
           chmod +x "$RUNNER_TEMP/release-meta-helpers.sh"
@@ -758,7 +795,9 @@ jobs:
             --budget-minutes "$RELEASE_TOTAL_BUDGET_MINUTES" \
             --root . --registry "$REGISTRY"; then
             echo '::error::release-visibility-unknown: Carrier 在单制品等待/总预算内仍不可见；意图保留 unknown，阻塞后续发布，禁止重发/删 tag（docs/10-release.md §10.3）。'
-            release_meta_mark unknown "carrier visibility timeout (read-only wait exhausted)" || true
+            if ! release_meta_mark unknown "carrier visibility timeout (read-only wait exhausted)"; then
+              echo "::error::release-unknown-mark-failed: stage=${RELEASE_META_FAILURE_STAGE:-unknown}；carrier 可见性超时后 intent 未能标为 unknown（意图保持原状态/可能为 submitted）；按 docs/10-release.md §10.3 人工核验 registry 与 release-meta 后恢复，禁止重发/删 tag。"
+            fi
             exit 1
           fi
           echo "Carrier $CARRIER_VERSION is visible on npmjs (read-only wait since request ${carrier_requested_at})."
@@ -851,7 +890,9 @@ jobs:
             --budget-minutes "$RELEASE_TOTAL_BUDGET_MINUTES" \
             --root . --registry "$REGISTRY"; then
             echo '::error::release-visibility-unknown: Plugin 在单制品等待/总预算内仍不可见；意图保留 unknown，阻塞后续发布，禁止重发/删 tag（docs/10-release.md §10.3）。'
-            release_meta_mark unknown "plugin visibility timeout (read-only wait exhausted)" || true
+            if ! release_meta_mark unknown "plugin visibility timeout (read-only wait exhausted)"; then
+              echo "::error::release-unknown-mark-failed: stage=${RELEASE_META_FAILURE_STAGE:-unknown}；plugin 可见性超时后 intent 未能标为 unknown（意图保持原状态/可能为 submitted）；按 docs/10-release.md §10.3 人工核验 registry 与 release-meta 后恢复，禁止重发/删 tag。"
+            fi
             exit 1
           fi
           echo "Plugin $PLUGIN_VERSION is visible on npmjs (read-only wait since request ${plugin_requested_at})."
@@ -1162,25 +1203,64 @@ jobs:
           cat > "$RUNNER_TEMP/recovery-meta-helpers.sh" <<'SH'
           set -euo pipefail
           RELEASE_META_WT="$RUNNER_TEMP/release-meta-wt"
+          RELEASE_META_FAILURE_STAGE=""
+          release_meta_require_token() {
+            if [[ -z "${RELEASE_META_TOKEN:-}" ]]; then
+              RELEASE_META_FAILURE_STAGE="token"
+              echo '::error::release-meta-write-token-missing: 未配置可写 release-meta 的 token；按 fail-closed 不写/不继续'
+              return 1
+            fi
+          }
           release_meta_checkout() {
             if [[ ! -e "$RELEASE_META_WT/.git" ]]; then
-              git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta
+              if ! git worktree add -B release-meta "$RELEASE_META_WT" refs/remotes/origin/release-meta; then
+                RELEASE_META_FAILURE_STAGE="checkout"
+                echo '::error::release-meta-checkout-failed: 无法创建 release-meta worktree；按 fail-closed 停止'
+                return 1
+              fi
             fi
             # #221 R04「最新台账」：每次使用前同步到权威 ref，禁止用启动时的旧快照。
-            git -C "$RELEASE_META_WT" fetch origin '+refs/heads/release-meta:refs/remotes/origin/release-meta' --no-tags
-            git -C "$RELEASE_META_WT" reset --hard refs/remotes/origin/release-meta
+            if ! git -C "$RELEASE_META_WT" fetch origin '+refs/heads/release-meta:refs/remotes/origin/release-meta' --no-tags; then
+              RELEASE_META_FAILURE_STAGE="checkout"
+              echo '::error::release-meta-checkout-failed: 同步权威 release-meta 失败；不得使用旧快照'
+              return 1
+            fi
+            if ! git -C "$RELEASE_META_WT" reset --hard refs/remotes/origin/release-meta; then
+              RELEASE_META_FAILURE_STAGE="checkout"
+              echo '::error::release-meta-checkout-failed: 重置 release-meta worktree 到权威 ref 失败'
+              return 1
+            fi
           }
           release_meta_push() {
             local action="$1"
+            release_meta_require_token || return 1
             # 不要 cd：helper 被 source 到调用者 shell，cd 会污染 converge 循环后续迭代的 cwd。
-            if git -C "$RELEASE_META_WT" status --porcelain -- build-policy.json | grep -q .; then
-              git -C "$RELEASE_META_WT" config user.name "dsh-release-bot"
-              git -C "$RELEASE_META_WT" config user.email "release-bot@users.noreply.github.com"
-              git -C "$RELEASE_META_WT" add build-policy.json
-              git -C "$RELEASE_META_WT" commit -m "release: recovery ${action} ${TAG:-unknown}"
+            local changed
+            if ! changed="$(git -C "$RELEASE_META_WT" status --porcelain -- build-policy.json)"; then
+              RELEASE_META_FAILURE_STAGE="push"
+              echo '::error::release-meta-push-failed: 无法读取 release-meta 变更状态'
+              return 1
+            fi
+            if printf '%s\n' "$changed" | grep -q .; then
+              if ! git -C "$RELEASE_META_WT" config user.name "dsh-release-bot" || ! git -C "$RELEASE_META_WT" config user.email "release-bot@users.noreply.github.com"; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法配置 release-meta 提交身份'
+                return 1
+              fi
+              if ! git -C "$RELEASE_META_WT" add build-policy.json; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法暂存 build-policy.json'
+                return 1
+              fi
+              if ! git -C "$RELEASE_META_WT" commit -m "release: recovery ${action} ${TAG:-unknown}"; then
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-push-failed: 无法提交 build-policy.json'
+                return 1
+              fi
               if ! git -C "$RELEASE_META_WT" push "https://x-access-token:${RELEASE_META_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:release-meta; then
-                echo '::error::release-meta-cas-conflict: 权威 release-meta 已前进；重读后重跑，不得强推'
-                exit 1
+                RELEASE_META_FAILURE_STAGE="push"
+                echo '::error::release-meta-cas-conflict: 权威 release-meta 已前进或推送失败；重读后重跑，不得强推'
+                return 1
               fi
             else
               echo "release-meta unchanged (${action}); no commit"
@@ -1188,11 +1268,17 @@ jobs:
           }
           release_meta_mark_unknown() {
             local note="$1"
-            release_meta_checkout
-            node "$GITHUB_WORKSPACE/tools/tools/release-gate.mjs" mark-intent \
+            RELEASE_META_FAILURE_STAGE=""
+            release_meta_require_token || return 1
+            release_meta_checkout || return 1
+            if ! node "$GITHUB_WORKSPACE/tools/tools/release-gate.mjs" mark-intent \
               --policy "$RELEASE_META_WT/build-policy.json" \
-              --tag "$TAG" --status unknown --note "$note"
-            release_meta_push "intent-unknown"
+              --tag "$TAG" --status unknown --note "$note"; then
+              RELEASE_META_FAILURE_STAGE="mark-intent"
+              echo '::error::release-meta-mark-intent-failed: mark-intent 未成功；意图未写入（保持原状态）'
+              return 1
+            fi
+            release_meta_push "intent-unknown" || return 1
           }
           SH
           chmod +x "$RUNNER_TEMP/recovery-meta-helpers.sh"
@@ -1387,6 +1473,8 @@ jobs:
         if: ${{ env.RECOVERY_PLAN == 'resume-plugin' }}
         working-directory: tools
         shell: bash
+        env:
+          RELEASE_META_TOKEN: ${{ secrets.RELEASE_META_TOKEN || github.token }}
         run: |
           set -euo pipefail
           node tools/release-gate.mjs assert-staging --publish-tag "$PLUGIN_PUBLISH_TAG"
@@ -1417,7 +1505,9 @@ jobs:
             --root ../release --registry "$REGISTRY"; then
             echo '::error::release-visibility-unknown: 恢复的插件在等待/总预算内不可见；保留 unknown 阻断，禁止重发。'
             source "$RUNNER_TEMP/recovery-meta-helpers.sh"
-            release_meta_mark_unknown "resume plugin visibility timeout (read-only wait exhausted)" || true
+            if ! release_meta_mark_unknown "resume plugin visibility timeout (read-only wait exhausted)"; then
+              echo "::error::release-unknown-mark-failed: stage=${RELEASE_META_FAILURE_STAGE:-unknown}；resume plugin 可见性超时后 intent 未能标为 unknown（意图保持原状态/可能为 submitted）；按 docs/10-release.md §10.3 人工核验 registry 与 release-meta 后恢复，禁止重发/删 tag。"
+            fi
             exit 1
           fi
 
