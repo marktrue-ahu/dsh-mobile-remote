@@ -938,6 +938,7 @@ node tools/next-build.mjs --remotes github
 1. **版本**：`V` 只能是 `X.Y.Z-alpha.N` 或 `X.Y.Z-rc.N`（SemVer 预发布；局部自测用）；载体 `V-app`，App 为 `X.Y.Z+F`。不得把 stable 或其它预发布当作本地源版本；同一 `V` 或 `V-app` 一旦在本地源发布即不可覆盖/复用。
 2. **核对未占用**：在本地源核 `V` 与 `V-app` 均 404（`npm view @marktrue/dsh-mobile-remote@V version --registry="$LOCAL_REGISTRY"` 等；不查/不写公网）；若已存在则更换新版本，不得覆盖或删除旧版本。
 3. **只读确定公网发布前沿 F**：F 是**公网发布前沿**（公网已发布 carrier 的 `appVersion` build 与已核验 legacy 映射的最大值；例如 `node tools/next-build.mjs --remotes github` 只读输出中的 `frontier`，不得用本地最新/设备值/watermark/next−1 推算），且必须 **> 当前 `dsh-mobile-app/pubspec.yaml` 的 build**；不满足则停止并核对基线（工具会用当前 pubspec 与前沿对照）。本地源发版**不调用 `next-build`**、不分配新全局 build、不写 release-meta。
+   > 同一本地分支一旦 prepare 到 `X.Y.Z+F`，不能再对同一 build F 重复执行 `prepare-release`（工具会报 build 未递增）；下一次本地源发版须从干净 develop（或本次验证基线）新建本地 `local/...` 分支后再执行。
 4. **准备版本/CHANGELOG**：显式复用 F 并指向本地源：
    ```bash
    node tools/prepare-release.mjs --version "$V" --build "$F" --registry "$LOCAL_REGISTRY"

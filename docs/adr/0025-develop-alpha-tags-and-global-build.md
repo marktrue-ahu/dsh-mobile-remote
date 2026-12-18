@@ -1,6 +1,6 @@
 # 0025 develop alpha 发布与全局单调 build 号
 
-状态：已接受（2026-11-02）。实现追踪 GitLab issue #43；实际发布流程自 #43 合入起生效，之前仍按既有 release-only 流程。关联：ADR 0019、0020、0021、0022、0023、0024；App 本地/预发布通道的同版本内容更新由 [ADR 0048](0048-local-prerelease-same-version-content-update.md) 补充（公开正式版仍须全局单调 build，不因该补充改变）。设计稿 `docs/design/alpha-release-global-build.md`；领域术语见 `CONTEXT.md`「发布」。
+状态：已接受（2026-11-02）。实现追踪 GitLab issue #43；实际发布流程自 #43 合入起生效，之前仍按既有 release-only 流程。关联：ADR 0019、0020、0021、0022、0023、0024；App 本地/预发布通道的同版本内容更新由 [ADR 0048](0048-local-prerelease-same-version-content-update.md) 补充（公开正式版仍须全局单调 build，不因该补充改变）。公网发布范围（仅 stable）、alpha/rc 仅本地源与历史公网预发布只读由 [ADR 0049](0049-public-stable-and-local-source-reuse-frontier-build.md) 部分替代本 ADR 的公网 alpha/rc 发布、交错与通道规则（公网 stable 全局单调 build 分配保留）。设计稿 `docs/design/alpha-release-global-build.md`；领域术语见 `CONTEXT.md`「发布」。
 
 ## 背景
 

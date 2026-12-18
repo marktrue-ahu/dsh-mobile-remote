@@ -1,6 +1,6 @@
 # 单人维护下，正常发布一次确认，异常恢复另行授权
 
-状态：已接受（决策，非实施验收）。关联：GitLab #221、#227；补充 [ADR 0045](0045-publish-arm-ledger-and-trusted-writers.md)，替代其将全部平台强化作为本期放行前提的要求。
+状态：已接受（决策，非实施验收）。关联：GitLab #221、#227；补充 [ADR 0045](0045-publish-arm-ledger-and-trusted-writers.md)，替代其将全部平台强化作为本期放行前提的要求。公网仅 stable 与历史公网预发布仅终止/恢复矩阵由 [ADR 0049](0049-public-stable-and-local-source-reuse-frontier-build.md) 补充；正常 stable 一次确认与异常另授权保持不变。
 
 维护者独自开发、审核和发布。3.4.1 发生载体迟到可见、误结案；3.4.2-alpha.1 首轮演练在公共写入前失败，修复后正常路径跑通。这两类失败的重试条件不同，正常发布成功也不能证明恢复可用。
 

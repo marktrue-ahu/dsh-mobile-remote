@@ -542,27 +542,39 @@ _避免_：冒烟、灰度、预发布（与正式预发布版本混淆）
 ## 发布
 
 **alpha 线**：
-develop 上用于实机测试的发布线，版本带 `-alpha.N`；它验证尚未进入冻结版本的 develop 快照。
-_避免_：预发布、测试版、release 线
+历史上在 develop 上以 `-alpha.N` 发布的预发布线；自 ADR 0049 起公网 alpha 线已停用，不再打/推公网 tag；alpha 自测只走本地源发版。历史公网 alpha tag/版本/通道只读保留。
+_避免_：公网 alpha 发布、本地源发版、预发布通道
 
 **release 线**：
-从 develop 切出的短期冻结发布线，承载同一版本 core 的 `-rc.N` 与 stable 发布。
-_避免_：main、上游分支、长期维护分支
+从 develop 切出的短期冻结发布线，承载公网 stable 发布；自 ADR 0049 起 rc 也不再公网发布，rc 仅本地源自测。
+_避免_：main、上游分支、长期维护分支、本地分支
+
+**本地源**：
+经维护者核准、长期运行的本地 npm registry（典型为持久 Verdaccio）；只用于本地源发版与自测，不是一次性临时演练 registry，也不承载公网发布。文档以 `$LOCAL_REGISTRY` 占位，不写死地址或凭据。
+_避免_：演练 registry、公网 npm、宿主 profile 依赖源
+
+**本地源发版**：
+把 alpha/rc 插件及精确配对载体发布到经核准的本地源的自测流程；从干净 develop（或本次验证基线）建本地 `local/...` 分支，版本/CHANGELOG 仅本地提交，不推双远端、不合入、不建/推 tag、不触发 CI、不写 `release-meta`；只移动本地对应预发布通道（`alpha` 或 `rc`）与 `app`，不动本地 `latest`。它不是公网发布，也不是演练。
+_避免_：公网预发布、本地演练、正式发布
+
+**复用 build**：
+本地源 alpha/rc 显式复用的当前公网发布前沿 build F（`X.Y.Z+F`）：不调用 `next-build` 分配、不占/不推进全局发布 build 号、不写 `release-meta`；下一次公网 stable 仍按全局规则取下一号。同一本地分支已 bump 到 F 后，下一次本地源发版须从干净基线新建本地分支。
+_避免_：发布 build 号分配、next-build、预占全局号
 
 **发布 tag**：
-指向一次版本 bump 提交的不可变版本引用；alpha tag 只属于 alpha 线，rc/stable tag 只属于对应 core 的 release 线。
-_避免_：分支名、可变指针、latest
+指向一次版本 bump 提交的不可变版本引用；自 ADR 0049 起公网发布 tag 仅稳定版 `vX.Y.Z`，只属于对应 core 的 release 线；alpha/rc 不打/不推公网 tag（历史 tag 只读保留）；本地源发版不创建 tag。
+_避免_：分支名、可变指针、latest、本地标签
 
 **发布 build 号**：
-`pubspec.yaml` 中 `+N` 的规范名，按全局单调规则分配，供 App 安装包派生 Android versionCode；不是某条分支的本地计数器。
-_避免_：commit 数、构建次数、Android versionCode（它由发布 build 号派生）
+`pubspec.yaml` 中 `+N` 的规范名，**公网 stable** 按全局单调规则分配（`next-build`），供 App 安装包派生 Android versionCode；不是某条分支的本地计数器。本地源发版复用发布前沿 build F，不分配/不占用该号（见「复用 build」）。
+_避免_：commit 数、构建次数、Android versionCode（它由发布 build 号派生）、本地复用 build
 
 **App versionCode**：
 Android 安装包实际用于判断安装/降级的整数版本号，由发布 build 号派生；系统安装只认它。
 _避免_：versionName、发布日期、发布前沿
 
 **发布前沿**：
-npm 上已发布 carrier 的 `appVersion` 所带发布 build 号的最大值；它是判断新发布是否会造成降级的唯一权威。
+公网 npm 上已发布 carrier 的 `appVersion` 所带发布 build 号的最大值（含已核验 legacy 映射）；它是判断公网新发布是否会造成降级的唯一权威，也是本地源复用 build 的只读来源。
 _避免_：tag 最大值、工作区 pubspec、latest 指针
 
 **发布政策记录**：
@@ -582,7 +594,7 @@ _避免_：下一个 build、历史最大 tag、当前 build
 _避免_：旧版本、损坏 carrier、可忽略历史
 
 **发布通道**：
-npm dist-tag 上的 alpha、rc、latest 三条通道；本机插件版本的预发布段决定使用哪条，预发布只更新自身通道。
+公网 npm 的 `latest`（仅 stable 可前进）与历史预发布通道 `alpha`/`rc`（只读保留、不再移动）；本地源另有自身的 `alpha`/`rc`/`app` 通道，只服务本地源发版，两者不可混用。
 _避免_：App 更新来源、固定快照、下载源
 
 **发布意图**：
