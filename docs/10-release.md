@@ -616,6 +616,10 @@ NODE
     --root <tag-checkout> --registry https://registry.npmjs.org
   ```
   退出码 `0`=截止前可见；`1`=未知/阻断（保留 unknown，禁止重发/删 tag）。
+- **unknown 标记失败**（token/checkout/`mark-intent`/push/CAS 或 recovery 发布步骤缺 token）时，workflow 显式输出
+  `::error::release-unknown-mark-failed: stage=<token|checkout|mark-intent|push|unknown>`，随后仍以失败退出
+  （`release-visibility-unknown`/原等待失败保留；#237）。此时意图可能停在 `submitted` 或未写回，按 §10.3
+  只读核验 registry 与 release-meta 后人工恢复；不得把标记失败当作“未发布”，禁止重发/删 tag。
 
 #### 10.3.3 R04～R06：异常入口（合并进 `publish-npm.yml` 的 dispatch，分别授权）
 
