@@ -1,23 +1,33 @@
 name: Publish npm release
 
-# 发布政策（issue #43 / ADR 0025 / docs/design/alpha-release-global-build.md rev.3）：
-#   - alpha tag 允许在 develop；rc/stable tag 只允许在对应 core 的 release/vX.Y.Z；
-#     只校验**可达性**（merge-base --is-ancestor），不声称 Git 不存在的“tag 来源分支”。
+# 发布政策（issue #232 起；替代原 alpha/rc 公网发布政策；历史见 ADR 0025 / 0048）：
+#   - 公网 npm **仅发布 stable 正式版** tag vX.Y.Z（GITHUB_REF_TYPE=tag）；alpha/rc 及其它预发布
+#     仅允许本地源发版（docs/10-release.md §12.2），不发公网、不移动公网 tag/通道。历史公网
+#     预发布 tag/版本/dist-tag 保留只读且不可变；publish 对任何预发布 tag（含 fully-published
+#     重跑）在 checkout 前早门拒绝。
+#   - stable tag 只允许在对应 core 的 release/vX.Y.Z；只校验**可达性**
+#     （merge-base --is-ancestor），不声称 Git 不存在的“tag 来源分支”。
 #   - 全局单调 build：权威记录是受保护分支 release-meta 的 build-policy.json，唯一权威
 #     在 GitHub（单远端策略，见 AGENT-RULES.md「release-meta 单远端策略」）；本 workflow
 #     的 `origin` 是 GitHub，因此 CI 读 `origin/release-meta`；本机分配端用
 #     `node tools/next-build.mjs --remotes github` 只校验 GitHub（不带该参数时脚本默认
 #     要求 origin+github 一致，会以 release-meta-diverged fail-closed）。GitLab 上可能
 #     残留历史 release-meta，是旧快照不是权威，不要求两端一致。
+#     本地源 alpha/rc 复用公网发布前沿 build，不占用/不推进全局 build；历史 legacy 条目仍参与前沿。
 #   - 已发布状态判定先于动态通道校验：两者都可见 → 只读幂等成功（旧 tag 重跑不要求
 #     当前 channel 仍等于旧版本）；carrier 已发/插件未发 → 排除自身 carrier 后校验；
 #     新发布 → build 必须 > 发布前沿。**不使用全量 tag 最大值**。
 #   - app 指针先比较后移动（比较剥离 -app 后的配对插件版本），不得回退；
-#     latest 只有 stable 可前进，prerelease 永不移动 latest。
+#     latest 只有 stable 可前进（公网只 stable）；历史预发布通道不在此移动。
 #   - 发布请求提交前把 release 意图写入 release-meta（submitted）；可见性无法确认时
 #     标记 unknown 并阻断后续发布，必须人工恢复；绝不把超时当作“确定未发布”。
 #   - #221 R03：每制品从**发布请求时刻**独立只读等待 60 分钟（总预算 190 分钟含构建）；
 #     轮询不重发、超时保留 unknown 并阻断。
+#   - 写前第二道门（#232）：release-gate prepare 会重写 GITHUB_ENV 的 TAG/PLUGIN_VERSION/...；
+#     独立步骤对照原始 push ref/tag（或 dispatch tag）复核稳定坐标，不匹配以
+#     public-release-coordinate-mismatch fail-closed。dispatch recovery 矩阵：stable 维持原规则；
+#     历史公网预发布 vX.Y.Z-(alpha|rc).N 仅允许 terminate（仅台账结案，不 publish/不移动通道），
+#     resume-plugin/converge 以 public-prerelease-recovery-disabled 拒绝；其它预发布/畸形拒绝。
 #
 # 需要的仓库设置（fail-closed）：
 #   - 受保护分支 release-meta（内容 build-policy.json）。
@@ -41,7 +51,7 @@ on:
   workflow_dispatch:
     inputs:
       action:
-        description: '恢复动作：resume-plugin（只补原插件一次）/ converge（只补标签结案）/ terminate（安全终止）'
+        description: '恢复动作：resume-plugin（仅 stable，只补原插件一次）/ converge（仅 stable，只补标签结案）/ terminate（stable 或历史公网预发布，仅台账终止）'
         required: true
         type: choice
         options:
@@ -49,7 +59,7 @@ on:
           - converge
           - terminate
       tag:
-        description: '要恢复的发布 tag（vX.Y.Z[-pre]）'
+        description: '要恢复的发布 tag（stable vX.Y.Z；历史公网预发布 vX.Y.Z-(alpha|rc).N 仅允许 terminate）'
         required: true
         type: string
       run_id:
@@ -111,6 +121,28 @@ jobs:
           echo "RELEASE_BUDGET_STARTED_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
           echo "release budget: total=${RELEASE_TOTAL_BUDGET_MINUTES}m includes build; per-artifact visibility wait=${RELEASE_ARTIFACT_WAIT_MINUTES}m"
 
+      - name: Enforce public stable-only publish policy (before checkout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # #232：公网 npm 仅 stable；首个实际检查必须在任何 checkout/build/prepare/台账/发布之前。
+          # 仅 stable vX.Y.Z（无前导零）通过；错误不回显未验证输入；拒绝时不写 GITHUB_ENV。
+          if [[ "${GITHUB_REF_TYPE:-}" != "tag" ]]; then
+            echo '::error::public-stable-only: this workflow only publishes stable version tags (vX.Y.Z).'
+            exit 1
+          fi
+          tag="${GITHUB_REF_NAME:-}"
+          if [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            :
+          elif [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z][0-9A-Za-z.-]*$ ]]; then
+            echo '::error::public-stable-only: alpha/rc and other prerelease tags are local-source only; public npm accepts stable vX.Y.Z tags only.'
+            exit 1
+          else
+            echo '::error::tag-version-invalid: public publish tag must be a stable vX.Y.Z tag.'
+            exit 1
+          fi
+          echo "stable public publish coordinate accepted (kind=stable)"
+
       - name: Check out tagged release
         uses: actions/checkout@v6
         with:
@@ -149,16 +181,16 @@ jobs:
             const tag = process.argv[1];
             const parsed = parseReleaseTag(tag);
             if (parsed === null) {
-              console.error(`::error::tag-version-invalid: ${tag}`);
+              console.error("::error::tag-version-invalid: public publish tag must be a stable vX.Y.Z tag.");
               process.exit(1);
             }
-            if (parsed.kind === "prerelease-other") {
-              console.error(`::error::tag-kind-unsupported: ${tag}（只支持 alpha/rc/stable）`);
+            if (parsed.kind !== "stable") {
+              console.error("::error::public-stable-only: prerelease tags are local-source only and cannot be published to public npm.");
               process.exit(1);
             }
             const pluginTag = pluginPublishTag(parsed.pluginVersion);
-            if (!pluginTag) {
-              console.error(`::error::plugin-dist-tag-invalid: ${parsed.pluginVersion}`);
+            if (pluginTag !== "latest") {
+              console.error("::error::plugin-dist-tag-invalid: stable public publish must target the latest dist-tag.");
               process.exit(1);
             }
             writeFileSync(process.env.GITHUB_ENV, [
@@ -168,7 +200,7 @@ jobs:
               `PLUGIN_VERSION=${parsed.pluginVersion}`,
               `PLUGIN_TAG=${pluginTag}`,
             ].join("\n") + "\n", { flag: "a" });
-            console.log(`tag=${tag} kind=${parsed.kind} core=${parsed.core} plugin=${parsed.pluginVersion} channel=${pluginTag}`);
+            console.log(`kind=${parsed.kind} core=${parsed.core} plugin=${parsed.pluginVersion} channel=${pluginTag}`);
           ' "$tag"
 
       - name: Validate tag and version pairing
@@ -178,19 +210,31 @@ jobs:
           node --input-type=module -e '
             import { readFileSync } from "node:fs";
             import { exactCarrierAliasChecks } from "./dsh-mobile-app/tools/lib/release-checks.mjs";
-            import { isPluginVersion, parseAppVersion } from "./tools/lib/release-policy.mjs";
+            import { isPluginVersion, parseAppVersion, parseReleaseTag } from "./tools/lib/release-policy.mjs";
 
+            const parsed = parseReleaseTag(process.env.GITHUB_REF_NAME ?? "");
+            if (parsed === null) {
+              console.error("::error::tag-version-invalid: public publish tag must be a stable vX.Y.Z tag.");
+              process.exit(1);
+            }
+            if (parsed.kind !== "stable") {
+              console.error("::error::public-stable-only: prerelease tags are local-source only and cannot be published to public npm.");
+              process.exit(1);
+            }
             const pluginVersion = process.env.PLUGIN_VERSION;
-            const tagVersion = process.env.GITHUB_REF_NAME.replace(/^v/, "");
-            if (tagVersion !== pluginVersion) {
-              console.error(`::error::tag-version-mismatch: tag=${tagVersion} package.json=${pluginVersion}`);
+            if (parsed.pluginVersion !== pluginVersion) {
+              console.error("::error::tag-version-mismatch: prepared tag version does not match the pushed tag.");
               process.exit(1);
             }
             if (!isPluginVersion(pluginVersion)) {
-              console.error(`::error::plugin-version-invalid: ${pluginVersion}`);
+              console.error("::error::plugin-version-invalid: plugin version is invalid.");
               process.exit(1);
             }
             const pkg = JSON.parse(readFileSync("./package.json", "utf8"));
+            if (pkg.version !== pluginVersion) {
+              console.error("::error::tag-version-mismatch: package.json version must match the release tag version.");
+              process.exit(1);
+            }
             const appLine = /^version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+\+[0-9]+)[ \t]*$/m.exec(
               readFileSync("./dsh-mobile-app/pubspec.yaml", "utf8"),
             );
@@ -199,7 +243,7 @@ jobs:
               process.exit(1);
             }
             const app = parseAppVersion(appLine[1]);
-            const core = pluginVersion.split("-")[0];
+            const core = parsed.core;
             if (app === null || app.build === null) {
               console.error(`::error::app-version-invalid: ${appLine[1]}`);
               process.exit(1);
@@ -218,44 +262,32 @@ jobs:
             console.log(`identity OK: plugin=${pluginVersion} app=${app.version}+${app.build} carrier=${pluginVersion}-app`);
           '
 
-      - name: Enforce tag ancestry (alpha → develop, rc/stable → release/vX.Y.Z)
+      - name: Enforce tag ancestry (stable → release/vX.Y.Z)
         shell: bash
         run: |
           set -euo pipefail
           case "${TAG_KIND}" in
-            alpha)
-              git fetch origin '+refs/heads/develop:refs/remotes/origin/develop' --no-tags
-              git rev-parse --verify --quiet refs/remotes/origin/develop >/dev/null || {
-                echo '::error::branch-ancestry-missing: origin/develop 不存在'
-                exit 1
-              }
-              if ! git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/develop; then
-                echo '::error::branch-ancestry-mismatch: alpha tag 提交必须可达于 origin/develop（先推 develop 再推 tag）'
-                exit 1
-              fi
-              echo "alpha tag reachability OK: $GITHUB_SHA is an ancestor of origin/develop"
-              ;;
-            rc|stable)
+            stable)
               branch="release/v${CORE_VERSION}"
               git fetch origin '+refs/heads/release/*:refs/remotes/origin/release/*' --no-tags
               if ! git rev-parse --verify --quiet "refs/remotes/origin/${branch}" >/dev/null; then
-                echo "::error::release-branch-missing: rc/stable tag 需要对应 core 的 origin/${branch}"
+                echo "::error::release-branch-missing: stable tag 需要对应 core 的 origin/${branch}"
                 exit 1
               fi
               if ! git merge-base --is-ancestor "$GITHUB_SHA" "refs/remotes/origin/${branch}"; then
-                echo "::error::branch-ancestry-mismatch: tag 提交必须可达于 origin/${branch}"
+                echo "::error::branch-ancestry-mismatch: stable tag 提交必须可达于 origin/${branch}"
                 exit 1
               fi
               # release 分支 core 必须等于 tag core（refspec 已按精确分支拉取；这里再断言一次）。
               releasePackageVersion="$(git show "refs/remotes/origin/${branch}:package.json" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{const v=JSON.parse(s).version; process.stdout.write(String(v).split("-")[0]);});')"
               if [[ "$releasePackageVersion" != "$CORE_VERSION" ]]; then
-                echo "::error::release-branch-core-mismatch: origin/${branch} core=${releasePackageVersion} tag core=${CORE_VERSION}"
+                echo "::error::release-branch-core-mismatch: origin/${branch} core 与 tag core 不一致"
                 exit 1
               fi
-              echo "${TAG_KIND} tag reachability OK: $GITHUB_SHA is an ancestor of origin/${branch} (core ${CORE_VERSION})"
+              echo "stable tag reachability OK: $GITHUB_SHA is an ancestor of origin/${branch} (core ${CORE_VERSION})"
               ;;
             *)
-              echo "::error::tag-kind-unsupported: ${TAG_KIND}"
+              echo "::error::public-stable-only: only stable tags may be published to public npm."
               exit 1
               ;;
           esac
@@ -326,6 +358,29 @@ jobs:
             --policy "$RUNNER_TEMP/build-policy.json" \
             --registry "$REGISTRY" \
             --github-env "$GITHUB_ENV"
+
+      - name: Re-verify public release coordinates after prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::public-release-coordinate-mismatch: $1"; exit 1; }
+          # #232 写前第二道门：release-gate prepare 会重写 GITHUB_ENV 的 TAG/TAG_KIND/
+          # PLUGIN_VERSION/PLUGIN_TAG/...；必须在新步骤对照原始 push ref/tag 重新严格
+          # 验证稳定坐标、carrier 配对与固定 staging 名；拒绝时不进入任何构建/写/发布。
+          [[ "${GITHUB_REF_TYPE:-}" == "tag" ]] || fail "original ref is not a tag"
+          original_tag="${GITHUB_REF_NAME:-}"
+          [[ "$original_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "original tag is not stable vX.Y.Z"
+          [[ "${TAG:-}" == "$original_tag" ]] || fail "prepared TAG differs from original tag"
+          [[ "${TAG_KIND:-}" == "stable" ]] || fail "prepared TAG_KIND is not stable"
+          [[ "${PLUGIN_TAG:-}" == "latest" ]] || fail "prepared PLUGIN_TAG is not latest"
+          expected_version="${original_tag#v}"
+          [[ "${PLUGIN_VERSION:-}" == "$expected_version" ]] || fail "prepared PLUGIN_VERSION differs from tag"
+          [[ "${BUILD:-}" =~ ^[0-9]+$ ]] || fail "prepared BUILD is not numeric"
+          [[ "${APP_VERSION:-}" == "${expected_version}+${BUILD}" ]] || fail "prepared APP_VERSION is not paired with tag/build"
+          [[ "${CARRIER_VERSION:-}" == "${expected_version}-app" ]] || fail "prepared CARRIER_VERSION is not paired with tag"
+          [[ "${PLUGIN_PUBLISH_TAG:-}" == "release-staging" && "${PLUGIN_STAGING_TAG:-}" == "release-staging" ]] || fail "plugin staging tag is not fixed release-staging"
+          [[ "${CARRIER_PUBLISH_TAG:-}" == "app-staging" ]] || fail "carrier staging tag is not fixed app-staging"
+          echo "public release coordinates verified after prepare: stable $original_tag"
 
       # failure/unknown 处理需要把状态写回 release-meta；脚本在发布前生成，只有真正要发布的
       # 会话才会用到。写操作需要可绕过 release-meta 保护分支的 token（未配置则 fail-closed）。
@@ -500,7 +555,7 @@ jobs:
           echo 'Node and Flutter tests passed in parallel.'
 
       # key.properties and the keystore are intentionally not committed.
-      # 所有 release tag（stable 与 prerelease）都使用正式 release key 现场构建 APK；
+      # 公网发布仅 stable tag；使用正式 release key 现场构建 APK；
       # 早期 debug 签名的预发布线已终止，不再复用旧载体里的 debug APK。
       - name: Configure Android signing key
         if: ${{ env.STATE != 'fully-published' }}
@@ -863,35 +918,20 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # 通道：alpha→alpha、rc→rc、stable→latest。stable 只有决策为 move 时才移动 latest；
-          # 旧 stable 发布用 release-staging 发布，避免 `npm publish --tag latest` 无条件回退。
-          if [[ "$TAG_KIND" == "stable" ]]; then
-            if [[ "$LATEST_DECISION" == "move" ]]; then
-              npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" latest \
-                --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
-            else
-              echo "latest dist-tag stays at newer/equal version: ${LATEST_BEFORE:-<unset>}"
-            fi
+          # #232：公网仅 stable；只动 latest 与 app。历史预发布通道（alpha/rc 等）保持只读，
+          # 此处绝不移动；写前早门/坐标门已保证 TAG_KIND=stable、PLUGIN_TAG=latest。
+          [[ "$TAG_KIND" == "stable" && "$PLUGIN_TAG" == "latest" ]] || {
+            echo '::error::public-release-coordinate-mismatch: only stable/latest may move public dist-tags'
+            exit 1
+          }
+          if [[ "$LATEST_DECISION" == "move" ]]; then
+            npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" latest \
+              --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
+          elif [[ "$LATEST_DECISION" == "keep" ]]; then
+            echo "latest dist-tag stays at newer/equal version: ${LATEST_BEFORE:-<unset>}"
           else
-            # 设计稿 §5.2.7 反回退：候选插件版本必须与当前 channel 比较，只有候选更新才移动。
-            case "${CHANNEL_DECISION:-move}" in
-              move)
-                npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" "$PLUGIN_TAG" \
-                  --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
-                ;;
-              keep)
-                echo "channel $PLUGIN_TAG already at candidate ${PLUGIN_VERSION}; no channel move needed"
-                ;;
-              staging)
-                echo "::warning::channel $PLUGIN_TAG=${CHANNEL_CURRENT:-<unset>} is newer than candidate ${PLUGIN_VERSION}; plugin stays on staging tag ${PLUGIN_STAGING_TAG} and the channel is NOT moved (anti-rollback)."
-                ;;
-              *)
-                echo "::error::channel-decision-invalid: ${CHANNEL_DECISION}"
-                exit 1
-                ;;
-            esac
-            # 预发布永不移动 latest；这里只记录，不改变指针。
-            echo "prerelease never moves latest; latest=${LATEST_BEFORE:-<unset>} (unchanged)"
+            echo "::error::latest-decision-invalid: ${LATEST_DECISION}"
+            exit 1
           fi
 
           # app：先比较后移动；候选不大于当前时只在 staging tag 发布，app 保持原值。
@@ -902,10 +942,9 @@ jobs:
             echo "app dist-tag stays at newer/equal carrier: ${APP_CURRENT:-<unset>}"
           fi
 
-          # 清理临时 staging tag（失败只告警，不影响精确版本解析）。
+          # 只清理两个固定临时 staging tag（去重；失败只告警，不影响精确版本解析）。
           npm dist-tag rm "$PACKAGE_NAME" app-staging >/dev/null 2>&1 || true
           npm dist-tag rm "$PACKAGE_NAME" release-staging >/dev/null 2>&1 || true
-          npm dist-tag rm "$PACKAGE_NAME" "$PLUGIN_STAGING_TAG" >/dev/null 2>&1 || true
 
           verified=0
           for attempt in $(seq 1 24); do
@@ -973,6 +1012,8 @@ jobs:
   #     CI 历史只回答「旧运行是否终止、是否还有在途、原件是否还在 90 天保留期内」。
   #   - 每次 dispatch 只授权**一类**写：resume-plugin / converge / terminate；
   #     fresh、终态、未知在途、证据不足一律拒绝。
+  #   - #232：公网仅 stable；历史公网预发布 vX.Y.Z-(alpha|rc).N 仅允许 terminate（只写台账结案，
+  #     不 publish/不移动通道），resume-plugin/converge 以 public-prerelease-recovery-disabled 拒绝。
   #   - 与正常发布共用顶层 concurrency `npm-publish`（同一个 workflow 文件，天然串行）。
   recovery:
     name: Authorized release recovery (dispatch only)
@@ -1001,10 +1042,21 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           case "$IN_ACTION" in
             resume-plugin|converge|terminate) ;;
-            *) fail "invalid-action: ${IN_ACTION}" ;;
+            *) fail "invalid-action: action must be resume-plugin, converge, or terminate" ;;
           esac
-          [[ "$IN_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || fail "invalid-tag: $IN_TAG"
-          [[ "$IN_RUN_ID" =~ ^[0-9]{1,20}$ ]] || fail "invalid-run-id: $IN_RUN_ID"
+          # #232 公网恢复矩阵：stable 维持原规则；历史公网预发布仅精确 vX.Y.Z-(alpha|rc).N，
+          # 且只有 terminate 可进入（仅证据化结案/只写台账）；resume-plugin/converge 一律拒绝。
+          # 其它预发布（beta 等）与畸形 tag 按非法输入拒绝；错误不回显未验证输入。
+          stable_tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          prerelease_tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|rc)\.(0|[1-9][0-9]*)$'
+          if [[ "$IN_TAG" =~ $stable_tag_re ]]; then
+            :
+          elif [[ "$IN_TAG" =~ $prerelease_tag_re ]]; then
+            [[ "$IN_ACTION" == "terminate" ]] || fail "public-prerelease-recovery-disabled: historical prerelease tags are read-only; only terminate may close the ledger"
+          else
+            fail "invalid-tag: tag must be stable vX.Y.Z or historical vX.Y.Z-(alpha|rc).N"
+          fi
+          [[ "$IN_RUN_ID" =~ ^[0-9]{1,20}$ ]] || fail "invalid-run-id: 必须为 1-20 位数字"
           [[ "$IN_TOOLS_REF" =~ ^[0-9a-f]{40}$ ]] || fail "invalid-tools-ref: 必须固定 40 位提交 SHA"
           # 受信工具版本：优先用仓库变量显式固定；未配置时必须就是本次 dispatch 所在提交
           # （workflow 文件与工具来自同一受信 ref，而不是操作者任意填的 SHA）。
@@ -1013,7 +1065,7 @@ jobs:
           else
             [[ "$IN_TOOLS_REF" == "$DISPATCH_SHA" ]] || fail "tools-ref-not-trusted: 未配置 vars.RELEASE_TRUSTED_TOOLS_REF 时 tools_ref 必须等于本次 dispatch 的提交（$DISPATCH_SHA）"
           fi
-          [[ "$IN_OPERATOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || fail "invalid-operator: $IN_OPERATOR"
+          [[ "$IN_OPERATOR" =~ ^[A-Za-z0-9][A-Za-z0-9-]{0,38}$ ]] || fail "invalid-operator: 操作者格式非法"
           [[ "$IN_OPERATOR" == "$ACTOR" ]] || fail "operator-mismatch: operator 必须是本次 dispatch 的 actor"
           [[ "${#IN_REASON}" -ge 10 && "${#IN_REASON}" -le 200 ]] || fail "invalid-reason: 10-200 字符（与 record-intent 审计要求一致）"
           [[ "$IN_REASON" != *$'\n'* ]] || fail "invalid-reason: 不得包含换行"
@@ -1026,6 +1078,7 @@ jobs:
           esac
           {
             echo "REQUESTED_ACTION=$IN_ACTION"
+            echo "RECOVERY_INPUT_TAG=$IN_TAG"
             echo "TAG=$IN_TAG"
             echo "ORIGINAL_RUN_ID=$IN_RUN_ID"
             echo "RECOVERY_OPERATOR=$IN_OPERATOR"
@@ -1188,6 +1241,29 @@ jobs:
           fi
           node tools/release-gate.mjs "${args[@]}"
 
+      - name: Re-verify recovery plan and public release policy
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          # #232：recovery-plan 之后、任何证据化授权/写台账/发布/移通道之前，独立复核
+          # 计划与请求一致，并再次按原始 dispatch 输入验证恢复矩阵（防旧工具/伪造计划偏离）。
+          stable_tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          prerelease_tag_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-(alpha|rc)\.(0|[1-9][0-9]*)$'
+          [[ -n "${RECOVERY_INPUT_TAG:-}" && "${TAG:-}" == "${RECOVERY_INPUT_TAG}" ]] || fail "recovery-plan-mismatch: tag changed after input validation"
+          [[ "${RECOVERY_PLAN:-}" == "${REQUESTED_ACTION:-}" ]] || fail "recovery-plan-mismatch: plan differs from requested action"
+          if [[ "$TAG" =~ $stable_tag_re ]]; then
+            case "$REQUESTED_ACTION" in
+              resume-plugin|converge|terminate) ;;
+              *) fail "invalid-action" ;;
+            esac
+          elif [[ "$TAG" =~ $prerelease_tag_re ]]; then
+            [[ "$REQUESTED_ACTION" == "terminate" && "$RECOVERY_PLAN" == "terminate" ]] || fail "public-prerelease-recovery-disabled: historical prerelease tags are read-only; only terminate may close the ledger"
+          else
+            fail "invalid-tag"
+          fi
+          echo "recovery plan verified: action=${REQUESTED_ACTION} tag=${TAG}"
+
       # ── resume-plugin：只补发首次封存的插件字节一次（零载体重发）──────────────────
       - name: Verify carrier arm and persist it (no rebuild, no re-record)
         if: ${{ env.RECOVERY_PLAN == 'resume-plugin' && env.RECOVERY_CARRIER_STATE == 'armed' }}
@@ -1266,6 +1342,28 @@ jobs:
             --registry "$REGISTRY" \
             --github-env "$GITHUB_ENV" \
             --mode resume
+
+      - name: Re-verify public release coordinates after resume prepare
+        if: ${{ env.RECOVERY_PLAN == 'resume-plugin' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::public-release-coordinate-mismatch: $1"; exit 1; }
+          # #232 写前第二道门（resume）：prepare 重写 GITHUB_ENV；必须对照原始 dispatch tag
+          # 重新验证稳定坐标、carrier 配对与固定 staging 名；历史预发布不得进入 resume。
+          original_tag="${RECOVERY_INPUT_TAG:-}"
+          [[ "$original_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "original dispatch tag is not stable"
+          [[ "${TAG:-}" == "$original_tag" ]] || fail "prepared TAG differs from dispatch tag"
+          [[ "${TAG_KIND:-}" == "stable" ]] || fail "prepared TAG_KIND is not stable"
+          [[ "${PLUGIN_TAG:-}" == "latest" ]] || fail "prepared PLUGIN_TAG is not latest"
+          expected_version="${original_tag#v}"
+          [[ "${PLUGIN_VERSION:-}" == "$expected_version" ]] || fail "prepared PLUGIN_VERSION differs from tag"
+          [[ "${BUILD:-}" =~ ^[0-9]+$ ]] || fail "prepared BUILD is not numeric"
+          [[ "${APP_VERSION:-}" == "${expected_version}+${BUILD}" ]] || fail "prepared APP_VERSION is not paired with tag/build"
+          [[ "${CARRIER_VERSION:-}" == "${expected_version}-app" ]] || fail "prepared CARRIER_VERSION is not paired with tag"
+          [[ "${PLUGIN_PUBLISH_TAG:-}" == "release-staging" && "${PLUGIN_STAGING_TAG:-}" == "release-staging" ]] || fail "plugin staging tag is not fixed release-staging"
+          [[ "${CARRIER_PUBLISH_TAG:-}" == "app-staging" ]] || fail "carrier staging tag is not fixed app-staging"
+          echo "public release coordinates verified after resume prepare: stable $original_tag"
 
       - name: Arm plugin before publish (write-ahead ledger)
         if: ${{ env.RECOVERY_PLAN == 'resume-plugin' }}
@@ -1396,26 +1494,46 @@ jobs:
             --github-env "$GITHUB_ENV" \
             --mode repair
 
+      - name: Re-verify public release coordinates after repair prepare
+        if: ${{ env.RECOVERY_PLAN == 'converge' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::public-release-coordinate-mismatch: $1"; exit 1; }
+          # #232 写前第二道门（repair/converge）：历史预发布已冻结，只有 stable 可收敛通道。
+          original_tag="${RECOVERY_INPUT_TAG:-}"
+          [[ "$original_tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail "original dispatch tag is not stable"
+          [[ "${TAG:-}" == "$original_tag" ]] || fail "prepared TAG differs from dispatch tag"
+          [[ "${TAG_KIND:-}" == "stable" ]] || fail "prepared TAG_KIND is not stable"
+          [[ "${PLUGIN_TAG:-}" == "latest" ]] || fail "prepared PLUGIN_TAG is not latest"
+          expected_version="${original_tag#v}"
+          [[ "${PLUGIN_VERSION:-}" == "$expected_version" ]] || fail "prepared PLUGIN_VERSION differs from tag"
+          [[ "${BUILD:-}" =~ ^[0-9]+$ ]] || fail "prepared BUILD is not numeric"
+          [[ "${APP_VERSION:-}" == "${expected_version}+${BUILD}" ]] || fail "prepared APP_VERSION is not paired with tag/build"
+          [[ "${CARRIER_VERSION:-}" == "${expected_version}-app" ]] || fail "prepared CARRIER_VERSION is not paired with tag"
+          [[ "${PLUGIN_PUBLISH_TAG:-}" == "release-staging" && "${PLUGIN_STAGING_TAG:-}" == "release-staging" ]] || fail "plugin staging tag is not fixed release-staging"
+          [[ "${CARRIER_PUBLISH_TAG:-}" == "app-staging" ]] || fail "carrier staging tag is not fixed app-staging"
+          echo "public release coordinates verified after repair prepare: stable $original_tag"
+
       - name: Converge channel / app / latest (forward-only, never publish)
         if: ${{ env.RECOVERY_PLAN == 'resume-plugin' || env.RECOVERY_PLAN == 'converge' }}
         working-directory: tools
         shell: bash
         run: |
           set -euo pipefail
-          # #221 R05：双包已见时只补落后指针；任何回退都被 prepare 的决策拒绝（move/keep）。
-          if [[ "$TAG_KIND" == "stable" ]]; then
-            if [[ "$LATEST_DECISION" == "move" ]]; then
-              npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" latest --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
-            else
-              echo "latest stays at newer/equal version: ${LATEST_BEFORE:-<unset>}"
-            fi
+          # #221 R05 / #232：恢复收敛仅允许 stable；只前推 latest/app，绝不动历史预发布通道。
+          # 历史预发布仅允许 terminate（输入早门与计划复核已拒 resume/converge）。
+          [[ "$TAG_KIND" == "stable" && "$PLUGIN_TAG" == "latest" ]] || {
+            echo '::error::public-release-coordinate-mismatch: only stable/latest may move public dist-tags'
+            exit 1
+          }
+          if [[ "$LATEST_DECISION" == "move" ]]; then
+            npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" latest --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"
+          elif [[ "$LATEST_DECISION" == "keep" ]]; then
+            echo "latest stays at newer/equal version: ${LATEST_BEFORE:-<unset>}"
           else
-            case "${CHANNEL_DECISION:-move}" in
-              move) npm dist-tag add "$PACKAGE_NAME@$PLUGIN_VERSION" "$PLUGIN_TAG" --registry "$REGISTRY" --@marktrue:registry="$REGISTRY" ;;
-              keep) echo "channel $PLUGIN_TAG already at candidate ${PLUGIN_VERSION}" ;;
-              staging) echo "::warning::channel $PLUGIN_TAG is newer than candidate ${PLUGIN_VERSION}; channel stays unchanged (anti-rollback)" ;;
-              *) echo "::error::channel-decision-invalid: ${CHANNEL_DECISION}"; exit 1 ;;
-            esac
+            echo "::error::latest-decision-invalid: ${LATEST_DECISION}"
+            exit 1
           fi
           if [[ "$APP_DECISION" == "move" ]]; then
             npm dist-tag add "$PACKAGE_NAME@$CARRIER_VERSION" app --registry "$REGISTRY" --@marktrue:registry="$REGISTRY"

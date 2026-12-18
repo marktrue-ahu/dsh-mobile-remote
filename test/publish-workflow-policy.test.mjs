@@ -9,7 +9,9 @@
 // 判定逻辑本身由 release-policy / release-gate 测试覆盖；这里确保 workflow 按设计稿的
 // 顺序与 fail-closed 语义编排。
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
@@ -43,6 +45,41 @@ function blockByName(name, document = WORKFLOW, jobId = "publish") {
 	const block = runBlocks(document, jobId).find((candidate) => candidate.name === name);
 	assert.ok(block, `workflow 缺少 run 块 ${name}`);
 	return block;
+}
+
+/** 仅执行从真实 workflow 抽取的校验 bash 块（临时 GITHUB_ENV、最小环境、无 token/网络命令）。 */
+function runGuardBlock(name, env = {}, jobId = "publish") {
+	const block = blockByName(name, WORKFLOW, jobId);
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wf-guard-"));
+	const githubEnv = path.join(dir, "github-env");
+	try {
+		const result = spawnSync("bash", ["-c", block.run], {
+			cwd: ROOT,
+			env: {
+				PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+				HOME: dir,
+				TMPDIR: dir,
+				GITHUB_ENV: githubEnv,
+				...env,
+			},
+			encoding: "utf8",
+		});
+		const envText = fs.existsSync(githubEnv) ? fs.readFileSync(githubEnv, "utf8") : "";
+		return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "", envText };
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+}
+
+function commandLines(block) {
+	return block.run
+		.split("\n")
+		.filter((line) => !line.trimStart().startsWith("#"))
+		.join("\n");
+}
+
+function outputOf(result) {
+	return `${result.stdout ?? ""}${result.stderr ?? ""}`;
 }
 
 test("workflow: YAML parses and keeps required triggers/permissions/concurrency", () => {
@@ -123,13 +160,14 @@ test("workflow: every run block passes bash -n; every inline node snippet passes
 	assert.deepEqual(checkRunBlocksBashSyntax(recoveryBlocks), []);
 });
 
-test("workflow: tag identity and ancestry — alpha reachable from origin/develop; rc/stable from release/v<core>", () => {
-	const ancestry = blockByName("Enforce tag ancestry (alpha → develop, rc/stable → release/vX.Y.Z)").run;
-	assert.match(ancestry, /merge-base --is-ancestor "\$GITHUB_SHA" refs\/remotes\/origin\/develop/);
+test("workflow: #232 tag identity and ancestry are stable-only — release/v<core>", () => {
+	const ancestry = blockByName("Enforce tag ancestry (stable → release/vX.Y.Z)").run;
 	assert.match(ancestry, /branch="release\/v\$\{CORE_VERSION\}"/);
 	assert.match(ancestry, /merge-base --is-ancestor "\$GITHUB_SHA" "refs\/remotes\/origin\/\$\{branch\}"/);
 	assert.match(ancestry, /release-branch-core-mismatch/);
-	assert.match(ancestry, /alpha tag reachability OK/);
+	assert.match(ancestry, /release-branch-missing/);
+	assert.match(ancestry, /stable tag reachability OK/);
+	assert.doesNotMatch(ancestry, /origin\/develop|alpha tag|rc\/stable|tag-kind-unsupported/);
 	assert.doesNotMatch(WORKFLOW_TEXT, /branch -r --contains/, "不得用 contains 推断来源分支语义");
 
 	// n5：PACKAGE_NAME 从 package.json 派生（不再硬编码在 workflow env）。
@@ -137,7 +175,15 @@ test("workflow: tag identity and ancestry — alpha reachable from origin/develo
 	const resolve = blockByName("Resolve release tag kind and version").run;
 	assert.match(resolve, /readFileSync\("\.\/package\.json", "utf8"\)/);
 	assert.match(resolve, /`PACKAGE_NAME=\$\{pkg\.name\}`/);
-	assert.match(blockByName("Validate tag and version pairing").run, /exactCarrierAliasChecks/);
+	assert.match(resolve, /parsed\.kind !== "stable"/);
+	assert.match(resolve, /public-stable-only/);
+	assert.match(resolve, /pluginTag !== "latest"/);
+	const validate = blockByName("Validate tag and version pairing").run;
+	assert.match(validate, /parseReleaseTag/);
+	assert.match(validate, /parsed\.kind !== "stable"/);
+	assert.match(validate, /pkg\.version !== pluginVersion/);
+	assert.match(validate, /public-stable-only/);
+	assert.match(validate, /exactCarrierAliasChecks/);
 });
 
 test("workflow: release-meta is the only authority; missing/diverged fails closed (m2 real second remote)", () => {
@@ -207,32 +253,51 @@ test("workflow: app pointer pre-compared and moved only forward (never `--tag ap
 	assert.match(tags, /--app-before/);
 });
 
-test("workflow: alpha/rc channel anti-rollback — candidate vs channel, staging when not newer", () => {
+test("workflow: #232 公网 dist-tags 只动 stable latest 与 app；无动态预发布通道写/清理", () => {
 	const tags = blockByName("Set and verify channel / app / latest dist-tags").run;
-	assert.match(tags, /case "\$\{CHANNEL_DECISION:-move\}" in/);
-	assert.match(tags, /keep\)[\s\S]*?echo "channel \$PLUGIN_TAG already at candidate/);
-	assert.match(tags, /staging\)[\s\S]*?echo "::warning::channel \$PLUGIN_TAG=\$\{CHANNEL_CURRENT:-<unset>\} is newer/);
-	assert.match(tags, /the channel is NOT moved \(anti-rollback\)/);
+	assert.match(tags, /\[\[ "\$TAG_KIND" == "stable" && "\$PLUGIN_TAG" == "latest" \]\]/);
+	assert.match(tags, /public-release-coordinate-mismatch/);
+	assert.match(tags, /npm dist-tag add "\$PACKAGE_NAME@\$PLUGIN_VERSION" latest/);
+	assert.match(tags, /npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/);
+	assert.match(tags, /latest dist-tag stays at newer\/equal version/);
+	assert.match(tags, /latest-decision-invalid/);
+	assert.doesNotMatch(tags, /case "\$\{CHANNEL_DECISION:-move\}"|PLUGIN_STAGING_TAG|prerelease never moves latest|channel is NOT moved|npm dist-tag add[^\n]*"\$PLUGIN_TAG"/);
 	assert.match(tags, /--channel-decision "\$\{CHANNEL_DECISION:-move\}"/);
 	assert.match(tags, /--channel-before "\$\{CHANNEL_CURRENT:-\}"/);
+	assert.equal((tags.match(/npm dist-tag rm "\$PACKAGE_NAME" app-staging/g) ?? []).length, 1);
+	assert.equal((tags.match(/npm dist-tag rm "\$PACKAGE_NAME" release-staging/g) ?? []).length, 1);
+	assert.doesNotMatch(tags, /npm dist-tag rm "\$PACKAGE_NAME" "\$PLUGIN_STAGING_TAG"/);
 	assert.match(GATE, /channelDistTagDecision/);
 	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stagingTag/);
 	assert.match(GATE, /const stagingTag = "release-staging"/);
 	assert.match(blockByName("Publish plugin").run, /--tag "\$PLUGIN_PUBLISH_TAG"/);
-	// n2：旧的 dead latest echo 已移除；staging 分支绝不移动 channel。
-	assert.doesNotMatch(tags, /latest dist-tag is prerelease\/bootstrap state/);
+
+	// recovery 收敛同样只动 stable latest/app 与固定 staging 清理（历史预发布只能 terminate）。
+	const converge = blockByName("Converge channel / app / latest (forward-only, never publish)", WORKFLOW, "recovery").run;
+	assert.match(converge, /\[\[ "\$TAG_KIND" == "stable" && "\$PLUGIN_TAG" == "latest" \]\]/);
+	assert.match(converge, /public-release-coordinate-mismatch/);
+	assert.match(converge, /npm dist-tag add "\$PACKAGE_NAME@\$PLUGIN_VERSION" latest/);
+	assert.match(converge, /npm dist-tag add "\$PACKAGE_NAME@\$CARRIER_VERSION" app/);
+	assert.match(converge, /latest stays at newer\/equal version/);
+	assert.match(converge, /latest-decision-invalid/);
+	assert.doesNotMatch(converge, /CHANNEL_DECISION|npm dist-tag add[^\n]*"\$PLUGIN_TAG"|npm dist-tag rm "\$PACKAGE_NAME" "\$PLUGIN_STAGING_TAG"/);
+	assert.equal((converge.match(/npm dist-tag rm "\$PACKAGE_NAME" app-staging/g) ?? []).length, 1);
+	assert.equal((converge.match(/npm dist-tag rm "\$PACKAGE_NAME" release-staging/g) ?? []).length, 1);
 });
 
-test("workflow: latest only advances for stable; prerelease publishes never move it", () => {
+test("workflow: #232 latest 仅按决策 move/keep；公网无预发布 latest/通道写路径", () => {
 	const tags = blockByName("Set and verify channel / app / latest dist-tags").run;
-	assert.match(tags, /if \[\[ "\$TAG_KIND" == "stable" \]\]; then[\s\S]*?if \[\[ "\$LATEST_DECISION" == "move" \]\]; then[\s\S]*?npm dist-tag add "\$PACKAGE_NAME@\$PLUGIN_VERSION" latest/);
-	assert.match(tags, /latest dist-tag stays at newer\/equal version/);
-	assert.match(tags, /prerelease never moves latest/);
+	assert.match(tags, /if \[\[ "\$LATEST_DECISION" == "move" \]\]; then[\s\S]*?npm dist-tag add "\$PACKAGE_NAME@\$PLUGIN_VERSION" latest/);
+	assert.match(tags, /elif \[\[ "\$LATEST_DECISION" == "keep" \]\]; then[\s\S]*?latest dist-tag stays at newer\/equal version/);
 	assert.match(tags, /--latest-decision "\$LATEST_DECISION"/);
+	assert.match(tags, /--app-decision "\$APP_DECISION"/);
+	assert.match(tags, /--app-before/);
+	assert.match(tags, /--latest-before/);
 	assert.match(GATE, /PLUGIN_PUBLISH_TAG: stagingTag/);
 	// 发布 env 不得出现消费者通道名作为 publish tag。
 	assert.doesNotMatch(GATE, /PLUGIN_PUBLISH_TAG: result\.pluginTag/);
 	assert.doesNotMatch(WORKFLOW_TEXT, /--tag latest[\s\\]/);
+	assert.doesNotMatch(WORKFLOW_TEXT, /prerelease never moves latest|channel is NOT moved|npm dist-tag add "\$PACKAGE_NAME@\$PLUGIN_VERSION" "\$PLUGIN_TAG"/);
 });
 
 test("workflow: release intent before publish; unknown blocks; m7 leftover-intent recovery is reported", () => {
@@ -540,5 +605,467 @@ test("workflow: #221 R03 每制品从请求时刻独立只读等待 60 分钟，
 		// 超时：保留 unknown 并阻断。
 		assert.match(run, new RegExp(`release_meta_mark unknown "${mark}`));
 		assert.match(run, /release-visibility-unknown/);
+	}
+});
+
+// ── #232：公网 npm 仅 stable（早门 / 写前坐标门 / recovery 矩阵）──────────────────────
+
+test("workflow: #232 publish 早门在 checkout/build/prepare/台账/发布之前；稳定通过、预发布/畸形拒绝且不写 env", () => {
+	const guardName = "Enforce public stable-only publish policy (before checkout)";
+	const guard = stepByName(guardName);
+	const guardBlock = blockByName(guardName);
+	const guardIndex = STEPS.indexOf(guard);
+	assert.equal(guard["continue-on-error"], undefined, "早门不得 continue-on-error");
+	assert.doesNotMatch(commandLines(guardBlock), /GITHUB_ENV|npm publish|release-gate/, "早门不写 env、不发布、不依赖工具");
+	assert.ok(STEPS.slice(0, guardIndex).every((step) => !step.uses), "早门之前不得有 checkout/actions");
+	for (const later of [
+		"Check out tagged release",
+		"Fetch and validate release-meta authority",
+		"Decide publish state, build frontier, and dist-tag movements",
+		"Build signed Android APK",
+		"Arm carrier before publish (write-ahead ledger)",
+		"Publish carrier",
+		"Record release intent (submitted) in release-meta",
+	]) {
+		assert.ok(guardIndex < STEPS.indexOf(stepByName(later)), `早门必须早于 ${later}`);
+	}
+	assert.doesNotMatch(WORKFLOW_TEXT, /continue-on-error:\s*true/, "不得存在 continue-on-error 写旁路");
+	assert.doesNotMatch(WORKFLOW_TEXT, /tag-kind-unsupported|origin\/develop|alpha tag reachability|prerelease never moves latest/);
+
+	const stable = runGuardBlock(guardName, { GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v3.4.3" });
+	assert.equal(stable.status, 0, stable.stderr);
+	assert.equal(stable.envText, "", "stable 通过时早门也不写 GITHUB_ENV（预算步骤不在该块）");
+
+	const rejected = [
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v3.4.3-alpha.1" }, "public-stable-only"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v3.4.3-rc.1" }, "public-stable-only"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v3.4.3-beta.1" }, "public-stable-only"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v3.4.3-preview.1" }, "public-stable-only"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v1.2.3.4" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v01.2.3" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v1.2.3-" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "1.2.3" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "v1.2.3+4" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "tag", GITHUB_REF_NAME: "main" }, "tag-version-invalid"],
+		[{ GITHUB_REF_TYPE: "branch", GITHUB_REF_NAME: "main" }, "public-stable-only"],
+		[{ GITHUB_REF_TYPE: "", GITHUB_REF_NAME: "v3.4.3" }, "public-stable-only"],
+	];
+	for (const [env, code] of rejected) {
+		const result = runGuardBlock(guardName, env);
+		assert.notEqual(result.status, 0, JSON.stringify(env));
+		assert.match(result.stderr + result.stdout, new RegExp(`::error::${code}`));
+		assert.equal(result.envText, "", `${JSON.stringify(env)} 拒绝时不得写 GITHUB_ENV`);
+		for (const value of Object.values(env)) {
+			if (!/^v?\d/.test(value)) continue; // 只核对 tag 形态输入不回显（"tag"/"branch" 等通用词可出现在说明里）
+			assert.equal((result.stderr + result.stdout).includes(value), false, `错误不得回显输入 ${value}`);
+		}
+	}
+	assert.match(guardBlock.run, /public-stable-only/);
+	assert.match(guardBlock.run, /tag-version-invalid/);
+});
+
+test("workflow: #232 recovery 输入早门矩阵 — stable 全动作 / 历史预发布仅 terminate / 其它拒绝且不写 env", () => {
+	const gateName = "Validate recovery dispatch inputs (whitelist, no shell interpolation)";
+	const recoverySteps = workflowSteps(WORKFLOW, "recovery");
+	const gateIndex = recoverySteps.findIndex((step) => step.name === gateName);
+	const planIndex = recoverySteps.findIndex((step) => step.name === "Decide what this dispatch is allowed to do (plan)");
+	const planGuardIndex = recoverySteps.findIndex((step) => step.name === "Re-verify recovery plan and public release policy");
+	const checkoutIndex = recoverySteps.findIndex((step) => step.name === "Checkout trusted tools (pinned SHA)");
+	const evidenceIndex = recoverySteps.findIndex((step) => step.name === "Collect read-only recovery evidence (CI history + artifacts + tag binding)");
+	const terminateIndex = recoverySteps.findIndex((step) => step.name === "Terminate tag with evidence (no publish, no dist-tag move)");
+	assert.ok(gateIndex >= 0 && gateIndex < checkoutIndex, "输入早门必须在 checkout 前");
+	assert.ok(gateIndex < evidenceIndex && evidenceIndex < planIndex && planIndex < planGuardIndex, "plan 后独立复核必须在任何写动作前");
+	assert.ok(planGuardIndex < terminateIndex);
+	const gateBlock = blockByName(gateName, WORKFLOW, "recovery");
+	assert.equal(gateBlock.step["continue-on-error"], undefined);
+	assert.doesNotMatch(gateBlock.run, /\$\{\{\s*inputs\./, "不得直接插值 inputs");
+	assert.match(gateBlock.run, /RECOVERY_INPUT_TAG=\$IN_TAG/);
+
+	const base = {
+		IN_RUN_ID: "42",
+		IN_REASON: "maintenance recovery reason",
+		IN_OPERATOR: "maintainer",
+		ACTOR: "maintainer",
+		IN_TOOLS_REF: "a".repeat(40),
+		DISPATCH_SHA: "a".repeat(40),
+		TRUSTED_TOOLS_REF: "",
+	};
+	const confirmations = {
+		"resume-plugin": "no-extra-manual-publish",
+		converge: "converge-tag",
+		terminate: "terminate-tag",
+	};
+	const runInput = (action, tag, overrides = {}) =>
+		runGuardBlock(
+			gateName,
+			{ ...base, IN_ACTION: action, IN_TAG: tag, IN_CONFIRMATION: confirmations[action], ...overrides },
+			"recovery",
+		);
+
+	// stable：三种动作均进入既有流程。
+	for (const action of ["resume-plugin", "converge", "terminate"]) {
+		const result = runInput(action, "v3.4.3");
+		assert.equal(result.status, 0, `${action} stable: ${result.stderr}`);
+		assert.match(result.envText, new RegExp(`^REQUESTED_ACTION=${action}$`, "m"));
+		assert.match(result.envText, /^TAG=v3\.4\.3$/m);
+		assert.match(result.envText, /^RECOVERY_INPUT_TAG=v3\.4\.3$/m);
+		assert.match(result.envText, /^RELEASE_BUDGET_STARTED_AT=/m);
+	}
+
+	// 历史公网预发布：仅精确 (alpha|rc).N，且只有 terminate 能过输入早门。
+	for (const tag of ["v3.4.3-alpha.1", "v3.4.3-rc.2", "v0.1.0-alpha.0"]) {
+		const handled = runInput("terminate", tag);
+		assert.equal(handled.status, 0, `${tag} terminate: ${handled.stderr}`);
+		assert.match(handled.envText, new RegExp(`^RECOVERY_INPUT_TAG=${tag.replaceAll(".", "\\.")}$`, "m"));
+		for (const action of ["resume-plugin", "converge"]) {
+			const denied = runInput(action, tag);
+			assert.notEqual(denied.status, 0, `${tag} ${action} 必须拒绝`);
+			assert.match(outputOf(denied), /::error::public-prerelease-recovery-disabled/);
+			assert.equal(denied.envText, "", "拒绝不得写 GITHUB_ENV");
+			assert.equal(outputOf(denied).includes(tag), false, "错误不得回显未验证 tag");
+		}
+	}
+
+	// 其它预发布（beta 等）与畸形 tag：所有动作都按非法输入拒绝。
+	const invalidTags = [
+		"v3.4.3-beta.1",
+		"v3.4.3-preview.1",
+		"v3.4.3-alpha",
+		"v3.4.3-alpha.01",
+		"v3.4.3-alpha.1.2",
+		"v3.4.3-beta.1-extra",
+		"v3.4.3-",
+		"v3.4",
+		"3.4.3",
+		"v03.4.3",
+		"v3.4.3-rc.1+build",
+		"v3.4.3-app",
+	];
+	for (const tag of invalidTags) {
+		for (const action of ["resume-plugin", "converge", "terminate"]) {
+			const result = runInput(action, tag);
+			assert.notEqual(result.status, 0, `${tag}/${action}`);
+			assert.match(outputOf(result), /::error::invalid-tag/);
+			assert.equal(result.envText, "", "invalid-tag 不得写 GITHUB_ENV");
+			assert.equal(outputOf(result).includes(tag), false, "错误不得回显非法 tag");
+		}
+	}
+
+	// 既有输入校验保持：非法 action、错误确认语、坏 operator/tools_ref/reason。
+	assert.match(outputOf(runInput("bogus", "v3.4.3", { IN_CONFIRMATION: "terminate-tag" })), /::error::invalid-action/);
+	assert.match(outputOf(runInput("resume-plugin", "v3.4.3", { IN_CONFIRMATION: "wrong" })), /::error::invalid-confirmation/);
+	assert.match(outputOf(runInput("terminate", "v3.4.3", { IN_OPERATOR: "bad operator" })), /::error::invalid-operator/);
+	assert.match(outputOf(runInput("terminate", "v3.4.3", { ACTOR: "other" })), /::error::operator-mismatch/);
+	assert.match(outputOf(runInput("terminate", "v3.4.3", { IN_TOOLS_REF: "b".repeat(40) })), /::error::tools-ref-not-trusted/);
+	assert.match(outputOf(runInput("terminate", "v3.4.3", { IN_REASON: "short" })), /::error::invalid-reason/);
+	assert.equal(runInput("terminate", "v3.4.3", { IN_CONFIRMATION: "wrong" }).envText, "");
+});
+
+test("workflow: #232 recovery-plan 后独立复核计划与原始输入矩阵（伪造计划/预发布 resume 拒绝）", () => {
+	const guardName = "Re-verify recovery plan and public release policy";
+	const guard = blockByName(guardName, WORKFLOW, "recovery");
+	assert.equal(guard.step["continue-on-error"], undefined);
+	assert.doesNotMatch(guard.run, /GITHUB_ENV|npm |release-gate|gh /, "计划复核只读、不写 env/不发布");
+	const envOf = ({ action, tag, plan = action, inputTag = tag }) => ({
+		REQUESTED_ACTION: action,
+		RECOVERY_PLAN: plan,
+		TAG: tag,
+		RECOVERY_INPUT_TAG: inputTag,
+	});
+	// stable 三动作 plan == requested 通过。
+	for (const action of ["resume-plugin", "converge", "terminate"]) {
+		const result = runGuardBlock(guardName, envOf({ action, tag: "v3.4.3" }), "recovery");
+		assert.equal(result.status, 0, `${action}: ${result.stderr}`);
+		assert.equal(result.envText, "");
+	}
+	// 伪造/偏离计划：plan != requested 或 prepare 前的 TAG 被改。
+	for (const env of [
+		envOf({ action: "resume-plugin", tag: "v3.4.3", plan: "terminate" }),
+		envOf({ action: "converge", tag: "v3.4.3", plan: "resume-plugin" }),
+		envOf({ action: "resume-plugin", tag: "v3.4.4", inputTag: "v3.4.3" }),
+	]) {
+		const result = runGuardBlock(guardName, env, "recovery");
+		assert.notEqual(result.status, 0);
+		assert.match(outputOf(result), /::error::recovery-plan-mismatch/);
+		assert.equal(result.envText, "");
+	}
+	// 历史预发布：仅 terminate/terminate 通过；伪造 resume/converge 一律拒绝。
+	for (const tag of ["v3.4.3-alpha.1", "v3.4.3-rc.2"]) {
+		const ok = runGuardBlock(guardName, envOf({ action: "terminate", tag }), "recovery");
+		assert.equal(ok.status, 0, ok.stderr);
+		for (const action of ["resume-plugin", "converge"]) {
+			const denied = runGuardBlock(guardName, envOf({ action, tag }), "recovery");
+			assert.notEqual(denied.status, 0);
+			assert.match(outputOf(denied), /::error::public-prerelease-recovery-disabled/);
+			assert.equal(denied.envText, "");
+		}
+	}
+	// 其它预发布/畸形 tag 即使计划为 terminate 也拒绝。
+	for (const tag of ["v3.4.3-beta.1", "v3.4.3-", "v3.4.3-alpha.01", "v03.4.3", "v3.4.3-app"]) {
+		const result = runGuardBlock(guardName, envOf({ action: "terminate", tag }), "recovery");
+		assert.notEqual(result.status, 0);
+		assert.match(outputOf(result), /::error::invalid-tag/);
+	}
+});
+
+test("workflow: #232 写前第二道门 — publish/resume/repair prepare 后坐标复核拒绝伪造输出", () => {
+	const publishGuardName = "Re-verify public release coordinates after prepare";
+	const publishGuard = blockByName(publishGuardName);
+	assert.equal(publishGuard.step["continue-on-error"], undefined);
+	assert.doesNotMatch(commandLines(publishGuard), /GITHUB_ENV|npm |release-gate/, "坐标复核只读、不写 env");
+	const basePublish = {
+		GITHUB_REF_TYPE: "tag",
+		GITHUB_REF_NAME: "v3.4.3",
+		TAG: "v3.4.3",
+		TAG_KIND: "stable",
+		PLUGIN_TAG: "latest",
+		PLUGIN_VERSION: "3.4.3",
+		BUILD: "84",
+		APP_VERSION: "3.4.3+84",
+		CARRIER_VERSION: "3.4.3-app",
+		PLUGIN_PUBLISH_TAG: "release-staging",
+		PLUGIN_STAGING_TAG: "release-staging",
+		CARRIER_PUBLISH_TAG: "app-staging",
+	};
+	const valid = runGuardBlock(publishGuardName, basePublish);
+	assert.equal(valid.status, 0, valid.stderr);
+	assert.equal(valid.envText, "");
+	const prepareIndex = STEPS.indexOf(stepByName("Decide publish state, build frontier, and dist-tag movements"));
+	const guardIndex = STEPS.indexOf(stepByName(publishGuardName));
+	assert.ok(prepareIndex < guardIndex, "写前坐标门必须在 release-gate prepare 之后");
+	for (const later of [
+		"Write release-meta helper functions",
+		"Build signed Android APK",
+		"Record release intent (submitted) in release-meta",
+		"Arm carrier before publish (write-ahead ledger)",
+		"Publish carrier",
+		"Set and verify channel / app / latest dist-tags",
+	]) {
+		assert.ok(guardIndex < STEPS.indexOf(stepByName(later)), `写前坐标门必须早于 ${later}`);
+	}
+	const forgedPublish = [
+		{ TAG: "v3.4.4" },
+		{ TAG_KIND: "alpha" },
+		{ PLUGIN_TAG: "alpha" },
+		{ PLUGIN_TAG: "rc" },
+		{ PLUGIN_VERSION: "3.4.4" },
+		{ BUILD: "abc" },
+		{ APP_VERSION: "3.4.3+83" },
+		{ CARRIER_VERSION: "3.4.3-app-extra" },
+		{ PLUGIN_PUBLISH_TAG: "latest" },
+		{ PLUGIN_STAGING_TAG: "app-staging" },
+		{ CARRIER_PUBLISH_TAG: "latest" },
+		{ GITHUB_REF_NAME: "v3.4.3-alpha.1" },
+		{ GITHUB_REF_NAME: "v3.4.4" },
+		{ GITHUB_REF_TYPE: "branch" },
+	];
+	for (const mutation of forgedPublish) {
+		const result = runGuardBlock(publishGuardName, { ...basePublish, ...mutation });
+		assert.notEqual(result.status, 0, JSON.stringify(mutation));
+		assert.match(outputOf(result), /::error::public-release-coordinate-mismatch/);
+		assert.equal(result.envText, "");
+	}
+
+	const recoveryBase = {
+		RECOVERY_INPUT_TAG: "v3.4.3",
+		TAG: "v3.4.3",
+		TAG_KIND: "stable",
+		PLUGIN_TAG: "latest",
+		PLUGIN_VERSION: "3.4.3",
+		BUILD: "84",
+		APP_VERSION: "3.4.3+84",
+		CARRIER_VERSION: "3.4.3-app",
+		PLUGIN_PUBLISH_TAG: "release-staging",
+		PLUGIN_STAGING_TAG: "release-staging",
+		CARRIER_PUBLISH_TAG: "app-staging",
+	};
+	for (const [guardName, mode, afterPrepare, beforeStep] of [
+		["Re-verify public release coordinates after resume prepare", "resume-plugin", "Decide publish state (resume mode, latest ledger only)", "Arm plugin before publish (write-ahead ledger)"],
+		["Re-verify public release coordinates after repair prepare", "converge", "Prepare repair decisions (fully visible, latest ledger, zero publish)", "Converge channel / app / latest (forward-only, never publish)"],
+	]) {
+		const recoverySteps = workflowSteps(WORKFLOW, "recovery");
+		const indexOf = (name) => recoverySteps.findIndex((step) => step.name === name);
+		assert.ok(indexOf(afterPrepare) < indexOf(guardName) && indexOf(guardName) < indexOf(beforeStep), `${guardName} 必须在 prepare 之后、写/移动之前`);
+		const guard = blockByName(guardName, WORKFLOW, "recovery");
+		assert.equal(guard.step.if, `\${{ env.RECOVERY_PLAN == '${mode}' }}`);
+		assert.equal(guard.step["continue-on-error"], undefined);
+		const ok = runGuardBlock(guardName, recoveryBase, "recovery");
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.equal(ok.envText, "");
+		for (const mutation of [
+			{ TAG_KIND: "alpha" },
+			{ PLUGIN_TAG: "rc" },
+			{ TAG: "v3.4.4" },
+			{ RECOVERY_INPUT_TAG: "v3.4.3-alpha.1" },
+			{ APP_VERSION: "3.4.3+85" },
+			{ BUILD: "x" },
+			{ CARRIER_VERSION: "3.4.3-app-x" },
+			{ PLUGIN_PUBLISH_TAG: "latest" },
+			{ CARRIER_PUBLISH_TAG: "latest" },
+		]) {
+			const result = runGuardBlock(guardName, { ...recoveryBase, ...mutation }, "recovery");
+			assert.notEqual(result.status, 0, `${guardName} ${JSON.stringify(mutation)}`);
+			assert.match(outputOf(result), /::error::public-release-coordinate-mismatch/);
+			assert.equal(result.envText, "");
+		}
+	}
+});
+
+test("workflow: #232 stable identity fixture — same core package/alias/pubspec passes; mismatch rejected", () => {
+	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wf-identity-"));
+	try {
+		fs.mkdirSync(path.join(dir, "tools", "lib"), { recursive: true });
+		fs.mkdirSync(path.join(dir, "dsh-mobile-app", "tools", "lib"), { recursive: true });
+		fs.copyFileSync(path.join(ROOT, "tools", "lib", "release-policy.mjs"), path.join(dir, "tools", "lib", "release-policy.mjs"));
+		fs.copyFileSync(path.join(ROOT, "dsh-mobile-app", "tools", "lib", "release-checks.mjs"), path.join(dir, "dsh-mobile-app", "tools", "lib", "release-checks.mjs"));
+		const writeFixture = ({ version = "3.4.3", appVersion = "3.4.3+84", alias = "npm:@marktrue/dsh-mobile-remote@3.4.3-app" } = {}) => {
+			fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({
+				name: "@marktrue/dsh-mobile-remote",
+				version,
+				optionalDependencies: { "@marktrue/dsh-mobile-remote-app": alias },
+			}, null, 2));
+			fs.writeFileSync(path.join(dir, "dsh-mobile-app", "pubspec.yaml"), `name: dsh_mobile_app\nversion: ${appVersion}\n`);
+		};
+		const block = blockByName("Validate tag and version pairing");
+		const runValidate = (env = {}) => {
+			const githubEnv = path.join(dir, "github-env");
+			try {
+				const result = spawnSync("bash", ["-c", block.run], {
+					cwd: dir,
+					env: {
+						PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+						HOME: dir,
+						TMPDIR: dir,
+						GITHUB_ENV: githubEnv,
+						GITHUB_REF_NAME: "v3.4.3",
+						PLUGIN_VERSION: "3.4.3",
+						...env,
+					},
+					encoding: "utf8",
+				});
+				return {
+					status: result.status,
+					stdout: result.stdout ?? "",
+					stderr: result.stderr ?? "",
+					envText: fs.existsSync(githubEnv) ? fs.readFileSync(githubEnv, "utf8") : "",
+				};
+			} finally {
+				fs.rmSync(githubEnv, { force: true });
+			}
+		};
+
+		writeFixture();
+		const ok = runValidate();
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.match(ok.envText, /^APP_VERSION=3\.4\.3\+84$/m);
+		assert.match(ok.envText, /^BUILD=84$/m);
+
+		// 预发布/畸形 tag 在身份校验层面同样拒绝（早门之外的第二层），且不写 APP_VERSION/BUILD。
+		for (const [tag, code] of [
+			["v3.4.3-alpha.1", "public-stable-only"],
+			["v3.4.3-rc.1", "public-stable-only"],
+			["v3.4.3-beta.1", "public-stable-only"],
+			["v3.4", "tag-version-invalid"],
+			["v03.4.3", "tag-version-invalid"],
+		]) {
+			const result = runValidate({ GITHUB_REF_NAME: tag });
+			assert.notEqual(result.status, 0, tag);
+			assert.match(outputOf(result), new RegExp(`::error::${code}`));
+			assert.equal(result.envText, "", `${tag} 不得写 GITHUB_ENV`);
+		}
+
+		writeFixture({ version: "3.4.4" });
+		const versionMismatch = runValidate();
+		assert.notEqual(versionMismatch.status, 0);
+		assert.match(outputOf(versionMismatch), /::error::tag-version-mismatch/);
+		assert.equal(versionMismatch.envText, "");
+
+		writeFixture({ appVersion: "3.4.4+84" });
+		const coreMismatch = runValidate();
+		assert.notEqual(coreMismatch.status, 0);
+		assert.match(outputOf(coreMismatch), /::error::app-core-mismatch/);
+		assert.equal(coreMismatch.envText, "");
+
+		writeFixture({ alias: "npm:@marktrue/dsh-mobile-remote@3.4.4-app" });
+		const aliasMismatch = runValidate();
+		assert.notEqual(aliasMismatch.status, 0);
+		assert.match(outputOf(aliasMismatch), /::error::exact-carrier-alias-check-failed/);
+		assert.equal(aliasMismatch.envText, "");
+	} finally {
+		fs.rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("workflow: #232 stable ancestry fixture — reachable passes; missing branch/unreachable/wrong core rejected", () => {
+	const root = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wf-ancestry-"));
+	const gitEnv = {
+		PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
+		HOME: root,
+		TMPDIR: root,
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_AUTHOR_NAME: "test",
+		GIT_AUTHOR_EMAIL: "test@example.invalid",
+		GIT_COMMITTER_NAME: "test",
+		GIT_COMMITTER_EMAIL: "test@example.invalid",
+	};
+	const git = (cwd, args) => {
+		const result = spawnSync("git", args, { cwd, env: gitEnv, encoding: "utf8" });
+		assert.equal(result.status, 0, `git ${args.join(" ")}: ${result.stderr}`);
+		return (result.stdout ?? "").trim();
+	};
+	try {
+		const bare = path.join(root, "origin.git");
+		const work = path.join(root, "work");
+		fs.mkdirSync(bare);
+		fs.mkdirSync(work);
+		git(bare, ["init", "--bare", "-q"]);
+		git(work, ["init", "-q", "-b", "main"]);
+		git(work, ["remote", "add", "origin", bare]);
+		const commit = (version) => {
+			fs.writeFileSync(path.join(work, "package.json"), JSON.stringify({ name: "@marktrue/dsh-mobile-remote", version }));
+			git(work, ["add", "package.json"]);
+			git(work, ["commit", "-q", "--allow-empty", "-m", `fixture ${version}`]);
+			return git(work, ["rev-parse", "HEAD"]);
+		};
+		const base = commit("3.4.3");
+		git(work, ["branch", "release/v3.4.3", base]);
+		const unreachable = commit("3.4.3");
+		git(work, ["checkout", "-q", "-b", "release/v3.4.4", base]);
+		const wrongCoreCommit = commit("3.4.5");
+		git(work, ["push", "-q", "origin", "release/v3.4.3", "release/v3.4.4"]);
+		git(work, ["checkout", "-q", "main"]);
+		git(work, ["branch", "-f", "release/v3.4.3", base]);
+		git(work, ["push", "-q", "-f", "origin", "release/v3.4.3"]);
+
+		const block = blockByName("Enforce tag ancestry (stable → release/vX.Y.Z)");
+		const runAncestry = ({ sha = base, core = "3.4.3", tagKind = "stable" }) => {
+			const result = spawnSync("bash", ["-c", block.run], {
+				cwd: work,
+				env: { ...gitEnv, GITHUB_SHA: sha, CORE_VERSION: core, TAG_KIND: tagKind },
+				encoding: "utf8",
+			});
+			return { status: result.status, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+		};
+		const ok = runAncestry({});
+		assert.equal(ok.status, 0, ok.stderr);
+		assert.match(ok.stdout, /stable tag reachability OK/);
+
+		const missing = runAncestry({ core: "3.4.9" });
+		assert.notEqual(missing.status, 0);
+		assert.match(outputOf(missing), /::error::release-branch-missing/);
+
+		const unreachableResult = runAncestry({ sha: unreachable });
+		assert.notEqual(unreachableResult.status, 0);
+		assert.match(outputOf(unreachableResult), /::error::branch-ancestry-mismatch/);
+
+		const wrongCore = runAncestry({ sha: wrongCoreCommit, core: "3.4.4" });
+		assert.notEqual(wrongCore.status, 0);
+		assert.match(outputOf(wrongCore), /::error::release-branch-core-mismatch/);
+
+		const nonStable = runAncestry({ tagKind: "alpha" });
+		assert.notEqual(nonStable.status, 0);
+		assert.match(outputOf(nonStable), /::error::public-stable-only/);
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
