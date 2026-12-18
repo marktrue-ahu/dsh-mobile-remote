@@ -298,9 +298,16 @@ flutter build apk --release
 
 > 假版本清单路径已于 issue #113 退役：`MANIFEST_VERSION` / `ALLOW_TEST_MANIFEST_VERSION`（以及人工目录落位的 `UPDATE_DIR`）不再可用——假清单会写出与 APK 实际身份不符的版本，`package-release.sh` 现在对这三个变量 **fail-closed 退出 1**（不写任何产物）。
 
-重复验证自动更新改走 npm 通道：先用 `node tools/next-build.mjs --remotes github` 分配比手机已装 build 更高的全局 build（必须带 `--remotes github`：`release-meta` 只在 GitHub 保留，不带该参数会按默认双远端校验 fail-closed），再 `node tools/prepare-release.mjs` 原子 bump（pubspec 与清单随之更新，安装身份真实递增），然后按发布流程推 tag 由 CI 发布 alpha，手机走 npm 配对更新。不联网复现「安装 → 更新」链路用发版演练（`docs/10-release.md` §6：`node tools/npm-drill.mjs`）。普通构建仍是 §8.2 的 `flutter build apk --release`；APK 与已安装版本必须使用同一签名。
+**公网 npm 仅发布 stable 正式版**（issue #232）；alpha/rc 等预发布**不再走公网 tag/CI**。重复验证自动更新分两条路径：
+
+- **本地源 alpha/rc 自测（推荐、无需公网发布）**：从干净 develop 建本地 `local/...` 分支/工作树，**不调用 `next-build`、不占全局 build、不写 release-meta、不推双远端、不打 tag、无 CI**；只读确定公网发布前沿 `F`，用 `node tools/prepare-release.mjs --version V --build F --registry "$LOCAL_REGISTRY"` 显式生成版本/CHANGELOG（`V` 仅 `alpha.N`/`rc.N`），正式签名构建 APK 并 `package-release.sh` 预检，只发布到本机持久 Verdaccio（先载体 `--tag app`、后插件 `--tag alpha|rc`，不动 `latest`/其它通道）。完整步骤、证据与 `$LOCAL_REGISTRY` 约定见 [`10-release.md` §12.2](10-release.md#122-本地源发版alpharc-自测)。
+- **公网正式版（stable）**：按 §3 用 `node tools/next-build.mjs --remotes github` 分配比已安装 build 更高的全局 build（必须带 `--remotes github`：`release-meta` 只在 GitHub 保留），`prepare-release` 原子 bump（pubspec 与清单随之更新），经受权推 stable tag 由 CI 发布到公网 `latest`/`app`，手机走 npm 配对更新。
+- **#236 同版本内容自动更新**：本地源后续若 App 内容变化但版本/build 不变（预发布宿主固定发布 + `release.app.sha256` 变化），已装**含 #236 逻辑**的 App（如本地 `3.4.3-alpha.4`／`3.4.3+84`）在启动 bootstrap 就绪或回前台 connected 时会自动提示同版本更新；安装后仍显示同一 `X.Y.Z+N`。首次需手动安装含该逻辑的构建；Android 是否允许同 versionCode 覆盖由系统决定（见 ADR 0048 / `10-release.md` §12.2）。普通构建仍是 §8.2 的 `flutter build apk --release`；APK 与已安装版本必须使用同一签名。
+- 不联网复现「安装 → 更新」链路用发版演练（`docs/10-release.md` §6：`node tools/npm-drill.mjs`）；演练里的 `--plugin-tag alpha` 只模拟预发布打包/标签语义，**不表示公网可发布 alpha/rc**。
 
 ### 8.6 App 自动更新（双更新源，v3.0.0+）
+
+> **现状边界（#232 / ADR 0024 / ADR 0048）**：自动更新候选与包的主通道来自宿主固定发布 / npm（当前公开渠道仅 stable 正式版）；下方「GitHub 源」与 `updateDir` 手工区是历史/应急说明，不是推荐发布路径，也不得用于发布 alpha/rc 预发布。同版本内容更新仅本地/预发布通道（ADR 0048，`10-release.md` §12.2）；正式版仍以版本号/build 前进。
 
 > 入口：设置 → 关于 → 「更新源」（GitHub Releases / dsh 运行主机，单选持久化，默认 GitHub）+「检查更新」；自动检查在启动连接成功后静默执行一次，命中后首页横幅 + 版本行「● 有新版本」提示。更新流程：确认弹窗（版本/说明/大小/来源）→ 下载（进度可取消）→ 主机源 sha256 校验 → **签名预检**（与已装版本签名不一致即取消并提示）→ 系统安装器。
 
