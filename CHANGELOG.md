@@ -1,5 +1,41 @@
 # Changelog
 
+## v3.4.3（build 85，issues #230/#233/#234/#235/#236/#232/#237）— 多账号用量、文件浏览关联检出与自动更新
+
+> 插件 `3.4.3` / App `3.4.3+85` / 载体 `3.4.3-app`。
+> 本版是 `3.4.2` 之后的首个公开稳定版；期间 `3.4.3-alpha.*` 仅在本机本地源自测，未公网发布（ADR 0049）。
+
+### 新增
+
+- **#230 用量与额度多账号只读投影**：用量页通过 `/m/api/account-usage` 并发查看 DeepSeek、Codex、OpenCode Go 的额度/状态；OpenCode Go 按设置顺序展示全部账号（不再只显示单账号），凭据只停留电脑端；只读投影、运行期缓存/页内选择不持久化，不切换宿主活动账号；并发 ≤4、单账号 15s、整体预算 60s，账号级失败保留来源、不计来源级失败。
+- **#233 会话文件浏览支持切换关联检出**：文件浏览新增只读根切换（cwd、主检出、全部已登记链接 worktree，允许仓库外如 `dsh-mobile-remote-worktrees/*`；根数 >1 才显示顶部控件，显示名称 + 分支/游离态，不显示绝对路径）；切换只读提示点名会话工作目录；刷新/下钻/预览保持、离开不记忆；根失效回退会话目录顶层并提示 + 重试；下载/断点续传/图片按根坐标隔离；Git 文件历史选择模式同样支持（cwd 保留原转换，main/linked 返回检出相对路径，无法映射禁确认）；仅 Linux + procfs 宣告能力位，旧宿主/旧 App 保持旧单根；不改会话 cwd/Git 导航/写操作。
+
+### 修复与变更
+
+- **#234 OpenCode Go 设置读取与脱敏**：设置行优先 `opencode-go`（仅缺失回退 `llm-opencode-go`，不合并）；账号显示名内完整邮箱就地脱敏（如 `ah••@qq.com`）；活动账号数量与来源显示修正。
+- **#235 对齐 dsh-opencode-go 0.7.3 账号契约**：停用账号只读展示（`disabled:true/available:false/active:false`，不查询、不占凭据/并发/预算；中性「已停用」徽标与固定说明「此账号已在电脑端停用，不查询额度。」）；活动账号镜像 `previewRefOf`（命中非首项/未命中回退首账号/命中停用回退首个启用/全停用无 active）；不移动/不合成 legacy 活跃账号；宽容旧字段，严格拒绝非法形状；全停用仍返回来源、无 active/顶层配额、不计失败；危险 id/label 安全投影；旧 App/旧缓存按文档降级。
+- **#236 App 自动更新增强（本地/预发布同版本内容更新）**：仅当配对插件版本为预发布、core+build 相等且双方 `app.sha256` 与本机已安装 APK SHA-256 合法时，内容不同才判 `updateAvailable`（stable 永久不适用，版本/防降级优先）；Android 原生读取已安装 base APK SHA-256；安装后确认必须内容哈希匹配且插件健康才清更新记录，取消/失败/未完成保留可重试；`autoCheckSilent` 接入 App 启动 bootstrap 成功与回到前台连接就绪时静默检查，命中首页横幅提示。不伪造版本、不跳过 SHA/签名校验。
+- **发布链路（不影响用户面）**：
+  - **#232 公网仅正式版**：CI `publish-npm.yml` 在 checkout 前拒绝任何 alpha/rc/其它预发布 tag（仅 `vX.Y.Z` stable）；删除 alpha/rc 公网 ancestry/通道移动；prepare 后用原始 tag 复核坐标；recovery 对历史预发布仅允许证据化 `terminate`（仅台账），禁用 resume/converge；文档/ADR 同步本地源复用发布前沿 build 流程（ADR 0049）。
+  - **#237 恢复 unknown 标记可靠性**：三处可见性等待超时分支不再 `|| true` 静默吞错，显式输出 `release-unknown-mark-failed: stage=…` 并保持 job 失败；release-meta helper 失败传播加固（缺 token/checkout/mark-intent/push/CAS 不继续后续写）；recovery 发布步骤补 `RELEASE_META_TOKEN` env；保留 recovery 布局契约正确路径；文档 §10.3.2 补充错误码说明。
+  - **文档收口**：`CONTEXT.md`（停用账号、关联检出、文件浏览根、同版本内容更新、本地源/本地源发版/复用 build 等）、ADR 0016 补充、ADR 0047/0048/0049、ADR 0024/0025/0046 状态引用；`docs/02-architecture.md`、`docs/03-api.md`、`docs/06-install-run.md`、`docs/10-release.md`。
+
+### 测试与验证
+
+- 各项合并前均经六项必需门禁（`worktree.sh verify`）与独立复核：Flutter analyze/test、Node 全套（含新增测试）、timeline/account-usage 检查、Kotlin 门禁；各 issue/PR/复核记录见 GitLab/GitHub。
+- 维护者真机验收（2026-12-18）：`#235` 停用账号展示、`#233` 文件浏览关联检出切换/只读提示、`#236` 本地 alpha.4→alpha.5 同版本内容自动更新链路（App 仍 `3.4.3+84`）均通过；`#230/#234` 在此之前已验收。
+- 本次 `3.4.3` 稳定版由 `release/v3.4.3` 的完整六项门禁确认；CI 发布链路重新构建正式签名 APK、跑预检/演练并核验载体/插件与通道。
+
+### 未验证 / 边界
+
+- **稳定版 build 85 真机安装未在发布前验证**：真机验收使用 build 84（alpha.4/alpha.5）完成；`3.4.3+85` 由 CI 构建，发布后由维护者从 `3.4.2+84`（或本地 alpha）升级验证。
+- **#233**：Windows/macOS 不宣告能力位（fail-closed，仅旧单根）；依赖较新 Git（旧 Git 退化只列 cwd）；每次非 cwd 根读取重新发现/核验未做慢盘/多 worktree 压测；真机验收中根切换与只读提示有截图确认，其余细节由自动化/复核覆盖；旧宿主/旧 App 未逐项真机验证。
+- **#235**：真机验收覆盖混合状态（停用 + 启用/当前账号）；全部账号停用为自动化覆盖、未单独真机截图；旧 App 对 `disabled`/`available:false` 的降级仅文档化。
+- **#236**：同版本内容更新仅本地/预发布配对通道（stable 仍按版本/build 前进）；自动检查只挂启动 bootstrap 成功与回前台 connected 两个触发点（启动未配置/启动刷新失败后重连、运行中切换档案不立即触发）；安装后确认依赖 `applicationInfo.sourceDir` 字节哈希与发布 APK 一致；旧原生/非 Android 无 `installedApkSha256` 时保守处理；真机已验收 alpha.4→alpha.5，稳定版本升级路径未单独真机验证。
+- **发布基础设施**：真实 GitHub Actions/OIDC、`RELEASE_META_TOKEN` 权限、release-meta 保护分支 CAS 与 npm 可见性等待在本次发布首次实跑（此前仅本地隔离/假工具验证）；旧历史 workflow SHA/权限 #227 不在本版范围。
+- 其他既有边界：`tools/` release 链 PR-2 未迁移；DSH 0.3.0-rc.1 浏览器验收等按历史记录；Windows 未验证。
+
+
 ## v3.4.2-alpha.2（build 83，issues #221/#226/#228/#229）— 发布与门禁链路加固
 
 > 插件 `3.4.2-alpha.2` / App `3.4.2+83` / 载体 `3.4.2-alpha.2-app`。
