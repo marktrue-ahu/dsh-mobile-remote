@@ -899,6 +899,14 @@
           "verifiedAt": "2026-12-19T03:44:36.618Z",
           "runId": 50437206974,
           "runAttempt": 1
+        },
+        {
+          "kind": "plugin",
+          "sri": "sha512-BvvlAZUVnfJjQQezYYa905Sr6sPmj6k5dhKf2/oDPgLzm3kafaFtha2EOY5XyDdJu4+FvDyq4V8MewLZ2BMu7A==",
+          "sha256": "c413ba3c4b524e99df4e2f8551aa7db3002c90475fb44aa03b998998af1f5b78",
+          "verifiedAt": "2026-12-19T03:47:12.440Z",
+          "runId": 50437206974,
+          "runAttempt": 1
         }
       ]
     }
