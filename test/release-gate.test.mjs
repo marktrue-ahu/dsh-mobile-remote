@@ -689,7 +689,10 @@ test("#220 S2-lite record-arm：写前账幂等/冲突/单发许可/终态拒绝
 	fs.writeFileSync(otherFile, Buffer.from("different bytes"));
 	const conflict = gateCli(fixture, [
 		"record-arm", "--policy", fixture.policyFile, "--tag", "v3.2.4-alpha.2",
-		"--kind", "carrier", "--carrier-file", otherFile, "--run-id", "48336014969", "--json",
+		"--kind", "carrier", "--carrier-file", otherFile, "--run-id", "48336014969",
+		// 显式绑定首次 arm 的 eventId；否则 CI 重跑时默认事件 ID 取
+		// GITHUB_RUN_ATTEMPT（attempt=2 会变成新事件），测试不再是「同 eventId 换字节」。
+		"--event-id", "48336014969-1-carrier", "--json",
 	]);
 	assert.equal(conflict.status, 1);
 	assert.ok(JSON.parse(conflict.stdout).reasons.some((entry) => entry.code === "arm-event-conflict"), JSON.stringify(JSON.parse(conflict.stdout).reasons));
