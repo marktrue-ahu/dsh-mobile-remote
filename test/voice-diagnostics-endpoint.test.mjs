@@ -11,7 +11,7 @@ import {
 	formatVoiceDiagnostic,
 	validateVoiceDiagnostic,
 	voiceDiagnosticRateDecision,
-} from "../lib/voice-diagnostics.js";
+} from "../lib/voice/voice-diagnostics.js";
 import { REGISTERED_ENDPOINTS } from "../lib/endpoint-registry.js";
 
 const CONFIG = {

@@ -21,7 +21,7 @@ import {
 	parseWorktreePorcelainZ,
 	runTrustedGit,
 	validateBrowseRelativePath,
-} from "../lib/session-file-roots.js";
+} from "../lib/session/session-file-roots.js";
 
 const CONFIG = {
 	path: "/m",

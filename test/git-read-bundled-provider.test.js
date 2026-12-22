@@ -4,7 +4,7 @@ import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { createBundledGitReadProvider } from "../lib/git-read-bundled-provider.js";
+import { createBundledGitReadProvider } from "../lib/git/git-read-bundled-provider.js";
 
 function git(root, ...args) {
   const result = spawnSync("git", ["-C", root, ...args], { encoding: "utf8" });
