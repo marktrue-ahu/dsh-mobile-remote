@@ -65,4 +65,4 @@ UI 设计稿与 mockup 渲染产物**不入库**。它们的权威位置是 GitL
 - **2026-12-22（#224 / 3.5.0）**
   - 新增 `tools/live/` 类别：用于真实服务验收脚本（`e2e-check.mjs`、`push-test.mjs`、`phase1-check.mjs`）。这些脚本会访问运行中宿主、发送真实消息或触发限流，明确不进入自动门禁；`tools/proxy-env.sh` 仍保留在根部作为稳定入口。
   - 更正 2026-11-23 关于 `hotfix07-unit-check.mjs` 被 `timeline-contract-check.mjs` **require** 的表述：现码只共用「优先 `DSH_MOBILE_PLUGIN`，否则回退 `lib/index.js`」的导入策略注释，没有功能 require/import；该脚本按性质归 `tools/gates/`。
-  - 执行状态：`tools/` 归位在 **3.5.0** 执行；PR-1（#228，`gates/`、`worktree/`、`archive/` 归位与历史脚本删除）和 PR-2（#239，release 链与 `tools/lib/` 归位）已合入，PR-3（#241，`tools/live/` 与文档收尾）按本修订实施。历史 ADR/CHANGELOG 中的旧路径不改写，以本修订与 #224 issue note 作为新旧映射记录。
+  - 执行状态：`tools/` 归位在 **3.5.0** 执行；PR-1（#228，`gates/`、`worktree/`、`archive/` 归位与历史脚本删除）、PR-2（#239，release 链与 `tools/lib/` 归位）和 PR-3（#241，`tools/live/` 与文档收尾）均已合入，`tools/` 顶层只剩 `proxy-env.sh` 与 `gates/`、`release/`、`worktree/`、`archive/`、`live/` 五类目录，**执行完成于 3.5.0**。历史 ADR/CHANGELOG 中的旧路径不改写，以本修订与 #224 issue note 作为新旧映射记录。
