@@ -59,3 +59,10 @@ UI 设计稿与 mockup 渲染产物**不入库**。它们的权威位置是 GitL
 - **设计稿只传 issue**：仓库里不保存评审用的图片，"批准稿"的唯一权威是 issue note。
 - **移动任何脚本或文档必须同一次改动里查引用图**：`grep -r` 全仓（含 `.github/workflows/`、`tools/worktree.sh`、ADR、`CHANGELOG.md`），并在同一 PR 跑完整 `verify`。
 - **本 ADR 不承诺执行顺序**：目录归位的具体批次与时机由 #164 按当时的发布窗口安排；此 ADR 只锁定"做什么、不做什么、为什么"。
+
+## 修订记录
+
+- **2026-12-22（#224 / 3.5.0）**
+  - 新增 `tools/live/` 类别：用于真实服务验收脚本（`e2e-check.mjs`、`push-test.mjs`、`phase1-check.mjs`）。这些脚本会访问运行中宿主、发送真实消息或触发限流，明确不进入自动门禁；`tools/proxy-env.sh` 仍保留在根部作为稳定入口。
+  - 更正 2026-11-23 关于 `hotfix07-unit-check.mjs` 被 `timeline-contract-check.mjs` **require** 的表述：现码只共用「优先 `DSH_MOBILE_PLUGIN`，否则回退 `lib/index.js`」的导入策略注释，没有功能 require/import；该脚本按性质归 `tools/gates/`。
+  - 执行状态：`tools/` 归位在 **3.5.0** 执行；PR-1（#228，`gates/`、`worktree/`、`archive/` 归位与历史脚本删除）和 PR-2（#239，release 链与 `tools/lib/` 归位）已合入，PR-3（#241，`tools/live/` 与文档收尾）按本修订实施。历史 ADR/CHANGELOG 中的旧路径不改写，以本修订与 #224 issue note 作为新旧映射记录。
