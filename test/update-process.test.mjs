@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { runCommand } from "../lib/plugin-self-update.js";
+import { runCommand } from "../lib/update/plugin-self-update.js";
 
 test("runCommand routes Windows commands through the shell so npm.cmd/pnpm.cmd resolve", async () => {
 	// `cd` 是 shell 内建命令：只有 shell 为 true 时才能执行（Windows 上 .cmd 同理）。

@@ -4,8 +4,8 @@ import { mkdtempSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
-import { fetchReleaseManifest, downloadVerified, UPDATE_SOURCE_KIND, resolvePluginUrl } from '../lib/plugin-self-update.js';
-import { fetchUpdateResource } from '../lib/update-fetch.js';
+import { fetchReleaseManifest, downloadVerified, UPDATE_SOURCE_KIND, resolvePluginUrl } from '../lib/update/plugin-self-update.js';
+import { fetchUpdateResource } from '../lib/update/update-fetch.js';
 
 test('W1: protected host manifest envelope -> authenticated tgz consumer; external redirect receives no host token',async()=>{
   const origin='http://127.0.0.1:39403', bytes=Buffer.from('fixture-tgz'), token='fixture-only-secret';
@@ -40,7 +40,7 @@ test('W1: same hostname on a different origin/path and external sources never ge
 });
 
 test('W1: the real resolver accepts the loopback host source, so the authenticated path is reachable', async () => {
-  const { resolveManifestSource } = await import('../lib/plugin-self-update.js');
+  const { resolveManifestSource } = await import('../lib/update/plugin-self-update.js');
   const loop = resolveManifestSource('http://127.0.0.1:39403/m/api/update/manifest');
   assert.equal(loop.kind, 'custom');
   assert.equal(loop.loopback, true);
@@ -68,7 +68,7 @@ test('W4: credentials follow the exact mounted update paths only', async () => {
 
 test('D5: legacy source values never remain candidates; only NPM/off are effective', async () => {
   const { Config } = await import('../lib/index.js');
-  const { resolvePluginUpdateSource, UPDATE_SOURCE_KIND } = await import('../lib/plugin-self-update.js');
+  const { resolvePluginUpdateSource, UPDATE_SOURCE_KIND } = await import('../lib/update/plugin-self-update.js');
   const npmValues = [
     'npm',
     'upstream',

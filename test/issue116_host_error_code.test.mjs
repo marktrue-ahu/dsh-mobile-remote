@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { apply } from '../lib/index.js';
 import { HOST_MANAGER_ERROR, HOST_MANAGER_NEXT_ACTION, interpretHostManagerUpdate,
-  nextActionForHostError, runHostManagerUpdate } from '../lib/host-manager-update.js';
+  nextActionForHostError, runHostManagerUpdate } from '../lib/update/host-manager-update.js';
 
 const DIAGNOSTIC = 'SECRET /home/mark/.npmrc registry=https://user:pw@r.example';
 

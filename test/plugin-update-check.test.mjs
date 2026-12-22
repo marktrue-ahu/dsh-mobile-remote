@@ -5,9 +5,9 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createUpdateCheckService } from "../lib/plugin-update-check.js";
-import { resolveNpmUpdateCandidate } from "../lib/npm-update-source.js";
-import { createPluginUpdateController } from "../lib/plugin-update-controller.js";
+import { createUpdateCheckService } from "../lib/update/plugin-update-check.js";
+import { resolveNpmUpdateCandidate } from "../lib/update/npm-update-source.js";
+import { createPluginUpdateController } from "../lib/update/plugin-update-controller.js";
 
 const UPDATE_AVAILABLE = { state: "update-available", reason: "version-newer", candidate: { plugin: { version: "3.2.5" } }, checkedAt: "t" };
 const UP_TO_DATE = { state: "up-to-date", reason: "same-version", checkedAt: "t" };

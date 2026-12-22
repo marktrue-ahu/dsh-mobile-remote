@@ -1,7 +1,7 @@
 // issue #153：插件主页面化（一页三 Tab）+ 安装源选择页的展示组件。
 //
 // 这些组件只渲染宿主已判定的事实（分类/HIDDEN/可更新），不在 App 侧重算分类：
-// 谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/experimental-bundles.js`）。
+// 谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/plugins/experimental-bundles.js`）。
 import 'package:flutter/material.dart';
 
 import '../l10n.dart';

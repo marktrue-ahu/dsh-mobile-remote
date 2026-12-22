@@ -11,7 +11,7 @@
 /// （如 `3.2.1-alpha.1`）同样不参与配对，只按 core `3.2.1` 与 App 对齐。
 library;
 
-/// 对齐状态。取值与电脑端 `lib/app-alignment.js` 的 `ALIGNMENT_STATE` 一一对应。
+/// 对齐状态。取值与电脑端 `lib/artifacts/app-alignment.js` 的 `ALIGNMENT_STATE` 一一对应。
 enum AlignmentState {
   /// 两端语义版本一致。
   ok,

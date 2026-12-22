@@ -118,7 +118,7 @@ test('宿主管理器通道：提交走 runHostUpdate，事务 settled 且不重
   for (const job of h.jobs) await job();
   assert.equal(h.calls, 1, '应调用宿主管理器一次');
 
-  const { readTransaction, transactionFile } = await import('../lib/plugin-update-transaction.js');
+  const { readTransaction, transactionFile } = await import('../lib/update/plugin-update-transaction.js');
   const tx = readTransaction(transactionFile(home));
   assert.equal(tx.opId, opId);
   assert.equal(tx.phase, 'settled');

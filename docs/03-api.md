@@ -1934,7 +1934,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
   字段纪律：
   - `available`/`reason` 是**纯增量**字段：只在宿主明确标记不可用时出现；旧 App 忽略即可（仍按 provider 是否存在 + `preparation` 推导，不会崩）。形状不变（不新增字段名）。
-  - `reason` 只允许 `voice-capabilities.js` 的稳定原因码，不含路径、凭据或底层错误原文：
+  - `reason` 只允许 `lib/voice/voice-capabilities.js` 的稳定原因码，不含路径、凭据或底层错误原文：
 
     | `reason` | 含义 | 用户可操作项 |
     |---|---|---|

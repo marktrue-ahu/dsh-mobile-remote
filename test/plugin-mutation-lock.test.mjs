@@ -193,7 +193,7 @@ test('进程重启遗留锁：写入 fail-closed 未知，查询给出人工核�
 });
 
 test('手机自身升级与管理操作共用同一把锁：管理进行中时 submit 稳定 409 且不启动 worker', async () => {
-  const { createPluginUpdateController } = await import('../lib/plugin-update-controller.js');
+  const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
   const dir = await profile('self-update-cross');
   const grant = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'mgmt-1' });
   let scheduled = 0;

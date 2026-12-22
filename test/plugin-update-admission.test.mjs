@@ -12,15 +12,15 @@ const AUTH_TOKEN = 'fixture-admission-token';
 const home = mkdtempSync(join(tmpdir(), 'update-admission-'));
 process.env.HOME = home;
 const { apply } = await import('../lib/index.js');
-const { appendOperationLog } = await import('../lib/plugin-update-log.js');
-const { readTransaction, transactionFile, readLock, updateLockPath, releaseLock, finishOwnedTerminal } = await import('../lib/plugin-update-transaction.js');
+const { appendOperationLog } = await import('../lib/update/plugin-update-log.js');
+const { readTransaction, transactionFile, readLock, updateLockPath, releaseLock, finishOwnedTerminal } = await import('../lib/update/plugin-update-transaction.js');
 const manifest = {
   schema: 1,
   app: { version: '3.3.0+70', file: 'app.apk', size: 3, sha256: 'a'.repeat(64), url: 'https://release.test/app-70.apk' },
   plugin: { version: '3.3.0', file: 'plugin.tgz', size: 3, sha256: 'b'.repeat(64), contentSha256: 'c'.repeat(64), url: 'https://release.test/plugin-70.tgz' },
 };
 const NPM_PACKAGE_NAME = '@marktrue/dsh-mobile-remote';
-// NPM 通道由「本机插件版本」的 prerelease 决定（lib/npm-update-source.js）；
+// NPM 通道由「本机插件版本」的 prerelease 决定（lib/update/npm-update-source.js）；
 // tag 检出时本机版本就是 tag 版本，CI 的通道会随 tag 在 alpha / rc / latest 之间变化。
 // 因此候选版本和 dist-tag 通道都从仓库 package.json 派生，任何发布线的 tag 都无需再改夹具；
 // 若写死 alpha，rc/stable tag 会查不到候选（npm-channel-version-missing），整组用例失败。
@@ -110,7 +110,7 @@ test('C1: actual NPM update-available handler freezes candidate before accepted;
     // Reads remain responsive while the scheduled install has not even run.
     const boot = await request(h.route, undefined, '/m/api/bootstrap');
     assert.equal(boot.status, 200, JSON.stringify({ body: boot.body, logs: h.logs.slice(-4) }));
-  } finally { global.fetch = savedFetch; const holder = readLock(updateLockPath(home)); if (holder) { const tx = readTransaction(transactionFile(home)); const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js'); writeOwnedTransaction(transactionFile(home), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(home), lease: holder }); releaseLock(updateLockPath(home), holder); } h.dispose(); }
+  } finally { global.fetch = savedFetch; const holder = readLock(updateLockPath(home)); if (holder) { const tx = readTransaction(transactionFile(home)); const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js'); writeOwnedTransaction(transactionFile(home), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(home), lease: holder }); releaseLock(updateLockPath(home), holder); } h.dispose(); }
 });
 
 test('NPM read-only check returns a sanitized candidate without scheduling installation', async () => {
@@ -236,7 +236,7 @@ test('NPM POST freezes the exact candidate and gives it to the async worker', as
     const holder = readLock(updateLockPath(testHome));
     if (holder) {
       const tx = readTransaction(transactionFile(testHome));
-      const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js');
+      const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js');
       writeOwnedTransaction(transactionFile(testHome), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(testHome), lease: holder });
       releaseLock(updateLockPath(testHome), holder);
     }
@@ -340,7 +340,7 @@ test('legacy NPM prepare reveals the carrier build before the final update confi
     const holder = readLock(updateLockPath(testHome));
     if (holder) {
       const tx = readTransaction(transactionFile(testHome));
-      const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js');
+      const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js');
       writeOwnedTransaction(transactionFile(testHome), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(testHome), lease: holder });
       releaseLock(updateLockPath(testHome), holder);
     }
@@ -398,7 +398,7 @@ test('authenticated log replay returns live pnpm output sanitized by operation I
     const holder = readLock(updateLockPath(testHome));
     if (holder) {
       const tx = readTransaction(transactionFile(testHome));
-      const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js');
+      const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js');
       writeOwnedTransaction(transactionFile(testHome), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(testHome), lease: holder });
       releaseLock(updateLockPath(testHome), holder);
     }
@@ -455,7 +455,7 @@ test('D3: host manifest projects phone-reachable routes for BOTH artifacts (neve
     assert.equal(/\/api\/update\/[^/]*\.apk$/.test(r.body.manifest.app.url), false, '不得虚构文件路由');
     assert.equal(r.body.manifest.app.url.includes('127.0.0.1'), false, '手机上的 127.0.0.1 是手机自己');
     // 固定快照必须与主机检查产出的候选一致（同一份产物、同一地址）
-    const { fixedReleaseSnapshot } = await import('../lib/plugin-self-update.js');
+    const { fixedReleaseSnapshot } = await import('../lib/update/plugin-self-update.js');
     const snapshot = fixedReleaseSnapshot(r.body.manifest, 'http://192.168.1.9:3080/m/api/update/manifest');
     assert.equal(snapshot.app.url, r.body.manifest.app.url);
     assert.equal(snapshot.app.sha256, r.body.manifest.app.sha256);
@@ -464,7 +464,7 @@ test('D3: host manifest projects phone-reachable routes for BOTH artifacts (neve
 
 test('W1: actual protected host producer feeds manifest and tgz consumers', async () => {
   const { createHash } = await import('node:crypto');
-  const { fetchReleaseManifest, downloadVerified, UPDATE_SOURCE_KIND } = await import('../lib/plugin-self-update.js');
+  const { fetchReleaseManifest, downloadVerified, UPDATE_SOURCE_KIND } = await import('../lib/update/plugin-self-update.js');
   const dir = join(home, 'artifacts'); mkdirSync(dir);
   const apk = Buffer.from('apk-fixture'), tgz = Buffer.from('tgz-fixture');
   const digest = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -603,7 +603,7 @@ test('F1: NPM candidate projection never leaks packument tarball URLs or registr
     const holder = readLock(updateLockPath(f1Home));
     if (holder) {
       const tx = readTransaction(transactionFile(f1Home));
-      const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js');
+      const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js');
       writeOwnedTransaction(transactionFile(f1Home), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(f1Home), lease: holder });
       releaseLock(updateLockPath(f1Home), holder);
     }
@@ -684,7 +684,7 @@ test('failed NPM update records the sanitized failure reason in the operation lo
     const holder = readLock(updateLockPath(testHome));
     if (holder) {
       const tx = readTransaction(transactionFile(testHome));
-      const { writeOwnedTransaction } = await import('../lib/plugin-update-transaction.js');
+      const { writeOwnedTransaction } = await import('../lib/update/plugin-update-transaction.js');
       writeOwnedTransaction(transactionFile(testHome), { ...tx, phase: 'failed' }, { lockPath: updateLockPath(testHome), lease: holder });
       releaseLock(updateLockPath(testHome), holder);
     }

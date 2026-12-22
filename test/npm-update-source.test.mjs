@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createNpmPackageView, resolveNpmUpdateCandidate, runNpmView } from "../lib/npm-update-source.js";
+import { createNpmPackageView, resolveNpmUpdateCandidate, runNpmView } from "../lib/update/npm-update-source.js";
 
 const PACKAGE_NAME = "@marktrue/dsh-mobile-remote";
 const PLUGIN_VERSION = "3.2.2-alpha.1";

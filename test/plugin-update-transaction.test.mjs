@@ -27,7 +27,7 @@ import {
 	transactionFile,
 	updateLockFile,
 	writeTransaction,
-} from "../lib/plugin-update-transaction.js";
+} from "../lib/update/plugin-update-transaction.js";
 
 async function tmp(prefix = "tx-") {
 	return mkdtemp(join(tmpdir(), prefix));

@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import * as tx from '../lib/plugin-update-transaction.js';
-const moduleUrl = new URL('../lib/plugin-update-transaction.js', import.meta.url).href;
+import * as tx from '../lib/update/plugin-update-transaction.js';
+const moduleUrl = new URL('../lib/update/plugin-update-transaction.js', import.meta.url).href;
 function fixture() { return mkdtempSync(join(tmpdir(), 'lock-fencing-')); }
 async function child(code) {
   const p = spawn(process.execPath, ['--input-type=module', '-e', code], { stdio: ['ignore','pipe','pipe'] });

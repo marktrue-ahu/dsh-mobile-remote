@@ -17,8 +17,8 @@ import {
 	readTransaction,
 	transactionFile,
 	updateLockPath,
-} from "../lib/plugin-update-transaction.js";
-import { findPortOwnerPid, portKillSnippet, superviseUpdate, waitForHost } from "../lib/update-supervisor.js";
+} from "../lib/update/plugin-update-transaction.js";
+import { findPortOwnerPid, portKillSnippet, superviseUpdate, waitForHost } from "../lib/update/update-supervisor.js";
 
 let txSeq = 0;
 async function writeTx(base, over = {}) {

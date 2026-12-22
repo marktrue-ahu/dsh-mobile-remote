@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, rmSync, utimesSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { createOperationLog, readOperationLog } from "../lib/plugin-update-log.js";
+import { createOperationLog, readOperationLog } from "../lib/update/plugin-update-log.js";
 
 test("operation log persists sanitized line events and resumes from a sequence cursor", () => {
 	const home = mkdtempSync(join(tmpdir(), "plugin-update-log-"));

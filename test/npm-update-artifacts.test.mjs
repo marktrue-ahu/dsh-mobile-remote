@@ -5,7 +5,7 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { packNpmTarball, prepareNpmArtifacts, runCommand } from "../lib/plugin-self-update.js";
+import { packNpmTarball, prepareNpmArtifacts, runCommand } from "../lib/update/plugin-self-update.js";
 import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 
 const PACKAGE_NAME = "@marktrue/dsh-mobile-remote";
