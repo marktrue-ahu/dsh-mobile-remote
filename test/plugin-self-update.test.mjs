@@ -14,7 +14,7 @@ import { dirname as dirnamePath, join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 import {
 	TRANSACTION_PHASE,
 	buildRestartScript,

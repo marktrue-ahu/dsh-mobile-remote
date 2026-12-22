@@ -6,7 +6,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { CONTENT_DIGEST_VERSION, pluginContentDigest, pluginContentFiles } from "../lib/plugin-content-digest.js";
+import { CONTENT_DIGEST_VERSION, pluginContentDigest, pluginContentFiles } from "../lib/artifacts/plugin-content-digest.js";
 
 /** 在临时目录里铺出一个插件骨架；entries 为 { 相对路径: 内容 }。 */
 async function makePlugin(entries) {

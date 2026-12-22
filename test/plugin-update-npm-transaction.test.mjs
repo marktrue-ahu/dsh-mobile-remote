@@ -4,8 +4,8 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
-import { appCarrierAlias, appCarrierVersion } from "../lib/app-carrier.js";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { appCarrierAlias, appCarrierVersion } from "../lib/artifacts/app-carrier.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 import { runSelfUpdate } from "../lib/plugin-self-update.js";
 import { superviseUpdate } from "../lib/update-supervisor.js";
 import { artifactDir, artifactRoot, finishOwnedTerminal, readLock, readTransaction, releaseLock, serverOperationPath, updateLockPath } from "../lib/plugin-update-transaction.js";

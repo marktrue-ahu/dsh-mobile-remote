@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 import { buildIsolatedUserConfig, verifyRegistryScope, writeEmptyGlobalConfig } from "../tools/release/lib/npm-drill/registry.mjs";
 import { isolatedEnv } from "../tools/release/lib/npm-drill/process.mjs";
 

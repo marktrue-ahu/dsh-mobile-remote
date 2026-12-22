@@ -8,8 +8,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
-import { freezePackage } from "../lib/runtime-dependency-snapshot.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
+import { freezePackage } from "../lib/artifacts/runtime-dependency-snapshot.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const GEN = join(ROOT, "dsh-mobile-app", "tools", "gen-manifest.js");

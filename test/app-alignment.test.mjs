@@ -9,7 +9,7 @@ import {
 	noteAppAlignment,
 	readAppVersionHeader,
 	semanticVersion,
-} from "../lib/app-alignment.js";
+} from "../lib/artifacts/app-alignment.js";
 
 const align = (header, pluginVersion = "3.2.0") => computeAppAlignment({ appVersionHeader: header, pluginVersion });
 

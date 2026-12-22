@@ -11,8 +11,8 @@ import {
 	APP_CARRIER_MANIFEST_FILE, APP_CARRIER_STATUS, appCarrierAlias, appCarrierApkPath,
 	appCarrierDependencySpec, appCarrierExclusion, appCarrierVersion, defaultPluginRoot,
 	describeAppCarrier, discoverAppCarrier,
-} from "../lib/app-carrier.js";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+} from "../lib/artifacts/app-carrier.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 
 const PLUGIN_NAME = "@marktrue/dsh-mobile-remote";
 const PLUGIN_VERSION = "3.2.0";

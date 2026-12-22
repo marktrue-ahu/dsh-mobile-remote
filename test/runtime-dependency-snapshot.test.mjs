@@ -7,8 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
-import { freezePackage, frozenPackageReady, verifyFrozenPackage, verifyRuntimeClosure } from "../lib/runtime-dependency-snapshot.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
+import { freezePackage, frozenPackageReady, verifyFrozenPackage, verifyRuntimeClosure } from "../lib/artifacts/runtime-dependency-snapshot.js";
 
 function put(file, content) {
 	mkdirSync(dirname(file), { recursive: true });

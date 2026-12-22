@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { test } from "node:test";
 import { packNpmTarball, prepareNpmArtifacts, runCommand } from "../lib/plugin-self-update.js";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 
 const PACKAGE_NAME = "@marktrue/dsh-mobile-remote";
 const VERSION = "3.2.2-alpha.1";

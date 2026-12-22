@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { runSelfUpdate } from '../lib/plugin-self-update.js';
 import { superviseUpdate } from '../lib/update-supervisor.js';
 import { readLock, readTransaction, updateLockPath, snapshotDir, snapshotRoot, writeOwnedTransaction, releaseLock } from '../lib/plugin-update-transaction.js';
-import { pluginContentDigest } from '../lib/plugin-content-digest.js';
+import { pluginContentDigest } from '../lib/artifacts/plugin-content-digest.js';
 const old = "export const content='OLD';\n", bad = "throw new Error('broken-partial-install');\n";
 function fixture() {
   const home = mkdtempSync(join(tmpdir(), 'update-recovery-')), profileDir = join(home, 'profile');
