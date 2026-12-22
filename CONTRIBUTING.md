@@ -24,7 +24,7 @@
 
 ## 测试要求
 
-- 插件改动：跑 `tools/e2e-check.mjs`（需 `DSH_MOBILE_TOKEN` 环境变量）
+- 插件改动：跑 `tools/live/e2e-check.mjs`（需 `DSH_MOBILE_TOKEN` 环境变量）
 - App 改动：`flutter analyze` + 真机冒烟（发消息/收通知/新建会话）
 - 新端点：在 `docs/05-test-cases.md` 补用例
 
