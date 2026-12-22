@@ -17,7 +17,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readApkBadging, tarExtract } from "../dsh-mobile-app/tools/lib/release-checks.mjs";
+import { readApkBadging, tarExtract } from "../../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	fileIntegrity,
 	loadAdapters,
@@ -39,9 +39,9 @@ import {
 } from "./lib/release-policy.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
+export const REPO_ROOT = path.resolve(TOOLS_DIR, "../..");
 
-const USAGE = `用法: node tools/release-meta-bootstrap.mjs [--json] [--root DIR]
+const USAGE = `用法: node tools/release/release-meta-bootstrap.mjs [--json] [--root DIR]
        [--watermark N] [--out FILE] [--write-ref [--branch release-meta] [--base REF]]
        [--check --policy FILE] [--from-ref REF] [--evidence FILE]
        [--adapters MODULE] [--registry URL] [--keep] [--force]

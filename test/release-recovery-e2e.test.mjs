@@ -17,11 +17,11 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { buildPolicySeed, writeFakeState } from "./helpers/release-fixtures.mjs";
-import { fileIntegrity } from "../tools/lib/release-adapters.mjs";
-import { buildRecoveryEvidence } from "../tools/release-recovery-evidence.mjs";
+import { fileIntegrity } from "../tools/release/lib/release-adapters.mjs";
+import { buildRecoveryEvidence } from "../tools/release/release-recovery-evidence.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT_DIR, "tools", "release-gate.mjs");
+const CLI = path.join(ROOT_DIR, "tools", "release", "release-gate.mjs");
 const FAKE_ADAPTERS = path.join(ROOT_DIR, "test", "helpers", "fake-release-adapters.mjs");
 const RELEASE_CHECKS = path.join(ROOT_DIR, "dsh-mobile-app", "tools", "lib", "release-checks.mjs");
 

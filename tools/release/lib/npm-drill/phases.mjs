@@ -5,9 +5,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { APP_CARRIER_STATUS, discoverAppCarrier } from "../../../lib/app-carrier.js";
-import { pluginContentDigest } from "../../../lib/plugin-content-digest.js";
-import { sha256Buffer, sha256File } from "../../../dsh-mobile-app/tools/lib/release-checks.mjs";
+import { APP_CARRIER_STATUS, discoverAppCarrier } from "../../../../lib/app-carrier.js";
+import { pluginContentDigest } from "../../../../lib/plugin-content-digest.js";
+import { sha256Buffer, sha256File } from "../../../../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	ensureDir, existsDir, existsFile, isolatedEnv, npmErrorCodes, readTextFile,
 } from "./process.mjs";
@@ -820,5 +820,4 @@ export const REGISTRY_PHASES = Object.freeze(["publish", "install", "discover", 
 export const ASSERTION_IDS = Object.freeze(
 	Array.from({ length: 20 }, (_, index) => `A${index + 1}`),
 );
-
 

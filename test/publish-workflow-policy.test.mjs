@@ -33,7 +33,7 @@ const STEPS = workflowSteps(WORKFLOW);
 const BLOCKS = runBlocks(WORKFLOW);
 // publish 与 recovery 两个 job 的 run 块都要被检查（#221 起同文件双入口）。
 const ALL_BLOCKS = [...BLOCKS, ...runBlocks(WORKFLOW, "recovery")];
-const GATE = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
+const GATE = fs.readFileSync(path.join(ROOT, "tools", "release", "release-gate.mjs"), "utf8");
 
 function stepByName(name) {
 	const step = STEPS.find((candidate) => candidate.name === name);
@@ -205,7 +205,7 @@ test("workflow: release-meta is the only authority; missing/diverged fails close
 
 test("workflow: publish state decided before dynamic channel guards; fully-published rerun is read-only", () => {
 	const prepare = stepByName("Decide publish state, build frontier, and dist-tag movements");
-	assert.match(prepare.run, /node tools\/release-gate\.mjs prepare/);
+	assert.match(prepare.run, /node tools\/release\/release-gate\.mjs prepare/);
 	assert.match(prepare.run, /--github-env "\$GITHUB_ENV"/);
 	assert.equal(stepByName("Fully-published rerun read-only verification").if, "${{ env.STATE == 'fully-published' }}");
 	const readonlyRun = blockByName("Fully-published rerun read-only verification").run;
@@ -324,10 +324,10 @@ test("workflow: release intent before publish; unknown blocks; m7 leftover-inten
 	// 超时统一以 release-visibility-unknown 阻断并提示禁止重发。
 	assert.match(WORKFLOW_TEXT, /result unknown → read-only wait only, never republish/);
 	assert.match(WORKFLOW_TEXT, /release-visibility-unknown: (Carrier|Plugin) 在单制品等待\/总预算内仍不可见/);
-	// #220 S1-5：E409/staged 与 rejected 码的白名单移到 tools/lib/release-log.mjs（纯函数可测），
+	// #220 S1-5：E409/staged 与 rejected 码的白名单移到 tools/release/lib/release-log.mjs（纯函数可测），
 	// workflow 只按结构化分类分支，不再从日志原文里 grep。
 	assert.match(WORKFLOW_TEXT, /conflict\)[\s\S]*?read-only wait only, never republish/);
-	assert.match(fs.readFileSync(path.join(ROOT, "tools", "lib", "release-log.mjs"), "utf8"), /E409/);
+	assert.match(fs.readFileSync(path.join(ROOT, "tools", "release", "lib", "release-log.mjs"), "utf8"), /E409/);
 	assert.match(WORKFLOW_TEXT, /--tag "\$TAG" --status published --note "dist-tags verified"/);
 	assert.match(WORKFLOW_TEXT, /--integrity "\$remote_integrity"/);
 	assert.match(WORKFLOW_TEXT, /release-meta-write-token-missing/);
@@ -914,9 +914,9 @@ test("workflow: #232 写前第二道门 — publish/resume/repair prepare 后坐
 test("workflow: #232 stable identity fixture — same core package/alias/pubspec passes; mismatch rejected", () => {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-wf-identity-"));
 	try {
-		fs.mkdirSync(path.join(dir, "tools", "lib"), { recursive: true });
+		fs.mkdirSync(path.join(dir, "tools", "release", "lib"), { recursive: true });
 		fs.mkdirSync(path.join(dir, "dsh-mobile-app", "tools", "lib"), { recursive: true });
-		fs.copyFileSync(path.join(ROOT, "tools", "lib", "release-policy.mjs"), path.join(dir, "tools", "lib", "release-policy.mjs"));
+		fs.copyFileSync(path.join(ROOT, "tools", "release", "lib", "release-policy.mjs"), path.join(dir, "tools", "release", "lib", "release-policy.mjs"));
 		fs.copyFileSync(path.join(ROOT, "dsh-mobile-app", "tools", "lib", "release-checks.mjs"), path.join(dir, "dsh-mobile-app", "tools", "lib", "release-checks.mjs"));
 		const writeFixture = ({ version = "3.4.3", appVersion = "3.4.3+84", alias = "npm:@marktrue/dsh-mobile-remote@3.4.3-app" } = {}) => {
 			fs.writeFileSync(path.join(dir, "package.json"), JSON.stringify({

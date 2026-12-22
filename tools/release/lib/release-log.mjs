@@ -13,9 +13,9 @@
 //   - classifyPublishFailure(text)：码 → rejected | conflict | unknown（白名单）。
 //
 // CLI（供 workflow 调用，只打印白名单值，绝不打印日志原文）：
-//   node tools/lib/release-log.mjs npm-code --log FILE
-//   node tools/lib/release-log.mjs classify --log FILE [--format env|json]
-//   node tools/lib/release-log.mjs sanitize --log FILE     # 仅供本机调试，CI 不使用
+//   node tools/release/lib/release-log.mjs npm-code --log FILE
+//   node tools/release/lib/release-log.mjs classify --log FILE [--format env|json]
+//   node tools/release/lib/release-log.mjs sanitize --log FILE     # 仅供本机调试，CI 不使用
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -135,7 +135,7 @@ function main(argv) {
 		else if (rest[index] === "--format") options.format = rest[++index];
 	}
 	if (!command || command === "--help" || !options.log) {
-		process.stderr.write("用法: node tools/lib/release-log.mjs <npm-code|classify|sanitize> --log FILE [--format env|json]\n");
+		process.stderr.write("用法: node tools/release/lib/release-log.mjs <npm-code|classify|sanitize> --log FILE [--format env|json]\n");
 		return 2;
 	}
 	const text = readLog(options.log);

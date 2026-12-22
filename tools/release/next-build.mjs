@@ -11,7 +11,7 @@
 // carrier 缺 appVersion 且未登记 legacyCarriers、已登记 integrity 不符。
 //
 // 用法：
-//   node tools/next-build.mjs [--json] [--root DIR] [--package NAME] [--registry URL]
+//   node tools/release/next-build.mjs [--json] [--root DIR] [--package NAME] [--registry URL]
 //                             [--adapters MODULE] [--remotes origin,github]
 //
 // 测试通过 `--adapters` 注入假适配器，全程离线；默认适配器只做 git fetch/read 与 npm view（只读）。
@@ -34,9 +34,9 @@ import {
 } from "./lib/release-policy.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
+export const REPO_ROOT = path.resolve(TOOLS_DIR, "../..");
 
-const USAGE = `用法: node tools/next-build.mjs [--json] [--root DIR] [--package NAME] [--registry URL]
+const USAGE = `用法: node tools/release/next-build.mjs [--json] [--root DIR] [--package NAME] [--registry URL]
        [--adapters MODULE] [--remotes origin,github]
 
 分配全局下一个发布 build（只读，不写 npm、不建 tag）。

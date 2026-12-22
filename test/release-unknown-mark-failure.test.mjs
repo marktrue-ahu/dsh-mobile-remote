@@ -7,9 +7,9 @@
 //
 // 本测试从真实 workflow 抽取两套 helper 源码与真实超时调用分支，在隔离临时目录用假
 // release-gate.mjs / 假 git 执行（不访问网络、不发布、不写真实 release-meta）。
-// 另按 #237 核对：recovery job 是 `path: tools` 检出，仓库的 tools/release-gate.mjs 在
-// runner 上即 `$GITHUB_WORKSPACE/tools/tools/release-gate.mjs`（见 recovery-layout-contract 测试）
-// ——不要按 issue 原始误报改成 `$GITHUB_WORKSPACE/tools/release-gate.mjs`。
+// 另按 #237/#239 核对：recovery job 是 `path: tools` 检出，仓库的 tools/release/release-gate.mjs
+// 在 runner 上即 `$GITHUB_WORKSPACE/tools/tools/release/release-gate.mjs`（见 recovery-layout-contract 测试）
+// ——不要按 issue 原始误报改回单层 `tools/` 布局路径。
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -151,8 +151,8 @@ function runScenario(branch, options = {}) {
 
 		if (options.missingTool !== true) {
 			const toolDir = branch.layout === "publish"
-				? path.join(workspace, "tools")
-				: path.join(workspace, "tools", "tools");
+				? path.join(workspace, "tools", "release")
+				: path.join(workspace, "tools", "tools", "release");
 			fs.mkdirSync(toolDir, { recursive: true });
 			fs.writeFileSync(path.join(toolDir, "release-gate.mjs"), FAKE_RELEASE_GATE, "utf8");
 		}
@@ -220,9 +220,9 @@ test("workflow: #237 unknown 标记失败不静默 — 静态断言（无 || tru
 		assert.match(branch.timeout, new RegExp(branch.note.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 	}
 	// 职责边界：原 wait-visible 失败仍阻断（exit 1）；helper 失败返回 1 由调用点显式报错，不伪装成功。
-	assert.match(BRANCHES[0].stepRun, /if ! node tools\/release-gate\.mjs wait-visible/);
-	assert.match(BRANCHES[1].stepRun, /if ! node tools\/release-gate\.mjs wait-visible/);
-	assert.match(BRANCHES[2].stepRun, /if ! node tools\/release-gate\.mjs wait-visible/);
+	assert.match(BRANCHES[0].stepRun, /if ! node tools\/release\/release-gate\.mjs wait-visible/);
+	assert.match(BRANCHES[1].stepRun, /if ! node tools\/release\/release-gate\.mjs wait-visible/);
+	assert.match(BRANCHES[2].stepRun, /if ! node tools\/release\/release-gate\.mjs wait-visible/);
 	// recovery 超时步骤需要可写 token 才能把 unknown 推回 release-meta（与其他写步骤一致）。
 	const recoveryPublishStep = stepOf("recovery", "Publish original plugin bytes (staging only, exactly once)");
 	assert.match(String(recoveryPublishStep.env?.RELEASE_META_TOKEN ?? ""), /secrets\.RELEASE_META_TOKEN \|\| github\.token/);
@@ -239,25 +239,26 @@ test("workflow: #237 unknown 标记失败不静默 — 静态断言（无 || tru
 		assert.match(helper, /if ! node .* mark-intent \\/);
 		assert.match(helper, /if ! git .*push "https:\/\/x-access-token:\$\{RELEASE_META_TOKEN\}@/);
 	}
-	assert.match(PUBLISH_HELPER, /node "\$GITHUB_WORKSPACE\/tools\/release-gate\.mjs" mark-intent/);
+	assert.match(PUBLISH_HELPER, /node "\$GITHUB_WORKSPACE\/tools\/release\/release-gate\.mjs" mark-intent/);
 	assert.match(PUBLISH_HELPER, /RELEASE_META_FAILURE_STAGE=""/);
-	assert.match(RECOVERY_HELPER, /if ! node "\$GITHUB_WORKSPACE\/tools\/tools\/release-gate\.mjs" mark-intent/);
+	assert.match(RECOVERY_HELPER, /if ! node "\$GITHUB_WORKSPACE\/tools\/tools\/release\/release-gate\.mjs" mark-intent/);
 	assert.match(RECOVERY_HELPER, /if ! git -C "\$RELEASE_META_WT" fetch origin/);
 	assert.match(RECOVERY_HELPER, /if ! git -C "\$RELEASE_META_WT" reset --hard/);
 	assert.doesNotMatch(RECOVERY_HELPER, /^\s*cd\s+/m, "sourced helper 不得 cd 污染 converge 循环");
 
-	// #237 路径核对：publish job 检出到 workspace 根，recovery job 检出到 workspace/tools；
-	// 两个 helper 各自解析到真实存在文件（recovery 的 tools/tools 是 path:tools 布局的正确路径）。
+	// #237/#239 路径核对：publish job 检出到 workspace 根，recovery job 检出到 workspace/tools；
+	// 两个 helper 各自解析到真实存在文件（recovery 的 tools/tools/release 是 path:tools 布局的正确路径）。
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-layout-paths-"));
 	try {
 		const recoveryWorkspace = path.join(dir, "recovery-ws");
 		const publishWorkspace = path.join(dir, "publish-ws");
 		fs.cpSync(path.join(ROOT, "tools"), path.join(recoveryWorkspace, "tools", "tools"), { recursive: true });
 		fs.cpSync(path.join(ROOT, "tools"), path.join(publishWorkspace, "tools"), { recursive: true });
-		const recoveryTarget = path.join(recoveryWorkspace, "tools", "tools", "release-gate.mjs");
-		const publishTarget = path.join(publishWorkspace, "tools", "release-gate.mjs");
+		const recoveryTarget = path.join(recoveryWorkspace, "tools", "tools", "release", "release-gate.mjs");
+		const publishTarget = path.join(publishWorkspace, "tools", "release", "release-gate.mjs");
 		assert.ok(fs.existsSync(recoveryTarget), "recovery helper 路径必须解析到真实工具");
 		assert.ok(fs.existsSync(publishTarget), "publish helper 路径必须解析到真实工具");
+		assert.equal(fs.existsSync(path.join(recoveryWorkspace, "tools", "tools", "release-gate.mjs")), false);
 		assert.equal(fs.existsSync(path.join(recoveryWorkspace, "tools", "release-gate.mjs")), false);
 	} finally {
 		fs.rmSync(dir, { recursive: true, force: true });

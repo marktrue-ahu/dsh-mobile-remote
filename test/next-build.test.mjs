@@ -1,4 +1,4 @@
-// `tools/next-build.mjs` 分配规则测试（issue #43 / 设计稿 §11.1、§12）。
+// `tools/release/next-build.mjs` 分配规则测试（issue #43 / 设计稿 §11.1、§12）。
 //
 // 全程离线：git / npm 适配器通过 test/helpers/fake-release-adapters.mjs 注入。
 import assert from "node:assert/strict";
@@ -17,12 +17,12 @@ import {
 	fakeState,
 	writeFakeState,
 } from "./helpers/release-fixtures.mjs";
-import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
-import { allocateNextBuild } from "../tools/next-build.mjs";
+import { serializeBuildPolicy } from "../tools/release/lib/release-policy.mjs";
+import { allocateNextBuild } from "../tools/release/next-build.mjs";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "next-build.mjs");
+const CLI = path.join(ROOT, "tools", "release", "next-build.mjs");
 
 function makeStateDir(t, state) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-next-build-"));

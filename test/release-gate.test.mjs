@@ -1,4 +1,4 @@
-// `tools/release-gate.mjs` CI 门禁测试（issue #43 / 设计稿 §5.2、§6、§11.2）。
+// `tools/release/release-gate.mjs` CI 门禁测试（issue #43 / 设计稿 §5.2、§6、§11.2）。
 //
 // 夹具仓库 + 假 npm 适配器：覆盖已发布状态判定顺序、build 前沿、A/B 排队、
 // 部分恢复、旧 tag 重跑、app/latest 决策、release intent 与 unknown 阻断。
@@ -20,14 +20,14 @@ import {
 } from "./helpers/release-fixtures.mjs";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { createWriteSink } from "./helpers/release-write-sink.mjs";
-import { gatePrepare } from "../tools/release-gate.mjs";
-import { fileIntegrity } from "../tools/lib/release-adapters.mjs";
-import { buildRecoveryEvidence } from "../tools/release-recovery-evidence.mjs";
-import { applyReleaseIntent, assertNoOpenReleaseIntents, latestReleaseIntent, parseBuildPolicy } from "../tools/lib/release-policy.mjs";
-import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
+import { gatePrepare } from "../tools/release/release-gate.mjs";
+import { fileIntegrity } from "../tools/release/lib/release-adapters.mjs";
+import { buildRecoveryEvidence } from "../tools/release/release-recovery-evidence.mjs";
+import { applyReleaseIntent, assertNoOpenReleaseIntents, latestReleaseIntent, parseBuildPolicy } from "../tools/release/lib/release-policy.mjs";
+import { serializeBuildPolicy } from "../tools/release/lib/release-policy.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "release-gate.mjs");
+const CLI = path.join(ROOT, "tools", "release", "release-gate.mjs");
 const RELEASE_CHECKS = path.join(ROOT, "dsh-mobile-app", "tools", "lib", "release-checks.mjs");
 
 function makeGateFixture(t, {
@@ -1498,7 +1498,7 @@ test("release-gate CLI: mark-intent for a tag without existing intent fails clos
 
 test("#220 收口 fix5：§10.3 命令与实现对齐（无已移除参数/未知子命令）", () => {
 	const docs = fs.readFileSync(path.join(ROOT, "docs", "10-release.md"), "utf8");
-	const gateSource = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
+	const gateSource = fs.readFileSync(path.join(ROOT, "tools", "release", "release-gate.mjs"), "utf8");
 	// 1) 文档里出现的 release-gate 子命令都必须是实现支持的。
 	const known = new Set([...gateSource.matchAll(/case "([a-z-]+)": result = /g)].map((match) => match[1]));
 	assert.ok(known.size >= 8, `未能解析子命令表: ${[...known].join(",")}`);

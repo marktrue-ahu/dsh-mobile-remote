@@ -14,7 +14,7 @@ import {
 	isRfc3339Utc,
 	normalizeVersionTimes,
 	releaseTimeouts,
-} from "../tools/lib/release-adapters.mjs";
+} from "../tools/release/lib/release-adapters.mjs";
 
 function makeFakeBin(t, { npmBody = null, gitBody = null } = {}) {
 	const dir = fs.mkdtempSync(path.join(os.tmpdir(), "dsh-adapters-bin-"));

@@ -20,7 +20,7 @@ import {
 	CARRIER_TAG_NOT_STAGING_REASON,
 	makePreflightFixture,
 	runPublishCarrierCheck,
-} from "../tools/lib/npm-drill/projection.mjs";
+} from "../tools/release/lib/npm-drill/projection.mjs";
 
 const PLUGIN_NAME = "@marktrue/dsh-mobile-remote";
 const PLUGIN_VERSION = "9.9.1";
@@ -248,7 +248,7 @@ test("#223 合法 app-staging：不因 tag 报错", async () => {
 });
 
 test("#223 drill A18 引用共享 reason 常量（防止再次与预检词表脱节）", async () => {
-	const phases = await readFile(new URL("../tools/lib/npm-drill/phases.mjs", import.meta.url), "utf8");
+	const phases = await readFile(new URL("../tools/release/lib/npm-drill/phases.mjs", import.meta.url), "utf8");
 	assert.match(phases, /CARRIER_TAG_NOT_STAGING_REASON/, "A18 必须引用 CARRIER_TAG_NOT_STAGING_REASON");
 	assert.match(phases, /CARRIER_TAG_LATEST_REASON/, "A18 必须引用 CARRIER_TAG_LATEST_REASON");
 	assert.doesNotMatch(phases, /carrier-publish-tag-not-app/, "不得残留已废弃的 carrier-publish-tag-not-app");

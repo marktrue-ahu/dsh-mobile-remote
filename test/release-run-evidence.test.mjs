@@ -19,10 +19,10 @@ import {
 	evidenceSummary,
 	judgeRunEvidence,
 	readEvidenceBundle,
-} from "../tools/release-run-evidence.mjs";
+} from "../tools/release/release-run-evidence.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "release-run-evidence.mjs");
+const CLI = path.join(ROOT, "tools", "release", "release-run-evidence.mjs");
 
 const TAG_COMMIT = "b".repeat(40);
 const TAG_OBJECT = "a".repeat(40);
@@ -286,7 +286,7 @@ test("#220 S2-lite：真实 API 形状（job 显示名/skipped 带时间/多 att
 	assert.equal(bundle.verdict, VERDICTS.INDETERMINATE, "真实 UI 元数据不得被当成未发证明");
 	assert.ok(bundle.reasons.some((item) => item.code === "run-job-ambiguous"));
 	// 授权路径不再消费该模块：release-gate 源码里不得出现 evidence bundle 依赖。
-	const gateSource = fs.readFileSync(path.join(ROOT, "tools", "release-gate.mjs"), "utf8");
+	const gateSource = fs.readFileSync(path.join(ROOT, "tools", "release", "release-gate.mjs"), "utf8");
 	assert.doesNotMatch(gateSource, /from "\.\/release-run-evidence\.mjs"/, "release-gate 不得 import 诊断采集器");
 	assert.doesNotMatch(gateSource, /readEvidenceBundle\s*\(/, "release-gate 不得读取 evidence bundle");
 });

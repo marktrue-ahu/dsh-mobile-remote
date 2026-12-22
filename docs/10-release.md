@@ -1,7 +1,7 @@
 # 10 发布操作手册 — 从构建到正式发布
 
 > 版本：v1.0 · 适用仓库：`dsh-mobile-remote`（插件 + Flutter Android App）
-> 状态：本文件是**发布操作的唯一权威**。自 issue #232 起：**公网 npm 仅发布 stable 正式版**（`vX.Y.Z`；alpha/rc/其它预发布不发公网，仅本地源自测，见 §12.2）；历史公网预发布版本/tag/dist-tag 保留只读且不可变。预检与演练由 `dsh-mobile-app/tools/`/`tools/` 实现；公网正式发布由受信 workflow 执行（人工兜底仅 stable），本地源发版是本机单独授权的另一条本地流程，须按仓库授权流程执行。
+> 状态：本文件是**发布操作的唯一权威**。自 issue #232 起：**公网 npm 仅发布 stable 正式版**（`vX.Y.Z`；alpha/rc/其它预发布不发公网，仅本地源自测，见 §12.2）；历史公网预发布版本/tag/dist-tag 保留只读且不可变。预检与演练由 `dsh-mobile-app/tools/`/`tools/release/` 实现；公网正式发布由受信 workflow 执行（人工兜底仅 stable），本地源发版是本机单独授权的另一条本地流程，须按仓库授权流程执行。
 > 本文件编号 10；Android 构建与排障全文并入[附录 A](#附录-aandroid-apk-构建与排障)，不再单独成篇。
 
 ## 目录
@@ -78,7 +78,7 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
 2. **先载体、后插件**：载体 `X.Y.Z-app` 必须先发布成功并可解析，再发布主插件 `X.Y.Z`（发布窗口内主插件 404 属预期 fail-closed）。
 3. **正式发布前必须演练通过**：`npm-drill` 演练失败一律阻断正式发布（本地工作流规则同步此门禁）。执行主体按发布方式：CI 默认链路在 CI 内执行（见 §2「演练门禁」/§8），人工兜底链路在本机执行。
 4. **公网仅正式版、预发布仅本地源**：公网 npm 只接受 stable 正式版 tag `vX.Y.Z`（只允许落在对应 core 的 `release/vX.Y.Z` 可达提交，CI 只校验**可达性**，不声称“tag 来自哪条分支”）；alpha/rc/其它预发布不发公网、不移动公网通道（历史公网预发布 tag/版本/dist-tag 保留只读、不可变）。alpha/rc 自测走本地源（§12.2：本地 `local/...` 分支、不推双远端、不打 tag、无 CI、不写 release-meta）。
-5. **发布 build 号全局单调（仅公网正式版）**：公网 stable 的 `+N` 由全局分配规则决定（`github/release-meta` 水位 + 历史 tag + 发布前沿 +1），不是某条分支的本地计数器；发布前必须用 `tools/next-build.mjs --remotes github` 分配、`tools/prepare-release.mjs` 原子 bump。本地源 alpha/rc 复用当前公网发布前沿 build F，不调用 `next-build`、不占/不推进全局 build。
+5. **发布 build 号全局单调（仅公网正式版）**：公网 stable 的 `+N` 由全局分配规则决定（`github/release-meta` 水位 + 历史 tag + 发布前沿 +1），不是某条分支的本地计数器；发布前必须用 `tools/release/next-build.mjs --remotes github` 分配、`tools/release/prepare-release.mjs` 原子 bump。本地源 alpha/rc 复用当前公网发布前沿 build F，不调用 `next-build`、不占/不推进全局 build。
 6. **发布政策记录唯一权威**：迁移水位、legacy tag 白名单、legacy carrier 核验映射与发布意图都在受保护分支 `release-meta` 的 `build-policy.json`；**唯一权威在 GitHub（`github/release-meta`），不要求 GitLab `origin` 存在镜像**，缺失/非法 fail-closed，分支内副本不作为依据。
 
 ### 1.5 发布政策记录（`release-meta`）与全局 build 分配（issue #43）
@@ -87,13 +87,13 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
 
 - **公网仅 stable、tag 只在 release 线**：公网发布 tag `vX.Y.Z` 只允许落在 `release/vX.Y.Z` 可达提交上（CI 用 `git merge-base --is-ancestor` 校验，不声称 Git 不存在的“来源分支”语义）；alpha/rc 等预发布不发公网，只能本地源发版（§12.2）。历史公网预发布 tag/版本/通道保留只读，不删除/不改写。
 - **发布 build 号全局单调**：`next = max(release-meta.watermark, 历史 tag build, 发布前沿) + 1`；发布前沿 = npm 上已发布 carrier 的 `appVersion` build 与 `legacyCarriers.appBuild` 的最大值。工作区 pubspec、未发布 tag、设备安装记录都不构成发布前沿。
-- **全局权威是受保护分支 `release-meta` 的 `build-policy.json`**（`schema`、`watermark`、`legacyTags`、`legacyCarriers`、发布意图），**唯一权威在 GitHub（`github/release-meta`）**：本机分配端用 `node tools/next-build.mjs --remotes github` 只校验该远端；CI（`origin`=GitHub）读取自己的 `origin/release-meta`。**分支内同名文件只是提案镜像，不是分配或校验依据**；缺失、非法一律 fail-closed。GitLab 上可能残留历史 `release-meta`（停在某个旧提交），它是**历史快照、不是权威**，不要用同步它来“修复”发布状态。
+- **全局权威是受保护分支 `release-meta` 的 `build-policy.json`**（`schema`、`watermark`、`legacyTags`、`legacyCarriers`、发布意图），**唯一权威在 GitHub（`github/release-meta`）**：本机分配端用 `node tools/release/next-build.mjs --remotes github` 只校验该远端；CI（`origin`=GitHub）读取自己的 `origin/release-meta`。**分支内同名文件只是提案镜像，不是分配或校验依据**；缺失、非法一律 fail-closed。GitLab 上可能残留历史 `release-meta`（停在某个旧提交），它是**历史快照、不是权威**，不要用同步它来“修复”发布状态。
 - **发布意图（仅公网 stable）**：每次公网发布在提交 npm publish 之前，把 tag / 插件与 carrier 版本 / build / 期望 integrity / 状态 `submitted` 写入 release-meta；确认可见后标记 `published`。提交后无法确认可见性（E409/staged、轮询超时、响应丢失）时标记 `unknown`，阻断后续发布与通道移动，必须人工查询 registry 后恢复；**不得把超时当作“确定未发布”，不得删除 tag 重新分配**。本地源 alpha/rc 发版不写 release-meta、不产生发布意图；历史公网预发布意图保持只读/冻结（§10.3）。
 - **迁移水位**：迁移时 `watermark = 32`（develop 当前 build），历史 8 个 tag 进入 `legacyTags`，8 个已发布 carrier 逐一登记 `legacyCarriers`（3 个缺顶层 `appVersion` 的旧 carrier 必须下载 tarball、按 `dist.integrity` 校验后读内嵌清单/APK build）。初始化/校验命令见 §12。
 - **app / latest 指针只前进**：`app` 按 carrier 的**配对插件版本**（剥离 `-app`）比较，只有候选更新才移动；`latest` 只有 stable 可前进（决策 move 才移动，keep 不回退）。历史公网 `alpha`/`rc` 等预发布通道保留只读，workflow 不移动/不清理；本地源通道与公网无关（§12.2）。
 - **历史公网预发布不可变**：既有 `vX.Y.Z-(alpha|rc).N` 公网版本/tag/dist-tag 保留只读；公网 publish 对任何预发布 tag（含已发布重跑）在 checkout 前早门拒绝。历史异常只允许证据化 `terminate`（仅台账）并冻结，不删 tag、不降水位、不移动冻结通道（§10.3）。公网 stable 发布不再与 alpha/rc 交错；本地源 alpha/rc 自测复用 build 前沿、不占全局 build（§12.2），同版本内容更新边界见 ADR 0048/§12.4。
 
-工具：`node tools/next-build.mjs --remotes github`（公网 stable 只读分配；必须带 `--remotes github`，否则脚本按默认 `origin + github` 双远端校验并以 `release-meta-diverged` fail-closed）、`node tools/prepare-release.mjs`（原子 bump；本地源 alpha/rc 显式 `--version V --build F --registry "$LOCAL_REGISTRY"`）、`node tools/release-gate.mjs`（CI 判定/发布意图/指针校验/BUILD 与 manifest 断言）、`node tools/release-meta-bootstrap.mjs`（迁移种子与校验）。所有 git/npm 外部命令都有界超时（挂起会以稳定 reason fail-closed，如 `npm-metadata-unavailable` / `git-metadata-unavailable`）。
+工具：`node tools/release/next-build.mjs --remotes github`（公网 stable 只读分配；必须带 `--remotes github`，否则脚本按默认 `origin + github` 双远端校验并以 `release-meta-diverged` fail-closed）、`node tools/release/prepare-release.mjs`（原子 bump；本地源 alpha/rc 显式 `--version V --build F --registry "$LOCAL_REGISTRY"`）、`node tools/release/release-gate.mjs`（CI 判定/发布意图/指针校验/BUILD 与 manifest 断言）、`node tools/release/release-meta-bootstrap.mjs`（迁移种子与校验）。所有 git/npm 外部命令都有界超时（挂起会以稳定 reason fail-closed，如 `npm-metadata-unavailable` / `git-metadata-unavailable`）。
 
 ---
 
@@ -103,8 +103,8 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
 
 > **CI 默认链路的时间顺序**：本表大部分项在推 tag **之前**完成。其中「演练门禁」一项的 CI 分支由 workflow 在 tag 触发后执行、失败在实际 `npm publish` 之前阻断——它**不阻塞**授权与推 tag，属未来时点的门禁而非前置条件。人工兜底链路则必须在本机预跑演练后才能发布。
 
-- [ ] **先读发布政策记录（公网 stable 流程）**：`git fetch --multiple --tags origin github` 后运行 `node tools/next-build.mjs --remotes github`，必须 `RESULT: PASS`；输出 next build 与 release-meta 的 watermark/发布前沿一致。权威记录只在 `github/release-meta`：一是**必须带 `--remotes github`**（不带时脚本默认要求 `origin + github` 一致，会以 `release-meta-diverged` fail-closed）；二是 **GitLab 上可能残留历史 `release-meta`，是旧快照不是权威，不要求两端一致**。缺失/存在未关闭发布意图 → 停止。
-- [ ] 公网发布规划中的插件版本 `<X.Y.Z>`（stable）与载体版本 `<X.Y.Z>-app` 都未在 npm 上占用；`node tools/prepare-release.mjs` 会用只读 `npm view` 预检。stable tag 必须落在对应 `release/vX.Y.Z` 可达提交上；alpha/rc 等预发布不得走公网 tag/CI（本地源自测见 §12.2，使用 `$LOCAL_REGISTRY` 独立核对占用）。
+- [ ] **先读发布政策记录（公网 stable 流程）**：`git fetch --multiple --tags origin github` 后运行 `node tools/release/next-build.mjs --remotes github`，必须 `RESULT: PASS`；输出 next build 与 release-meta 的 watermark/发布前沿一致。权威记录只在 `github/release-meta`：一是**必须带 `--remotes github`**（不带时脚本默认要求 `origin + github` 一致，会以 `release-meta-diverged` fail-closed）；二是 **GitLab 上可能残留历史 `release-meta`，是旧快照不是权威，不要求两端一致**。缺失/存在未关闭发布意图 → 停止。
+- [ ] 公网发布规划中的插件版本 `<X.Y.Z>`（stable）与载体版本 `<X.Y.Z>-app` 都未在 npm 上占用；`node tools/release/prepare-release.mjs` 会用只读 `npm view` 预检。stable tag 必须落在对应 `release/vX.Y.Z` 可达提交上；alpha/rc 等预发布不得走公网 tag/CI（本地源自测见 §12.2，使用 `$LOCAL_REGISTRY` 独立核对占用）。
 - [ ] `latest` 语义：公网只有 stable 可移动 `latest`（决策 move 才前进、keep 不回退）；历史公网 `alpha`/`rc` 等预发布通道保持原值只读，不删除/改名/回退；不为满足规则自动发布 stable。`3.2.3-rc.1` 等仅为历史迁移示例，不是当前状态。
 - [ ] 若本次是**本地源 alpha/rc 自测**而非公网发布：不要走本节的公网 tag/release-meta/next-build 流程；按 §12.2 单独授权、从干净 develop 建本地 `local/...` 分支/工作树、复用公网发布前沿 build F、不推/不打 tag/无 CI/不写 release-meta。
 - [ ] 当前分支与 HEAD 符合发布授权；`git status --short` 干净（或仅有不影响产物的明确变更）。
@@ -149,15 +149,15 @@ npm 全局前缀需可写（本机为 `~/.local`，已验证可用）；若 `EAC
 # 1) 只读分配全局下一个 build（读 github/release-meta + 历史 tag + npm 已发布 carrier）
 #    必须带 --remotes github：release-meta 只在 GitHub 保留；不带该参数时脚本默认要求
 #    origin + github 双远端一致，会以 release-meta-diverged fail-closed。
-node tools/next-build.mjs --remotes github   # 期望 RESULT: PASS，并记录 next build
+node tools/release/next-build.mjs --remotes github   # 期望 RESULT: PASS，并记录 next build
 
 # 2) 原子 bump：package.json version + 精确 carrier alias + pubspec + CHANGELOG 骨架
-node tools/prepare-release.mjs --version X.Y.Z --build <next>
+node tools/release/prepare-release.mjs --version X.Y.Z --build <next>
 git diff --check
 
 # 本地源 alpha/rc 自测（非公网）：显式复用公网前沿 build F、显式本地 registry；
 # 不调用 next-build、不写 release-meta，详见 §12.2：
-# node tools/prepare-release.mjs --version "V" --build "F" --registry "$LOCAL_REGISTRY"
+# node tools/release/prepare-release.mjs --version "V" --build "F" --registry "$LOCAL_REGISTRY"
 
 # 3) 填写 CHANGELOG 的「变更」正文（清单 notes 取最新 ## 条目全文），然后跑门禁
 ```
@@ -208,7 +208,7 @@ bash dsh-mobile-app/tools/package-release.sh
 
 ### 4.2 测试 manifest（已于 issue #113 退役）
 
-`MANIFEST_VERSION` / `ALLOW_TEST_MANIFEST_VERSION` 假版本清单路径已退役：这类清单会写出与 APK 实际身份不符的版本，`package-release.sh` 现在对这两个变量 **fail-closed 退出 1**（不写任何产物）。重复验证自动更新：公网正式版走 `next-build` 分配更高 build → `prepare-release` 原子 bump → 经受权推 stable tag 由 CI 发布；本地 alpha/rc 自测按 §12.2 复用公网前沿 build 并发布到本地源（不调用 `next-build`、不占全局 build）；不联网复现「安装 → 更新」链路用 §6 演练（`tools/npm-drill.mjs`；其 `--plugin-tag alpha` 仅模拟预发布标签语义，不代表公网允许预发布）。
+`MANIFEST_VERSION` / `ALLOW_TEST_MANIFEST_VERSION` 假版本清单路径已退役：这类清单会写出与 APK 实际身份不符的版本，`package-release.sh` 现在对这两个变量 **fail-closed 退出 1**（不写任何产物）。重复验证自动更新：公网正式版走 `next-build` 分配更高 build → `prepare-release` 原子 bump → 经受权推 stable tag 由 CI 发布；本地 alpha/rc 自测按 §12.2 复用公网前沿 build 并发布到本地源（不调用 `next-build`、不占全局 build）；不联网复现「安装 → 更新」链路用 §6 演练（`tools/release/npm-drill.mjs`；其 `--plugin-tag alpha` 仅模拟预发布标签语义，不代表公网允许预发布）。
 
 > 分支侧文档只保留构建最短路径与排障附录；App 架构、安装、重建等日常说明仍看 `docs/06-install-run.md`。
 
@@ -245,9 +245,9 @@ node dsh-mobile-app/tools/verify-update-manifest.mjs dsh-mobile-app/dist \
 
 ## 6. 演练
 
-> 工具位置约定：**发布插件的工具在仓库根 `tools/`**（演练 `tools/npm-drill.mjs`）；
+> 工具位置约定：**发布插件的工具在仓库根 `tools/release/`**（演练 `tools/release/npm-drill.mjs`，发布库在 `tools/release/lib/`）；
 > **发布 App 的工具在 `dsh-mobile-app/tools/`**（APK 构建、载体打包、发布预检、
-> `package-release.sh`）。演练属于插件发布，因此位于根 `tools/`。
+> `package-release.sh`）。演练属于插件发布，因此位于根 `tools/release/`。
 
 
 演练用临时本地 registry 完整预演发布与安装链路，**不接触公共 npm、不消耗任何公共版本号**。演练通过是正式发布的前置门禁；CI 默认链路由 workflow 在 CI 内执行该演练，人工兜底链路需在本机对拟发布产物先跑通。
@@ -265,25 +265,25 @@ node dsh-mobile-app/tools/verify-update-manifest.mjs dsh-mobile-app/dist \
 # 稳定版默认插件 tag=latest；--plugin-tag alpha 仅用于模拟预发布打包/标签语义（与公网发布无关：
 # 公网不发 alpha/rc；本地源发版见 §12.2）。载体包内默认 tag=app-staging，演练用显式 --tag app
 # 移动临时 registry 的 app 通道（绝不 latest），latest 不因此移动。
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --plugin-tag alpha
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --plugin-tag alpha
 
 # 只做离线预检阶段（不联网、不需要 Verdaccio）
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --phases preflight
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --phases preflight
 
 # 只跑某几段调试（更早的阶段作为静默前置自动执行；更晚的未选中阶段不执行）
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --phases publish,install --plugin-tag alpha
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --phases publish,install --plugin-tag alpha
 
 # 复用已有 registry（CI/调试；默认只允许本机/私网地址，远端需 `DRILL_ALLOW_REMOTE_REGISTRY=1` 显式放行；低上限实例仍由脚本本机启动）
 # R1 续：只迁移**受检 registry 路径**需要的凭据（同 host 其他路径不迁移）；每次 npm publish
 #        的 argv 同时固定 --registry 与单参数 --@<scope>:registry=<受检URL>，并在投影时受控
 #        改写包内 publishConfig 的 registry 路由；发布前用专用配置自检实际生效路由。
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --registry http://127.0.0.1:4873 --plugin-tag alpha
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --registry http://127.0.0.1:4873 --plugin-tag alpha
 
 # 保留现场（工作目录、registry 存储、全部日志）
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --keep
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --keep
 
 # 演练前先构建（等价先跑 package-release.sh）
-node tools/npm-drill.mjs --dist dsh-mobile-app/dist --build
+node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --build
 
 # 与发布脚本集成（两步都要显式请求；默认构建流程不会自动跑演练）
 bash dsh-mobile-app/tools/package-release.sh --drill           # 正常构建后追加演练，失败即阻断
@@ -329,7 +329,7 @@ CLI 契约：
 
 - 逐条 `PASS/FAIL`（失败行带 `[reason:drill-*]`）+ 阶段摘要 + `RESULT: PASS|FAIL` + `REASONS:` + `EVIDENCE:`（证据目录）+ 退出码非 0 即失败。
 - 运行记录：`<状态目录>/drill/<UTC时间>-<演练版本>/run.json`（阶段/断言/结果/reason/耗时、`pluginTag`）+ registry 与包管理器日志。状态目录默认 `~/.dsh/mobile-remote/drill`（可用 `DSH_DRILL_STATE_DIR` 覆盖）。
-- **reason 契约同源**：drill 断言的预检 reason（如 A18 的 `carrier-publish-tag-not-staging` / `carrier-publish-tag-latest`）必须与 `dsh-mobile-app/tools/publish-carrier-check.mjs` 的输出词表一致。改预检 reason 时**必须同步更新 drill 期望**（`tools/lib/npm-drill/phases.mjs` 引用 `projection.mjs` 导出的共享常量）；本地 `node --test test/npm-drill-preflight-reason.test.mjs` 会在不依赖 Verdaccio 的情况下钉住该契约（issue #223）。
+- **reason 契约同源**：drill 断言的预检 reason（如 A18 的 `carrier-publish-tag-not-staging` / `carrier-publish-tag-latest`）必须与 `dsh-mobile-app/tools/publish-carrier-check.mjs` 的输出词表一致。改预检 reason 时**必须同步更新 drill 期望**（`tools/release/lib/npm-drill/phases.mjs` 引用 `projection.mjs` 导出的共享常量）；本地 `node --test test/npm-drill-preflight-reason.test.mjs` 会在不依赖 Verdaccio 的情况下钉住该契约（issue #223）。
 - 常见 reason：`drill-registry-not-installed`（未装 Verdaccio）、`drill-registry-start-failed`、`drill-registry-not-allowed`、`drill-registry-scope-mismatch`（实际生效的 registry/scope 路由不等于受检地址）、`drill-source-plugin-metadata-mismatch` / `drill-source-optional-alias-missing` / `drill-source-content-digest-mismatch` / `drill-source-artifact-mismatch`（源产物不变量）、`drill-publish-failed`、`drill-dist-tag-mismatch`、`drill-install-failed`、`drill-carrier-alias-missing`、`drill-lockfile-alias-missing` / `drill-hoisted-mapping-missing`（布局结构）、`drill-plugin-digest-mismatch` / `drill-installed-carrier-manifest-mismatch`（安装后清单/摘要）、`drill-plugin-only-metadata-mismatch` / `drill-missing-carrier-unexpectedly-present` / `drill-carrier-absence-check-failed`（缺载体降级前置与缺失证明）、`drill-e413-not-reproduced` 等；完整词表见脚本头部注释。
 
 ### 6.6 失败时
@@ -437,7 +437,7 @@ NODE
 1. stable tag 身份、精确 carrier alias、pubspec `+N`、package.json version 与 tag 配对校验；
 2. 可达性：stable → `origin/release/v<core>` 且分支 core 匹配（CI 只校验可达性，不声称 tag 来源分支）；其它 kind 拒绝；
 3. 读取受保护 `release-meta` 的 `build-policy.json`（缺失/非法 → fail-closed；仅在显式配置 `vars.RELEASE_META_SECONDARY_REMOTE_URL` 时才额外校验两远端一致）；
-4. 已发布状态判定 → build 前沿校验 → app/latest 决策（`tools/release-gate.mjs`；仅 stable：latest 决策 move/keep，app 只前进）；
+4. 已发布状态判定 → build 前沿校验 → app/latest 决策（`tools/release/release-gate.mjs`；仅 stable：latest 决策 move/keep，app 只前进）；
 5. **写前第二道门（#232）**：在 prepare 之后、任何发布意图/下载/构建/写台账/发布前，独立步骤对照原始 push ref/tag 再次严格验证 `TAG`/`TAG_KIND=stable`/`PLUGIN_TAG=latest`/`PLUGIN_VERSION`/`APP_VERSION`/`BUILD`/`CARRIER_VERSION` 与固定 staging 名；不一致以 `public-release-coordinate-mismatch` fail-closed；
 6. 现场构建签名 APK、校验证书、跑完整发版演练，并断言 BUILD = `manifest.app.version` = carrier 记录/内嵌清单（`verify-package`）；
 7. 在 release-meta 记录发布意图（`submitted`）；
@@ -484,7 +484,7 @@ NODE
 4. **分发与归档（无 GitHub Release）**：本链路不创建 GitHub Release —— 载体 tarball 已随第 1 步发布到 npm `app` tag、主插件 tarball 随第 3 步发布到 `latest`；人工兜底只需保证两次 `npm publish` 的产物与本地 `<dist>` 逐字节一致（sha256 / `dist.integrity`），并在发布记录中登记 registry URL。
 5. **记录结果**：两次发布各自的耗时/结果/公开 URL；失败与部分成功按 §10 处理；预发布请求（alpha/rc 等）不得进入此路径。
 
-> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（`mark-intent --status failed` 不再接受手写证据，只能在 arm 结算后由账本+registry 推导；见 §10.3.3）；无法确认可见性时标记 unknown 并停止。本地源 alpha/rc 不写 release-meta/不产生意图，见 §12.2。
+> 人工发布会话同样必须先把发布意图写入 release-meta（`node tools/release/release-gate.mjs record-intent ... --carrier-file <carrier.tgz>`；期望 integrity 由产物字节实算，不接受手填），发布后按 §10.3 用 registry 实测 integrity 标记 published（`mark-intent --status failed` 不再接受手写证据，只能在 arm 结算后由账本+registry 推导；见 §10.3.3）；无法确认可见性时标记 unknown 并停止。本地源 alpha/rc 不写 release-meta/不产生意图，见 §12.2。
 
 ### 8.2 发布窗口注意事项
 
@@ -494,7 +494,7 @@ NODE
 - 公网发布不再有 alpha/rc 交错或「RC 期间冻结 develop tag」流程；历史公网预发布保持只读且不可变。
 - 发布期间不要改分支、不要重跑构建；如需重来必须申请新版本。已发布的 tag 不得删除/移动；未发布 tag 只有在确认**从未提交 publish 请求**（无 intent/unknown）且获授权时才可删除重打。历史公网预发布 tag/通道不得删除/降级/移动。
 - 发布 token 需能写入受保护分支 `release-meta`；未配置时 workflow 在发布前 fail-closed。
-- CI 以 `origin`（GitHub）为权威；仅当显式配置 `vars.RELEASE_META_SECONDARY_REMOTE_URL`（第二 release-meta 远端）时，workflow 才 `git remote add` 并校验两端 SHA/内容一致——本仓库当前**不配置**该变量（`release-meta` 单远端策略：只在 GitHub 保留）。本机分配端同样只校验 GitHub：`node tools/next-build.mjs --remotes github`。
+- CI 以 `origin`（GitHub）为权威；仅当显式配置 `vars.RELEASE_META_SECONDARY_REMOTE_URL`（第二 release-meta 远端）时，workflow 才 `git remote add` 并校验两端 SHA/内容一致——本仓库当前**不配置**该变量（`release-meta` 单远端策略：只在 GitHub 保留）。本机分配端同样只校验 GitHub：`node tools/release/next-build.mjs --remotes github`。
 
 ---
 
@@ -572,7 +572,7 @@ NODE
 #### 10.3.1 正常路径（一次确认）
 
 1. **Agent 准备（不对外写）**：Team Task ↔ GitLab issue 对账；确认分支/台账干净；
-   `node tools/next-build.mjs --remotes github` 分配全局 build；`prepare-release --version X.Y.Z --build <next>`
+   `node tools/release/next-build.mjs --remotes github` 分配全局 build；`prepare-release --version X.Y.Z --build <next>`
    原子 bump（package.json + 精确 carrier alias + pubspec + CHANGELOG）；填 CHANGELOG；跑**六项门禁**
    （见下）；提交到本地。**公网仅 stable**；alpha/rc 自测是另一条本地源流程（§12.2，不写 release-meta/不占 build）。
 2. **汇报**：版本（stable）、通道（latest/app）、提交 SHA、门禁结果与风险。
@@ -610,7 +610,7 @@ NODE
   只要在截止前可见就继续，超时才把意图保留为 `unknown` 并阻断（`release-visibility-unknown`）。
 - 手工复现：
   ```bash
-  node tools/release-gate.mjs wait-visible --version "$VERSION" \
+  node tools/release/release-gate.mjs wait-visible --version "$VERSION" \
     --requested-at "$REQUESTED_AT_UTC" --wait-minutes 60 \
     --budget-started-at "$BUDGET_STARTED_AT_UTC" --budget-minutes 190 \
     --root <tag-checkout> --registry https://registry.npmjs.org
@@ -659,7 +659,7 @@ NODE
 
 **R04 `resume-plugin`（仅公网 stable；carrier 已见、插件未发）**——证据齐备才允许（历史预发布在输入早门即以 `public-prerelease-recovery-disabled` 拒绝）：
 
-1. `release-recovery-evidence.mjs collect`（只读）采集：首发 run 与全部 attempts 的终止状态、
+1. `node tools/release/release-recovery-evidence.mjs collect`（只读）采集：首发 run 与全部 attempts 的终止状态、
    同 tag 全部 run（不得有 queued/in_progress）、首次封存 artifact 是否仍在 **90 天**保留期内、
    远端 tag 对象 OID。**不用 skipped 步骤推断「插件未派发」**；「未派发」只由 arm 账本证明。
 2. `recovery-plan --action resume-plugin --evidence <bundle>` 复核：tag 数据 checkout 必须就是
@@ -748,7 +748,7 @@ NODE
 
 ```bash
 # 只读诊断（零写入；不发布、不动 dist-tag、不写 release-meta）
-node tools/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
+node tools/release/release-gate.mjs verify-readonly --policy <release-meta-wt>/build-policy.json \
   --tag "$TAG" --plugin-version "$PLUGIN_VERSION" --carrier-version "$CARRIER_VERSION" \
   --registry=https://registry.npmjs.org --json
 ```
@@ -781,7 +781,7 @@ digest-mismatch/tag-mismatch/run-mismatch/stale）、`recovery-old-run-not-termi
 - **tag 删除**：仅限「公网 stable 从未提交 publish 请求（无意图/unknown）、无在途、无冲突且单独获准」；
   已部分发布或状态未知时必须走恢复/终止流程；**历史公网预发布 tag 不得删除/移动**，已发布版本无 unpublish 例外。
 - **日志**：CI 只输出白名单 npm 错误码与结构化字段；本机排查用
-  `node tools/lib/release-log.mjs sanitize --log <file>`，不要把原文贴进 issue/PR。
+  `node tools/release/lib/release-log.mjs sanitize --log <file>`，不要把原文贴进 issue/PR。
 - 迟到可见的版本不得覆盖已分配/已发布的更高 build；release-meta 的恢复记录保留。
 
 > 应急手工兜底：从受信发布源/维护者取得**同一次发布**的 APK + 完整清单，放入人工区（宿主不自动改写人工区），由宿主**读取时校验**后服务——校验发生在 `/update/manifest` 的清单结构校验与 `/update/plugin` 的 sha256 比对，人工区没有导入动作；不要用其他版本的 APK 顶替。
@@ -901,22 +901,22 @@ DSH_WT_ROLE=integrator bash /path/to/issue-<N>-<slug>/tools/worktree/worktree.sh
 ```bash
 # 1) 生成迁移种子（不发布任何 npm 包；旧 carrier 会下载 tarball 核验 integrity）
 #    --keep 保留下载/解包现场便于核对（默认删除临时目录）
-node tools/release-meta-bootstrap.mjs --out /tmp/release-meta-build-policy.json --evidence /tmp/legacy-carrier-evidence.json [--keep]
+node tools/release/release-meta-bootstrap.mjs --out /tmp/release-meta-build-policy.json --evidence /tmp/legacy-carrier-evidence.json [--keep]
 #    检查 watermark=32、8 个 legacyTags、8 个 legacyCarriers（3 个缺 appVersion 的旧 carrier
 #    必须带 integrity + 从内嵌 manifest/APK 读出的 appBuild）
 # 2) 校验种子与观测数据一致（可对尚未推送的种子文件或 github/release-meta 运行）：
 #    policy watermark 允许高于观测值（迁移时人工上调过），只有低于观测值才报 regressed；
 #    --watermark N 可把“观测水位”抬高后再比较。
-node tools/release-meta-bootstrap.mjs --check --policy /tmp/release-meta-build-policy.json [--watermark N]
+node tools/release/release-meta-bootstrap.mjs --check --policy /tmp/release-meta-build-policy.json [--watermark N]
 # 3) 创建本地 release-meta 分支（git plumbing，不切换工作树、不自动推送；已存在时默认拒绝）
-node tools/release-meta-bootstrap.mjs --write-ref
+node tools/release/release-meta-bootstrap.mjs --write-ref
 #    --force 覆盖已存在的本地/远端 release-meta 前会读取现有 build-policy.json，
 #    强制 watermark 不得降低、已登记 legacyTags/legacyCarriers 不得被丢弃。
 # 4) 经授权只推 GitHub；然后在 GitHub 设为受保护分支（release-meta 单远端策略：
 #    GitLab 不维护镜像，其残留分支是历史快照，不作为权威）
 git push github release-meta
 # 5) 首次分配：期望 next build = 33（若 npm/设备存在更高 build 则更高）
-node tools/next-build.mjs --remotes github
+node tools/release/next-build.mjs --remotes github
 ```
 
 - `watermark = 32` 取自迁移时 develop 的 build；迁移前必须人工核对是否还有“已安装/未打 tag”的更高 build，如有则上调（工具支持 `--watermark N`）。
@@ -941,11 +941,11 @@ node tools/next-build.mjs --remotes github
 
 1. **版本**：`V` 只能是 `X.Y.Z-alpha.N` 或 `X.Y.Z-rc.N`（SemVer 预发布；局部自测用）；载体 `V-app`，App 为 `X.Y.Z+F`。不得把 stable 或其它预发布当作本地源版本；同一 `V` 或 `V-app` 一旦在本地源发布即不可覆盖/复用。
 2. **核对未占用**：在本地源核 `V` 与 `V-app` 均 404（`npm view @marktrue/dsh-mobile-remote@V version --registry="$LOCAL_REGISTRY"` 等；不查/不写公网）；若已存在则更换新版本，不得覆盖或删除旧版本。
-3. **只读确定公网发布前沿 F**：F 是**公网发布前沿**（公网已发布 carrier 的 `appVersion` build 与已核验 legacy 映射的最大值；例如 `node tools/next-build.mjs --remotes github` 只读输出中的 `frontier`，不得用本地最新/设备值/watermark/next−1 推算），且必须 **> 当前 `dsh-mobile-app/pubspec.yaml` 的 build**；不满足则停止并核对基线（工具会用当前 pubspec 与前沿对照）。本地源发版**不调用 `next-build`**、不分配新全局 build、不写 release-meta。
+3. **只读确定公网发布前沿 F**：F 是**公网发布前沿**（公网已发布 carrier 的 `appVersion` build 与已核验 legacy 映射的最大值；例如 `node tools/release/next-build.mjs --remotes github` 只读输出中的 `frontier`，不得用本地最新/设备值/watermark/next−1 推算），且必须 **> 当前 `dsh-mobile-app/pubspec.yaml` 的 build**；不满足则停止并核对基线（工具会用当前 pubspec 与前沿对照）。本地源发版**不调用 `next-build`**、不分配新全局 build、不写 release-meta。
    > 同一本地分支一旦 prepare 到 `X.Y.Z+F`，不能再对同一 build F 重复执行 `prepare-release`（工具会报 build 未递增）；下一次本地源发版须从干净 develop（或本次验证基线）新建本地 `local/...` 分支后再执行。
 4. **准备版本/CHANGELOG**：显式复用 F 并指向本地源：
    ```bash
-   node tools/prepare-release.mjs --version "$V" --build "$F" --registry "$LOCAL_REGISTRY"
+   node tools/release/prepare-release.mjs --version "$V" --build "$F" --registry "$LOCAL_REGISTRY"
    git diff --check
    ```
    核对 `package.json` version/精确 carrier alias（`npm:@marktrue/dsh-mobile-remote@${V}-app`）、pubspec `X.Y.Z+F`、CHANGELOG 骨架；填 CHANGELOG 的真实摘要（相对上次本地 alpha/rc 的变更、本地源/复用 build F/#236 首次引导与自动更新边界/未验证项等，清单 notes 取该条目全文）。本地测试构建可包含仅本地分支的测试标记（不进入 develop/公网），但不得改变 UI/版本号/功能语义。
@@ -1109,7 +1109,7 @@ dsh-mobile-app/build/app/outputs/apk/release/app-release.apk
 
 ### A.3.1 测试构建：假版本清单（已于 issue #113 退役）
 
-原「APK 内置版本不变、只把 manifest 写成 `+99`」的测试配方（`ALLOW_TEST_MANIFEST_VERSION` / `MANIFEST_VERSION` / `UPDATE_DIR`）已随 issue #113 退役：假清单与 APK 实际身份不符，`package-release.sh` 现在对这三个变量 **fail-closed 退出 1**（不写任何产物）。重复验证自动更新改走 npm 通道，见 §4.2 与 §6（`tools/npm-drill.mjs`）。
+原「APK 内置版本不变、只把 manifest 写成 `+99`」的测试配方（`ALLOW_TEST_MANIFEST_VERSION` / `MANIFEST_VERSION` / `UPDATE_DIR`）已随 issue #113 退役：假清单与 APK 实际身份不符，`package-release.sh` 现在对这三个变量 **fail-closed 退出 1**（不写任何产物）。重复验证自动更新改走 npm 通道，见 §4.2 与 §6（`tools/release/npm-drill.mjs`）。
 
 ### A.4 首次构建需要出网（代理由 .env 驱动）
 

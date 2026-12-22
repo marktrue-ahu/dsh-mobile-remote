@@ -12,16 +12,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pluginContentDigest } from "../../../lib/plugin-content-digest.js";
-import { sha256Buffer, sha256File, tarExtract } from "../../../dsh-mobile-app/tools/lib/release-checks.mjs";
+import { pluginContentDigest } from "../../../../lib/plugin-content-digest.js";
+import { sha256Buffer, sha256File, tarExtract } from "../../../../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	ensureDir, existsFile, linkOrCopyFile, readTextFile, runCommand, writeTextFile,
 } from "./process.mjs";
 import { REASONS } from "./reasons.mjs";
 
 // publish-carrier-check 属于 **App 发布链**（dsh-mobile-app/tools）：演练只读调用它。
-// 本模块位于仓库根 tools/lib/npm-drill/，故需跨到 dsh-mobile-app/tools。
-const TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../dsh-mobile-app/tools");
+// 本模块位于仓库根 tools/release/lib/npm-drill/，故需跨到 dsh-mobile-app/tools。
+const TOOLS_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../../dsh-mobile-app/tools");
 
 // 载体发布 tag 契约的**稳定 reason**（与 `dsh-mobile-app/tools/publish-carrier-check.mjs` 同源）。
 // #220 S1-6 把包内默认 `publishConfig.tag` 从 `app` 改为 `app-staging`：裸发布只落 staging，

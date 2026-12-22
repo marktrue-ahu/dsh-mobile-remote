@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { projectCarrier } from "../tools/lib/npm-drill/projection.mjs";
+import { projectCarrier } from "../tools/release/lib/npm-drill/projection.mjs";
 
 function sha256(buffer) {
 	return createHash("sha256").update(buffer).digest("hex");

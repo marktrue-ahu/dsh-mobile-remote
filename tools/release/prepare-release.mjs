@@ -10,7 +10,7 @@
 // 不负责 tag / push / 发布。--build 省略时调用 next-build 分配（需要双远端 release-meta 可用）。
 //
 // 用法：
-//   node tools/prepare-release.mjs --version 3.2.4-alpha.2 [--build 33] [--json]
+//   node tools/release/prepare-release.mjs --version 3.2.4-alpha.2 [--build 33] [--json]
 //        [--root DIR] [--adapters MODULE] [--registry URL]
 import fs from "node:fs";
 import path from "node:path";
@@ -25,13 +25,13 @@ import {
 import { allocateNextBuild } from "./next-build.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
+export const REPO_ROOT = path.resolve(TOOLS_DIR, "../..");
 
-const USAGE = `用法: node tools/prepare-release.mjs --version X.Y.Z[-pre] [--build N] [--json]
+const USAGE = `用法: node tools/release/prepare-release.mjs --version X.Y.Z[-pre] [--build N] [--json]
        [--root DIR] [--adapters MODULE] [--registry URL]
 
 原子更新 package.json（version + 精确 carrier alias）、pubspec.yaml、CHANGELOG 骨架；
---build 省略时由 tools/next-build.mjs 分配。不建 tag、不推送、不发布。`;
+--build 省略时由 tools/release/next-build.mjs 分配。不建 tag、不推送、不发布。`;
 
 function parseArgs(argv) {
 	const options = {
@@ -206,7 +206,7 @@ export async function prepareRelease({ root = REPO_ROOT, version, build = null, 
 	nextPackage.optionalDependencies = { ...(nextPackage.optionalDependencies ?? {}), [alias]: expectedAlias };
 	const packageText = `${JSON.stringify(nextPackage, null, 2)}\n`;
 
-	// exactCarrierAliasChecks 是发布链的共享判定（根 tools/ 引用 dsh-mobile-app/tools/lib）。
+	// exactCarrierAliasChecks 是发布链的共享判定（tools/release/ 引用 dsh-mobile-app/tools/lib）。
 	const releaseChecksUrl = pathToFileURL(path.join(root, "dsh-mobile-app", "tools", "lib", "release-checks.mjs")).href;
 	let aliasChecks;
 	try {

@@ -4,7 +4,7 @@
 // ⚠️ #220 S2-lite 起**降级为只读诊断工具**：它依赖 GitHub UI 的 job/step 元数据，而真实 API
 // 里 job 显示名不是 `publish`、被判 skipped 的步骤仍有起止时间、同一 run 有多个 attempt，
 // 因此真实事故只能得到 `indeterminate`——它能做到「不误放行」，但**不能**作为恢复授权证据。
-// 恢复授权已改为以我们自己的 arm 账本为准（tools/release-gate.mjs record-arm / record-verified，
+// 恢复授权已改为以我们自己的 arm 账本为准（tools/release/release-gate.mjs record-arm / record-verified，
 // docs/10-release.md §10.3）。release-gate 不再读取本模块的任何输出。
 //
 //
@@ -44,10 +44,10 @@
 //   - `indeterminate`：run 查不到、SHA 不符、job/步骤无法唯一定位、gh 非零退出等。
 //
 // CLI（只读；`--from-json` 为离线复盘/测试）：
-//   node tools/release-run-evidence.mjs collect --repo OWNER/REPO --run-id ID --tag vX.Y.Z
+//   node tools/release/release-run-evidence.mjs collect --repo OWNER/REPO --run-id ID --tag vX.Y.Z
 //        [--out FILE] [--json]
-//   node tools/release-run-evidence.mjs from-json --file RUN_FIXTURE.json [--out FILE] [--json]
-//   node tools/release-run-evidence.mjs verify --file BUNDLE.json [--json]
+//   node tools/release/release-run-evidence.mjs from-json --file RUN_FIXTURE.json [--out FILE] [--json]
+//   node tools/release/release-run-evidence.mjs verify --file BUNDLE.json [--json]
 import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";

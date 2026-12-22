@@ -1,4 +1,4 @@
-// `tools/release-meta-bootstrap.mjs` 迁移种子测试（issue #43 / 设计稿 §12）。
+// `tools/release/release-meta-bootstrap.mjs` 迁移种子测试（issue #43 / 设计稿 §12）。
 //
 // 3 个真实旧格式 carrier（缺顶层 appVersion）用**真实 tarball fixture** 模拟：
 // 下载 → sha512 integrity 校验 → 解包 → 读内嵌 manifest.json 的 app.version。
@@ -27,12 +27,12 @@ import {
 import {
 	buildReleaseMetaSeed,
 	checkPolicyAgainstSeed,
-} from "../tools/release-meta-bootstrap.mjs";
-import { readEmbeddedCarrierBuild } from "../tools/lib/release-adapters.mjs";
-import { serializeBuildPolicy } from "../tools/lib/release-policy.mjs";
+} from "../tools/release/release-meta-bootstrap.mjs";
+import { readEmbeddedCarrierBuild } from "../tools/release/lib/release-adapters.mjs";
+import { serializeBuildPolicy } from "../tools/release/lib/release-policy.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "release-meta-bootstrap.mjs");
+const CLI = path.join(ROOT, "tools", "release", "release-meta-bootstrap.mjs");
 
 function sha512Base64(buffer) {
 	return `sha512-${crypto.createHash("sha512").update(buffer).digest("base64")}`;

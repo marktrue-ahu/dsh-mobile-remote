@@ -18,10 +18,10 @@ import {
 	collectRecoveryEvidence,
 	recoveryEvidenceDigest,
 	validateRecoveryEvidence,
-} from "../tools/release-recovery-evidence.mjs";
+} from "../tools/release/release-recovery-evidence.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT_DIR, "tools", "release-recovery-evidence.mjs");
+const CLI = path.join(ROOT_DIR, "tools", "release", "release-recovery-evidence.mjs");
 const TAG = "v3.2.4-alpha.2";
 const RUN_ID = 48336014969;
 const TOOLS_COMMIT = "d".repeat(40);

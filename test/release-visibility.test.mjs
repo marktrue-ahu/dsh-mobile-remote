@@ -17,11 +17,11 @@ import {
 	DEFAULT_TOTAL_BUDGET_MINUTES,
 	pollVisibility,
 	visibilityPlan,
-} from "../tools/lib/release-visibility.mjs";
+} from "../tools/release/lib/release-visibility.mjs";
 import { fakeState, writeFakeState, PACKAGE_NAME } from "./helpers/release-fixtures.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT_DIR, "tools", "release-gate.mjs");
+const CLI = path.join(ROOT_DIR, "tools", "release", "release-gate.mjs");
 const FAKE_ADAPTERS = path.join(ROOT_DIR, "test", "helpers", "fake-release-adapters.mjs");
 
 const MINUTE = 60_000;

@@ -1,4 +1,4 @@
-// `tools/prepare-release.mjs` 原子 bump 测试（issue #43 / 设计稿 §8）。
+// `tools/release/prepare-release.mjs` 原子 bump 测试（issue #43 / 设计稿 §8）。
 //
 // 临时夹具目录 + 注入假 npm 适配器：不触碰真实工作树、不 tag、不 push、不发布。
 import assert from "node:assert/strict";
@@ -10,10 +10,10 @@ import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { FAKE_ADAPTERS, PACKAGE_NAME, fakeState, writeFakeState } from "./helpers/release-fixtures.mjs";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
-import { prepareRelease, writeFilesAtomically } from "../tools/prepare-release.mjs";
+import { prepareRelease, writeFilesAtomically } from "../tools/release/prepare-release.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "prepare-release.mjs");
+const CLI = path.join(ROOT, "tools", "release", "prepare-release.mjs");
 const RELEASE_CHECKS = path.join(ROOT, "dsh-mobile-app", "tools", "lib", "release-checks.mjs");
 
 function makeFixture(t, { version = "3.2.4-alpha.1", build = 32, aliasVersion = "3.2.4-alpha.1", chain = true } = {}) {
