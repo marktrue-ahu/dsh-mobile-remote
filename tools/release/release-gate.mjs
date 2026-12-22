@@ -29,7 +29,7 @@ import {
 } from "./lib/release-visibility.mjs";
 // #220 S2-lite：恢复证据来自我们自己的 arm 账本（record-arm / record-verified），
 // 不再读取 GitHub UI 元数据（release-run-evidence.mjs 降级为只读诊断工具）。
-import { exactCarrierAliasChecks, pluginPublishTag } from "../dsh-mobile-app/tools/lib/release-checks.mjs";
+import { exactCarrierAliasChecks, pluginPublishTag } from "../../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	PUBLISH_STATES,
 	OPEN_INTENT_STATUSES,
@@ -69,12 +69,12 @@ import {
 } from "./lib/release-policy.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
-export const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
+export const REPO_ROOT = path.resolve(TOOLS_DIR, "../..");
 
 const USAGE = `用法:
-  node tools/release-gate.mjs prepare --tag vX.Y.Z[-pre] --policy FILE [--root DIR]
+  node tools/release/release-gate.mjs prepare --tag vX.Y.Z[-pre] --policy FILE [--root DIR]
         [--registry URL] [--adapters MODULE] [--github-env FILE] [--json]
-  node tools/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
+  node tools/release/release-gate.mjs record-intent --policy FILE --tag vX.Y.Z[-pre] [--build N]
         --carrier-file FILE [--integrity sha512-...（仅作交叉核对）] [--manifest FILE]
         [--run-id N] [--run-attempt N] [--commit SHA]
         [--resume --operator NAME --evidence FILE --confirm-no-manual-publish TEXT --reason TEXT]
@@ -84,34 +84,34 @@ const USAGE = `用法:
         [--converge --operator NAME --reason TEXT]
               # R05：双包已见时只补结账/修落后指针（零 publish）
         [--tools-ref SHA] [--root DIR] [--out FILE] [--json]
-  node tools/release-gate.mjs recovery-plan --policy FILE --tag vX.Y.Z[-pre]
+  node tools/release/release-gate.mjs recovery-plan --policy FILE --tag vX.Y.Z[-pre]
         --action resume-plugin|converge|terminate [--evidence FILE]
         [--owner-operator NAME] [--tools-ref SHA] [--root DIR] [--registry URL]
         [--adapters MODULE] [--github-env FILE] [--json]
-  node tools/release-gate.mjs record-arm --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+  node tools/release/release-gate.mjs record-arm --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
         --carrier-file FILE | --plugin-file FILE --run-id N [--run-attempt N]
         [--tools-commit SHA] [--event-id ID] [--out FILE] [--json]
         （#220 S2-lite：发布**之前**写 arm；写不进就不许发布）
-  node tools/release-gate.mjs record-verified --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+  node tools/release/release-gate.mjs record-verified --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
         [--run-id N] [--root DIR] [--registry URL] [--adapters MODULE] [--out FILE] [--json]
-  node tools/release-gate.mjs verify-artifact --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
+  node tools/release/release-gate.mjs verify-artifact --policy FILE --tag vX.Y.Z[-pre] --kind carrier|plugin
         --carrier-file FILE | --plugin-file FILE [--json]
-  node tools/release-gate.mjs assert-staging --publish-tag TAG [--json]
+  node tools/release/release-gate.mjs assert-staging --publish-tag TAG [--json]
         （发布前断言 npm publish 只写 staging；app/latest/alpha/rc 一律拒绝）
-  node tools/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
+  node tools/release/release-gate.mjs mark-intent --policy FILE --tag vX.Y.Z[-pre]
         --status unknown|published|failed [--note TEXT] [--operator NAME]
         [--integrity sha512-...] [--plugin-integrity sha512-...] [--out FILE] [--json]
         （published 要求双端 arm 已 verified，并以 registry 实测收口；failed 是释放型动作，
          要求双端 arm 都不存在且 registry 无正信号，或双端都已 verified；手填文件不能绕过）
-  node tools/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
+  node tools/release/release-gate.mjs verify-tags --root DIR [--registry URL] [--adapters MODULE] [--json]
         --plugin-version V --carrier-version V-app --plugin-tag TAG --state STATE
         [--app-decision move|keep] [--app-before V] [--latest-before V] [--latest-decision move|keep]
         [--channel-decision move|keep|staging] [--channel-before V]
-  node tools/release-gate.mjs verify-package --root DIR [--dist DIR] --plugin-version V
+  node tools/release/release-gate.mjs verify-package --root DIR [--dist DIR] --plugin-version V
         --carrier-version V-app --build N [--json]
-  node tools/release-gate.mjs verify-readonly --policy FILE --tag v... --plugin-version V
+  node tools/release/release-gate.mjs verify-readonly --policy FILE --tag v... --plugin-version V
         --carrier-version V-app [--root DIR] [--registry URL] [--adapters MODULE] [--json]
-  node tools/release-gate.mjs wait-visible --version V --requested-at RFC3339Z
+  node tools/release/release-gate.mjs wait-visible --version V --requested-at RFC3339Z
         [--wait-minutes 60] [--budget-started-at RFC3339Z] [--budget-minutes 190]
         [--interval-seconds 10] [--package NAME] [--root DIR] [--registry URL]
         [--adapters MODULE] [--json]

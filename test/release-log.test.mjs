@@ -16,10 +16,10 @@ import {
 	formatFailureLine,
 	npmErrorCodeFromLog,
 	sanitizeReleaseText,
-} from "../tools/lib/release-log.mjs";
+} from "../tools/release/lib/release-log.mjs";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = path.join(ROOT, "tools", "lib", "release-log.mjs");
+const CLI = path.join(ROOT, "tools", "release", "lib", "release-log.mjs");
 
 /** 真实 npm 11 失败输出的典型片段（每条都含一类必须被抹掉的敏感物）。 */
 const NPM_FAILURE_FIXTURES = {

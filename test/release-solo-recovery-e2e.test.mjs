@@ -17,11 +17,11 @@ import { fileURLToPath } from "node:url";
 import { createAdapters } from "./helpers/fake-release-adapters.mjs";
 import { buildPolicySeed, fixtureIntegrity, writeFakeState } from "./helpers/release-fixtures.mjs";
 import { createWriteSink } from "./helpers/release-write-sink.mjs";
-import { fileIntegrity } from "../tools/lib/release-adapters.mjs";
+import { fileIntegrity } from "../tools/release/lib/release-adapters.mjs";
 
 const ROOT_DIR = fileURLToPath(new URL("..", import.meta.url));
-const GATE = path.join(ROOT_DIR, "tools", "release-gate.mjs");
-const EVIDENCE_CLI = path.join(ROOT_DIR, "tools", "release-recovery-evidence.mjs");
+const GATE = path.join(ROOT_DIR, "tools", "release", "release-gate.mjs");
+const EVIDENCE_CLI = path.join(ROOT_DIR, "tools", "release", "release-recovery-evidence.mjs");
 const FAKE_ADAPTERS = path.join(ROOT_DIR, "test", "helpers", "fake-release-adapters.mjs");
 const RELEASE_CHECKS = path.join(ROOT_DIR, "dsh-mobile-app", "tools", "lib", "release-checks.mjs");
 
@@ -465,7 +465,7 @@ test("#221 演练 E：有证 terminate（carrier 已核验 / 插件未发）→ 
 	assert.equal(sameTag.status, 1);
 	assert.ok(sameTag.payload.reasons.some((entry) => entry.code === "release-intent-tag-consumed"));
 	// 新版本分配（tag/坐标都新的意图）走 policy 纯函数验证语义。
-	const { applyReleaseIntent } = await import("../tools/lib/release-policy.mjs");
+	const { applyReleaseIntent } = await import("../tools/release/lib/release-policy.mjs");
 	const next = applyReleaseIntent(authority, {
 		tag: "v3.2.4-alpha.3", pluginVersion: "3.2.4-alpha.3", carrierVersion: "3.2.4-alpha.3-app", build: 34,
 	});

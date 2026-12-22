@@ -75,14 +75,14 @@ import {
 } from "./lib/npm-drill/versions.mjs";
 
 const TOOLS_DIR = path.dirname(fileURLToPath(import.meta.url));
-// 演练属于**插件发布**（tools/ 侧）：从仓库根 tools/npm-drill.mjs 运行，仓库根在上层。
-const REPO_ROOT = path.resolve(TOOLS_DIR, "..");
+// 演练属于**插件发布**（tools/release/ 侧）：从仓库根 tools/release/npm-drill.mjs 运行，仓库根在上两层。
+const REPO_ROOT = path.resolve(TOOLS_DIR, "../..");
 const ALL_PHASES = ["preflight", ...REGISTRY_PHASES];
 
 const HELP_TEXT = `npm-drill — 发版演练（本地 registry，全程不接触公共 npm）
 
 用法:
-  node tools/npm-drill.mjs [选项]
+  node tools/release/npm-drill.mjs [选项]
 
 选项:
   --dist <目录>       发布产物目录（含 manifest.json / APK / 插件 tgz / carrier tgz / app-carrier.json）
@@ -122,10 +122,10 @@ const HELP_TEXT = `npm-drill — 发版演练（本地 registry，全程不接�
   失败时自动保留现场；成功默认清理临时现场，--keep 可保留。
 
 示例:
-  node tools/npm-drill.mjs --dist dsh-mobile-app/dist
-  node tools/npm-drill.mjs --dist dsh-mobile-app/dist --phases preflight
-  node tools/npm-drill.mjs --dist dsh-mobile-app/dist --phases publish,install --keep
-  node tools/npm-drill.mjs --dist dsh-mobile-app/dist --plugin-tag alpha   # 预发布演练
+  node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist
+  node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --phases preflight
+  node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --phases publish,install --keep
+  node tools/release/npm-drill.mjs --dist dsh-mobile-app/dist --plugin-tag alpha   # 预发布演练
 `;
 
 class DrillSetupError extends Error {

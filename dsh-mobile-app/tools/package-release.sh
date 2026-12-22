@@ -61,7 +61,7 @@ if [ "$mode" = "drill-only" ]; then
     drill_plugin_tag="$(plugin_tag_from_package)"
     [ -n "$drill_plugin_tag" ] || { echo "Could not derive npm drill plugin tag" >&2; exit 1; }
     echo "Release drill only (no build, no npm publish): $drill_dist (plugin tag: $drill_plugin_tag)" >&2
-    exec node "$repo_dir/tools/npm-drill.mjs" --dist "$drill_dist" --phases all --plugin-tag "$drill_plugin_tag"
+    exec node "$repo_dir/tools/release/npm-drill.mjs" --dist "$drill_dist" --phases all --plugin-tag "$drill_plugin_tag"
 fi
 
 # --check-only：不构建 APK/载体，只对已有发布目录做「发布前预检」（离线、绝不 publish）。
@@ -155,7 +155,7 @@ node "$app_dir/tools/publish-carrier-check.mjs" "$dist" || {
 
 # 3.5) 显式 --drill：构建后跑完整发版演练；演练失败即阻断后续发布（fail-closed）。
 if [ "$mode" = "drill" ]; then
-    node "$repo_dir/tools/npm-drill.mjs" --dist "$dist" --phases all --plugin-tag "$plugin_tag" || {
+    node "$repo_dir/tools/release/npm-drill.mjs" --dist "$dist" --phases all --plugin-tag "$plugin_tag" || {
         echo "release drill failed — blocking publish" >&2
         exit 1
     }

@@ -4,7 +4,7 @@
 // 所有 git / npm 访问都从 state.json 读取，零网络、零真实仓库写入。
 // 需要记录副作用的测试可设置 DSH_RELEASE_FAKE_CALLS=<jsonl>，createBranchWithFile 会追加一行。
 import fs from "node:fs";
-import { normalizeVersionTimes } from "../../tools/lib/release-adapters.mjs";
+import { normalizeVersionTimes } from "../../tools/release/lib/release-adapters.mjs";
 
 function readState(env) {
 	const file = env.DSH_RELEASE_FAKE_STATE;

@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { serializeBuildPolicy } from "../../tools/lib/release-policy.mjs";
+import { serializeBuildPolicy } from "../../tools/release/lib/release-policy.mjs";
 
 export const PACKAGE_NAME = "@marktrue/dsh-mobile-remote";
 

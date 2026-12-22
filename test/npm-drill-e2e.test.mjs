@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { after, before, test } from "node:test";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
-const CLI = join(ROOT, "tools", "npm-drill.mjs");
+const CLI = join(ROOT, "tools", "release", "npm-drill.mjs");
 const BUILDER = join(ROOT, "dsh-mobile-app", "tools", "build-app-carrier.mjs");
 const RELEASE_SH = join(ROOT, "dsh-mobile-app", "tools", "package-release.sh");
 const PLUGIN_NAME = JSON.parse(readFileSync(join(ROOT, "package.json"), "utf8")).name;

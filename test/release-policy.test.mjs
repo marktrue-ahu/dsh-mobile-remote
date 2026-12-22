@@ -1,6 +1,6 @@
 // 发布政策纯判定测试（issue #43 / 设计稿 §11.1、§11.2）。
 //
-// 直接 import tools/lib/release-policy.mjs：零网络、零文件、确定性。
+// 直接 import tools/release/lib/release-policy.mjs：零网络、零文件、确定性。
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
@@ -31,7 +31,7 @@ import {
 	serializeBuildPolicy,
 	validateBuildPolicy,
 	verifyDistTagsAfterPublish,
-} from "../tools/lib/release-policy.mjs";
+} from "../tools/release/lib/release-policy.mjs";
 
 const PACKAGE_NAME = "@marktrue/dsh-mobile-remote";
 

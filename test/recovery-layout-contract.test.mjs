@@ -2,7 +2,7 @@
 //
 // recovery job 用 `actions/checkout` 的 `path: tools` 把**整个仓库根**检出到
 // `workspace/tools`，再用 19 处 `working-directory: tools` 让工具步骤以该检出根为 cwd。
-// 因此所有工具路径都必须相对这个「仓库根」书写（`tools/release-gate.mjs`），而
+// 因此所有工具路径都必须相对这个「仓库根」书写（PR-2 后为 `tools/release/release-gate.mjs`），而
 // `require('../release/package.json')`、`--root ../release`、`--root .` 依赖的
 // `workspace/release` / `workspace/tools` 语义保持不变。
 //
@@ -117,7 +117,7 @@ function recoveryHelperText(document = parseWorkflow(WORKFLOW_TEXT)) {
 
 /**
  * 在最小模拟布局里跑双臂 converge 核销循环：
- *   release_meta_checkout → node tools/release-gate.mjs record-verified → release_meta_push
+ *   release_meta_checkout → node tools/release/release-gate.mjs record-verified → release_meta_push
  * 使用真实 helper 源码 + 假 git（status 恒有改动、push 恒成功），不联网。
  * 返回 spawnSync 结果；若 helper 在调用者 shell 中 cd，第二次迭代的 node 会 MODULE_NOT_FOUND。
  */
@@ -128,7 +128,7 @@ function runConvergeLoop(t, helperText) {
 	fs.mkdirSync(path.join(runnerTemp, "release-meta-wt", ".git"), { recursive: true });
 	// 用 stub 替换 release-gate，只验证“第二次迭代在正确 cwd 下能解析并执行到工具”。
 	fs.writeFileSync(
-		path.join(workspace, "tools", "tools", "release-gate.mjs"),
+		path.join(workspace, "tools", "tools", "release", "release-gate.mjs"),
 		'console.log("stub release-gate", process.argv.slice(2).join(" "));\n',
 		"utf8",
 	);
@@ -150,7 +150,7 @@ source ${JSON.stringify(helperFile)}
 IFS=',' read -ra kinds <<< "carrier,plugin"
 for kind in "\${kinds[@]}"; do
   release_meta_checkout
-  node tools/release-gate.mjs record-verified --kind "$kind"
+  node tools/release/release-gate.mjs record-verified --kind "$kind"
   release_meta_push "verified-\${kind}"
 done
 test "$PWD" = ${JSON.stringify(path.join(workspace, "tools"))}
@@ -195,24 +195,35 @@ test("recovery job: every node/import/require target resolves under path: tools 
 	assert.match(recoveryText, /require\('\.\.\/release\/package\.json'\)/);
 	assert.match(recoveryText, /--root \.\.\/release/);
 	assert.match(recoveryText, /--root \./);
+	// PR-2：release 工具一律位于仓库根 `tools/release/`，不得残留旧根路径。
+	assert.match(recoveryText, /\bnode tools\/release\/release-gate\.mjs/);
+	assert.match(recoveryText, /\bnode tools\/release\/release-recovery-evidence\.mjs/);
+	assert.match(recoveryText, /\bnode tools\/release\/lib\/release-log\.mjs/);
+	assert.match(recoveryText, /from "\.\/tools\/release\/lib\/release-policy\.mjs"/);
+	assert.match(recoveryText, /\$GITHUB_WORKSPACE\/tools\/tools\/release\/release-gate\.mjs/);
+	assert.doesNotMatch(recoveryText, /\bnode tools\/release-gate\.mjs/);
+	assert.doesNotMatch(recoveryText, /\bnode tools\/release-recovery-evidence\.mjs/);
+	assert.doesNotMatch(recoveryText, /\bnode tools\/lib\/release-log\.mjs/);
+	assert.doesNotMatch(recoveryText, /from "\.\/tools\/lib\/release-policy\.mjs"/);
+	assert.doesNotMatch(recoveryText, /\$GITHUB_WORKSPACE\/tools\/tools\/release-gate\.mjs/);
+	assert.doesNotMatch(recoveryText, /\$GITHUB_WORKSPACE\/tools\/release-gate\.mjs/);
 	// 旧写法必须消失，避免回归到 #229 的 ERR_MODULE_NOT_FOUND。
 	assert.doesNotMatch(recoveryText, /\bnode release-gate\.mjs/);
 	assert.doesNotMatch(recoveryText, /\bnode lib\/release-log\.mjs/);
 	assert.doesNotMatch(recoveryText, /\bnode release-recovery-evidence\.mjs/);
 	assert.doesNotMatch(recoveryText, /from "\.\/lib\/release-policy\.mjs"/);
-	assert.doesNotMatch(recoveryText, /\$GITHUB_WORKSPACE\/tools\/release-gate\.mjs/);
 });
 
-test("recovery job: layout contract rejects the pre-#229 paths (negative control)", (t) => {
+test("recovery job: layout contract rejects the pre-#239 paths (negative control)", (t) => {
 	const workspace = makeWorkspace(t);
 	const legacyText = WORKFLOW_TEXT
-		.replaceAll('from "./tools/lib/release-policy.mjs"', 'from "./lib/release-policy.mjs"')
-		.replaceAll("node tools/release-recovery-evidence.mjs", "node release-recovery-evidence.mjs")
-		.replaceAll("node tools/lib/release-log.mjs", "node lib/release-log.mjs")
-		.replaceAll("node tools/release-gate.mjs", "node release-gate.mjs")
+		.replaceAll('from "./tools/release/lib/release-policy.mjs"', 'from "./tools/lib/release-policy.mjs"')
+		.replaceAll("node tools/release/release-recovery-evidence.mjs", "node tools/release-recovery-evidence.mjs")
+		.replaceAll("node tools/release/lib/release-log.mjs", "node tools/lib/release-log.mjs")
+		.replaceAll("node tools/release/release-gate.mjs", "node tools/release-gate.mjs")
 		.replaceAll(
+			'node "$GITHUB_WORKSPACE/tools/tools/release/release-gate.mjs"',
 			'node "$GITHUB_WORKSPACE/tools/tools/release-gate.mjs"',
-			'node "$GITHUB_WORKSPACE/tools/release-gate.mjs"',
 		);
 	const violations = layoutViolations(parseWorkflow(legacyText), workspace);
 	assert.ok(violations.length >= 5, `旧写法必须被抓住，实际只发现 ${violations.length} 处`);
@@ -221,7 +232,7 @@ test("recovery job: layout contract rejects the pre-#229 paths (negative control
 		"release-recovery-evidence.mjs",
 		"lib/release-log.mjs",
 		"release-gate.mjs",
-		"$GITHUB_WORKSPACE/tools/release-gate.mjs",
+		"$GITHUB_WORKSPACE/tools/tools/release-gate.mjs",
 	]) {
 		assert.ok(
 			violations.some((entry) => entry.includes(expected)),

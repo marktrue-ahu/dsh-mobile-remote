@@ -3,10 +3,10 @@
 //
 // 本模块零网络、零文件、零 git：只接收已经取到的数据（build-policy 文本、npm 元数据、
 // 本地版本号），返回 `{ok, reasons[], ...}` 或稳定的决策对象。调用方负责：
-//   - tools/next-build.mjs          分配端（只读 git/npm 适配器）
-//   - tools/prepare-release.mjs     原子 bump
-//   - tools/release-meta-bootstrap.mjs  迁移种子
-//   - tools/release-gate.mjs        CI 预检 / 发布意图 / 指针校验
+//   - tools/release/next-build.mjs          分配端（只读 git/npm 适配器）
+//   - tools/release/prepare-release.mjs     原子 bump
+//   - tools/release/release-meta-bootstrap.mjs  迁移种子
+//   - tools/release/release-gate.mjs        CI 预检 / 发布意图 / 指针校验
 //
 // 一切 fail-closed：缺数据、非法数据、双源不一致都返回 `ok:false` 和稳定 reason code，
 // 绝不「从 0 开始」「跳过未知记录」或把超时当作确定未发布。

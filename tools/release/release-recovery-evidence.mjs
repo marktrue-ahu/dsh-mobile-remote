@@ -13,7 +13,7 @@
 //   3. 任何 `gh`/`git` 非零退出 → 直接失败，绝不静默产出残缺证据。
 //
 // CLI：
-//   node tools/release-recovery-evidence.mjs collect --repo OWNER/REPO --tag vX.Y.Z[-pre]
+//   node tools/release/release-recovery-evidence.mjs collect --repo OWNER/REPO --tag vX.Y.Z[-pre]
 //        --run-id N --out FILE [--root DIR] [--tools-commit SHA] [--gh-bin gh]
 //        [--max-age-minutes 1440] [--json]
 import { spawnSync } from "node:child_process";
@@ -334,7 +334,7 @@ export function validateRecoveryEvidence(evidence, {
 // ── CLI ─────────────────────────────────────────────────────────────────────────────
 
 const USAGE = `用法:
-  node tools/release-recovery-evidence.mjs collect --repo OWNER/REPO --tag vX.Y.Z[-pre]
+  node tools/release/release-recovery-evidence.mjs collect --repo OWNER/REPO --tag vX.Y.Z[-pre]
         --run-id N --out FILE [--root DIR] [--tools-commit SHA] [--gh-bin gh]
         [--max-age-minutes 1440] [--json]
         [--verify-only --file FILE [--tag-oid SHA]]   # 只校验已有 bundle（不采集）
