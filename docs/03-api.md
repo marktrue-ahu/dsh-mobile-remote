@@ -1730,7 +1730,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 #### 6.25.1 插件三分类与隐藏项（v3.3.1，issue #153）
 
-分类**事实由宿主下发**，App 只渲染、不重算：分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/experimental-bundles.js`），因为 App 拿不到当前 DSH 版本。
+分类**事实由宿主下发**，App 只渲染、不重算：分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/plugins/experimental-bundles.js`），因为 App 拿不到当前 DSH 版本。
 
 - 每个行（`plugins[]` 与 `installable[]`）新增**顶层**字段 `official`/`optional`（`boolean|null`，取宿主 `BundleInfo` 同名字段）、`availability`（`installation|profile|missing|null`）、`installed`（`boolean|null`）、`hidden`（`boolean`）、`category`（`{kind,label,reason}`）。**不得塞进 `source`**：`source` 是既有契约（App 与测试都按形状断言）。
 - 分类谓词（互斥，一行只落一个 kind；优先级自上而下）：

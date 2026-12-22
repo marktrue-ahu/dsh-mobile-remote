@@ -12,7 +12,7 @@ import {
 	validateVoiceDiagnostic,
 	voiceDiagnosticRateDecision,
 } from "../lib/voice/voice-diagnostics.js";
-import { REGISTERED_ENDPOINTS } from "../lib/endpoint-registry.js";
+import { REGISTERED_ENDPOINTS } from "../lib/transport/endpoint-registry.js";
 
 const CONFIG = {
 	path: "/m",

@@ -9,7 +9,7 @@ import {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, reconcileMutationLock,
   releaseFinishedMutationLock, releaseMutationLock, transferMutationLock,
-} from '../lib/plugin-mutation-lock.js';
+} from '../lib/plugins/plugin-mutation-lock.js';
 
 let testHome;
 test.before(async () => { testHome = await mkdtemp(join(tmpdir(), 'dsh-mutation-lock-')); });
@@ -273,7 +273,7 @@ test('宿主身份用 pid+/proc starttime：同进程内模块热重载仍认作
   assert.equal(identity.pid, process.pid);
   assert.equal(identity.start, first.record.hostStart, '进程身份的 starttime 必须与记录一致');
   // 同一进程里重新求值模块（插件热重载）不得把在跑的锁误判成重启遗留。
-  const reloaded = await import(`../lib/plugin-mutation-lock.js?reload=${Date.now()}`);
+  const reloaded = await import(`../lib/plugins/plugin-mutation-lock.js?reload=${Date.now()}`);
   const view = reloaded.readMutationLock({ profileDir: dir });
   assert.equal(view.error, MUTATION_LOCK_BUSY);
   assert.equal(view.lock.sameHost, true);

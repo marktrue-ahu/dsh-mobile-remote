@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
 import { once } from "node:events";
 import { test } from "node:test";
-import { readPersistedBridge } from "../lib/desktop-form.js";
+import { readPersistedBridge } from "../lib/transport/desktop-form.js";
 import { publishRelease, selectRelease } from "../lib/app-carrier-store.js";
 import { pluginContentDigest } from "../lib/plugin-content-digest.js";
 

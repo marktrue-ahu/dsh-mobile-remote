@@ -27,7 +27,7 @@ const {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, releaseMutationLock,
   transferMutationLock,
-} = await import('../lib/plugin-mutation-lock.js');
+} = await import('../lib/plugins/plugin-mutation-lock.js');
 const {
   readTransaction, releaseLock, transactionFile, updateLockPath, writeTransaction, readLock,
 } = await import('../lib/plugin-update-transaction.js');

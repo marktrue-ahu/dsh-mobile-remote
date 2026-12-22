@@ -17,7 +17,7 @@ import {
 	dshCoreVersion,
 	experimentalTableMatches,
 	isHiddenBundle,
-} from "../lib/experimental-bundles.js";
+} from "../lib/plugins/experimental-bundles.js";
 
 let apply;
 let testHome;
