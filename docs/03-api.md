@@ -2127,9 +2127,9 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 #### 6.35.1 能力门禁（fail-closed）
 
-- `features.scalarWrite=true` 仅当同时满足：`settings.writable === true`、具备**受校验的 CAS mutate**（`mutate(ns, ops, expectedRevision)`；按已知 `SettingsForms` 实现/源码中的 expectedRevision+CAS/write 语义或运行时显式 `settingsWriteContract:"cas-v1"` 证明；仅方法同名/参数个数不算、未知代际只读）、审计可用；任一不满足 → `false` + `reasons.scalarWrite`（`settings-not-writable` / `mutate-cas-unverified` / `audit-unavailable` / `settings-describe-unavailable` 等）。
+- `features.scalarWrite=true` 仅当同时满足：`settings.writable === true`、具备**受校验的 CAS mutate**、审计可用；任一不满足 → `false` + `reasons.scalarWrite`（`settings-not-writable` / `mutate-cas-unverified` / `audit-unavailable` / `settings-describe-unavailable` 等）。CAS 校验先解包 Cordis 可追踪代理（`Symbol.for("cordis.original")`；代理方法 `toString()` 为 `[native code]` 不可直接判断），再在去注释后的真实源码中严格证明：`mutate(ns, ops, expectedRevision)` 把第三参 `expectedRevision` 作为第三实参传给 `this.write(...)`，且 `write` 的 `configEditor.edit` 回调中确有 `expected !== void 0 && descriptor.revision !== expected` 的实际比较并在随后 `change(...)` 前抛出 `SettingsConflictError`。仅同名/参数个数/关键字/注释/宽松正则一律不通过；也支持宿主运行时显式可信 attestation（仅 `runtime.settingsWriteAttestation:"dsh-settings-cas-v1"`，须由宿主核验已安装 `@deepseek-ai/dsh-settings` 契约后注入）；未知代际保持只读。
 - 字段可写还要求：命名空间 `view.complete=true`；不是专用页/桌面自定义页/模型提供商等排除入口（`editor!=="dynamic"`、`desktopUi==="known"`、`ns` 以 `llm-` 开头或专用名单）；字段为 `role=plain`、可读、非 hidden/业务对象/策略拒绝/未知形状，且自身及所有祖先在对象链上；仅标量叶 `writable:true`、`allowedOps:["set","unset"]`；容器字段本身不可整体写（T9）。
-- 风险/确认：宿主写入策略表（版本 1，随策略版本 4）覆盖权限/安全、网络/代理、更新源、路径/URL、headers/凭据、脚本/工具、删除/恢复覆盖等类别；已知内置命名空间只有在 `configEditor.entries()` 中该 ns 唯一对应 `@deepseek-ai/dsh-*` 包名时才算可信（`normal`），同名但包归属未证明标 `packageUnverified`+`sensitive`+强化确认；未知第三方默认 `thirdPartyUnclassified`+`sensitive`+强化确认；`risk` 元数据不是读/写授权。
+- 风险/确认：宿主写入策略表（`HOST_SETTINGS_V2_WRITE_POLICY.version=2`）覆盖权限/安全、网络/代理、更新源、路径/URL、headers/凭据、脚本/工具、删除/恢复覆盖等类别。**可信来源必须是显式映射**（`HOST_SETTINGS_V2_TRUSTED_WRITE_POLICY`：可信 bundle 来源 + 具体包名 + entry/ns + 路径模板 + 动作，且来源在 `profileContext.startedBundles`），缺任一条件默认 `sensitive`+`strong`（`writeIdentityUnproven`/`packageUnverified`/`thirdPartyUnclassified`）；**仅同 ID entry 的 `options.name` 前缀/同名包不构成可信证明**。字段/路径动作身份（source、package、rule、pathTemplate、action）纳入 prepare 票据摘要，身份变化后旧票据必须重新 prepare（403 `confirmation-required`）。**所有 unset/恢复继承动作强制 `sensitive`+`strong`**（`unsetOverride`），即使同字段 set 走普通确认；`risk` 元数据不是读/写授权。
 
 #### 6.35.2 端点与错误
 
@@ -2138,31 +2138,31 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 | `POST /api/host-settings/v2/prepare` | 仅预检范围/策略/风险，不写配置、不调用 mutate、不写审计；成功 `{ok:true,contractVersion:2,ticket,expiresAt,requiredConfirmation:"review"\|"strong",riskReasons:[],revision}`。票据随机 60 秒、一次性、内存保存，绑定认证上下文（token 指纹）、epoch、policyVersion、ns、expectedRevision、channel、requestId、**有序**字段/动作摘要；不含/不接受值。 |
 | `POST /api/host-settings/v2/mutate` | 正式提交同信封 + `ticket`、`confirmation`（set 项附同类型 `value`）；成功 `{ok:true,contractVersion:2,requestId,result:"applied",revision,view}`（`view` 为写后重新 describe 的脱敏视图）。写后回读失败仍写成功：`{ok:true,result:"applied",refreshRequired:true}`（无 view）；写已生效但审计终态落盘失败：`503 audit-unavailable` 且 `result:"applied"`（绝不伪报未执行）。 |
 
-- 传输：POST only、显式 `x-mobile-token`（Cookie-only 401）、`application/json`（若带 content-type 非 JSON → 415 `not-json`）、请求体上限 65536B（413 `too-large`）、ops 上限 64（413 `too-large`）；每来源 `prepare`/`mutate` 各 20 次/分钟、全局 200 次/分钟（429 `rate-limited` + `Retry-After: 60`）；所有响应 `no-store`。
-- 请求信封严格白名单：`epoch,policyVersion,requestId,ns,expectedRevision,channel,ops`（mutate 另 `ticket,confirmation`）；`requestId` 为 `[A-Za-z0-9-]{8,64}`，`expectedRevision` 非负整数，`channel:"mutate"`、`ops` 非空；未知键/重复 fieldId/根路径/原型键/祖孙重叠/格式错误 → 400 `malformed`。
+- 传输：POST only、显式 `x-mobile-token`（Cookie-only 401）、**严格 JSON 媒体类型**：`Content-Type` 主类型必须精确为 `application/json`（可带参数如 charset；缺失、`text/plain`、`application/json-patch+json` 等一律 415 `not-json`）、请求体上限 65536B（413 `too-large`）、ops 上限 64（413 `too-large`）；每来源 `prepare`/`mutate` 各 20 次/分钟、全局 200 次/分钟（429 `rate-limited` + `Retry-After: 60`）；所有响应 `no-store`。
+- 请求信封严格白名单：`epoch,policyVersion,requestId,ns,expectedRevision,channel,ops`（mutate 另 `ticket,confirmation`）；`requestId` 必须为严格 UUID（`8-4-4-4-12` 十六进制，版本/变体位合法），`expectedRevision` 非负整数，`channel:"mutate"`、`ops` 非空；未知键/重复 fieldId/根路径/原型键/祖孙重叠/格式错误 → 400 `malformed`。
 - 固定错误体 `{ok:false,contractVersion:2,error,requestId?,fieldErrors?:[{fieldId,code}],latestRevision?,view?,result?,refreshRequired?}`；错误码：
   - 400 `malformed` / 401 `auth-required` / 403 `policy-denied`、`confirmation-required` / 404 `namespace-gone`；
   - 409 `revision-conflict`、`epoch-changed`、`schema-changed`、`request-reused`、`in-progress`；
   - 413 `too-large` / 415 `not-json` / 422 `validation` / 429 `rate-limited` / 503 `capability-unavailable`、`audit-unavailable`、`outcome-unknown`。
-- 409 冲突在仍可读时附最新 `latestRevision` 与重新脱敏的 `view`；不要在旧 fieldId 上强写。字段身份失效/未知 fieldId 用 422 `validation` + `fieldErrors:[{fieldId,code:"unknown-field"}]`；不可写/非标量/专用入口/不完整 namespace → 403 `policy-denied`。
-- 校验（422）：错类型、越界、step、长度、枚举值不在 options、字符串含控制字符/路径/URL/凭据/引用名样内容（与读投影同源）等整批零写；`fieldErrors` 稳定 code（`invalid-type/out-of-range/invalid-step/too-short/too-long/not-in-enum/invalid-value/unknown-field/not-writable`）。
+- 409 冲突在仍可读时附最新 `latestRevision` 与重新脱敏的 `view`；`latestRevision` 与最新 `view.revision` **同源**（有 view 时取 view.revision，仅无 view 时回退宿主 `actual`）；不要在旧 fieldId 上强写。字段身份失效/未知 fieldId 用 422 `validation` + `fieldErrors:[{fieldId,code:"unknown-field"}]`；不可写/非标量/专用入口/不完整 namespace → 403 `policy-denied`。
+- 校验（422）：错类型、越界、step、长度、枚举值不在 options，以及字符串/数字内容安全判定与**读投影同源**（`checkScalarContent`：`scrubScalar` + `isUnsafeScalarString` + trim 后 UTF-16 长度 ≤512；`sk-…`、≥40 令牌、`Server=x;Password=y;`、URL/路径/控制字符/环境变量引用名等均拒绝），任何字段失败整批零写；写入值按读侧规范化（trim）。`fieldErrors` 稳定 code（`invalid-type/out-of-range/invalid-step/too-short/too-long/not-in-enum/invalid-value/unknown-field/not-writable`）。
 
 #### 6.35.3 票据、幂等与原子写
 
-- mutate 在同 ns 串行锁内重新 describe/校验 epoch/policy/revision/字段映射；**一次** `settings.mutate(ns, ops, expectedRevision)`，无跨 ns、无循环多写、无 `update/replace` 回退；写成功后再 describe 生成脱敏 view（不把回读一致当成功依据）。
+- mutate 在同 ns 串行锁内重新解析动态专用页集合、重新 describe/校验 epoch/policy/revision/字段映射；**一次** `settings.mutate(ns, ops, expectedRevision)`，无跨 ns、无循环多写、无 `update/replace` 回退；写成功后再 describe 生成脱敏 view（不把回读一致当成功依据）。锁内消费票据时重新取时判断 60s 过期（排队超过 TTL 不得接受）。
 - 票据在绑定/确认检查通过后消费；错确认、过期、篡改、改字段/动作/requestId、已消费再接新请求 → 403 `confirmation-required`。`requiredConfirmation=strong` 必须提交 `confirmation:"strong"`；normal 可 `"review"`（`"strong"` 亦可）。
-- 认证后按 `authContext+epoch+requestId` 防重（内存，进程随机密钥 HMAC 意图摘要，10 分钟/512 条，不落盘不写审计）：执行中同意图 → 409 `in-progress`；完成后同意图重复 → 只回原结果元数据 + `refreshRequired:true`（不重放旧值/view、不再 mutate）；同 requestId 不同意图 → 409 `request-reused`；重启后旧 epoch/票据/去重失效。
+- 认证后按 `authContext+epoch+requestId` 防重（内存，进程随机密钥 HMAC 意图摘要，10 分钟/512 条，不落盘不写审计）：执行中同意图 → 409 `in-progress`；完成后同意图重复 → 只回原结果元数据 + `refreshRequired:true`（不重放旧值/view、不再 mutate）；同 requestId 不同意图 → 409 `request-reused`；重启后旧 epoch/票据/去重失效。**预检/确认/校验等未调用宿主写的拒绝释放该 requestId**（允许修正后同 ID 重试，与文档一致）；一旦进入宿主写调用后的成功/冲突/unknown 终态则保留去重拒绝重放。
 - 宿主 CAS 错误（`SETTINGS_CONFLICT`）→ 409 `revision-conflict` + 最新 revision/脱敏 view；其它宿主异常/网络中断/无法解析的 5xx → `503 outcome-unknown` + `result:"unknown"`，不自动重试；写后回读失败不改变已生效结论。
 
 #### 6.35.4 写入审计（元数据，不含值）
 
-- 存储：`<profileDir>/mobile-remote/settings-audit/v1.json`（实际 profile 私有数据目录；`mobile-remote/` 与 `settings-audit/` 目录 0700、文件 0600、拒绝符号链接/归属不符/损坏；profile 不可用即审计不可用）。锁内读改写、临时文件原子替换 + fsync。保留最近 **500** 条且不超过 **90 天**（先到者；启动/每次读写清理）。
+- 存储：`<profileDir>/mobile-remote/settings-audit/v1.json`（**仅**当前 `profileContext.dir`，不得回退到更新配置/插件更新目录；`mobile-remote/` 与 `settings-audit/` 目录 0700、文件 0600、拒绝符号链接/归属不符/损坏）。锁内读改写、临时文件原子替换 + fsync（目录 fsync 失败同样 fail-closed）。**每次读改前重新验证目录/文件身份**：文件消失不得当空存储重建，dev/ino 变化/权限/归属异常即关闭写。保留最近 **500** 条终态且不超过 **90 天**（先到者；启动、每次读写及每日定时 `cleanup()` 清理），**未完成 pending 不得被留存/数量淘汰**。
 - `Audit={id,at,source:"mobile"|"mobileDedicated",ns,fields:[{pathTemplate,action}],result,reasonCode?,revisionBefore?,revisionAfter?,requestId}`；只记录规范化元数据，**不记录值、密钥、引用名、摘要、差异、草稿、动态键或原始异常**；`requestId`/`ns`/路径非法时用安全占位（`invalid`/`unknown`）与匿名路径；不使用原始 IP/自由设备名。
-- 生命周期：正式 mutate 在调用宿主前**先持久化 `pending`**（失败则不写并返回 503 `audit-unavailable`）；成功后更新同一记录为 `applied`（附 revisionAfter）；已知拒绝/校验失败/冲突/宿主异常分别写 `rejected`/`validation-failed`/`conflict`/`unknown`（被拒绝请求可单次落终态）；启动遇残留 pending 标 `unknown`+`reasonCode:"process-restart"`（不自动补写）；终态落盘失败保留 pending、关闭后续写（能力握手随即 `scalarWrite:false`），已生效写响应仍带 `result:"applied"`。prepare 与未鉴权流量不写审计。
+- 生命周期：正式 mutate 在调用宿主前**先持久化 `pending`**（失败则不写并返回 503 `audit-unavailable`）；成功后更新同一记录为 `applied`（附 revisionAfter）；已知拒绝/校验失败/冲突/宿主异常分别写 `rejected`/`validation-failed`/`conflict`/`unknown`（被拒绝请求可单次落终态）；**prepare 的任何拒绝路径（malformed/415/413/400/冲突/能力不足）不写审计**；鉴权后 mutate 的路由级拒绝写占位元数据（ns `unknown`、requestId `invalid`），未确认目录前 ns 用 `unknown`，用于审计的 ns 不采信未确认输入。pending 带实例所有权（pid+instanceId）：新实例启动只把**所属实例已死亡/同进程非活跃实例**的 pending 改 `unknown`+`reasonCode:"process-restart"`，仍在执行的另一实例 pending 保持不变（不自动补写）；终态落盘失败保留 pending、关闭后续写（能力握手随即 `scalarWrite:false`），已生效写响应仍带 `result:"applied"`。锁文件带 token/pid，释放校验 dev/ino 与 token 所有权，死 pid 残留锁经原子重命名核验安全清理；锁超时关闭写。
 
 #### 6.35.5 App 行为
 
 - 只有宿主 `writable:true` 且 `allowedOps` 含 `set` 的标量叶显示控件（`string/integer/number/boolean/enum`）；容器/复杂字段/secret/credential-ref/只读占位保持只读。凭据类只显示配置状态。
 - 草稿按命名空间保存在详情页内存（不落盘、不写日志/搜索）；本地校验数字/范围/step/长度/枚举；保存先 `prepare`（不含值、不发 mutate）→ diff 确认弹层（旧值→新值/恢复继承）→ 敏感项（`requiredConfirmation="strong"`）必须勾选风险确认 → `mutate` 带票据/确认/值；成功后清草稿并用返回 view 或刷新显示。
-- 409 冲突弹层提供「保留草稿」「重新加载」「显式覆盖」：保留草稿不丢输入；重新加载/显式覆盖拉取或使用最新 view，按**路径**把草稿映射到新 fieldId/revision，显式覆盖重新 prepare/确认（旧 fieldId/旧票据不可复用）。422 显示字段错误并保留草稿；离线/数据过期禁用保存；`outcome-unknown` 提示结果未知、禁重复提交、不自动重试，刷新核对后恢复；`audit-unavailable + result:applied` 清草稿并提示已生效但后续写入关闭。
+- 409 冲突弹层提供「保留草稿」「重新加载」「显式覆盖」：保留草稿不丢输入；重新加载/显式覆盖拉取或使用最新 view，按**路径**把草稿映射到新 fieldId/revision，显式覆盖重新 prepare/确认（旧 fieldId/旧票据不可复用）。**409 `epoch-changed`/`schema-changed`** 必须重新拉取 capabilities，更新可变 epoch/policyVersion 后再按新握手结果加载最新 view、重基草稿并重新 prepare/确认；握手后 `scalarWrite=false` 则保持禁写并提示。422 显示字段错误并保留草稿；离线/数据过期禁用保存；`outcome-unknown` 提示结果未知、禁重复提交、不自动重试，刷新核对后恢复；`audit-unavailable + result:applied` 清草稿并提示已生效但后续写入关闭。手动刷新先重新握手 capabilities：仅新握手 `scalarWrite=true` 才能解除 capability/audit blocked（普通 describe 刷新不清除 blocked）；旧 blocked 期间若握手仍失败/不可用保持关闭。
 - 入口/旧宿主文案只承诺当前支持的范围（不承诺未实现写能力）；T7 只读发现与旧 `/host-settings` 兼容路径保持不变。

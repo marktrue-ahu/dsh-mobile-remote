@@ -450,3 +450,16 @@
 | 传输与鉴权 | POST only（GET 405）、显式 x-mobile-token（Cookie-only 401）、非 JSON 415、>65536B/超 ops 413、20 次/分钟 per 来源 429+Retry-After、跨站与既有 Host/Origin/口令桶复用 |
 | App Widget/模型 | `flutter test --no-pub test/issue246_host_settings_write_test.dart`：只 writable 标量叶显示控件（只读/密钥/非标量/专用页无控件）；冷启动 scalarWrite=false 无保存栏；草稿→prepare 不含值→diff 确认→强确认勾选→mutate 带值与票据→清草稿刷新；review 确认/取消保留草稿；恢复继承 unset；本地校验拦截不发 prepare；422 fieldErrors 显示并保留草稿不自动重试；409 弹层保留草稿/重新加载（按路径映射新 fieldId/revision）/显式覆盖（重新 prepare+确认）；离线禁写；mutate 网络异常结果未知不自动重试、禁重复提交、刷新恢复；审计异常已生效清草稿/提示/关闭后续写；T7 只读与旧查看器回归（`issue245_host_settings_v2_test.dart`、`issue106_*`） |
 | 未验证 | 真机/真实 DSH 宿主（含真实第三方插件 settings namespace）端到端写入与审计文件实际落盘、TalkBack/软键盘/真机断网切换、并发跨进程审计锁压测；需真机/宿主授权后补验 |
+
+
+### 6.1 审查修复回归（#246 复审）
+
+| 项目 | 内容 |
+|---|---|
+| P0 Cordis 代理 | `test/host-settings-write.test.mjs`：真实 `@deepseek-ai/cordis` `Context`+`Service` 的 `ctx.get("settings")` 代理（方法 `toString()` 为 `[native code]`）解包后严格 CAS 验证通过，capabilities `scalarWrite=true`，prepare→mutate→回读成功；真实已安装 DSH `SettingsForms` 原型离线核验通过 |
+| B1 CAS 证明 | 仅同名/参数个数/关键字/注释/伪造写方法（实际不比较 revision）的 fake 一律 `mutate-cas-unverified` 只读；无宽松正则放行 |
+| P1 写读同源 | `checkScalarContent` 共享：`sk-…`/40+ 令牌/`Server=db;Password=…`/URL/路径/环境变量引用/控制符 → 422 `invalid-value` 整批零写且审计 `validation-failed`；合法 `  hello world  ` trim 后成功、`complete:true`、可继续第二次写入 |
+| B2 身份/动作 | 仅显式 source+package+entry+path+action 且来源在 startedBundles 才 normal；同名前缀/错误包/错误路径/unset 不走可信映射；包/entry 身份变化旧票据 403 需重新 prepare；unset 强制 strong + `unsetOverride`；动态专用页集合锁内复核 403 |
+| 票据/协议 | 锁内排队超 60s 的票据在消费时过期被拒（不调用宿主写）；requestId 非 UUID 400；Content-Type 缺失/非规范 `application/json`→415（prepare 不写审计，mutate 写 rejected 占位 ns=unknown）；prepare malformed/415/413/409 全路径零审计；冲突 latestRevision 与最新 view.revision 同源 |
+| B3 审计 | 另一活跃实例 pending 不被新实例改 unknown；pending 不受 500/90 天留存淘汰；文件被删除/身份变化 fail-closed 不重建；目录 fsync 失败关闭写；死 pid 残留锁原子核验清理；每日/手动 cleanup 清理 90 天；锁释放校验 token/dev/ino |
+| App | `test/issue246_host_settings_write_test.dart`：409 epoch-changed / schema-changed 重新拉 capabilities 更新 epoch/policyVersion 后重基草稿、重新 prepare/确认成功；audit/capability blocked 普通 describe 刷新不清除，刷新重新握手仍 blocked 保持、握手 scalarWrite=true 才解除并恢复控件 |

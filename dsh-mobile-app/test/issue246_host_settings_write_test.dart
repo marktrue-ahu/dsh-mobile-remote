@@ -20,13 +20,20 @@ Future<AppStore> _store() async {
   return store;
 }
 
-HostSettingV2Capabilities _caps({bool scalarWrite = true}) => HostSettingV2Capabilities(
+HostSettingV2Capabilities _caps({
+  bool scalarWrite = true,
+  String epoch = 'epoch-1',
+  int policyVersion = 4,
+  String scalarWriteReason = '',
+}) =>
+    HostSettingV2Capabilities(
       valid: true,
       contractVersion: 2,
-      epoch: 'epoch-1',
-      policyVersion: 4,
+      epoch: epoch,
+      policyVersion: policyVersion,
       dynamicRead: true,
       scalarWrite: scalarWrite,
+      reasons: scalarWriteReason.isEmpty ? const {} : {'scalarWrite': scalarWriteReason},
     );
 
 HostSettingV2Field _field({
@@ -144,10 +151,12 @@ HostSettingV2View _view({
   bool complete = true,
   String editor = 'dynamic',
   String desktopUi = 'unknown',
+  String epoch = 'epoch-1',
+  int policyVersion = 4,
 }) =>
     HostSettingV2View(
-      epoch: 'epoch-1',
-      policyVersion: 4,
+      epoch: epoch,
+      policyVersion: policyVersion,
       ns: 'aten-notes',
       title: '第三方笔记',
       revision: revision,
@@ -207,10 +216,12 @@ Map<String, dynamic> _prepared({
 
 class _FakeWriteDataSource implements HostSettingV2DataSource {
   HostSettingV2View view;
+  HostSettingV2Capabilities Function()? capsHandler;
   Future<HostSettingV2View> Function(String ns)? describeHandler;
   Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? prepareHandler;
   Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? mutateHandler;
   int describeCalls = 0;
+  int capsCalls = 0;
   int prepareCalls = 0;
   int mutateCalls = 0;
   final List<Map<String, dynamic>> prepareBodies = [];
@@ -219,7 +230,10 @@ class _FakeWriteDataSource implements HostSettingV2DataSource {
   _FakeWriteDataSource(this.view);
 
   @override
-  Future<HostSettingV2Capabilities> fetchCapabilities() async => _caps();
+  Future<HostSettingV2Capabilities> fetchCapabilities() async {
+    capsCalls += 1;
+    return capsHandler?.call() ?? _caps();
+  }
 
   @override
   Future<HostSettingV2Page> fetchNamespaces({int limit = 50, String? cursor}) async => HostSettingV2Page(
@@ -310,6 +324,94 @@ Future<void> _tap(WidgetTester tester, Finder finder) async {
   await _reveal(tester, finder);
   await tester.tap(finder);
   await tester.pump();
+}
+
+Future<void> _runCapabilityConflictRecovery(WidgetTester tester, String code) async {
+  final caps1 = _caps();
+  final caps2 = _caps(epoch: 'epoch-2', policyVersion: 5);
+  final newView = _view(
+    revision: 4,
+    epoch: 'epoch-2',
+    policyVersion: 5,
+    fields: _withSuffix(_editableFields(titleValue: 'new-server-title'), '_r4'),
+  );
+  final fake = _FakeWriteDataSource(_view(revision: 3));
+  fake.capsHandler = () => caps2;
+  var mutateAttempts = 0;
+  fake.mutateHandler = (body) async {
+    mutateAttempts += 1;
+    if (mutateAttempts == 1) {
+      throw ApiException(
+        code,
+        status: 409,
+        code: code,
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': code,
+          'requestId': body['requestId'],
+        },
+      );
+    }
+    return {
+      'ok': true,
+      'contractVersion': 2,
+      'requestId': body['requestId'],
+      'result': 'applied',
+      'refreshRequired': true,
+    };
+  };
+  var describeAttempts = 0;
+  fake.describeHandler = (ns) async {
+    describeAttempts += 1;
+    if (describeAttempts == 1) return fake.view;
+    fake.view = newView;
+    return newView;
+  };
+  await _pump(tester, fake, caps: caps1);
+  final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+  await _reveal(tester, editor);
+  await tester.enterText(editor, 'recover-draft');
+  await tester.pump();
+  final save = find.byKey(const ValueKey('host-settings-v2-save'));
+  await _reveal(tester, save);
+  await tester.tap(save);
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+  await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+  await tester.pump();
+  await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+  expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget, reason: code);
+  await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-overwrite')));
+  await tester.pumpAndSettle();
+  expect(fake.capsCalls, greaterThanOrEqualTo(1), reason: '409 $code 必须重新握手 capabilities');
+  expect(fake.prepareCalls, 2);
+  final secondPrepare = fake.prepareBodies[1];
+  expect(secondPrepare['epoch'], 'epoch-2');
+  expect(secondPrepare['policyVersion'], 5);
+  expect(secondPrepare['expectedRevision'], 4);
+  final preparedOps = (secondPrepare['ops'] as List).cast<Map>();
+  expect(preparedOps.single['fieldId'], 'f_title_r4');
+  expect(find.byKey(const ValueKey('host-settings-v2-confirm-dialog')), findsOneWidget);
+  expect(find.textContaining('recover-draft'), findsWidgets, reason: '冲突重基后草稿保留');
+  await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+  await tester.pump();
+  await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 50));
+  expect(fake.mutateCalls, 2);
+  final secondMutate = fake.mutateBodies[1];
+  expect(secondMutate['epoch'], 'epoch-2');
+  expect(secondMutate['policyVersion'], 5);
+  final mutateOps = (secondMutate['ops'] as List).cast<Map>();
+  expect(mutateOps.single['fieldId'], 'f_title_r4');
+  expect(mutateOps.single['value'], 'recover-draft');
+  await tester.pump(const Duration(milliseconds: 50));
+  await tester.pump(const Duration(milliseconds: 50));
+  expect(find.byKey(const ValueKey('host-settings-v2-write-notice')), findsOneWidget);
+  expect(tester.takeException(), isNull);
 }
 
 void main() {
@@ -976,6 +1078,69 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('host-settings-v2-confirm-dialog')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('409 epoch-changed：重新握手 capabilities 更新 epoch/policyVersion 后重基草稿、重新 prepare/确认并成功', (tester) async {
+    await _runCapabilityConflictRecovery(tester, 'epoch-changed');
+  });
+
+  testWidgets('409 schema-changed：重新握手 capabilities 更新 epoch/policyVersion 后重基草稿、重新 prepare/确认并成功', (tester) async {
+    await _runCapabilityConflictRecovery(tester, 'schema-changed');
+  });
+
+  testWidgets('审计/能力 blocked：仅 describe 刷新不清除；重新握手仍 blocked 保持，握手恢复后才解除', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    fake.mutateHandler = (body) async {
+      throw ApiException(
+        'audit-unavailable',
+        status: 503,
+        code: 'audit-unavailable',
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'audit-unavailable',
+          'requestId': body['requestId'],
+          'result': 'applied',
+          'refreshRequired': true,
+        },
+      );
+    };
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'blocked-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    // 内部 _load() 只刷新 describe，未重新握手，不得清除 blocked
+    expect(fake.capsCalls, 0);
+    expect(find.byKey(const ValueKey('host-settings-v2-write-closed')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-write-notice')), findsOneWidget);
+    // 刷新：重新握手仍返回 scalarWrite=false → 保持 blocked
+    fake.capsHandler = () => _caps(scalarWrite: false, scalarWriteReason: 'audit-unavailable');
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-detail-refresh')));
+    await tester.pumpAndSettle();
+    expect(fake.capsCalls, greaterThanOrEqualTo(1));
+    expect(find.byKey(const ValueKey('host-settings-v2-write-closed')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsNothing, reason: '握手 scalarWrite=false 时不显示写控件');
+    // 再次刷新：握手恢复 scalarWrite=true → 才解除 blocked 并恢复编辑控件
+    fake.capsHandler = () => _caps();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-detail-refresh')));
+    await tester.pumpAndSettle();
+    expect(fake.capsCalls, greaterThanOrEqualTo(2));
+    expect(find.byKey(const ValueKey('host-settings-v2-write-closed')), findsNothing);
+    await _reveal(tester, find.byKey(const ValueKey('host-settings-v2-edit-f_title')));
+    expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

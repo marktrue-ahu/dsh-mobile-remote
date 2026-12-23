@@ -646,10 +646,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   bool _saving = false;
   bool _outcomeUnknown = false;
   bool _capabilityBlocked = false;
+  late HostSettingV2Capabilities _caps;
 
   @override
   void initState() {
     super.initState();
+    _caps = widget.capabilities;
     unawaited(_load(initial: true));
   }
 
@@ -676,7 +678,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
 
   List<HostSettingV2Field> _editableFields(HostSettingV2View view) => [
         for (final field in _walkFields(view.fields))
-          if (field.isEditableScalar && widget.capabilities.scalarWrite) field,
+          if (field.isEditableScalar && _caps.scalarWrite) field,
       ];
 
   Map<String, HostSettingV2Field> _fieldByPath(HostSettingV2View view) {
@@ -695,7 +697,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   bool _controlsEnabled(HostSettingV2View view) =>
-      widget.capabilities.scalarWrite &&
+      _caps.scalarWrite &&
       _staleKind.isEmpty &&
       !_outcomeUnknown &&
       !_capabilityBlocked &&
@@ -723,7 +725,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       if (view.ns != widget.namespace.ns) {
         throw const FormatException('describe-namespace-mismatch');
       }
-      if (widget.capabilities.epoch.isNotEmpty && view.epoch != widget.capabilities.epoch) {
+      if (_caps.epoch.isNotEmpty && view.epoch != _caps.epoch) {
         throw const FormatException('epoch-changed');
       }
       _disposeControllers();
@@ -734,9 +736,67 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _errorKind = '';
         _staleKind = '';
         _fieldErrors.clear();
-        _writeError = '';
+        _writeError = _capabilityBlocked ? _writeError : '';
         _outcomeUnknown = false;
-        _capabilityBlocked = false;
+        _pruneDraftsFor(view);
+      });
+    } catch (error) {
+      if (!mounted) return;
+      final kind = _classifyDetailError(error);
+      setState(() {
+        _loading = false;
+        _refreshing = false;
+        if (_view != null) {
+          _staleKind = kind;
+        } else {
+          _errorKind = kind;
+        }
+      });
+    }
+  }
+
+  Future<void> _refreshAll() async {
+    if (!mounted) return;
+    setState(() {
+      _loading = _view == null;
+      _refreshing = _view != null;
+      if (_view == null) {
+        _errorKind = '';
+        _staleKind = '';
+      }
+    });
+    try {
+      final caps = await widget.dataSource.fetchCapabilities();
+      if (!mounted) return;
+      _caps = caps;
+      setState(() {
+        // 只有主动重新握手才允许解除 capability/audit blocked；describe 刷新本身不清除。
+        if (_caps.scalarWrite) {
+          _capabilityBlocked = false;
+          if (_writeError == 'capability-unavailable' || _writeError == 'audit-unavailable') _writeError = '';
+        } else {
+          _capabilityBlocked = true;
+          _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+        }
+      });
+      final view = await widget.dataSource.fetchDescribe(widget.namespace.ns);
+      if (!mounted) return;
+      if (view.ns != widget.namespace.ns) {
+        throw const FormatException('describe-namespace-mismatch');
+      }
+      if (_caps.epoch.isNotEmpty && view.epoch != _caps.epoch) {
+        throw const FormatException('epoch-changed');
+      }
+      _disposeControllers();
+      setState(() {
+        _view = view;
+        _loading = false;
+        _refreshing = false;
+        _errorKind = '';
+        _staleKind = '';
+        _fieldErrors.clear();
+        _outcomeUnknown = false;
+        if (!_capabilityBlocked) _writeError = '';
         _pruneDraftsFor(view);
       });
     } catch (error) {
@@ -829,7 +889,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Widget? _buildEditor(HostSettingV2Field field, bool controlsEnabled) {
-    if (!field.isEditableScalar || !widget.capabilities.scalarWrite) return null;
+    if (!field.isEditableScalar || !_caps.scalarWrite) return null;
     final key = _pathKeyOf(field.path);
     final draft = _drafts[key];
     final errorCode = _fieldErrors[field.fieldId];
@@ -929,7 +989,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final ops = <_PreparedOp>[];
     for (final entry in _drafts.entries) {
       final field = fieldsByPath[entry.key];
-      if (field == null || !field.isEditableScalar || !widget.capabilities.scalarWrite) {
+      if (field == null || !field.isEditableScalar || !_caps.scalarWrite) {
         setState(() {
           _fieldErrors.clear();
           _writeError = 'draft-stale';
@@ -1043,8 +1103,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final revision = view.revision;
     if (revision == null) return;
     final prepareBody = <String, dynamic>{
-      'epoch': widget.capabilities.epoch,
-      'policyVersion': widget.capabilities.policyVersion,
+      'epoch': _caps.epoch,
+      'policyVersion': _caps.policyVersion,
       'requestId': requestId,
       'ns': view.ns,
       'expectedRevision': revision,
@@ -1277,7 +1337,24 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Future<bool> _rebaseKeepingDrafts(HostSettingV2WriteError writeError) async {
+    final needsRehandshake = writeError.code == 'epoch-changed' ||
+        writeError.code == 'schema-changed';
     HostSettingV2View? latest = writeError.latestView;
+    if (needsRehandshake) {
+      try {
+        final caps = await widget.dataSource.fetchCapabilities();
+        if (!mounted) return false;
+        _caps = caps;
+        latest = null;
+      } catch (error) {
+        if (!mounted) return false;
+        setState(() {
+          _writeError = 'reload-failed';
+          if (_classifyDetailError(error) == 'offline') _staleKind = 'offline';
+        });
+        return false;
+      }
+    }
     if (latest == null) {
       try {
         latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
@@ -1295,7 +1372,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       setState(() => _writeError = 'reload-failed');
       return false;
     }
-    if (widget.capabilities.epoch.isNotEmpty && latest.epoch != widget.capabilities.epoch) {
+    if (_caps.epoch.isNotEmpty && latest.epoch != _caps.epoch) {
       setState(() => _writeError = 'reload-failed');
       return false;
     }
@@ -1309,7 +1386,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _fieldErrors.clear();
       _writeError = '';
       _outcomeUnknown = false;
-      _capabilityBlocked = false;
+      if (_caps.scalarWrite) {
+        _capabilityBlocked = false;
+      } else {
+        _capabilityBlocked = true;
+        _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+      }
       _pruneDraftsFor(latest!);
     });
     return true;
@@ -1524,7 +1606,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
               key: const ValueKey('host-settings-v2-detail-refresh'),
               tooltip: L10n.t('刷新', 'Refresh'),
               icon: const Icon(Icons.refresh),
-              onPressed: () => unawaited(_load()),
+              onPressed: () => unawaited(_refreshAll()),
             ),
         ],
       ),
@@ -1553,7 +1635,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final view = _view;
     if (view == null) return const SizedBox.shrink();
     final editableFields = _editableFields(view);
-    final editableMode = widget.capabilities.scalarWrite && editableFields.isNotEmpty;
+    final editableMode = _caps.scalarWrite && editableFields.isNotEmpty;
     final fields = <Widget>[];
     for (final field in view.fields) {
       final built = _buildFieldTree(field, view.ns, view.displayTitle);
@@ -1589,14 +1671,14 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         ),
     ];
     final list = RefreshIndicator(
-      onRefresh: () => _load(),
+      onRefresh: () => _refreshAll(),
       child: ListView(
         key: PageStorageKey<String>('host-settings-v2-detail-${view.ns}'),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _SummaryCard(
             targetName: _targetComputerName(widget.store),
-            dshVersion: widget.capabilities.dshVersion,
+            dshVersion: _caps.dshVersion,
             ns: view.ns,
             badges: [
               if (view.isDedicated) L10n.t('由专用页面管理', 'Managed by a dedicated page'),

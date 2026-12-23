@@ -494,6 +494,7 @@ class HostSettingV2Capabilities {
       scalarWrite || structuredWrite || secretWrite || credentialWrite;
 
   String get dynamicReadReason => reasons['dynamicRead'] ?? '';
+  String get scalarWriteReason => reasons['scalarWrite'] ?? '';
 
   factory HostSettingV2Capabilities.fromJson(Object? json) {
     if (json is! Map) return const HostSettingV2Capabilities();
