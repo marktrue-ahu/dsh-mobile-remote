@@ -532,6 +532,49 @@ void main() {
       expect(find.text('部分不可用'), findsWidgets);
       expect(tester.takeException(), isNull);
     });
+
+    testWidgets('详情：结构不完整但有可用字段 → 显示字段与部分投影提示；策略拒绝字段占位', (tester) async {
+      final views = {
+        'partial-ns': _view('partial-ns', title: '部分字段', complete: false, fields: [
+          _field(fieldId: 'f_ok', path: const ['title'], title: '标题', value: '仍可读的值'),
+          _field(
+            fieldId: 'f_policy',
+            path: const ['clientSecret'],
+            title: 'Client Secret',
+            readable: false,
+            hasValue: false,
+            readOnlyReason: 'policy-denied',
+          ),
+        ]),
+      };
+      final fake = _FakeV2(namespaces: [_ns('partial-ns', title: '部分字段')], views: views);
+      await _pump(tester, fake);
+      await tester.tap(find.byKey(const ValueKey('host-settings-v2-ns-partial-ns')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('host-settings-v2-detail-partial')), findsOneWidget);
+      expect(find.textContaining('部分字段未完整投影'), findsOneWidget);
+      expect(find.text('仍可读的值'), findsOneWidget);
+      expect(find.text('敏感策略 · 不可读'), findsWidgets);
+      expect(find.text('部分不可用'), findsWidgets);
+      expect(find.byType(Switch), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('详情 404 namespace-gone → 「设置已不可用 / 返回列表」，不误报升级插件', (tester) async {
+      final fake = _FakeV2(namespaces: [_ns('gone-ns', title: '已移除设置')]);
+      fake.describeHandler = (ns) async => throw ApiException('namespace-gone', status: 404, code: 'namespace-gone');
+      await _pump(tester, fake);
+      await tester.tap(find.byKey(const ValueKey('host-settings-v2-ns-gone-ns')));
+      await tester.pumpAndSettle();
+      expect(find.text('设置已不可用'), findsOneWidget);
+      expect(find.text('返回列表'), findsOneWidget);
+      expect(find.textContaining('升级'), findsNothing);
+      expect(find.textContaining('不支持查看设置'), findsNothing);
+      await tester.tap(find.text('返回列表'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('host-settings-v2-ns-gone-ns')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
   });
 
   group('握手与降级', () {
@@ -547,6 +590,44 @@ void main() {
       expect(find.textContaining('当前电脑端插件仅支持只读查看'), findsOneWidget);
       expect(find.text('联网搜索'), findsOneWidget);
       expect(find.text('deepseek-v4-flash'), findsOneWidget);
+      expect(find.byType(Switch), findsNothing);
+      expect(find.text('保存'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('旧宿主回退仅有失败命名空间（matched==0）→ 失败卡不被空态隐藏', (tester) async {
+      final fake = _FakeV2(caps: _caps(dynamicRead: false));
+      await _pump(tester, fake, legacyLoader: () async => HostSettingsView(
+        supported: true,
+        complete: true,
+        whitelistVersion: 1,
+        generatedAt: '2026-12-23T00:00:00.000Z',
+        dshVersion: '0.2.2-rc.5',
+        pluginVersion: '3.4.2-alpha.2',
+        groups: const [],
+        namespaces: const [
+          HostSettingNamespace(ns: 'broken-ns', title: '损坏的设置', complete: false),
+        ],
+      ));
+      expect(find.textContaining('损坏的设置'), findsOneWidget);
+      expect(find.textContaining('设置不可用'), findsOneWidget);
+      expect(find.text('没有匹配的设置项'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('宿主声明 anyWrite=true 时本切片仍固定只读，不显示可修改/写控件', (tester) async {
+      final fake = _FakeV2(
+        caps: _caps(anyWrite: true),
+        namespaces: [_ns('aten-notes', title: '第三方笔记')],
+        views: {'aten-notes': _view('aten-notes', title: '第三方笔记', fields: [_field(value: 'v')])},
+      );
+      await _pump(tester, fake);
+      expect(find.text('可修改'), findsNothing);
+      expect(find.text('只读'), findsWidgets);
+      await tester.tap(find.byKey(const ValueKey('host-settings-v2-ns-aten-notes')));
+      await tester.pumpAndSettle();
+      expect(find.text('可修改'), findsNothing);
+      expect(find.text('只读'), findsWidgets);
       expect(find.byType(Switch), findsNothing);
       expect(find.text('保存'), findsNothing);
       expect(tester.takeException(), isNull);

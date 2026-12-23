@@ -49,6 +49,13 @@ String _classifyError(Object error) {
   return 'server';
 }
 
+String _classifyDetailError(Object error) {
+  if (error is ApiException && (error.status == 404 || error.code == 'namespace-gone')) {
+    return 'gone';
+  }
+  return _classifyError(error);
+}
+
 String _errorTitle(String kind) => switch (kind) {
   'auth' => L10n.t('访问口令未通过验证', 'Authentication failed'),
   'denied' => L10n.t('电脑端拒绝了设置读取请求', 'The computer denied the settings request'),
@@ -56,6 +63,7 @@ String _errorTitle(String kind) => switch (kind) {
   'offline' => L10n.t('无法连接电脑端', 'Cannot reach the computer'),
   'invalid' => L10n.t('电脑端返回了无法识别的设置数据', 'The computer returned unrecognized settings data'),
   'unsupported' => L10n.t('当前电脑端不支持查看设置', 'This computer does not support viewing settings'),
+  'gone' => L10n.t('设置已不可用', 'Setting unavailable'),
   _ => L10n.t('读取电脑端设置失败', 'Failed to read computer settings'),
 };
 
@@ -66,6 +74,7 @@ String _errorHint(String kind) => switch (kind) {
   'offline' => L10n.t('请检查连接后重试', 'Check the connection and retry'),
   'invalid' => L10n.t('请升级电脑端插件或稍后重试', 'Update the plugin on the computer or retry later'),
   'unsupported' => L10n.t('请升级电脑端插件后重试', 'Update the plugin on the computer and retry'),
+  'gone' => L10n.t('该设置命名空间可能已被移除或禁用，请返回列表', 'This settings namespace may have been removed or disabled; return to the list'),
   _ => L10n.t('请稍后重试', 'Try again later'),
 };
 
@@ -260,11 +269,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
   Widget build(BuildContext context) {
     final badge = _legacyMode
         ? L10n.t('只读', 'Read-only')
-        : (_partial
-            ? L10n.t('部分不可用', 'Partially unavailable')
-            : ((_caps?.anyWrite ?? false)
-                ? L10n.t('可修改', 'Editable')
-                : L10n.t('只读', 'Read-only')));
+        : (_partial ? L10n.t('部分不可用', 'Partially unavailable') : L10n.t('只读', 'Read-only'));
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
@@ -337,8 +342,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
             targetName: _targetComputerName(widget.store),
             dshVersion: _caps?.dshVersion ?? '',
             badges: [
-              if (_caps?.anyWrite == true) L10n.t('可修改', 'Editable')
-              else L10n.t('只读', 'Read-only'),
+              L10n.t('只读', 'Read-only'),
               if (_partial) L10n.t('部分不可用', 'Partially unavailable'),
             ],
           ),
@@ -513,7 +517,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
             onSelected: (filter) => setState(() => _filter = filter),
           ),
           const SizedBox(height: 12),
-          if (matched == 0)
+          if (cards.isEmpty && matched == 0)
             _EmptyState(
               text: L10n.t('没有匹配的设置项', 'No matching settings'),
               actionLabel: _query.isNotEmpty ? L10n.t('清除搜索', 'Clear search') : L10n.t('显示全部', 'Show all'),
@@ -596,7 +600,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       });
     } catch (error) {
       if (!mounted) return;
-      final kind = _classifyError(error);
+      final kind = _classifyDetailError(error);
       setState(() {
         _loading = false;
         _refreshing = false;
@@ -634,10 +638,11 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         children: children,
       );
     }
-    if (field.kind == HostSettingV2FieldKind.object ||
-        field.kind == HostSettingV2FieldKind.dict ||
-        field.kind == HostSettingV2FieldKind.array ||
-        field.kind == HostSettingV2FieldKind.union) {
+    if (field.readable &&
+        (field.kind == HostSettingV2FieldKind.object ||
+            field.kind == HostSettingV2FieldKind.dict ||
+            field.kind == HostSettingV2FieldKind.array ||
+            field.kind == HostSettingV2FieldKind.union)) {
       final queryMatches =
           field.matchesQuery(_query, ns: ns, namespaceTitle: nsTitle);
       if (!queryMatches) return null;
@@ -661,9 +666,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         : widget.namespace.displayTitle;
     final badge = _errorKind == 'invalid' || (_view != null && !_view!.complete)
         ? L10n.t('部分不可用', 'Partially unavailable')
-        : (widget.capabilities.anyWrite
-            ? L10n.t('可修改', 'Editable')
-            : L10n.t('只读', 'Read-only'));
+        : L10n.t('只读', 'Read-only');
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
@@ -714,22 +717,22 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       );
     }
     if (_errorKind.isNotEmpty && _view == null) {
+      final gone = _errorKind == 'gone';
       return _ErrorState(
         key: const ValueKey('host-settings-v2-detail-error'),
         title: _errorTitle(_errorKind),
         hint: _errorHint(_errorKind),
+        actionLabel: gone ? L10n.t('返回列表', 'Back to list') : null,
         retryKey: const ValueKey('host-settings-v2-detail-retry'),
-        onRetry: () => unawaited(_load(initial: true)),
+        onRetry: () => gone ? Navigator.of(context).pop() : unawaited(_load(initial: true)),
       );
     }
     final view = _view;
     if (view == null) return const SizedBox.shrink();
     final fields = <Widget>[];
-    if (view.complete) {
-      for (final field in view.fields) {
-        final built = _buildFieldTree(field, view.ns, view.displayTitle);
-        if (built != null) fields.add(built);
-      }
+    for (final field in view.fields) {
+      final built = _buildFieldTree(field, view.ns, view.displayTitle);
+      if (built != null) fields.add(built);
     }
     final hasFields = view.fields.isNotEmpty;
     return RefreshIndicator(
@@ -745,8 +748,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             badges: [
               if (view.isDedicated) L10n.t('由专用页面管理', 'Managed by a dedicated page'),
               if (view.isDesktopKnown) L10n.t('电脑端操作', 'On computer'),
-              if (widget.capabilities.anyWrite) L10n.t('可修改', 'Editable')
-              else L10n.t('只读', 'Read-only'),
+              L10n.t('只读', 'Read-only'),
               if (!view.complete) L10n.t('部分不可用', 'Partially unavailable'),
             ],
           ),
@@ -776,7 +778,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             ),
           ],
           const SizedBox(height: 12),
-          if (!view.complete)
+          if (!view.complete && !hasFields)
             _ErrorState(
               title: L10n.t('该设置命名空间暂不可用', 'This settings namespace is unavailable'),
               hint: L10n.t('请稍后重试', 'Try again later'),
@@ -791,6 +793,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   : L10n.t('此命名空间没有可显示的设置项', 'This namespace has no settings to show'),
             )
           else ...[
+            if (!view.complete) ...[
+              _Banner(
+                key: const ValueKey('host-settings-v2-detail-partial'),
+                text: L10n.t(
+                  '部分字段未完整投影，仅显示可用字段；当前不可写。',
+                  'Some fields could not be fully projected; only available fields are shown and editing is disabled.',
+                ),
+                icon: Icons.error_outline,
+              ),
+              const SizedBox(height: 10),
+            ],
             _SearchBox(
               key: const ValueKey('host-settings-v2-detail-search'),
               controller: _searchController,
@@ -1086,12 +1099,14 @@ class _EmptyState extends StatelessWidget {
 class _ErrorState extends StatelessWidget {
   final String title;
   final String hint;
+  final String? actionLabel;
   final Key? retryKey;
   final VoidCallback onRetry;
   const _ErrorState({
     super.key,
     required this.title,
     required this.hint,
+    this.actionLabel,
     this.retryKey,
     required this.onRetry,
   });
@@ -1113,7 +1128,7 @@ class _ErrorState extends StatelessWidget {
             OutlinedButton(
               key: retryKey,
               onPressed: onRetry,
-              child: Text(L10n.t('重试', 'Retry')),
+              child: Text(actionLabel ?? L10n.t('重试', 'Retry')),
             ),
           ],
         ),

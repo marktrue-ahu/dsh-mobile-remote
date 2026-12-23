@@ -182,6 +182,7 @@ class HostSettingV2Field {
   String get readOnlyLabel => switch (readOnlyReason) {
     'hidden' => L10n.t('仅电脑端可改', 'Desktop only'),
     'business-object' => L10n.t('业务对象 · 电脑端专用', 'Business object · desktop only'),
+    'policy-denied' => L10n.t('敏感策略 · 不可读', 'Restricted by policy'),
     'unsupported-shape' => L10n.t('暂不支持在手机上修改', 'Not supported on phone yet'),
     'dedicated-page' => L10n.t('由专用页面管理', 'Managed by a dedicated page'),
     _ => L10n.t('只读', 'Read-only'),
