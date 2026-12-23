@@ -1,0 +1,705 @@
+// #231 / #245：宿主设置 v2 只读发现（能力握手 / 命名空间 / 详情）的 App 侧模型。
+//
+// 安全契约：
+//   - 只解析版本化白名单形状；未知 kind / role / owner 形状按 fail-closed 降级；
+//   - secret / credential-ref 只保留 configured（true/false/null），永远不保留值、
+//     默认值、继承值或来源；
+//   - hidden / 业务对象 / 不可读字段丢弃 value/default/inherited/children；
+//   - 搜索只匹配标题 / 命名空间 / 字段路径，绝不搜索值、密钥或凭据状态；
+//   - 本切片没有任何写入模型。
+import 'l10n.dart';
+
+enum HostSettingV2Source { user, inherited, schemaDefault, unknown }
+
+String hostSettingV2SourceLabel(HostSettingV2Source source) => switch (source) {
+  HostSettingV2Source.user => L10n.t('用户覆盖', 'Overridden'),
+  HostSettingV2Source.inherited => L10n.t('组合默认', 'Composed'),
+  HostSettingV2Source.schemaDefault => L10n.t('默认值', 'Default'),
+  HostSettingV2Source.unknown => L10n.t('未知', 'Unknown'),
+};
+
+enum HostSettingV2Filter { all, overridden, delta }
+
+String hostSettingV2FilterLabel(HostSettingV2Filter filter) => switch (filter) {
+  HostSettingV2Filter.all => L10n.t('全部', 'All'),
+  HostSettingV2Filter.overridden => L10n.t('已覆盖', 'Overridden'),
+  HostSettingV2Filter.delta => L10n.t('有默认差异', 'Differs'),
+};
+
+enum HostSettingV2FieldKind {
+  string,
+  integer,
+  number,
+  boolean,
+  enumValue,
+  object,
+  dict,
+  array,
+  union,
+  unsupported,
+}
+
+HostSettingV2FieldKind _kindOf(Object? raw) => switch (raw) {
+  'string' => HostSettingV2FieldKind.string,
+  'integer' => HostSettingV2FieldKind.integer,
+  'number' => HostSettingV2FieldKind.number,
+  'boolean' => HostSettingV2FieldKind.boolean,
+  'enum' => HostSettingV2FieldKind.enumValue,
+  'object' => HostSettingV2FieldKind.object,
+  'dict' => HostSettingV2FieldKind.dict,
+  'array' => HostSettingV2FieldKind.array,
+  'union' => HostSettingV2FieldKind.union,
+  _ => HostSettingV2FieldKind.unsupported,
+};
+
+String hostSettingV2ScalarText(Object? value, {bool emptyAsDash = false}) {
+  if (value == null) return 'null';
+  if (value is String) {
+    if (value.isEmpty) {
+      return emptyAsDash ? '—' : L10n.t('（空）', '(empty)');
+    }
+    return value;
+  }
+  return '$value';
+}
+
+class HostSettingV2Option {
+  final Object? value;
+  final String label;
+  const HostSettingV2Option({required this.value, required this.label});
+
+  static HostSettingV2Option? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final raw = json['value'];
+    if (raw is! String && raw is! num && raw is! bool && raw != null) return null;
+    final label = (json['label'] as String?)?.trim() ?? '';
+    return HostSettingV2Option(
+      value: raw,
+      label: label.isNotEmpty ? label : hostSettingV2ScalarText(raw),
+    );
+  }
+}
+
+class HostSettingV2Field {
+  final String fieldId;
+  final List<String> path;
+  final String title;
+  final String description;
+  final HostSettingV2FieldKind kind;
+
+  /// `plain` / `secret` / `credential-ref` / `unknown`（未知角色按不可读处理）。
+  final String role;
+  final bool hidden;
+  final bool businessObject;
+  final bool readable;
+  final bool writable;
+  final List<String> allowedOps;
+  final Map<String, Object?> constraints;
+  final Object? value;
+  final bool hasValue;
+  final Object? defaultValue;
+  final bool hasDefaultValue;
+  final Object? inheritedValue;
+  final bool hasInheritedValue;
+  final HostSettingV2Source source;
+  final bool? hasUserOverride;
+  final String applies;
+  final String risk;
+  final List<String> riskReasons;
+  final String requiresConfirmation;
+  final String readOnlyReason;
+  final bool? configured;
+  final List<HostSettingV2Field> children;
+  final HostSettingV2Field? item;
+  final List<HostSettingV2Option> options;
+
+  const HostSettingV2Field({
+    required this.fieldId,
+    required this.path,
+    required this.title,
+    this.description = '',
+    this.kind = HostSettingV2FieldKind.unsupported,
+    this.role = 'plain',
+    this.hidden = false,
+    this.businessObject = false,
+    this.readable = false,
+    this.writable = false,
+    this.allowedOps = const [],
+    this.constraints = const {},
+    this.value,
+    this.hasValue = false,
+    this.defaultValue,
+    this.hasDefaultValue = false,
+    this.inheritedValue,
+    this.hasInheritedValue = false,
+    this.source = HostSettingV2Source.unknown,
+    this.hasUserOverride,
+    this.applies = 'unknown',
+    this.risk = 'sensitive',
+    this.riskReasons = const [],
+    this.requiresConfirmation = 'strong',
+    this.readOnlyReason = 'write-unavailable',
+    this.configured,
+    this.children = const [],
+    this.item,
+    this.options = const [],
+  });
+
+  bool get isSecret => role == 'secret';
+  bool get isCredentialRef => role == 'credential-ref';
+  bool get isContainer =>
+      children.isNotEmpty ||
+      item != null ||
+      kind == HostSettingV2FieldKind.object ||
+      kind == HostSettingV2FieldKind.dict ||
+      kind == HostSettingV2FieldKind.array ||
+      kind == HostSettingV2FieldKind.union;
+
+  String get displayTitle {
+    if (title.isNotEmpty) return title;
+    if (path.isNotEmpty) return path.last;
+    return L10n.t('设置项', 'Setting');
+  }
+
+  String get pathLabel => path.join('.');
+
+  String get sourceLabel => hostSettingV2SourceLabel(source);
+
+  String get configuredLabel {
+    if (configured == true) {
+      return isCredentialRef
+          ? L10n.t('已配置', 'Configured')
+          : L10n.t('已设置', 'Set');
+    }
+    if (configured == false) {
+      return isCredentialRef
+          ? L10n.t('未配置', 'Not configured')
+          : L10n.t('未设置', 'Not set');
+    }
+    return L10n.t('未知', 'Unknown');
+  }
+
+  String get readOnlyLabel => switch (readOnlyReason) {
+    'hidden' => L10n.t('仅电脑端可改', 'Desktop only'),
+    'business-object' => L10n.t('业务对象 · 电脑端专用', 'Business object · desktop only'),
+    'unsupported-shape' => L10n.t('暂不支持在手机上修改', 'Not supported on phone yet'),
+    'dedicated-page' => L10n.t('由专用页面管理', 'Managed by a dedicated page'),
+    _ => L10n.t('只读', 'Read-only'),
+  };
+
+  /// 只读展示值；无值时返回 `—`（不把缺失渲染成关闭/空/false）。
+  String get displayValue {
+    if (!hasValue) return '—';
+    return hostSettingV2ScalarText(value, emptyAsDash: true);
+  }
+
+  String? get displayDefaultValue {
+    if (!hasDefaultValue) return null;
+    return hostSettingV2ScalarText(defaultValue);
+  }
+
+  String? get displayInheritedValue {
+    if (!hasInheritedValue) return null;
+    return hostSettingV2ScalarText(inheritedValue);
+  }
+
+  /// 搜索只匹配标题 / 命名空间 / 字段路径；值、默认、密钥状态不参与。
+  bool matchesQuery(String query, {required String ns, String namespaceTitle = ''}) {
+    if (query.isEmpty) return true;
+    final needle = query.toLowerCase();
+    return displayTitle.toLowerCase().contains(needle) ||
+        title.toLowerCase().contains(needle) ||
+        pathLabel.toLowerCase().contains(needle) ||
+        ns.toLowerCase().contains(needle) ||
+        namespaceTitle.toLowerCase().contains(needle);
+  }
+
+  bool matchesFilter(HostSettingV2Filter filter) => switch (filter) {
+    HostSettingV2Filter.all => true,
+    HostSettingV2Filter.overridden =>
+      hasUserOverride == true || source == HostSettingV2Source.user,
+    HostSettingV2Filter.delta =>
+      hasUserOverride == true ||
+          source == HostSettingV2Source.user ||
+          source == HostSettingV2Source.inherited,
+  };
+
+  /// 解析一条字段；形状不合法返回 null（调用方丢弃，不猜）。
+  static HostSettingV2Field? fromJson(Object? json) {
+    final budget = [600];
+    return _fromJson(json, 0, budget);
+  }
+
+  static Object? _safeScalar(Object? raw) {
+    if (raw == null || raw is bool || raw is num || raw is String) return raw;
+    return null;
+  }
+
+  static bool _isScalar(Object? raw) =>
+      raw == null || raw is bool || raw is num || raw is String;
+
+  static HostSettingV2Field? _fromJson(Object? json, int depth, List<int> budget) {
+    if (json is! Map || depth > 24 || budget[0] <= 0) return null;
+    budget[0] -= 1;
+    final fieldId = (json['fieldId'] as String?)?.trim() ?? '';
+    if (fieldId.isEmpty) return null;
+    final rawPath = json['path'];
+    if (rawPath is! List || rawPath.isEmpty || rawPath.length > 32) return null;
+    final path = <String>[];
+    for (final seg in rawPath) {
+      if (seg is! String || seg.isEmpty || seg.length > 200) return null;
+      path.add(seg);
+    }
+    final rawRole = (json['role'] as String?)?.trim() ?? 'plain';
+    final role = switch (rawRole) {
+      '' || 'plain' => 'plain',
+      'secret' => 'secret',
+      'credential-ref' => 'credential-ref',
+      _ => 'unknown',
+    };
+    final kind = _kindOf(json['kind']);
+    final hidden = json['hidden'] == true;
+    final businessObject = json['businessObject'] == true;
+    final readable = json['readable'] == true && role != 'unknown';
+    final writable = json['writable'] == true;
+    final allowedOps = <String>[
+      for (final op in json['allowedOps'] as List? ?? const [])
+        if (op is String) op,
+    ];
+    final rawConstraints = json['constraints'];
+    final constraints = <String, Object?>{};
+    if (rawConstraints is Map) {
+      for (final entry in rawConstraints.entries) {
+        final key = entry.key;
+        final val = entry.value;
+        if (key is String && (val is num || val is bool || val is String)) {
+          constraints[key] = val;
+        }
+      }
+    }
+    final rawOptions = json['options'];
+    final options = <HostSettingV2Option>[];
+    if (kind == HostSettingV2FieldKind.enumValue && rawOptions is List) {
+      for (final raw in rawOptions) {
+        final option = HostSettingV2Option.fromJson(raw);
+        if (option != null) options.add(option);
+      }
+    }
+    final title = (json['title'] as String?)?.trim() ?? '';
+    final description = (json['description'] as String?)?.trim() ?? '';
+    final applies = (json['applies'] as String?)?.trim() ?? 'unknown';
+    final riskRaw = (json['risk'] as String?)?.trim() ?? '';
+    final risk = const {'normal', 'sensitive', 'blocked'}.contains(riskRaw)
+        ? riskRaw
+        : 'sensitive';
+    final riskReasons = <String>[
+      for (final reason in json['riskReasons'] as List? ?? const [])
+        if (reason is String) reason,
+    ];
+    final requiresConfirmationRaw =
+        (json['requiresConfirmation'] as String?)?.trim() ?? '';
+    final requiresConfirmation =
+        requiresConfirmationRaw == 'normal' && risk == 'normal'
+            ? 'normal'
+            : 'strong';
+    final readOnlyReason = (json['readOnlyReason'] as String?)?.trim() ?? '';
+
+    // secret / credential-ref：任何值/默认/继承/子项都不保留。
+    if (role == 'secret' || role == 'credential-ref') {
+      return HostSettingV2Field(
+        fieldId: fieldId,
+        path: path,
+        title: title,
+        description: description,
+        kind: kind == HostSettingV2FieldKind.unsupported
+            ? HostSettingV2FieldKind.string
+            : kind,
+        role: role,
+        hidden: false,
+        businessObject: businessObject,
+        readable: true,
+        writable: writable,
+        allowedOps: allowedOps,
+        applies: applies,
+        risk: 'sensitive',
+        riskReasons: riskReasons,
+        requiresConfirmation: 'strong',
+        readOnlyReason: readOnlyReason.isEmpty ? 'write-unavailable' : readOnlyReason,
+        configured: json['configured'] is bool ? json['configured'] as bool : null,
+      );
+    }
+
+    final mustClear = role != 'plain' ||
+        hidden ||
+        businessObject ||
+        !readable ||
+        kind == HostSettingV2FieldKind.unsupported;
+    final isLeaf = kind == HostSettingV2FieldKind.string ||
+        kind == HostSettingV2FieldKind.integer ||
+        kind == HostSettingV2FieldKind.number ||
+        kind == HostSettingV2FieldKind.boolean ||
+        kind == HostSettingV2FieldKind.enumValue;
+
+    Object? value;
+    var hasValue = false;
+    Object? defaultValue;
+    var hasDefaultValue = false;
+    Object? inheritedValue;
+    var hasInheritedValue = false;
+    if (!mustClear && isLeaf) {
+      if (json.containsKey('value') && _isScalar(json['value'])) {
+        value = _safeScalar(json['value']);
+        hasValue = true;
+      }
+      if (json.containsKey('defaultValue') && _isScalar(json['defaultValue'])) {
+        defaultValue = _safeScalar(json['defaultValue']);
+        hasDefaultValue = true;
+      }
+      if (json.containsKey('inheritedValue') && _isScalar(json['inheritedValue'])) {
+        inheritedValue = _safeScalar(json['inheritedValue']);
+        hasInheritedValue = true;
+      }
+    }
+    final source = mustClear
+        ? HostSettingV2Source.unknown
+        : switch (json['source']) {
+            'user' => HostSettingV2Source.user,
+            'inherited' => HostSettingV2Source.inherited,
+            'default' => HostSettingV2Source.schemaDefault,
+            _ => HostSettingV2Source.unknown,
+          };
+    final hasUserOverride =
+        !mustClear && json['hasUserOverride'] is bool
+            ? json['hasUserOverride'] as bool
+            : null;
+
+    var children = const <HostSettingV2Field>[];
+    if (!mustClear && json['children'] is List) {
+      final parsed = <HostSettingV2Field>[];
+      for (final raw in json['children'] as List) {
+        final child = _fromJson(raw, depth + 1, budget);
+        if (child != null) parsed.add(child);
+      }
+      children = parsed;
+    }
+    HostSettingV2Field? item;
+    if (!mustClear && isLeaf == false && json['item'] is Map) {
+      item = _fromJson(json['item'], depth + 1, budget);
+    }
+
+    return HostSettingV2Field(
+      fieldId: fieldId,
+      path: path,
+      title: title,
+      description: description,
+      kind: kind,
+      role: role,
+      hidden: hidden,
+      businessObject: businessObject,
+      readable: readable,
+      writable: writable,
+      allowedOps: allowedOps,
+      constraints: constraints,
+      value: value,
+      hasValue: hasValue,
+      defaultValue: defaultValue,
+      hasDefaultValue: hasDefaultValue,
+      inheritedValue: inheritedValue,
+      hasInheritedValue: hasInheritedValue,
+      source: source,
+      hasUserOverride: hasUserOverride,
+      applies: applies,
+      risk: risk,
+      riskReasons: riskReasons,
+      requiresConfirmation: requiresConfirmation,
+      readOnlyReason: readOnlyReason.isEmpty ? 'write-unavailable' : readOnlyReason,
+      children: children,
+      item: item,
+      options: options,
+    );
+  }
+}
+
+class HostSettingV2Capabilities {
+  final bool valid;
+  final int contractVersion;
+  final String epoch;
+  final int policyVersion;
+  final bool dynamicRead;
+  final bool scalarWrite;
+  final bool structuredWrite;
+  final bool secretWrite;
+  final bool credentialWrite;
+  final bool auditRead;
+  final Map<String, String> reasons;
+  final int maxOps;
+  final int maxBodyBytes;
+  final int maxDepth;
+  final String dshVersion;
+  final String pluginVersion;
+
+  const HostSettingV2Capabilities({
+    this.valid = false,
+    this.contractVersion = 0,
+    this.epoch = '',
+    this.policyVersion = 0,
+    this.dynamicRead = false,
+    this.scalarWrite = false,
+    this.structuredWrite = false,
+    this.secretWrite = false,
+    this.credentialWrite = false,
+    this.auditRead = false,
+    this.reasons = const {},
+    this.maxOps = 64,
+    this.maxBodyBytes = 65536,
+    this.maxDepth = 12,
+    this.dshVersion = '',
+    this.pluginVersion = '',
+  });
+
+  bool get anyWrite =>
+      scalarWrite || structuredWrite || secretWrite || credentialWrite;
+
+  String get dynamicReadReason => reasons['dynamicRead'] ?? '';
+
+  factory HostSettingV2Capabilities.fromJson(Object? json) {
+    if (json is! Map) return const HostSettingV2Capabilities();
+    final contractVersion = (json['contractVersion'] as num?)?.toInt() ?? 0;
+    if (json['ok'] != true || contractVersion != 2) {
+      return HostSettingV2Capabilities(contractVersion: contractVersion);
+    }
+    final epoch = (json['epoch'] as String?)?.trim() ?? '';
+    if (epoch.isEmpty) return HostSettingV2Capabilities(contractVersion: contractVersion);
+    final features = json['features'];
+    if (features is! Map) return HostSettingV2Capabilities(contractVersion: contractVersion);
+    bool feature(String key) => features[key] == true;
+    final rawReasons = json['reasons'];
+    final reasons = <String, String>{};
+    if (rawReasons is Map) {
+      for (final entry in rawReasons.entries) {
+        if (entry.key is String && entry.value is String) {
+          reasons[entry.key as String] = entry.value as String;
+        }
+      }
+    }
+    final limits = json['limits'];
+    final host = json['host'];
+    int limitOf(String key, int fallback) {
+      if (limits is! Map) return fallback;
+      final value = limits[key];
+      return value is num && value >= 0 ? value.toInt() : fallback;
+    }
+    return HostSettingV2Capabilities(
+      valid: true,
+      contractVersion: contractVersion,
+      epoch: epoch,
+      policyVersion: (json['policyVersion'] as num?)?.toInt() ?? 0,
+      dynamicRead: feature('dynamicRead'),
+      scalarWrite: feature('scalarWrite'),
+      structuredWrite: feature('structuredWrite'),
+      secretWrite: feature('secretWrite'),
+      credentialWrite: feature('credentialWrite'),
+      auditRead: feature('auditRead'),
+      reasons: reasons,
+      maxOps: limitOf('maxOps', 64),
+      maxBodyBytes: limitOf('maxBodyBytes', 65536),
+      maxDepth: limitOf('maxDepth', 12),
+      dshVersion: host is Map ? (host['dshVersion'] as String?)?.trim() ?? '' : '',
+      pluginVersion: host is Map ? (host['pluginVersion'] as String?)?.trim() ?? '' : '',
+    );
+  }
+}
+
+class HostSettingV2Namespace {
+  final String ns;
+  final String title;
+  final int? revision;
+  final bool autoGenerate;
+  final String applies;
+  final String editor;
+  final String desktopUi;
+  final String readOnlyReason;
+  final int fieldCount;
+  final int overrideCount;
+  final int deltaCount;
+
+  const HostSettingV2Namespace({
+    required this.ns,
+    required this.title,
+    this.revision,
+    this.autoGenerate = false,
+    this.applies = 'unknown',
+    this.editor = 'dynamic',
+    this.desktopUi = 'unknown',
+    this.readOnlyReason = '',
+    this.fieldCount = 0,
+    this.overrideCount = 0,
+    this.deltaCount = 0,
+  });
+
+  bool get isDedicated => editor == 'dedicated';
+  bool get isDesktopKnown => desktopUi == 'known';
+  bool get hasError =>
+      readOnlyReason.isNotEmpty && readOnlyReason != 'dedicated-page';
+  String get displayTitle => title.isNotEmpty ? title : ns;
+
+  static HostSettingV2Namespace? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final ns = (json['ns'] as String?)?.trim() ?? '';
+    if (ns.isEmpty) return null;
+    final rawEditor = (json['editor'] as String?)?.trim() ?? '';
+    final editor = const {'dynamic', 'dedicated', 'desktop'}.contains(rawEditor)
+        ? rawEditor
+        : 'dynamic';
+    final rawDesktopUi = (json['desktopUi'] as String?)?.trim() ?? '';
+    final desktopUi = rawDesktopUi == 'known' ? 'known' : 'unknown';
+    final rawRevision = json['revision'];
+    return HostSettingV2Namespace(
+      ns: ns,
+      title: (json['title'] as String?)?.trim() ?? '',
+      revision: rawRevision is num && rawRevision >= 0 ? rawRevision.toInt() : null,
+      autoGenerate: json['autoGenerate'] == true,
+      applies: (json['applies'] as String?)?.trim() ?? 'unknown',
+      editor: editor,
+      desktopUi: desktopUi,
+      readOnlyReason: (json['readOnlyReason'] as String?)?.trim() ?? '',
+      fieldCount: (json['fieldCount'] as num?)?.toInt() ?? 0,
+      overrideCount: (json['overrideCount'] as num?)?.toInt() ?? 0,
+      deltaCount: (json['deltaCount'] as num?)?.toInt() ?? 0,
+    );
+  }
+
+  bool matchesQuery(String query) {
+    if (query.isEmpty) return true;
+    final needle = query.toLowerCase();
+    return displayTitle.toLowerCase().contains(needle) ||
+        ns.toLowerCase().contains(needle);
+  }
+
+  bool matchesFilter(HostSettingV2Filter filter) => switch (filter) {
+    HostSettingV2Filter.all => true,
+    HostSettingV2Filter.overridden => overrideCount > 0,
+    HostSettingV2Filter.delta => deltaCount > 0,
+  };
+}
+
+class HostSettingV2Page {
+  final String epoch;
+  final String generatedAt;
+  final List<HostSettingV2Namespace> items;
+  final String? nextCursor;
+  const HostSettingV2Page({
+    required this.epoch,
+    this.generatedAt = '',
+    this.items = const [],
+    this.nextCursor,
+  });
+
+  factory HostSettingV2Page.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) {
+      throw const FormatException('invalid-namespaces-response');
+    }
+    if ((json['contractVersion'] as num?)?.toInt() != 2) {
+      throw const FormatException('unsupported-contract-version');
+    }
+    final epoch = (json['epoch'] as String?)?.trim() ?? '';
+    if (epoch.isEmpty) throw const FormatException('invalid-namespaces-response');
+    final rawItems = json['items'];
+    if (rawItems is! List) throw const FormatException('invalid-namespaces-response');
+    final items = <HostSettingV2Namespace>[];
+    for (final raw in rawItems) {
+      final ns = HostSettingV2Namespace.fromJson(raw);
+      if (ns != null) items.add(ns);
+    }
+    final cursor = json['nextCursor'];
+    return HostSettingV2Page(
+      epoch: epoch,
+      generatedAt: (json['generatedAt'] as String?)?.trim() ?? '',
+      items: items,
+      nextCursor: cursor is String && cursor.isNotEmpty ? cursor : null,
+    );
+  }
+}
+
+class HostSettingV2View {
+  final String epoch;
+  final int policyVersion;
+  final String ns;
+  final String title;
+  final int? revision;
+  final bool autoGenerate;
+  final String applies;
+  final String editor;
+  final String desktopUi;
+  final bool complete;
+  final String readOnlyReason;
+  final List<HostSettingV2Field> fields;
+
+  const HostSettingV2View({
+    required this.epoch,
+    required this.policyVersion,
+    required this.ns,
+    required this.title,
+    this.revision,
+    this.autoGenerate = false,
+    this.applies = 'unknown',
+    this.editor = 'dynamic',
+    this.desktopUi = 'unknown',
+    this.complete = false,
+    this.readOnlyReason = '',
+    this.fields = const [],
+  });
+
+  bool get isDedicated => editor == 'dedicated';
+  bool get isDesktopKnown => desktopUi == 'known';
+  String get displayTitle => title.isNotEmpty ? title : ns;
+
+  factory HostSettingV2View.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) {
+      throw const FormatException('invalid-describe-response');
+    }
+    if ((json['contractVersion'] as num?)?.toInt() != 2) {
+      throw const FormatException('unsupported-contract-version');
+    }
+    final view = json['view'];
+    if (view is! Map) throw const FormatException('invalid-describe-response');
+    final ns = (view['ns'] as String?)?.trim() ?? '';
+    final epoch = (view['epoch'] as String?)?.trim() ?? '';
+    if (ns.isEmpty || epoch.isEmpty) {
+      throw const FormatException('invalid-describe-response');
+    }
+    final fields = <HostSettingV2Field>[];
+    if (view['fields'] is List) {
+      for (final raw in view['fields'] as List) {
+        final field = HostSettingV2Field.fromJson(raw);
+        if (field != null) fields.add(field);
+      }
+    }
+    final rawRevision = view['revision'];
+    return HostSettingV2View(
+      epoch: epoch,
+      policyVersion: (view['policyVersion'] as num?)?.toInt() ?? 0,
+      ns: ns,
+      title: (view['title'] as String?)?.trim() ?? '',
+      revision: rawRevision is num && rawRevision >= 0 ? rawRevision.toInt() : null,
+      autoGenerate: view['autoGenerate'] == true,
+      applies: (view['applies'] as String?)?.trim() ?? 'unknown',
+      editor: (view['editor'] as String?)?.trim() == 'dedicated'
+          ? 'dedicated'
+          : (view['editor'] as String?)?.trim() == 'desktop'
+              ? 'desktop'
+              : 'dynamic',
+      desktopUi: (view['desktopUi'] as String?)?.trim() == 'known' ? 'known' : 'unknown',
+      complete: view['complete'] == true,
+      readOnlyReason: (view['readOnlyReason'] as String?)?.trim() ?? '',
+      fields: fields,
+    );
+  }
+}
+
+/// 可注入的数据源（生产由 Api 适配；Widget 测试用 fake）。
+abstract class HostSettingV2DataSource {
+  Future<HostSettingV2Capabilities> fetchCapabilities();
+  Future<HostSettingV2Page> fetchNamespaces({int limit = 50, String? cursor});
+  Future<HostSettingV2View> fetchDescribe(String ns);
+}

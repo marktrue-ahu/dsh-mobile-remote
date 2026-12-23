@@ -2092,3 +2092,25 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 选择模式（Git 文件历史）：文字/图片确认统一经 `SessionFilePickTarget` 转换；Git 历史入口只按原仓库/原 ref 查询映射后的相对路径（或 cwd 绝对路径），不猜绝对路径、不切分支；选择模式仍不下载。
 
 > 验证（实现交付时）：`test/file-roots-routes.test.mjs`（真实临时 Git：主/外部/嵌套/子目录/空格换行/游离/locked/prunable/裸/非 Git、各端点、路径守卫与双重编码、符号链接、跨会话/移除/伪造 rootId、旧路由拒 rootId、能力位 bootstrap+hello、超时/输出上限/取消、porcelain 严格解析）；`dsh-mobile-app/test/issue233_*`（根 DTO/展示名/选择转换、Api URI、控制器根切换/回退/迟到响应、widget 控件/只读提示/错误条/320+1.5×/2.0×/深色/英文/选择模式/图片失根、根坐标下载/断点隔离/旧断点升级/恢复选择器）。未验证：真实宿主/真机端到端与视觉截图（需真机）；Windows/macOS 平台不宣告（fail-closed）。
+
+### 6.34 电脑端设置只读发现 v2（GitLab #231 / #245 Slice 1）
+
+**范围**：本切片只做动态只读发现与能力握手，不实现任何写入、密钥写槽或审计端点。旧 `GET/HEAD /m/api/host-settings` 契约（固定白名单只读查看器）保持原样兼容；新端点相对 `${basePath}/api/host-settings/v2`（默认 `/m`）。
+
+| 方法与路径 | 说明 |
+|---|---|
+| `GET/HEAD /api/host-settings/v2/capabilities` | 能力握手：`{ok:true,contractVersion:2,epoch,policyVersion,features,reasons,limits,host}`。`features.dynamicRead` 按当前 `settings.describe` 可用性动态计算；本切片 `scalarWrite/structuredWrite/secretWrite/credentialWrite/auditRead` 恒 `false`。旧宿主/无设置服务时仍 200，`dynamicRead:false` 并给稳定 `reasons.dynamicRead`（`settings-service-missing` / `settings-describe-unavailable` / `settings-describe-threw` / `settings-describe-shape-invalid`）。 |
+| `GET/HEAD /api/host-settings/v2/namespaces?limit=50&cursor=…` | 目录：`{ok:true,contractVersion:2,epoch,generatedAt,items,nextCursor}`。动态发现所有可 `describe({redactSecrets:true})` 的 volatile 命名空间（含 `autoGenerate:false`），按 `ns` 稳定排序；`limit` 1–100（默认 50），游标不透明、带 HMAC 且绑定 `epoch`，篡改/换实例/非法 limit → 400。每个 item：`ns,title,revision,autoGenerate,applies,editor,desktopUi,readOnlyReason?,fieldCount,overrideCount,deltaCount`；不含配置值。`editor`：`dynamic` / `dedicated`（`llm.*.settingsNs` + `permission`、`agent-preset-registry/agent-presets`、`plugin-market`）/ `desktop`；`desktopUi` 只在明确已知自定义桌面页时为 `known`，未知/纯 React/仅 `autoGenerate:false` 为 `unknown`，不伪造页面条目。 |
+| `GET/HEAD /api/host-settings/v2/describe?ns=…` | 详情：`{ok:true,contractVersion:2,view}`。`ns` 必须与当前目录精确匹配；不存在 → 404 `namespace-gone`；重复描述符 → 409 `namespace-ambiguous`；缺 ns → 400 `bad-request`。`view` 含 `epoch,policyVersion,ns,title,revision,autoGenerate,applies,editor,desktopUi,complete,readOnlyReason?,fields[]`。 |
+
+**鉴权与传输**：沿用既有 Host/Origin、口令失败桶与跨站防护；v2 额外要求显式有效 `x-mobile-token` 头（仅 Cookie 不通过，401 `auth-required`）。所有 v2 响应 `cache-control: no-store`；仅 GET/HEAD，其他方法 405 `method-not-allowed`；HEAD 无 body。当前不提供任何 v2 POST/写入路径。
+
+**字段投影（安全边界）**：
+
+- 数据源只用宿主 `settings.describe({redactSecrets:true})`；不通过 `get()`、原始 Config 或 patch 文件补齐。投影失败/描述符缺失按命名空间隔离（`complete:false` + 稳定 `readOnlyReason`，`fields:[]`），不返回半份/未脱敏数据。
+- `Field`：`fieldId`（不透明、绑定 `epoch/ns/revision/schema/policy/路径`，同快照重读稳定）、`path`（段数组；动态账号名/敏感 dict 键匿名成 `*`）、`kind`（`string/integer/number/boolean/enum/object/dict/array/union/unsupported`）、`role`（`plain/secret/credential-ref`）、`title/description`（纯文本、去控制字符/标签、截长）、`constraints`/`options`、`value/defaultValue/inheritedValue`、`source`（`user/inherited/default/unknown`）、`hasUserOverride`、`hidden`、`businessObject`、`readable`、`writable`（本切片恒 false）、`allowedOps`（本切片空）、`applies`、`risk`/`riskReasons`/`requiresConfirmation`、`readOnlyReason`、嵌套 `children`/`item`。
+- `role=secret/credential-ref`：只给 `configured:true/false/null`（未知不是未设置）；省略值/默认/继承/来源/长度/前缀等。`hidden`、业务对象、未知形状/未知角色只给占位 + 只读原因，不展开子树、不输出父对象原值；绝对路径/URL/连接串/凭据值逐字段擦除（`value-redacted`），同级正常字段不受连坐。
+- 风险策略：内置已知命名空间可 `normal`；未知第三方默认 `sensitive`（`thirdPartyUnclassified`），敏感键名（URL/path/headers/credential 等）额外标 `sensitiveField`；hidden/业务对象/未知形状 `blocked`；缺失或未知按 fail-closed。
+- 已知约束：本机 `autoGenerate:false` 不等于存在桌面自定义页；`applies` 归一为 `reportedLive`（`live`）/`reloadPlugin`/`restartHost`/`reconnect`/`unknown`。
+
+**App**：设置 → 通用 → 电脑端设置打开 `HostSettingsV2Screen`（入口标题不再写死只读）。先握手 capabilities：`dynamicRead=true` 时展示列表 → 详情只读；404/405 或明确 `dynamicRead=false` 回退旧 `/api/host-settings` 只读页并显示升级提示；401/403/429/网络/5xx 不当作旧宿主。列表/详情支持搜索（只匹配标题/命名空间/字段路径，不搜值/密钥/状态）、全部/已覆盖/有默认差异筛选、加载/空/错误/离线过期/只读/旧宿主降级状态、已知自定义页「电脑端操作」说明与通用提示；本切片没有任何写控件。`docs/05-test-cases.md` 与 `test/host-settings-v2.test.mjs` / `dsh-mobile-app/test/issue245_host_settings_v2_test.dart` 覆盖。

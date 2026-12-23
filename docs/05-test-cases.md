@@ -428,3 +428,13 @@
 - 修改 App 后：`flutter analyze` → `flutter test`（新增 `test/usage_model_test.dart`；另含 `test/api_logic_test.dart`：多地址合并/轮换、回环与链路本地排除，5 用例；`test/md_link_test.dart`：链接 scheme 白名单；外观相关 `test/skin_home_test.dart` / `test/skin_settings_test.dart`）→ `flutter build apk --release` → 覆盖安装。
 - 修改原生桌面宠物后：`cd dsh-mobile-app/android && ./gradlew :app:testDebugUnitTest --tests "com.dsh.remote.PetAnimationModelTest" --tests "com.dsh.remote.PetStateReducerTest" --tests "com.dsh.remote.UsagePanelModelTest"`（动画状态机 / SSE 状态收敛 / 面板模型）→ 真机冒烟（F-29~F-32 面板区块；F-36 动作、互动、贴边与大小；F-37~F-39 皮肤、图标与前台联动）。
 - 修改原生侧（Kotlin/manifest/资源）后至少跑一次 `./gradlew :app:compileDebugKotlin`，确认 alias/资源引用无编译期断裂（图标与前台联动改动即属此类）。
+
+## 5. 电脑端设置只读发现（GitLab #231 / #245 Slice 1）
+
+| 项目 | 内容 |
+|---|---|
+| 宿主契约 | `node --test test/host-settings-v2.test.mjs`：capabilities 握手与旧宿主/无 settings 降级（`dynamicRead=false` + 稳定原因）；`namespaces` 动态发现第三方命名空间（含 `autoGenerate:false`）、排序、游标绑定 epoch/篡改拒绝、重复描述符 fail-closed；`describe` 字段类型/约束/enum/嵌套 object/dict/array、来源四态（user/inherited/default/unknown）、fieldId 同快照稳定 |
+| 脱敏负例 | secret/credential-ref 只给 `configured`（值/默认/继承/来源/schema 默认旁路全不出现）；hidden/业务对象/未知形状只给占位且不展开子项；绝对路径/URL/连接串/凭据长串逐字段擦除且不回显原文；敏感动态 dict 键匿名 `*`；标题/描述去标签/控制字符并截长 |
+| 传输与兼容 | 只 GET/HEAD，显式 `x-mobile-token`（Cookie-only 401）、POST 等 405、HEAD 无 body、`cache-control: no-store`；旧 `/m/api/host-settings` 白名单只读响应与 405 保持不变；旧宿主 v2 capabilities 200 `dynamicRead=false`、v2 列表 503 |
+| App 模型/Widget | `flutter test --no-pub test/issue245_host_settings_v2_test.dart`：模型丢弃 secret/hidden 值、搜索不搜值；列表展示非白名单第三方命名空间与 `autoGenerate:false`、只读徽标、目标电脑、已知自定义页「电脑端操作」与通用提示、搜索/筛选/空态/加载/错误重试/离线过期横幅；详情字段/来源/默认/secret 状态/复杂递归、无写控件；旧宿主 `dynamicRead=false` 或 404 回退旧只读页 + 升级提示；401/500/网络不伪装旧宿主；320dp + 2.0x + 深色无溢出。旧查看器回归：`issue106_host_settings_view_test.dart` / `issue106_host_settings_model_test.dart` |
+| 未验证 | 真机/真实运行中 DSH 宿主下的第三方插件命名空间实测与截图、TalkBack/键盘/真机网络中断；需真机授权后补验（本切片测试以真实 schema 形状夹具与本地模拟路由覆盖） |

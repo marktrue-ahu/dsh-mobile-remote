@@ -10,6 +10,7 @@
 import 'package:dsh_mobile_app/host_settings.dart';
 import 'package:dsh_mobile_app/l10n.dart';
 import 'package:dsh_mobile_app/screens/host_settings_screen.dart';
+import 'package:dsh_mobile_app/screens/host_settings_v2_screen.dart';
 import 'package:dsh_mobile_app/screens/settings_screen.dart';
 import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
@@ -471,7 +472,7 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('设置页入口：通用 Tab →「电脑端设置（只读）」可达', (tester) async {
+  testWidgets('设置页入口：通用 Tab →「电脑端设置」可达（v2 只读发现页）', (tester) async {
     SharedPreferences.setMockInitialValues({});
     final store = AppStore();
     await store.loadPrefs();
@@ -503,14 +504,14 @@ void main() {
       await tester.pump(const Duration(milliseconds: 60));
     }
     expect(find.byKey(const Key('settings-host-settings')), findsOneWidget);
-    expect(find.text('电脑端设置（只读）'), findsOneWidget);
-    expect(find.textContaining('不修改任何配置'), findsOneWidget);
+    expect(find.text('电脑端设置'), findsWidgets);
+    expect(find.text('查看或修改这台电脑的 DSH 设置'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('settings-host-settings')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 30));
-    // 已 push 只读页（页面自身标题）。
-    expect(find.text('DSH 设置'), findsOneWidget);
+    // 已 push v2 只读发现页（页面自身标题）。
+    expect(find.byType(HostSettingsV2Screen), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
