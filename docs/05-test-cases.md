@@ -463,3 +463,16 @@
 | 票据/协议 | 锁内排队超 60s 的票据在消费时过期被拒（不调用宿主写）；requestId 非 UUID 400；Content-Type 缺失/非规范 `application/json`→415（prepare 不写审计，mutate 写 rejected 占位 ns=unknown）；prepare malformed/415/413/409 全路径零审计；冲突 latestRevision 与最新 view.revision 同源 |
 | B3 审计 | 另一活跃实例 pending 不被新实例改 unknown；pending 不受 500/90 天留存淘汰；文件被删除/身份变化 fail-closed 不重建；目录 fsync 失败关闭写；死 pid 残留锁原子核验清理；每日/手动 cleanup 清理 90 天；锁释放校验 token/dev/ino |
 | App | `test/issue246_host_settings_write_test.dart`：409 epoch-changed / schema-changed 重新拉 capabilities 更新 epoch/policyVersion 后重基草稿、重新 prepare/确认成功；audit/capability blocked 普通 describe 刷新不清除，刷新重新握手仍 blocked 保持、握手 scalarWrite=true 才解除并恢复控件 |
+
+
+### 6.2 第二轮审查回归（#246 reviewer-7 / backend-architect-6）
+
+| 项目 | 内容 |
+|---|---|
+| P2-1 专用页 fail-closed | llm 缺失/抛错/非数组 → prepare 503 且零审计、mutate 503 rejected 占位；prepare 后锁内目录解析抛错 → 503 不写；锁内新增专用 ns → 403 policy-denied；目录不可用不再回落空数组 |
+| P2-2 审计 inode | 移除跨实例 inode 缓存不变量；A/B 同 profile 交替 record/begin/finish 经原子替换全部成功；目录 dev/ino 变化/文件权限变化/文件消失仍 fail-closed |
+| P2-3 实例生命周期 | 审计 `close()` 从 ACTIVE_AUDIT_INSTANCES 移除并接入 `lib/index.js` dispose；同 pid 旧 store close 后新 store init 将旧 pending 标 unknown(process-restart)（测试）；活跃实例 pending 仍不被误改 |
+| B2 entry 来源 | 仅 `startedBundles` 含来源不足；必须 `configEditor.load()` 证明该 bundle 层 patch insert 提供同 id+包 entry；`@deepseek-ai/dsh-web-app → action-cards/enabled` 显式映射 normal/review set 成功集成测试；无 insert 证明/仅前缀/缺来源默认 strong |
+| B3 锁与目录 | 锁释放校验 token/dev/ino；死 pid 锁原子恢复；rename 竞态发现移走新锁时恢复且不删除他人锁；目录身份固定 dev/ino；目录 fsync 失败关闭写；外来活锁超时不删除；均含测试 |
+| B1/P3-2 指纹/attestation | 删除源码正则授权；`verifySettingsCasMethodShape` 仅接受已知 DSH SettingsForms 运行时完整源码指纹（真实安装包夹具 `test/fixtures/dsh-settings-forms-runtime.json`）；真实 Cordis Service/ctx.get 代理解包握手 scalarWrite=true；打包空白变化/关键字伪造 fail-closed 只读；runtime attestation `dsh-settings-cas-v1` 正向 prepare→mutate→审计 applied 集成测试 |
+| P2-4 补齐断言 | 控制符 `\u0000`/换行拒绝、trim 后 512 合法与 513 too-long 边界；文件/dir 身份、目录 fsync、锁所有权/竞态测试与文档对齐 |

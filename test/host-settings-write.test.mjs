@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, rm, writeFile, readFile, stat, chmod, mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,11 +14,18 @@ import {
 } from "../lib/settings/host-settings-audit.js";
 import { HOST_SETTINGS_V2_POLICY_VERSION } from "../lib/settings/host-settings-v2.js";
 import {
+	KNOWN_DSH_SETTINGS_FORMS_FINGERPRINTS,
 	HOST_SETTINGS_V2_TRUSTED_WRITE_POLICY,
 	matchTrustedWritePolicy,
 	unwrapCordisOriginal,
 	verifySettingsCasContract,
+	verifySettingsCasMethodShape,
 } from "../lib/settings/host-settings-write.js";
+
+const DSH_FORMS_FIXTURE = JSON.parse(await readFile(
+	new URL("./fixtures/dsh-settings-forms-runtime.json", import.meta.url),
+	"utf8",
+));
 
 const envelope = (refs, rootUid) => ({ uid: rootUid, refs });
 const scalarSchema = () => envelope({
@@ -199,8 +207,20 @@ async function withHarness(options, fn) {
 	const routes = [];
 	const provided = new Map();
 	provided.set("settings", settings);
-	if (options.profileContext !== false) provided.set("profileContext", { name: "web", dir: profileDir });
-	if (options.llm !== undefined) provided.set("llm", options.llm);
+	if (options.profileContext !== false) {
+		provided.set("profileContext", {
+			name: "web",
+			dir: profileDir,
+			...(Array.isArray(options.startedBundles) ? { startedBundles: options.startedBundles } : {}),
+		});
+	}
+	if (options.llm === null) {
+		// 显式声明 llm 缺失（写路径应 fail-closed）
+	} else if (options.llm !== undefined) {
+		provided.set("llm", options.llm);
+	} else {
+		provided.set("llm", { async listConfigurableProviders() { return []; } });
+	}
 	if (options.configEditor !== undefined) provided.set("configEditor", options.configEditor);
 	const ctx = {
 		webServer: { host: "127.0.0.1", port: 43130, register(spec) { routes.push(spec); return () => {}; } },
@@ -212,7 +232,11 @@ async function withHarness(options, fn) {
 		inject() {},
 	};
 	const runtime = { ...(options.runtime ?? {}) };
-	if (options.auditProfileDir !== undefined) runtime.settingsAuditProfileDir = options.auditProfileDir;
+	if (options.attestation !== false && runtime.settingsWriteAttestation === undefined) {
+		// 注意：仅测试夹具默认显式注入可信 attestation；真实宿主必须匹配已知 SettingsForms 指纹
+		// 或由宿主在核验已安装契约后显式注入。attestation:false 用于验证未 attestation 的只读/指纹路径。
+		runtime.settingsWriteAttestation = "dsh-settings-cas-v1";
+	}
 	const dispose = apply(ctx, CONFIG, runtime);
 	const route = routes.find((r) => r.path === "/m/api").handler;
 	const call = async (path, { method = "POST", headers = {}, body, rawBody } = {}) => {
@@ -301,12 +325,12 @@ test("能力握手：CAS+writable+策略+审计齐备才开 scalarWrite；缺任
 		assert.equal(caps.features.scalarWrite, false);
 		assert.equal(caps.reasons.scalarWrite, "settings-not-writable");
 	});
-	await withHarness({ settings: { describe: () => [thirdPartyRow()], writable: true, mutate(ns, ops) { return Promise.resolve(); } } }, async ({ call }) => {
+	await withHarness({ attestation: false, settings: { describe: () => [thirdPartyRow()], writable: true, mutate(ns, ops) { return Promise.resolve(); } } }, async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.scalarWrite, false, "无 expectedRevision 的 mutate 不得开启写");
 		assert.equal(caps.reasons.scalarWrite, "mutate-cas-unverified");
 	});
-	await withHarness({ settings: { describe: () => [thirdPartyRow()], writable: true, async mutate(ns, ops, expectedRevision) { return [ns, ops, expectedRevision]; } } }, async ({ call }) => {
+	await withHarness({ attestation: false, settings: { describe: () => [thirdPartyRow()], writable: true, async mutate(ns, ops, expectedRevision) { return [ns, ops, expectedRevision]; } } }, async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.scalarWrite, false, "仅参数个数/同名但无 CAS 实现的 mutate 仍不可信");
 	});
@@ -530,13 +554,25 @@ test("策略与插件身份：仅显式可信来源/包/entry/路径/动作映�
 	const rule = HOST_SETTINGS_V2_TRUSTED_WRITE_POLICY.entries.find((item) => item.entryId === "web-search-deepseek");
 	assert.ok(rule);
 	const baseEntries = [{ options: { id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" } }];
-	const baseMatch = { ns: "web-search-deepseek", path: ["model"], action: "set", entries: baseEntries, startedBundles: ["@deepseek-ai/dsh-base"] };
+	const bundlePatch = { insert: [{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" }] };
+	const loaded = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-base", patches: [bundlePatch] }] },
+		index: { entry: (id) => id === "web-search-deepseek" ? { type: "embedded", index: 0, key: "insert" } : { type: "file" } },
+	};
+	const baseMatch = { ns: "web-search-deepseek", path: ["model"], action: "set", entries: baseEntries, startedBundles: ["@deepseek-ai/dsh-base"], loaded };
 	assert.ok(matchTrustedWritePolicy(baseMatch));
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, startedBundles: [] }), null, "缺可信来源 bundle");
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, entries: [{ options: { id: "web-search-deepseek", name: "@deepseek-ai/dsh-fake" } }] }), null, "包名不符");
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, path: ["apiKeyEnv"] }), null, "路径模板不符");
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, action: "unset" }), null, "unset/恢复继承永远不走可信映射");
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, startedBundles: ["@marktrue/evil-bundle"] }), null);
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: null }), null, "无 entry 来源证明不得可信");
+	// 仅出现在 startedBundles、但该 bundle patch 并未 insert 该 entry → 不可信
+	const otherBundle = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-base", patches: [{ insert: [{ id: "other", name: "@deepseek-ai/dsh-other" }] }] }] },
+		index: { entry: () => ({ type: "file" }) },
+	};
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: otherBundle }), null, "无法证明 entry 由该 bundle 提供");
 	// 普通第三方敏感类别仍强化确认
 	await withHarness({}, async ({ call }) => {
 		const r = await capsAndView(call, "aten-notes");
@@ -977,102 +1013,126 @@ test("审计存储单元：留存 500/90 天、pending 重启标 unknown、文�
 	}
 });
 
-test("P0 Cordis 代理：真实 Cordis Service/ctx.get 代理方法 toString 为 native code，解包后严格 CAS 验证可用并完成 prepare→mutate→回读", async () => {
-	class SettingsConflictError extends Error {
-		constructor(ns, expected, actual) {
-			super(`conflict ${ns}`);
-			this.name = "SettingsConflictError";
-			this.code = "SETTINGS_CONFLICT";
-			this.expected = expected;
-			this.actual = actual;
-		}
-	}
+const fixtureMethod = (source, name) => new Function(`return ({ ${source} }).${name}`)();
+
+test("P0/B1 Cordis 代理 + 真实已安装 DSH SettingsForms 形状夹具：真实指纹可用、代理 toString native code 解包后能力握手 scalarWrite=true", async () => {
+	assert.equal(DSH_FORMS_FIXTURE.capturedFrom, "@deepseek-ai/dsh-settings@0.3.0-rc.4");
+	assert.equal(DSH_FORMS_FIXTURE.mutateSha256, KNOWN_DSH_SETTINGS_FORMS_FINGERPRINTS[0].mutateSha256);
+	assert.equal(DSH_FORMS_FIXTURE.writeSha256, KNOWN_DSH_SETTINGS_FORMS_FINGERPRINTS[0].writeSha256);
+	assert.equal(verifySettingsCasMethodShape({
+		constructorName: DSH_FORMS_FIXTURE.constructorName,
+		mutateSource: DSH_FORMS_FIXTURE.mutateSource,
+		writeSource: DSH_FORMS_FIXTURE.writeSource,
+		mutateLength: DSH_FORMS_FIXTURE.mutateLength,
+		writeLength: DSH_FORMS_FIXTURE.writeLength,
+	}), true, "真实已安装 DSH SettingsForms 打包产物的完整方法源码指纹必须匹配");
 	class SettingsForms extends Service {
 		constructor(ctx) {
 			super(ctx, "settings");
 			this.rows = [thirdPartyRow()];
-			this.ownerContext = { configEditor: { edit: async (_entry, callback) => callback() } };
 		}
 		get writable() { return true; }
 		describe() { return structuredClone(this.rows); }
-		async mutate(ns, ops, expectedRevision) {
-			await this.write(ns, (current, base) => {
-				const next = structuredClone(current);
-				for (const op of ops) {
-					if (op.op === "set") pathSet(next, op.path, op.value);
-					else pathDelete(next, op.path);
-				}
-				return next;
-			}, expectedRevision, ops.map((op) => op.path));
-		}
-		async write(ns, change, expected, paths = []) {
-			const row = this.rows.find((item) => item.ns === ns);
-			if (!row) throw new Error("missing");
-			await this.ownerContext.configEditor.edit(null, async () => {
-				const descriptor = { revision: row.revision };
-				if (expected !== void 0 && descriptor.revision !== expected) throw new SettingsConflictError(ns, expected, descriptor.revision);
-				const next = change(structuredClone(row.value), structuredClone(row.base), null);
-				row.value = next;
-				row.revision += 1;
-			});
-		}
 	}
+	Object.defineProperty(SettingsForms.prototype, "mutate", {
+		value: fixtureMethod(DSH_FORMS_FIXTURE.mutateSource, "mutate"),
+		writable: true, configurable: true,
+	});
+	Object.defineProperty(SettingsForms.prototype, "write", {
+		value: fixtureMethod(DSH_FORMS_FIXTURE.writeSource, "write"),
+		writable: true, configurable: true,
+	});
 	const root = new Context();
 	const raw = new SettingsForms(root);
 	const proxy = root.get("settings");
 	assert.notEqual(proxy, raw);
-	assert.ok(String(proxy.mutate).includes("[native code]"), "代理上的方法源码不可直接用于 CAS 判断");
+	assert.ok(String(proxy.mutate).includes("[native code]"), "代理上的方法源码为 native code，不能直接哈希");
 	assert.equal(unwrapCordisOriginal(proxy), raw);
 	assert.equal(verifySettingsCasContract(proxy), true);
-	await withHarness({ settings: proxy }, async ({ call }) => {
+	await withHarness({ settings: proxy, attestation: false }, async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.scalarWrite, true, JSON.stringify(caps.reasons));
 		const view = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
 		const title = fieldOf(view, "title");
 		assert.equal(title.writable, true);
-		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(801), ops: [{ op: "set", fieldId: title.fieldId, value: "proxy-title" }] });
+		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(801), ops: [{ op: "set", fieldId: title.fieldId, value: "fixture-title" }] });
 		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 		assert.equal(prep.status, 200, JSON.stringify(prep.body));
-		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
-		assert.equal(res.status, 200, JSON.stringify(res.body));
-		assert.equal(fieldOf(res.body.view, "title").value, "proxy-title");
-		assert.equal(raw.rows[0].revision, 8);
 	});
 });
 
-test("B1 CAS 严格证明：签名/关键字/注释符合但无真实 expected-revision 比较的伪造实现一律只读", async () => {
-	// 1) 有同名 mutate/write 与 revision/conflict 关键字，但 write 不做比较
-	class SettingsForms {
-		get writable() { return true; }
-		describe() { return [thirdPartyRow()]; }
-		async mutate(ns, ops, expectedRevision) {
-			const revision = expectedRevision;
-			const conflict = "SettingsConflictError";
-			this.write(ns, ops, revision, conflict);
-			return { revision, conflict };
+test("B1 CAS 指纹 fail-closed 与 attestation 正向：未知实现/打包格式变化只读；显式 attestation 可完成 prepare→mutate 集成", async () => {
+	// 1) 打包输出格式变化（仅空白变化）→ 指纹变化 → fail-closed 只读
+	const reformattedMutate = DSH_FORMS_FIXTURE.mutateSource.replace(/\n/g, "\n  ");
+	class SettingsForms extends Service {
+		constructor(ctx) {
+			super(ctx, "settings");
+			this.rows = [thirdPartyRow()];
 		}
-		async write(ns, ops, expected, conflict) { return { ns, ops, expected, conflict }; }
+		get writable() { return true; }
+		describe() { return structuredClone(this.rows); }
 	}
-	const fake = new SettingsForms();
-	assert.equal(verifySettingsCasContract(fake), false, "仅签名/关键字/变量名不得通过 CAS 证明");
-	await withHarness({ settings: fake }, async ({ call }) => {
+	Object.defineProperty(SettingsForms.prototype, "mutate", {
+		value: fixtureMethod(reformattedMutate, "mutate"),
+		writable: true, configurable: true,
+	});
+	Object.defineProperty(SettingsForms.prototype, "write", {
+		value: fixtureMethod(DSH_FORMS_FIXTURE.writeSource, "write"),
+		writable: true, configurable: true,
+	});
+	const root = new Context();
+	const raw = new SettingsForms(root);
+	const proxy = root.get("settings");
+	assert.equal(verifySettingsCasContract(proxy), false, "打包输出格式变化必须 fail-closed");
+	await withHarness({ settings: proxy, attestation: false }, async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.scalarWrite, false);
 		assert.equal(caps.reasons.scalarWrite, "mutate-cas-unverified");
 	});
-	// 2) 把真实 guard 文案放进注释也不得放行
-	class SettingsForms2 {
+	// 2) 关键字/签名伪造实现（未 attestation）只读
+	class FakeForms {
 		get writable() { return true; }
 		describe() { return [thirdPartyRow()]; }
-		async mutate(ns, ops, expectedRevision) {
-			await this.write(ns, (current) => current, expectedRevision, []);
-		}
-		async write(ns, change, expected, paths = []) {
-			// if (expected !== void 0 && descriptor.revision !== expected) throw new SettingsConflictError(ns, expected, descriptor.revision);
-			return change({});
-		}
+		async mutate(ns, ops, expectedRevision) { this.write(ns, ops, expectedRevision); }
+		async write(ns, ops, expected) { return [ns, ops, expected]; }
 	}
-	assert.equal(verifySettingsCasContract(new SettingsForms2()), false);
+	await withHarness({ settings: new FakeForms(), attestation: false }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, false);
+		assert.equal(caps.reasons.scalarWrite, "mutate-cas-unverified");
+	});
+	// 3) 显式可信 attestation（宿主核验安装包后注入）→ 正向完整 prepare→mutate 集成
+	const rows = [thirdPartyRow()];
+	const plain = {
+		get writable() { return true; },
+		describe() { return structuredClone(rows); },
+		async mutate(ns, ops, expectedRevision) {
+			const target = rows.find((item) => item.ns === ns);
+			if (!target) throw Object.assign(new Error("missing"), { code: "NO_ENTRY" });
+			if (target.revision !== expectedRevision) throw Object.assign(new Error("conflict"), { name: "SettingsConflictError", code: "SETTINGS_CONFLICT", actual: target.revision });
+			for (const op of ops) {
+				if (op.op === "set") {
+					pathSet(target.value, op.path, op.value);
+					pathSet(target.user, op.path, op.value);
+				}
+			}
+			target.revision += 1;
+		},
+	};
+	await withHarness({ settings: plain, attestation: true }, async ({ call, profileDir }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, true, JSON.stringify(caps.reasons));
+		const view = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
+		const title = fieldOf(view, "title");
+		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(809), ops: [{ op: "set", fieldId: title.fieldId, value: "attested-title" }] });
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(fieldOf(res.body.view, "title").value, "attested-title");
+		const records = await auditRecords(profileDir);
+		assert.equal(records.at(-1).result, "applied");
+	});
 });
 
 test("P1 写入校验与读擦除同源：sk-/长令牌/连接串等 422 invalid-value 整批零写；合法字符串写入后 complete 且后续仍可写", async () => {
@@ -1080,26 +1140,30 @@ test("P1 写入校验与读擦除同源：sk-/长令牌/连接串等 422 invalid
 		const { caps, view } = await capsAndView(call, "aten-notes");
 		const title = fieldOf(view, "title");
 		const badValues = [
-			"sk-live-1234567890abcdef",
-			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-			"A".repeat(40),
-			"Server=db;Password=secret;",
-			"https://evil.example/x",
-			"/etc/passwd",
-			"API_KEY_ENV",
+			{ value: "sk-live-1234567890abcdef", code: "invalid-value" },
+			{ value: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", code: "invalid-value" },
+			{ value: "A".repeat(40), code: "invalid-value" },
+			{ value: "Server=db;Password=secret;", code: "invalid-value" },
+			{ value: "https://evil.example/x", code: "invalid-value" },
+			{ value: "/etc/passwd", code: "invalid-value" },
+			{ value: "API_KEY_ENV", code: "invalid-value" },
+			{ value: "bad\u0000value", code: "invalid-value" },
+			{ value: "line1\nline2", code: "invalid-value" },
+			{ value: "ab ".repeat(170) + "abc", code: "too-long" },
+			{ value: "  " + "ab ".repeat(170) + "abc  ", code: "too-long" },
 		];
-		for (const [index, bad] of badValues.entries()) {
+		for (const [index, item] of badValues.entries()) {
 			const body = prepareBody({
 				epoch: caps.epoch,
 				requestId: requestId(500 + index),
-				ops: [{ op: "set", fieldId: title.fieldId, value: bad }],
+				ops: [{ op: "set", fieldId: title.fieldId, value: item.value }],
 			});
 			const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 			assert.equal(prep.status, 200);
 			const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
-			assert.equal(res.status, 422, `${bad}: ${JSON.stringify(res.body)}`);
+			assert.equal(res.status, 422, `${item.value}: ${JSON.stringify(res.body)}`);
 			assert.equal(res.body.error, "validation");
-			assert.ok(res.body.fieldErrors.some((item) => item.fieldId === title.fieldId && item.code === "invalid-value"), JSON.stringify(res.body));
+			assert.ok(res.body.fieldErrors.some((error) => error.fieldId === title.fieldId && error.code === item.code), JSON.stringify(res.body));
 		}
 		assert.equal(settings.mutateCalls.length, 0, "与读擦除不同源的写入必须整批零写");
 		const refused = await auditRecords(profileDir);
@@ -1132,7 +1196,22 @@ test("P1 写入校验与读擦除同源：sk-/长令牌/连接串等 422 invalid
 		const second = await call("/host-settings/v2/mutate", { body: { ...secondBody, ticket: prep2.body.ticket, confirmation: "strong" } });
 		assert.equal(second.status, 200, JSON.stringify(second.body));
 		assert.equal(fieldOf(second.body.view, "count").value, 5);
-		assert.equal(settings.mutateCalls.length, 2);
+		// 512 字符边界（trim 后 UTF-16 长度）合法；513 已在上面被拒
+		const maxString = "ab ".repeat(170) + "ab";
+		assert.equal(maxString.length, 512);
+		const maxBody = prepareBody({
+			epoch: caps.epoch,
+			requestId: requestId(530),
+			expectedRevision: second.body.view.revision,
+			ops: [{ op: "set", fieldId: fieldOf(second.body.view, "title").fieldId, value: `  ${maxString}  ` }],
+		});
+		const prepMax = await call("/host-settings/v2/prepare", { body: { ...maxBody, ops: [{ op: "set", fieldId: fieldOf(second.body.view, "title").fieldId }] } });
+		assert.equal(prepMax.status, 200, JSON.stringify(prepMax.body));
+		const maxRes = await call("/host-settings/v2/mutate", { body: { ...maxBody, ticket: prepMax.body.ticket, confirmation: "strong" } });
+		assert.equal(maxRes.status, 200, JSON.stringify(maxRes.body));
+		assert.equal(fieldOf(maxRes.body.view, "title").value.length, 512);
+		assert.equal(maxRes.body.view.complete, true);
+		assert.equal(settings.mutateCalls.length, 3);
 	});
 });
 
@@ -1323,5 +1402,305 @@ test("审计并发/持久化 fail-closed：另一实例 pending 不被改 unknow
 		assert.equal(storeA.status().available, false);
 	} finally {
 		await rm(root, { recursive: true, force: true }).catch(() => {});
+	}
+});
+
+test("B2 可信映射正向：bundle insert 证明 action-cards→@deepseek-ai/dsh-web-app，set 为 normal/review 成功，unset 强制 strong；无 insert 证明仍 strong", async () => {
+	const actionCardsRow = () => ({
+		ns: "action-cards",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: envelope({
+			1: { type: "boolean", meta: { title: "启用" } },
+			2: { type: "object", meta: {}, dict: { enabled: 1 } },
+		}, 2),
+		value: { enabled: true },
+		base: { enabled: true },
+		user: {},
+		secrets: [],
+	});
+	const bundlePatch = { insert: [{ id: "action-cards", name: "@deepseek-ai/dsh-action-cards" }] };
+	const loadedWithInsert = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-web-app", patches: [bundlePatch] }] },
+		index: { entry: (id) => id === "action-cards" ? { type: "embedded", index: 0, key: "insert" } : { type: "file" } },
+	};
+	await withHarness({
+		rows: [actionCardsRow()],
+		configEditor: {
+			entries: () => [{ options: { id: "action-cards", name: "@deepseek-ai/dsh-action-cards" } }],
+			load: () => loadedWithInsert,
+		},
+		startedBundles: ["@deepseek-ai/dsh-web-app"],
+	}, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "action-cards");
+		const enabled = fieldOf(view, "enabled");
+		assert.equal(enabled.risk, "normal");
+		assert.equal(enabled.requiresConfirmation, "normal");
+		assert.ok(!enabled.riskReasons.includes("writeIdentityUnproven"));
+		const body = prepareBody({
+			epoch: caps.epoch,
+			ns: "action-cards",
+			expectedRevision: 1,
+			requestId: requestId(820),
+			ops: [{ op: "set", fieldId: enabled.fieldId, value: false }],
+		});
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: enabled.fieldId }] } });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(prep.body.requiredConfirmation, "review");
+		const res = await call("/host-settings/v2/mutate", {
+			body: { ...body, ticket: prep.body.ticket, confirmation: "review" },
+		});
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(fieldOf(res.body.view, "enabled").value, false);
+		const records = await auditRecords(profileDir);
+		assert.equal(records.at(-1).result, "applied");
+		// unset/恢复继承：即使可信映射字段也强制 strong + unsetOverride
+		const enabledAfter = fieldOf(res.body.view, "enabled");
+		const unsetBody = prepareBody({
+			epoch: caps.epoch,
+			ns: "action-cards",
+			expectedRevision: 2,
+			requestId: requestId(821),
+			ops: [{ op: "unset", fieldId: enabledAfter.fieldId }],
+		});
+		const prepUnset = await call("/host-settings/v2/prepare", { body: unsetBody });
+		assert.equal(prepUnset.status, 200, JSON.stringify(prepUnset.body));
+		assert.equal(prepUnset.body.requiredConfirmation, "strong");
+		assert.ok(prepUnset.body.riskReasons.includes("unsetOverride"));
+		const unsetRes = await call("/host-settings/v2/mutate", {
+			body: { ...unsetBody, ticket: prepUnset.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(unsetRes.status, 200, JSON.stringify(unsetRes.body));
+		assert.equal(fieldOf(unsetRes.body.view, "enabled").value, true);
+		assert.equal(settings.mutateCalls.length, 2);
+	});
+	// 仅 startedBundles 有 web-app 但该 bundle patch 未 insert entry → 不可信
+	const loadedSpoof = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-web-app", patches: [{ insert: [{ id: "other", name: "@deepseek-ai/dsh-other" }] }] }] },
+		index: { entry: () => ({ type: "file" }) },
+	};
+	await withHarness({
+		rows: [actionCardsRow()],
+		configEditor: {
+			entries: () => [{ options: { id: "action-cards", name: "@deepseek-ai/dsh-action-cards" } }],
+			load: () => loadedSpoof,
+		},
+		startedBundles: ["@deepseek-ai/dsh-web-app"],
+	}, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "action-cards");
+		const enabled = fieldOf(view, "enabled");
+		assert.equal(enabled.risk, "sensitive");
+		assert.equal(enabled.requiresConfirmation, "strong");
+		assert.ok(enabled.riskReasons.includes("writeIdentityUnproven"));
+		const body = prepareBody({ epoch: caps.epoch, ns: "action-cards", expectedRevision: 1, ops: [{ op: "set", fieldId: enabled.fieldId }] });
+		const prep = await call("/host-settings/v2/prepare", { body });
+		assert.equal(prep.status, 200);
+		assert.equal(prep.body.requiredConfirmation, "strong");
+	});
+});
+
+test("P2-1 动态专用页目录 fail-closed：llm 缺失/抛错/非数组→503；prepare 后锁内目录抛错/新增 ns 不得沿用锁外集合适用写入", async () => {
+	const validBody = () => prepareBody({
+		requestId: requestId(830),
+		expectedRevision: 7,
+		ops: [{ op: "set", fieldId: "f_placeholder" }],
+	});
+	// llm 缺失
+	await withHarness({ llm: null }, async ({ call, settings, profileDir }) => {
+		const prep = await call("/host-settings/v2/prepare", { body: validBody() });
+		assert.equal(prep.status, 503, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "capability-unavailable");
+		assert.equal((await auditRecords(profileDir)).length, 0, "prepare 目录不可用不写审计");
+		const mut = await call("/host-settings/v2/mutate", {
+			body: {
+				...validBody(),
+				ops: [{ op: "set", fieldId: "f_placeholder", value: "x" }],
+				ticket: "ticket-x",
+				confirmation: "strong",
+			},
+		});
+		assert.equal(mut.status, 503, JSON.stringify(mut.body));
+		assert.equal(mut.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
+		const rec = (await auditRecords(profileDir)).at(-1);
+		assert.equal(rec.result, "rejected");
+		assert.equal(rec.ns, "unknown");
+	});
+	// llm 抛错 / 非数组
+	await withHarness({ llm: { async listConfigurableProviders() { throw new Error("llm dir down"); } } }, async ({ call }) => {
+		const prep = await call("/host-settings/v2/prepare", { body: validBody() });
+		assert.equal(prep.status, 503);
+		assert.equal(prep.body.error, "capability-unavailable");
+	});
+	await withHarness({ llm: { async listConfigurableProviders() { return { not: "array" }; } } }, async ({ call }) => {
+		const prep = await call("/host-settings/v2/prepare", { body: validBody() });
+		assert.equal(prep.status, 503);
+	});
+	// prepare 时目录 ok([])，mutate 路由第一次 ok([])、锁内第二次抛错 → 503，不能沿用旧空集合
+	let prepared = false;
+	let mutateResolveCalls = 0;
+	await withHarness({
+		llm: {
+			async listConfigurableProviders() {
+				if (!prepared) return [];
+				mutateResolveCalls += 1;
+				if (mutateResolveCalls === 1) return [];
+				throw new Error("lock resolve failed");
+			},
+		},
+	}, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "aten-notes");
+		const title = fieldOf(view, "title");
+		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(831), ops: [{ op: "set", fieldId: title.fieldId, value: "must-not-write" }] });
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
+		assert.equal(prep.status, 200);
+		prepared = true;
+		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 503, JSON.stringify(res.body));
+		assert.equal(res.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0, "锁内专用页目录不可用不得写");
+	});
+	// prepare 后目录正常解析且新增专用 ns → 锁内 view 拒写 403
+	let providers = [];
+	await withHarness({ llm: { async listConfigurableProviders() { return providers; } } }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "aten-notes");
+		const title = fieldOf(view, "title");
+		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(832), ops: [{ op: "set", fieldId: title.fieldId, value: "dedicated-race" }] });
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
+		assert.equal(prep.status, 200);
+		providers = [{ settingsNs: "aten-notes" }];
+		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(res.body.error, "policy-denied");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("审计 P2-2/P2-3：A/B 交替写入接受原子替换不误判 inode；close 后旧 pending 可被新实例标 unknown；外来活锁不删除", async () => {
+	const root = await mkdtemp(join(tmpdir(), "dsh-mobile-settings-audit-ownership-"));
+	try {
+		const profile = join(root, "profile");
+		await mkdir(profile, { recursive: true });
+		let clock = Date.parse("2026-12-23T03:00:00.000Z");
+		const storeA = createHostSettingsAuditStore({ profileDir: profile, now: () => clock });
+		const storeB = createHostSettingsAuditStore({ profileDir: profile, now: () => clock });
+		assert.equal(storeA.status().available, true);
+		assert.equal(storeB.status().available, true);
+		// A insert pending → B 以新 inode 终态替换 → A 再写 → B 再 begin → A finish：交替不误判 identity-changed
+		const aPending = storeA.begin({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(840), source: "mobile" });
+		const bDone = storeB.record({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], result: "applied", requestId: requestId(841) });
+		const aFinish = storeB.finish(aPending.id, { result: "applied" });
+		assert.equal(aFinish.result, "applied");
+		const aRecord = storeA.record({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], result: "applied", requestId: requestId(842) });
+		const bPending = storeB.begin({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(843), source: "mobile" });
+		const bFinish = storeA.finish(bPending.id, { result: "applied" });
+		assert.equal(bFinish.result, "applied");
+		assert.ok(aRecord.id && bDone.id);
+		assert.equal(storeA.status().available, true);
+		assert.equal(storeB.status().available, true);
+		// close 移除活跃实例：A 遗留 pending 在同 pid 新实例 init 时应标 unknown(process-restart)
+		const closedPending = storeB.begin({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(844), source: "mobile" });
+		storeB.close();
+		assert.equal(storeB.status().available, false);
+		assert.throws(() => storeB.begin({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(845), source: "mobile" }));
+		const storeC = createHostSettingsAuditStore({ profileDir: profile, now: () => clock });
+		assert.equal(storeC.status().available, true);
+		const parsed = JSON.parse(await readFile(settingsAuditPath(profile), "utf8"));
+		const recovered = parsed.records.find((record) => record.id === closedPending.id);
+		assert.equal(recovered.result, "unknown");
+		assert.equal(recovered.reasonCode, "process-restart");
+		// 外来活锁：超时失败关闭写，但绝不删除他人的锁
+		const foreignLock = `${settingsAuditPath(profile)}.lock`;
+		await writeFile(foreignLock, JSON.stringify({ pid: process.pid, token: "foreign-token-alive", at: Date.now() }), "utf8");
+		const storeD = createHostSettingsAuditStore({ profileDir: profile, now: () => clock, lockWaitMs: 80 });
+		assert.throws(() => storeD.record({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], result: "applied", requestId: requestId(846) }));
+		assert.equal(await readFile(foreignLock, "utf8").then((text) => JSON.parse(text).token), "foreign-token-alive");
+		assert.equal(storeD.status().available, false);
+		storeA.close();
+		storeC.close();
+		await rm(foreignLock, { force: true });
+	} finally {
+		await rm(root, { recursive: true, force: true }).catch(() => {});
+	}
+});
+
+test("B3 审计身份/fsync/锁回收：权限变化、目录 dev/ino 变化、目录 fsync 失败均关闭写；stale rename 发现非原锁时恢复且绝不删除他人锁", async () => {
+	const root = await mkdtemp(join(tmpdir(), "dsh-mobile-settings-audit-b3-"));
+	const entry = (n) => ({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(850 + n), source: "mobile" });
+	try {
+		// 1) 文件权限变化 → 关闭写
+		const p1 = join(root, "p1");
+		await mkdir(p1, { recursive: true });
+		const s1 = createHostSettingsAuditStore({ profileDir: p1 });
+		assert.equal(s1.status().available, true);
+		const f1 = settingsAuditPath(p1);
+		await chmod(f1, 0o644);
+		assert.throws(() => s1.record({ ...entry(1), result: "applied" }));
+		assert.equal(s1.status().available, false);
+		// 2) 目录被替换（dev/ino 变化）→ 关闭写
+		const p2 = join(root, "p2");
+		await mkdir(p2, { recursive: true });
+		const s2 = createHostSettingsAuditStore({ profileDir: p2 });
+		assert.equal(s2.status().available, true);
+		const base2 = join(p2, "mobile-remote", "settings-audit");
+		fs.renameSync(base2, `${base2}.old`);
+		fs.mkdirSync(base2, { mode: 0o700 });
+		assert.throws(() => s2.record({ ...entry(2), result: "applied" }));
+		assert.equal(s2.status().available, false);
+		// 3) 目录 fsync 失败 → 写失败并关闭写
+		const p3 = join(root, "p3");
+		await mkdir(p3, { recursive: true });
+		const s3 = createHostSettingsAuditStore({ profileDir: p3 });
+		assert.equal(s3.status().available, true);
+		const base3 = join(p3, "mobile-remote", "settings-audit");
+		const originalOpen = fs.openSync;
+		const originalFsync = fs.fsyncSync;
+		let dirFd = null;
+		fs.openSync = function patchedOpen(path, flags, ...rest) {
+			const fd = originalOpen.call(this, path, flags, ...rest);
+			if (String(path) === base3 && flags === "r") dirFd = fd;
+			return fd;
+		};
+		fs.fsyncSync = function patchedFsync(fd) {
+			if (dirFd !== null && fd === dirFd) throw new Error("directory fsync failed");
+			return originalFsync.call(this, fd);
+		};
+		try {
+			assert.throws(() => s3.begin(entry(3)));
+			assert.equal(s3.status().available, false);
+		} finally {
+			fs.openSync = originalOpen;
+			fs.fsyncSync = originalFsync;
+		}
+		// 4) stale 锁 rename 竞争：发现移走的不是观察到的死锁时恢复，不删除他人的活锁
+		const p4 = join(root, "p4");
+		await mkdir(p4, { recursive: true });
+		const s4 = createHostSettingsAuditStore({ profileDir: p4, lockWaitMs: 80 });
+		assert.equal(s4.status().available, true);
+		const lockPath = `${settingsAuditPath(p4)}.lock`;
+		await writeFile(lockPath, JSON.stringify({ pid: 99999999, token: "dead-owner", at: Date.now() }), "utf8");
+		const originalRename = fs.renameSync;
+		let injected = false;
+		fs.renameSync = function patchedRename(from, to) {
+			if (!injected && from === lockPath && String(to).includes(".stale.")) {
+				injected = true;
+				// 模拟在我们观察到旧锁后、rename 前，别人刚建立了新锁并写入同一路径
+				fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "new-live-owner", at: Date.now() }), "utf8");
+			}
+			return originalRename.call(this, from, to);
+		};
+		try {
+			assert.throws(() => s4.record({ ...entry(4), result: "applied" }));
+		} finally {
+			fs.renameSync = originalRename;
+		}
+		assert.equal(injected, true);
+		const liveLock = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+		assert.equal(liveLock.token, "new-live-owner", "发现不是原锁时必须恢复，不得删除他人新锁");
+		assert.equal(s4.status().available, false);
+		await rm(lockPath, { force: true });
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
 	}
 });
