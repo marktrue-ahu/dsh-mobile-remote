@@ -2093,17 +2093,17 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 > 验证（实现交付时）：`test/file-roots-routes.test.mjs`（真实临时 Git：主/外部/嵌套/子目录/空格换行/游离/locked/prunable/裸/非 Git、各端点、路径守卫与双重编码、符号链接、跨会话/移除/伪造 rootId、旧路由拒 rootId、能力位 bootstrap+hello、超时/输出上限/取消、porcelain 严格解析）；`dsh-mobile-app/test/issue233_*`（根 DTO/展示名/选择转换、Api URI、控制器根切换/回退/迟到响应、widget 控件/只读提示/错误条/320+1.5×/2.0×/深色/英文/选择模式/图片失根、根坐标下载/断点隔离/旧断点升级/恢复选择器）。未验证：真实宿主/真机端到端与视觉截图（需真机）；Windows/macOS 平台不宣告（fail-closed）。
 
-### 6.34 电脑端设置只读发现 v2（GitLab #231 / #245 Slice 1）
+### 6.34 电脑端设置只读发现 v2（GitLab #231 / #245 Slice 1；写入扩展见 §6.35）
 
-**范围**：本切片只做动态只读发现与能力握手，不实现任何写入、密钥写槽或审计端点。旧 `GET/HEAD /m/api/host-settings` 契约（固定白名单只读查看器）保持原样兼容；新端点相对 `${basePath}/api/host-settings/v2`（默认 `/m`）。
+**范围**：§6.34 记录动态只读发现与能力握手；#246（Slice 2）在此之上加入标量写入 `prepare/mutate` 与写入审计，见 §6.35。旧 `GET/HEAD /m/api/host-settings` 契约（固定白名单只读查看器）保持原样兼容；新端点相对 `${basePath}/api/host-settings/v2`（默认 `/m`）。
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET/HEAD /api/host-settings/v2/capabilities` | 能力握手：`{ok:true,contractVersion:2,epoch,policyVersion,features,reasons,limits,host}`；`policyVersion=3` 标识显式版本化策略表 `HOST_SETTINGS_V2_POLICY`（归一化键名 + 显式敏感 denylist + 显式安全 allowlist 的 closed-world）。`features.dynamicRead` 按当前 `settings.describe` 可用性动态计算；本切片 `scalarWrite/structuredWrite/secretWrite/credentialWrite/auditRead` 恒 `false`。旧宿主/无设置服务时仍 200，`dynamicRead:false` 并给稳定 `reasons.dynamicRead`（`settings-service-missing` / `settings-describe-unavailable` / `settings-describe-threw` / `settings-describe-shape-invalid`）。 |
+| `GET/HEAD /api/host-settings/v2/capabilities` | 能力握手：`{ok:true,contractVersion:2,epoch,policyVersion,features,reasons,limits,host}`；`policyVersion=4` 标识显式版本化读取/写入策略表（`HOST_SETTINGS_V2_POLICY` + #246 写入策略）；`features.dynamicRead` 按当前 `settings.describe` 可用性动态计算；`features.scalarWrite` 按 §6.35 的写入门禁动态计算（CAS + `settings.writable===true` + 审计可用时才是 `true`，否则 `false` 并在 `reasons.scalarWrite` 给出稳定原因）；`structuredWrite/secretWrite/credentialWrite/auditRead` 在 T8 仍恒 `false`。旧宿主/无设置服务时仍 200，`dynamicRead:false` 并给稳定 `reasons.dynamicRead`（`settings-service-missing` / `settings-describe-unavailable` / `settings-describe-threw` / `settings-describe-shape-invalid`）。 |
 | `GET/HEAD /api/host-settings/v2/namespaces?limit=50&cursor=…` | 目录：`{ok:true,contractVersion:2,epoch,generatedAt,items,nextCursor}`。动态发现所有可 `describe({redactSecrets:true})` 的 volatile 命名空间（含 `autoGenerate:false`），按 `ns` 稳定排序；`limit` 1–100（默认 50），游标不透明、带 HMAC 且绑定 `epoch`，篡改/换实例/非法 limit → 400。每个 item：`ns,title,revision,autoGenerate,applies,editor,desktopUi,readOnlyReason?,fieldCount,overrideCount,deltaCount`；不含配置值。`overrideCount`/`deltaCount` 为 contractVersion 2 附加字段，由与 `describe` 相同的字段投影推导：`overrideCount`=覆盖计数、`deltaCount`=来源为 user/inherited 的字段计数（**来源口径，不等于值差异**；App 筛选标签用「有覆盖/继承」），不是写授权。`editor`：`dynamic` / `dedicated`（`llm.*.settingsNs` + `permission`、`agent-preset-registry/agent-presets`、`plugin-market`）/ `desktop`；`desktopUi` 只在明确已知自定义桌面页时为 `known`，未知/纯 React/仅 `autoGenerate:false` 为 `unknown`，不伪造页面条目。 |
-| `GET/HEAD /api/host-settings/v2/describe?ns=…` | 详情：`{ok:true,contractVersion:2,view}`。`ns` 必须与当前目录精确匹配；不存在 → 404 `namespace-gone`；重复描述符 → 409 `namespace-ambiguous`；缺 ns → 400 `bad-request`。`view` 含 `epoch,policyVersion,ns,title,revision,autoGenerate,applies,editor,desktopUi,complete,readOnlyReason?,fields[]`。`complete` 仅在全部字段结构投影完整时才是 `true`；出现 hidden/业务对象/策略拒绝/未知形状/未知角色/超限/值擦除/默认值或继承值清洗失败/层缺失或非法/对象层形状不符时为 `false`（`readOnlyReason:"projection-incomplete"` 或专用页原因）；根 `meta.hidden:true` → `complete:false, fields:[], readOnlyReason:"hidden-root"` 且不使用动态根标题。**`complete:true` 只是投影完整诊断，不是未来写授权**：本切片无任何写端点，未来写操作必须另行实现 capability/字段级 policy/prepare 门禁并校验；不得以 `complete` 单独放行写入。 |
+| `GET/HEAD /api/host-settings/v2/describe?ns=…` | 详情：`{ok:true,contractVersion:2,view}`。`ns` 必须与当前目录精确匹配；不存在 → 404 `namespace-gone`；重复描述符 → 409 `namespace-ambiguous`；缺 ns → 400 `bad-request`。`view` 含 `epoch,policyVersion,ns,title,revision,autoGenerate,applies,editor,desktopUi,complete,readOnlyReason?,fields[]`。`complete` 仅在全部字段结构投影完整时才是 `true`；出现 hidden/业务对象/策略拒绝/未知形状/未知角色/超限/值擦除/默认值或继承值清洗失败/层缺失或非法/对象层形状不符时为 `false`（`readOnlyReason:"projection-incomplete"` 或专用页原因）；根 `meta.hidden:true` → `complete:false, fields:[], readOnlyReason:"hidden-root"` 且不使用动态根标题。**`complete:true` 只是投影完整诊断，不是写授权**：写入必须通过 §6.35 的 capability、字段级 policy、prepare 票据/确认与审计门禁；不得以 `complete` 单独放行写入。 |
 
-**鉴权与传输**：沿用既有 Host/Origin、口令失败桶与跨站防护；v2 额外要求显式有效 `x-mobile-token` 头（仅 Cookie 不通过，401 `auth-required`）。所有 v2 响应 `cache-control: no-store`；仅 GET/HEAD，其他方法 405 `method-not-allowed`；HEAD 无 body。当前不提供任何 v2 POST/写入路径。
+**鉴权与传输**：沿用既有 Host/Origin、口令失败桶与跨站防护；v2 额外要求显式有效 `x-mobile-token` 头（仅 Cookie 不通过，401 `auth-required`）。所有 v2 响应 `cache-control: no-store`；仅 GET/HEAD，其他方法 405 `method-not-allowed`；HEAD 无 body。T8 新增的 `POST /api/host-settings/v2/prepare`、`POST /api/host-settings/v2/mutate` 见 §6.35；本切片仍不提供结构化整体写、secret/credential 写或审计查询。
 
 **字段投影（安全边界）**：
 
@@ -2113,9 +2113,56 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - `Field`：`fieldId`（不透明、绑定 `epoch/ns/revision/schema/policy/路径`，同快照重读稳定）、`path`（段数组；动态账号名/敏感 dict 键匿名成 `*`）、`kind`（`string/integer/number/boolean/enum/object/dict/array/union/unsupported`）、`role`（`plain/secret/credential-ref`）、`title/description`（纯文本、去控制字符/标签、截长）、`constraints`/`options`、`value/defaultValue/inheritedValue`、`source`（`user/inherited/default/unknown`）、`hasUserOverride`、`hidden`、`businessObject`、`readable`、`writable`（本切片恒 false）、`allowedOps`（本切片空）、`applies`、`risk`/`riskReasons`/`requiresConfirmation`、`readOnlyReason`、嵌套 `children`/`item`。
 - **读取授权先于风险元数据**：`hidden`（`meta.hidden`）、业务对象、拒绝节点在 `role=secret/credential-ref` 分支之前判定；`role=secret,hidden:true` 只返回 hidden 占位（`hidden:true, readable:false`，无 configured/描述/默认/值）；hidden/业务对象/拒绝节点不展开子树、不输出父对象原值。
 - `role=secret/credential-ref`：只给 `configured:true/false/null`（未知不是未设置）；省略值/默认/继承/来源/长度/前缀等；不输出原始 description。
-- **显式版本化策略表（policyVersion=3，closed-world）**：先把键名归一化为纯小写字母数字（折叠大小写/下划线/连字符/分隔符），再判显式敏感键集合 + 敏感子串（覆盖旧 `host-settings.js` `DENY_KEY_NAMES` 全部、`apikey`/`accesstoken`/`refreshtoken`/`sessiontoken`/`bearertoken`/`apitoken`/`apikeyenv`/`clientsecret`/`privatekey`/`httpheaders`/`trustedhosts`/`memberaccountids`/`autoreviewdisclosureacknowledged` 等单复数与无分隔符小写拼接；仅明确已知的数值字段 `maxTokens` 为例外）→ 命中即 `readable:false`、`readOnlyReason:"policy-denied"`、`risk:"blocked"`，不返回值/默认/继承/子项；**无法证明安全的未登记静态键也默认拒绝**（`riskReasons:["unclassifiedKey"]`），只有显式安全 allowlist 的静态键可读。自由 `dict`/动态键始终默认拒绝（键匿名不展开、不输出子值/模板；`allowedDynamicDictPaths` 当前为空）。`risk` 元数据不作为放行依据；normal 风险字段才可能可读（未知第三方仍默认 `sensitive`/`strong` 元数据）。
+- **显式版本化策略表（policyVersion=4，closed-world）**：仅对 **ASCII** 键名归一化为纯小写字母数字（折叠大小写/下划线/连字符/分隔符）；非 ASCII/全角/组合字符**不剥除成别名**，直接按未登记键 `policy-denied`/`unclassifiedKey`（`titleπ`/`ｔｉｔｌｅ` 不会与 `title` 碰撞）。随后判显式敏感键集合 + 敏感子串（覆盖旧 `host-settings.js` `DENY_KEY_NAMES` 全部、`apikey`/`accesstoken`/`refreshtoken`/`sessiontoken`/`bearertoken`/`apitoken`/`apikeyenv`/`clientsecret`/`privatekey`/`httpheaders`/`trustedhosts`/`memberaccountids`/`autoreviewdisclosureacknowledged` 等单复数与无分隔符小写拼接；`maxTokens` 例外**仅限 `type:"number"` 的 number/integer 节点**，同名字符串/布尔节点仍按敏感键拒绝）→ 命中即 `readable:false`、`readOnlyReason:"policy-denied"`、`risk:"blocked"`，不返回值/默认/继承/子项；**无法证明安全的未登记静态键也默认拒绝**（`riskReasons:["unclassifiedKey"]`），只有显式安全 allowlist 的静态键可读。自由 `dict`/动态键始终默认拒绝（键匿名不展开、不输出子值/模板；`allowedDynamicDictPaths` 当前为空）。`risk` 元数据不作为放行依据；normal 风险字段才可能可读（未知第三方仍默认 `sensitive`/`strong` 元数据）。
 - 字段值：绝对/相对路径、URL、连接串、凭据/引用名样字符串逐字段降级为 `readable:false`（`value-redacted`），同级正常字段不受连坐；动态值 `source` 仅按 own-property 证据判定（user own-property → `user`；base 路径存在 → `inherited`，即使与默认值相等也不按值相等猜 `default`；层缺失/形状非法/证据不足 → `unknown`，非法或缺失 user 层 `hasUserOverride:null`）。
 - 标题/描述/枚举标签/根标题统一清洗：去标签/控制字符、截长，并拒绝 URL/路径/凭据/引用名样内容（清洗失败回落静态键/已知标题或空描述），不借元数据带出秘密或引用名。
 - 已知约束：本机 `autoGenerate:false` 不等于存在桌面自定义页；`applies` 归一为 `reportedLive`（`live`）/`reloadPlugin`/`restartHost`/`reconnect`/`unknown`。
 
-**App**：设置 → 通用 → 电脑端设置打开 `HostSettingsV2Screen`（入口文案仅承诺查看，说明修改将在后续版本提供；旧宿主提示同样只承诺只读查看/后续版本，不承诺可修改）。先握手 capabilities：`dynamicRead=true` 时展示列表 → 详情只读；404/405 或明确 `dynamicRead=false` 回退旧 `/api/host-settings` 只读页并显示只读/后续版本提示；401/403/429/网络/5xx 不当作旧宿主。本切片 App 固定按自身写支持为 false 展示「只读」，即使宿主新版本声明 `anyWrite=true` 也不显示可修改（等写 UI 同版本上线再消费）。App 字段模型先判 `hidden`/业务对象/`readable:false`/未知角色/不支持形状，再进入 secret/credential-ref 状态分支；不可用 secret 清空 `description`/`configured`/值/子项/options，保留 `hidden`/`businessObject` 标志且 `readable:false`。详情 404/`namespace-gone` 显示「设置已不可用 / 返回列表」，不误报升级插件；旧宿主回退仅有失败命名空间时仍显示失败卡（不被空态隐藏）；`complete:false` 但仍有可用字段时显示局部字段与部分投影提示。列表/详情支持搜索（只匹配标题/命名空间/字段路径，不搜值/密钥/状态）、全部/已覆盖/有覆盖继承筛选（基于来源计数，不宣称值差异）、加载/空/错误/离线过期/只读/旧宿主降级状态、已知自定义页「电脑端操作」说明与通用提示；本切片没有任何写控件。`docs/05-test-cases.md` 与 `test/host-settings-v2.test.mjs` / `dsh-mobile-app/test/issue245_host_settings_v2_test.dart` 覆盖。
+**App**：设置 → 通用 → 电脑端设置打开 `HostSettingsV2Screen`。T7 只读阶段的入口文案只承诺查看；#246（§6.35）实现标量写入后改为「查看这台电脑的 DSH 设置（普通字段可修改，敏感项需确认）」，旧宿主提示仍只承诺只读查看。先握手 capabilities：`dynamicRead=true` 时展示列表 → 详情；404/405 或明确 `dynamicRead=false` 回退旧 `/api/host-settings` 只读页；401/403/429/网络/5xx 不当作旧宿主。App 只在自己支持且宿主能力 `scalarWrite=true`、字段 `writable=true` 时显示编辑控件（见 §6.35.5），否则「只读」；不使用宿主 `anyWrite` 代替字段级写授权。App 字段模型先判 `hidden`/业务对象/`readable:false`/未知角色/不支持形状，再进入 secret/credential-ref 状态分支；不可用 secret 清空 `description`/`configured`/值/子项/options，保留 `hidden`/`businessObject` 标志且 `readable:false`。详情 404/`namespace-gone` 显示「设置已不可用 / 返回列表」，不误报升级插件；旧宿主回退仅有失败命名空间时仍显示失败卡（不被空态隐藏）；`complete:false` 但仍有可用字段时显示局部字段与部分投影提示。列表/详情支持搜索（只匹配标题/命名空间/字段路径，不搜值/密钥/状态）、全部/已覆盖/有覆盖继承筛选（基于来源计数，不宣称值差异）、加载/空/错误/离线过期/旧宿主降级状态、已知自定义页「电脑端操作」说明与通用提示。`docs/05-test-cases.md` 与 `test/host-settings-v2.test.mjs` / `dsh-mobile-app/test/issue245_host_settings_v2_test.dart` 覆盖只读阶段，写入见 §6.35。
+
+
+### 6.35 电脑端设置 v2 标量写入（GitLab #246 / #231 Slice 2）
+
+**范围**：单命名空间标量叶字段 `set/unset`（`string/integer/number/boolean/enum`，含静态 object 链下的标量叶），强制 `expectedRevision`、短期 `prepare` 票据、敏感强化确认、审计写入。**不做**：复杂字段整体写（T9）、secret/credential-ref 写（T10）、审计查询 UI（T11），也不回退无 revision 的 `update`/`replace`。
+
+#### 6.35.1 能力门禁（fail-closed）
+
+- `features.scalarWrite=true` 仅当同时满足：`settings.writable === true`、具备**受校验的 CAS mutate**（`mutate(ns, ops, expectedRevision)`；按已知 `SettingsForms` 实现/源码中的 expectedRevision+CAS/write 语义或运行时显式 `settingsWriteContract:"cas-v1"` 证明；仅方法同名/参数个数不算、未知代际只读）、审计可用；任一不满足 → `false` + `reasons.scalarWrite`（`settings-not-writable` / `mutate-cas-unverified` / `audit-unavailable` / `settings-describe-unavailable` 等）。
+- 字段可写还要求：命名空间 `view.complete=true`；不是专用页/桌面自定义页/模型提供商等排除入口（`editor!=="dynamic"`、`desktopUi==="known"`、`ns` 以 `llm-` 开头或专用名单）；字段为 `role=plain`、可读、非 hidden/业务对象/策略拒绝/未知形状，且自身及所有祖先在对象链上；仅标量叶 `writable:true`、`allowedOps:["set","unset"]`；容器字段本身不可整体写（T9）。
+- 风险/确认：宿主写入策略表（版本 1，随策略版本 4）覆盖权限/安全、网络/代理、更新源、路径/URL、headers/凭据、脚本/工具、删除/恢复覆盖等类别；已知内置命名空间只有在 `configEditor.entries()` 中该 ns 唯一对应 `@deepseek-ai/dsh-*` 包名时才算可信（`normal`），同名但包归属未证明标 `packageUnverified`+`sensitive`+强化确认；未知第三方默认 `thirdPartyUnclassified`+`sensitive`+强化确认；`risk` 元数据不是读/写授权。
+
+#### 6.35.2 端点与错误
+
+| 方法与路径 | 请求 → 响应 |
+|---|---|
+| `POST /api/host-settings/v2/prepare` | 仅预检范围/策略/风险，不写配置、不调用 mutate、不写审计；成功 `{ok:true,contractVersion:2,ticket,expiresAt,requiredConfirmation:"review"\|"strong",riskReasons:[],revision}`。票据随机 60 秒、一次性、内存保存，绑定认证上下文（token 指纹）、epoch、policyVersion、ns、expectedRevision、channel、requestId、**有序**字段/动作摘要；不含/不接受值。 |
+| `POST /api/host-settings/v2/mutate` | 正式提交同信封 + `ticket`、`confirmation`（set 项附同类型 `value`）；成功 `{ok:true,contractVersion:2,requestId,result:"applied",revision,view}`（`view` 为写后重新 describe 的脱敏视图）。写后回读失败仍写成功：`{ok:true,result:"applied",refreshRequired:true}`（无 view）；写已生效但审计终态落盘失败：`503 audit-unavailable` 且 `result:"applied"`（绝不伪报未执行）。 |
+
+- 传输：POST only、显式 `x-mobile-token`（Cookie-only 401）、`application/json`（若带 content-type 非 JSON → 415 `not-json`）、请求体上限 65536B（413 `too-large`）、ops 上限 64（413 `too-large`）；每来源 `prepare`/`mutate` 各 20 次/分钟、全局 200 次/分钟（429 `rate-limited` + `Retry-After: 60`）；所有响应 `no-store`。
+- 请求信封严格白名单：`epoch,policyVersion,requestId,ns,expectedRevision,channel,ops`（mutate 另 `ticket,confirmation`）；`requestId` 为 `[A-Za-z0-9-]{8,64}`，`expectedRevision` 非负整数，`channel:"mutate"`、`ops` 非空；未知键/重复 fieldId/根路径/原型键/祖孙重叠/格式错误 → 400 `malformed`。
+- 固定错误体 `{ok:false,contractVersion:2,error,requestId?,fieldErrors?:[{fieldId,code}],latestRevision?,view?,result?,refreshRequired?}`；错误码：
+  - 400 `malformed` / 401 `auth-required` / 403 `policy-denied`、`confirmation-required` / 404 `namespace-gone`；
+  - 409 `revision-conflict`、`epoch-changed`、`schema-changed`、`request-reused`、`in-progress`；
+  - 413 `too-large` / 415 `not-json` / 422 `validation` / 429 `rate-limited` / 503 `capability-unavailable`、`audit-unavailable`、`outcome-unknown`。
+- 409 冲突在仍可读时附最新 `latestRevision` 与重新脱敏的 `view`；不要在旧 fieldId 上强写。字段身份失效/未知 fieldId 用 422 `validation` + `fieldErrors:[{fieldId,code:"unknown-field"}]`；不可写/非标量/专用入口/不完整 namespace → 403 `policy-denied`。
+- 校验（422）：错类型、越界、step、长度、枚举值不在 options、字符串含控制字符/路径/URL/凭据/引用名样内容（与读投影同源）等整批零写；`fieldErrors` 稳定 code（`invalid-type/out-of-range/invalid-step/too-short/too-long/not-in-enum/invalid-value/unknown-field/not-writable`）。
+
+#### 6.35.3 票据、幂等与原子写
+
+- mutate 在同 ns 串行锁内重新 describe/校验 epoch/policy/revision/字段映射；**一次** `settings.mutate(ns, ops, expectedRevision)`，无跨 ns、无循环多写、无 `update/replace` 回退；写成功后再 describe 生成脱敏 view（不把回读一致当成功依据）。
+- 票据在绑定/确认检查通过后消费；错确认、过期、篡改、改字段/动作/requestId、已消费再接新请求 → 403 `confirmation-required`。`requiredConfirmation=strong` 必须提交 `confirmation:"strong"`；normal 可 `"review"`（`"strong"` 亦可）。
+- 认证后按 `authContext+epoch+requestId` 防重（内存，进程随机密钥 HMAC 意图摘要，10 分钟/512 条，不落盘不写审计）：执行中同意图 → 409 `in-progress`；完成后同意图重复 → 只回原结果元数据 + `refreshRequired:true`（不重放旧值/view、不再 mutate）；同 requestId 不同意图 → 409 `request-reused`；重启后旧 epoch/票据/去重失效。
+- 宿主 CAS 错误（`SETTINGS_CONFLICT`）→ 409 `revision-conflict` + 最新 revision/脱敏 view；其它宿主异常/网络中断/无法解析的 5xx → `503 outcome-unknown` + `result:"unknown"`，不自动重试；写后回读失败不改变已生效结论。
+
+#### 6.35.4 写入审计（元数据，不含值）
+
+- 存储：`<profileDir>/mobile-remote/settings-audit/v1.json`（实际 profile 私有数据目录；`mobile-remote/` 与 `settings-audit/` 目录 0700、文件 0600、拒绝符号链接/归属不符/损坏；profile 不可用即审计不可用）。锁内读改写、临时文件原子替换 + fsync。保留最近 **500** 条且不超过 **90 天**（先到者；启动/每次读写清理）。
+- `Audit={id,at,source:"mobile"|"mobileDedicated",ns,fields:[{pathTemplate,action}],result,reasonCode?,revisionBefore?,revisionAfter?,requestId}`；只记录规范化元数据，**不记录值、密钥、引用名、摘要、差异、草稿、动态键或原始异常**；`requestId`/`ns`/路径非法时用安全占位（`invalid`/`unknown`）与匿名路径；不使用原始 IP/自由设备名。
+- 生命周期：正式 mutate 在调用宿主前**先持久化 `pending`**（失败则不写并返回 503 `audit-unavailable`）；成功后更新同一记录为 `applied`（附 revisionAfter）；已知拒绝/校验失败/冲突/宿主异常分别写 `rejected`/`validation-failed`/`conflict`/`unknown`（被拒绝请求可单次落终态）；启动遇残留 pending 标 `unknown`+`reasonCode:"process-restart"`（不自动补写）；终态落盘失败保留 pending、关闭后续写（能力握手随即 `scalarWrite:false`），已生效写响应仍带 `result:"applied"`。prepare 与未鉴权流量不写审计。
+
+#### 6.35.5 App 行为
+
+- 只有宿主 `writable:true` 且 `allowedOps` 含 `set` 的标量叶显示控件（`string/integer/number/boolean/enum`）；容器/复杂字段/secret/credential-ref/只读占位保持只读。凭据类只显示配置状态。
+- 草稿按命名空间保存在详情页内存（不落盘、不写日志/搜索）；本地校验数字/范围/step/长度/枚举；保存先 `prepare`（不含值、不发 mutate）→ diff 确认弹层（旧值→新值/恢复继承）→ 敏感项（`requiredConfirmation="strong"`）必须勾选风险确认 → `mutate` 带票据/确认/值；成功后清草稿并用返回 view 或刷新显示。
+- 409 冲突弹层提供「保留草稿」「重新加载」「显式覆盖」：保留草稿不丢输入；重新加载/显式覆盖拉取或使用最新 view，按**路径**把草稿映射到新 fieldId/revision，显式覆盖重新 prepare/确认（旧 fieldId/旧票据不可复用）。422 显示字段错误并保留草稿；离线/数据过期禁用保存；`outcome-unknown` 提示结果未知、禁重复提交、不自动重试，刷新核对后恢复；`audit-unavailable + result:applied` 清草稿并提示已生效但后续写入关闭。
+- 入口/旧宿主文案只承诺当前支持的范围（不承诺未实现写能力）；T7 只读发现与旧 `/host-settings` 兼容路径保持不变。

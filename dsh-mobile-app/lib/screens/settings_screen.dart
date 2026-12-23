@@ -2827,8 +2827,8 @@ class _SettingsScreenState extends State<SettingsScreen>
                     leading: const Icon(Icons.tune_outlined),
                     title: L10n.t('电脑端设置', 'Computer settings'),
                     sub: L10n.t(
-                      '仅查看这台电脑的 DSH 设置（修改将在后续版本提供）',
-                      'View DSH settings on this computer (editing comes in a future version)',
+                      '查看这台电脑的 DSH 设置（普通字段可修改，敏感项需确认）',
+                      'View DSH settings on this computer (ordinary fields editable; sensitive changes need confirmation)',
                     ),
                     trailing: Text(
                       L10n.t('进入 ▸', 'Open ▸'),

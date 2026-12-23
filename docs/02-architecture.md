@@ -69,14 +69,16 @@ graph TB
 | 认证 | 口令比对（常量时间，`X-Mobile-Token` 头）→ 401 语义 |
 | 二维码 | `qrcode` 生成 PNG（桌面设置页扫码用） |
 | 地址发现 | `os.networkInterfaces()` 枚举 IPv4（含虚拟组网段，过滤 VMware 等虚拟网卡），port 取自 `lanBridge.port`（桥监听成功时）否则 `ctx.webServer.port` |
-| 电脑端设置只读发现（#231/#245） | `lib/settings/host-settings-v2.js` + `lib/index.js`：`/host-settings/v2/{capabilities,namespaces,describe}` 动态发现所有 volatile 命名空间（含 `autoGenerate:false`），能力握手/分页游标/字段投影/脱敏（secret 只给配置状态、hidden/业务对象/未知形状占位、路径 URL 凭据逐字段擦除）；旧 `/host-settings` 固定白名单只读端点保持兼容；本切片无写入 |
+| 电脑端设置标量写入（#231/#246） | `lib/settings/host-settings-write.js` + `lib/settings/host-settings-audit.js` + `lib/index.js`：`POST /host-settings/v2/{prepare,mutate}` 单 ns 标量 set/unset、expectedRevision/CAS 门禁、60s 一次性票据、敏感强化确认、409 冲突最新脱敏 view、请求去重/outcome-unknown、`<profileDir>/mobile-remote/settings-audit/v1.json` 元数据审计（500/90 天、pending/终态、不含值）；专用页/桌面页/不完整/复杂/密钥字段拒绝写 |
+| 电脑端设置只读发现（#231/#245） | `lib/settings/host-settings-v2.js` + `lib/index.js`：`/host-settings/v2/{capabilities,namespaces,describe}` 动态发现所有 volatile 命名空间（含 `autoGenerate:false`），能力握手/分页游标/字段投影/脱敏（secret 只给配置状态、hidden/业务对象/未知形状占位、路径 URL 凭据逐字段擦除）；旧 `/host-settings` 固定白名单只读端点保持兼容；T7 只读基础，写入扩展见上一行 |
 | 会话文件浏览·关联检出（#233） | `lib/session/session-file-roots.js` + `lib/index.js`：从会话 cwd 用宿主可信 Git 发现主检出/链接工作树（含仓库外），根 id 不透明、每次读取重验；`/file-roots`、`/session-directories`、`/session-files`、`/session-image` 只读端点；目录/文件/图片读取走句柄绑定路径守卫（逐段 lstat 拒符号链接、`/proc/self/fd` 身份复核、同 fd 读取）；旧 `/directories`、`/files`、`/workspace-image` 不接 rootId |
 
 ### 4.2 客户端（`dsh-mobile-app` Flutter + `lib/client.js` 桌面模块）
 | 模块 | 职责 |
 |---|---|
 | App 状态层（`store.dart`） | bootstrap 缓存、当前会话、SSE 重连（指数退避）、事件去重（messageId/seq） |
-| App 电脑端设置（`screens/host_settings_v2_screen.dart` + `host_settings_v2.dart`） | 设置 → 通用 → 电脑端设置：v2 能力握手 → 命名空间列表 → 详情只读；搜索/筛选（来源口径）、加载/错误/离线过期/只读、旧宿主回退旧只读页与「仅查看/后续版本提供修改」提示；已知自定义页「电脑端操作」标注、未知通用提示；无写入控件 |
+| App 电脑端设置写入 | 内存草稿、标量/枚举/布尔/数字编辑、diff 确认与敏感强化确认、409 冲突（保留草稿/重新加载/显式覆盖）、422 字段错误、离线/未知结果禁写、审计异常已生效提示；非标量/密钥保持只读 |
+| App 电脑端设置（`screens/host_settings_v2_screen.dart` + `host_settings_v2.dart`） | 设置 → 通用 → 电脑端设置：v2 能力握手 → 命名空间列表 → 详情；搜索/筛选（来源口径）、加载/错误/离线过期、旧宿主回退旧只读页；已知自定义页「电脑端操作」标注、未知通用提示；仅宿主标为 writable 的标量叶提供编辑，其余只读 |
 | App 消息流（`chat_screen.dart`） | user/assistant 气泡、流式合并（节流）、Markdown 渲染、活动条（思考/工具过程，v2.6）、轮次分隔 |
 | App 通知页 | turn/end 分类通知（完成/失败/需回答）、已读持久化、未读角标 |
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |

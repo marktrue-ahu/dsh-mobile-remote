@@ -178,6 +178,16 @@ class _FakeV2 implements HostSettingV2DataSource {
     describeCalls += 1;
     return describeHandler!(ns);
   }
+
+  @override
+  Future<Map<String, dynamic>> prepare(Map<String, dynamic> body) async {
+    throw UnimplementedError('prepare');
+  }
+
+  @override
+  Future<Map<String, dynamic>> mutate(Map<String, dynamic> body) async {
+    throw UnimplementedError('mutate');
+  }
 }
 
 Future<void> _pump(

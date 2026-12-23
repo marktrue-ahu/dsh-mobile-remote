@@ -1,4 +1,4 @@
-// #231 / #245：宿主设置 v2 只读发现（能力握手 / 命名空间 / 详情）的 App 侧模型。
+// #231 / #245 / #246：宿主设置 v2 发现 + 标量写入的 App 侧模型。
 //
 // 安全契约：
 //   - 只解析版本化白名单形状；未知 kind / role / owner 形状按 fail-closed 降级；
@@ -6,7 +6,8 @@
 //     默认值、继承值或来源；
 //   - hidden / 业务对象 / 不可读字段丢弃 value/default/inherited/children；
 //   - 搜索只匹配标题 / 命名空间 / 字段路径，绝不搜索值、密钥或凭据状态；
-//   - 本切片没有任何写入模型。
+//   - 写入仅支持宿主标量叶字段（writable/allowedOps 由宿主权威给出）；prepare/mutate
+//     响应严格解析，错误体只保留稳定 code/fieldErrors/latestRevision/view，不猜值。
 import 'l10n.dart';
 
 enum HostSettingV2Source { user, inherited, schemaDefault, unknown }
@@ -158,6 +159,26 @@ class HostSettingV2Field {
       kind == HostSettingV2FieldKind.array ||
       kind == HostSettingV2FieldKind.union;
 
+  bool get isScalarKind =>
+      kind == HostSettingV2FieldKind.string ||
+      kind == HostSettingV2FieldKind.integer ||
+      kind == HostSettingV2FieldKind.number ||
+      kind == HostSettingV2FieldKind.boolean ||
+      kind == HostSettingV2FieldKind.enumValue;
+
+  /// 只有宿主标量可写字段才显示编辑控件；复杂字段/密钥/只读占位保持只读。
+  bool get isEditableScalar =>
+      writable &&
+      readable &&
+      !hidden &&
+      !businessObject &&
+      role == 'plain' &&
+      isScalarKind &&
+      allowedOps.contains('set');
+
+  bool get canSet => isEditableScalar && allowedOps.contains('set');
+  bool get canUnset => isEditableScalar && allowedOps.contains('unset');
+
   String get displayTitle {
     if (title.isNotEmpty) return title;
     if (path.isNotEmpty) return path.last;
@@ -186,6 +207,9 @@ class HostSettingV2Field {
     'hidden' => L10n.t('仅电脑端可改', 'Desktop only'),
     'business-object' => L10n.t('业务对象 · 电脑端专用', 'Business object · desktop only'),
     'policy-denied' => L10n.t('敏感策略 · 不可读', 'Restricted by policy'),
+    'desktop-page' => L10n.t('电脑端页面 · 不可写', 'Desktop page · read-only'),
+    'special-entry' => L10n.t('专用入口 · 不可写', 'Special entry · read-only'),
+    'projection-incomplete' => L10n.t('投影不完整 · 不可写', 'Incomplete projection · read-only'),
     'unsupported-shape' => L10n.t('暂不支持在手机上修改', 'Not supported on phone yet'),
     'dedicated-page' => L10n.t('由专用页面管理', 'Managed by a dedicated page'),
     _ => L10n.t('只读', 'Read-only'),
@@ -712,4 +736,185 @@ abstract class HostSettingV2DataSource {
   Future<HostSettingV2Capabilities> fetchCapabilities();
   Future<HostSettingV2Page> fetchNamespaces({int limit = 50, String? cursor});
   Future<HostSettingV2View> fetchDescribe(String ns);
+
+  /// #246 T8：预检（仅范围/风险/票据，不写配置）。
+  Future<Map<String, dynamic>> prepare(Map<String, dynamic> body) async {
+    throw UnimplementedError('prepare');
+  }
+
+  /// #246 T8：提交（带票据与确认；单 namespace 原子标量写）。
+  Future<Map<String, dynamic>> mutate(Map<String, dynamic> body) async {
+    throw UnimplementedError('mutate');
+  }
+}
+
+class HostSettingV2Prepared {
+  final String ticket;
+  final String expiresAt;
+  final String requiredConfirmation;
+  final List<String> riskReasons;
+  final int revision;
+  const HostSettingV2Prepared({
+    required this.ticket,
+    required this.expiresAt,
+    required this.requiredConfirmation,
+    required this.riskReasons,
+    required this.revision,
+  });
+
+  bool get requiresStrong => requiredConfirmation == 'strong';
+
+  factory HostSettingV2Prepared.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) throw const FormatException('invalid-prepare-response');
+    if ((json['contractVersion'] as num?)?.toInt() != 2) throw const FormatException('unsupported-contract-version');
+    final ticket = (json['ticket'] as String?)?.trim() ?? '';
+    final expiresAt = (json['expiresAt'] as String?)?.trim() ?? '';
+    final confirmation = (json['requiredConfirmation'] as String?)?.trim() ?? '';
+    final revision = (json['revision'] as num?)?.toInt();
+    if (ticket.isEmpty || expiresAt.isEmpty || revision == null || revision < 0) {
+      throw const FormatException('invalid-prepare-response');
+    }
+    if (confirmation != 'review' && confirmation != 'strong') {
+      throw const FormatException('invalid-prepare-response');
+    }
+    final riskReasons = <String>[
+      for (final raw in json['riskReasons'] as List? ?? const [])
+        if (raw is String && raw.isNotEmpty) raw,
+    ];
+    return HostSettingV2Prepared(
+      ticket: ticket,
+      expiresAt: expiresAt,
+      requiredConfirmation: confirmation,
+      riskReasons: riskReasons,
+      revision: revision,
+    );
+  }
+}
+
+class HostSettingV2WriteResult {
+  final String requestId;
+  final String result;
+  final int? revision;
+  final HostSettingV2View? view;
+  final bool refreshRequired;
+  const HostSettingV2WriteResult({
+    required this.requestId,
+    required this.result,
+    this.revision,
+    this.view,
+    this.refreshRequired = false,
+  });
+
+  factory HostSettingV2WriteResult.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) throw const FormatException('invalid-mutate-response');
+    if ((json['contractVersion'] as num?)?.toInt() != 2) throw const FormatException('unsupported-contract-version');
+    final requestId = (json['requestId'] as String?)?.trim() ?? '';
+    final result = (json['result'] as String?)?.trim() ?? '';
+    if (requestId.isEmpty || result != 'applied') throw const FormatException('invalid-mutate-response');
+    final rawRevision = json['revision'];
+    final revision = rawRevision is num && rawRevision >= 0 ? rawRevision.toInt() : null;
+    HostSettingV2View? view;
+    if (json['view'] is Map) {
+      try {
+        view = HostSettingV2View.fromJson({
+          'ok': true,
+          'contractVersion': 2,
+          'view': json['view'],
+        });
+      } catch (_) {
+        view = null;
+      }
+    }
+    return HostSettingV2WriteResult(
+      requestId: requestId,
+      result: result,
+      revision: revision,
+      view: view,
+      refreshRequired: json['refreshRequired'] == true,
+    );
+  }
+}
+
+class HostSettingV2FieldError {
+  final String fieldId;
+  final String code;
+  const HostSettingV2FieldError({required this.fieldId, required this.code});
+}
+
+/// mutate/prepare 的稳定错误体（不携带值/原文；仅用于 UI 分类与冲突弹层）。
+class HostSettingV2WriteError {
+  final int? status;
+  final String code;
+  final String requestId;
+  final List<HostSettingV2FieldError> fieldErrors;
+  final int? latestRevision;
+  final HostSettingV2View? latestView;
+  final String result;
+  final bool refreshRequired;
+  const HostSettingV2WriteError({
+    this.status,
+    required this.code,
+    this.requestId = '',
+    this.fieldErrors = const [],
+    this.latestRevision,
+    this.latestView,
+    this.result = '',
+    this.refreshRequired = false,
+  });
+
+  bool get isConflict =>
+      code == 'revision-conflict' || code == 'epoch-changed' || code == 'schema-changed';
+
+  bool get isUnknown =>
+      code == 'outcome-unknown' || code == 'network-unknown' || code == 'invalid-response';
+
+  bool get isAppliedButAuditFailed => code == 'audit-unavailable' && result == 'applied';
+
+  factory HostSettingV2WriteError.fromBody({
+    int? status,
+    Object? body,
+    String? fallbackCode,
+    String fallback = 'unknown-error',
+  }) {
+    final map = body is Map ? body : null;
+    final rawCode = map?['error'];
+    final code = rawCode is String && rawCode.trim().isNotEmpty
+        ? rawCode.trim()
+        : (fallbackCode?.trim().isNotEmpty == true ? fallbackCode!.trim() : fallback);
+    final fieldErrors = <HostSettingV2FieldError>[];
+    if (map?['fieldErrors'] is List) {
+      for (final raw in map!['fieldErrors'] as List) {
+        if (raw is! Map) continue;
+        final fieldId = (raw['fieldId'] as String?)?.trim() ?? '';
+        final errorCode = (raw['code'] as String?)?.trim() ?? '';
+        if (fieldId.isNotEmpty && errorCode.isNotEmpty) {
+          fieldErrors.add(HostSettingV2FieldError(fieldId: fieldId, code: errorCode));
+        }
+      }
+    }
+    final rawLatest = map?['latestRevision'];
+    final latestRevision = rawLatest is num && rawLatest >= 0 ? rawLatest.toInt() : null;
+    HostSettingV2View? latestView;
+    if (map?['view'] is Map) {
+      try {
+        latestView = HostSettingV2View.fromJson({
+          'ok': true,
+          'contractVersion': 2,
+          'view': map!['view'],
+        });
+      } catch (_) {
+        latestView = null;
+      }
+    }
+    return HostSettingV2WriteError(
+      status: status,
+      code: code,
+      requestId: (map?['requestId'] as String?)?.trim() ?? '',
+      fieldErrors: fieldErrors,
+      latestRevision: latestRevision,
+      latestView: latestView,
+      result: (map?['result'] as String?)?.trim() ?? '',
+      refreshRequired: map?['refreshRequired'] == true,
+    );
+  }
 }

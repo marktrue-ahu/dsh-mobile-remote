@@ -505,7 +505,7 @@ void main() {
     }
     expect(find.byKey(const Key('settings-host-settings')), findsOneWidget);
     expect(find.text('电脑端设置'), findsWidgets);
-    expect(find.text('仅查看这台电脑的 DSH 设置（修改将在后续版本提供）'), findsOneWidget);
+    expect(find.text('查看这台电脑的 DSH 设置（普通字段可修改，敏感项需确认）'), findsOneWidget);
 
     await tester.tap(find.byKey(const Key('settings-host-settings')));
     await tester.pump();

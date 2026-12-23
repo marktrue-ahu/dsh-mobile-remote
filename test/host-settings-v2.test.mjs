@@ -88,8 +88,8 @@ test("capabilities：动态读可用；写/秘密/凭据/审计能力在 T7 恒 
 	assert.equal(body.contractVersion, HOST_SETTINGS_V2_CONTRACT_VERSION);
 	assert.equal(body.epoch, "epoch-1");
 	assert.equal(body.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
-	assert.equal(body.policyVersion, 3);
-	assert.equal(HOST_SETTINGS_V2_POLICY.version, 3);
+	assert.equal(body.policyVersion, 4);
+	assert.equal(HOST_SETTINGS_V2_POLICY.version, 4);
 	assert.equal(HOST_SETTINGS_V2_POLICY.dynamicDictDefault, "deny");
 	assert.equal(HOST_SETTINGS_V2_POLICY.unclassifiedKeyDefault, "deny");
 	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikey"));
@@ -647,6 +647,76 @@ test("P1 closed-world：未列入显式安全 allowlist 的静态键默认不可
 	}
 	assert.equal(body.view.fields.find((f) => f.path.join(".") === "model").readable, true);
 	assert.equal(body.view.complete, false);
+});
+
+test("P3 Unicode/非 ASCII 键不剥除成别名：titleπ / 全角 ｔｉｔｌｅ / 组合字符均不匹配 ASCII allowlist", () => {
+	const dict = { title: 1, "titleπ": 1, "ｔｉｔｌｅ": 1, "title\u0301": 1 };
+	const value = {
+		title: "safe",
+		"titleπ": "UNICODE-ALIAS-PI-LEAK",
+		"ｔｉｔｌｅ": "UNICODE-FULLWIDTH-LEAK",
+		"title\u0301": "UNICODE-COMBINING-LEAK",
+	};
+	const schema = envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict } }, 2);
+	const { body } = reader().describe(makeSettings([row({ ns: "third-party-unicode-keys", schema, value })]), { ns: "third-party-unicode-keys" });
+	assert.equal(body.view.complete, false);
+	const title = body.view.fields.find((field) => field.path.length === 1 && field.path[0] === "title");
+	assert.equal(title.readable, true);
+	assert.equal(title.value, "safe");
+	const denied = body.view.fields.filter((item) => item.readable === false);
+	assert.equal(denied.length, 3);
+	for (const field of denied) {
+		assert.equal(field.readOnlyReason, "policy-denied");
+		assert.equal(field.value, undefined);
+		assert.equal(field.path.join("."), "*");
+		assert.ok(field.riskReasons.includes("unclassifiedKey"), JSON.stringify(field.riskReasons));
+	}
+	const raw = JSON.stringify(body);
+	for (const leaked of ["UNICODE-ALIAS-PI-LEAK", "UNICODE-FULLWIDTH-LEAK", "UNICODE-COMBINING-LEAK", "titleπ", "ｔｉｔｌｅ", "title\u0301"]) {
+		assert.equal(raw.includes(leaked), false, leaked);
+	}
+});
+
+test("P3 maxTokens 例外仅限 number/integer 节点；同名字符串节点仍按敏感键拒绝", () => {
+	const numericSchema = envelope({ 1: { type: "number", meta: { min: 0, max: 100000, step: 1 } }, 2: { type: "object", meta: {}, dict: { maxTokens: 1 } } }, 2);
+	const numeric = reader().describe(makeSettings([row({ ns: "third-party-maxtokens-num", schema: numericSchema, value: { maxTokens: 4096 } })]), { ns: "third-party-maxtokens-num" });
+	const numericField = numeric.body.view.fields.find((field) => field.path.join(".") === "maxTokens");
+	assert.equal(numericField.readable, true);
+	assert.equal(numericField.value, 4096);
+	const stringSchema = envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict: { maxTokens: 1 } } }, 2);
+	const stringRow = reader().describe(makeSettings([row({ ns: "third-party-maxtokens-str", schema: stringSchema, value: { maxTokens: "SECRET-MAXTOKENS-STRING-LEAK" } })]), { ns: "third-party-maxtokens-str" });
+	const stringField = stringRow.body.view.fields.find((field) => field.path.join(".") === "maxTokens");
+	assert.equal(stringField.readable, false);
+	assert.equal(stringField.readOnlyReason, "policy-denied");
+	assert.equal(stringField.value, undefined);
+	assert.ok(stringField.riskReasons.includes("sensitivePolicy"));
+	assert.equal(JSON.stringify(stringRow.body).includes("SECRET-MAXTOKENS-STRING-LEAK"), false);
+});
+
+test("P3 继承值清洗失败独立标记 incomplete：默认值安全时 base 路径/URL 仍不输出且不得 complete:true", () => {
+	const schema = envelope({
+		1: { type: "object", meta: {}, dict: { model: 2, name: 2 } },
+		2: { type: "string", meta: { default: "safe-default" } },
+	}, 1);
+	const view = reader().describe(makeSettings([row({
+		ns: "third-party-inherited-scrub",
+		schema,
+		value: { model: "safe-actual", name: "safe-name" },
+		base: { model: "https://user:pass@INHERITED-SCRUB-LEAK.example/x", name: "safe-base-name" },
+		user: { model: "safe-actual" },
+	})]), { ns: "third-party-inherited-scrub" }).body.view;
+	const model = view.fields.find((field) => field.path.join(".") === "model");
+	assert.equal(view.complete, false, "base 继承值清洗失败必须标 incomplete");
+	assert.equal(model.readable, true);
+	assert.equal(model.value, "safe-actual");
+	assert.equal(model.defaultValue, "safe-default");
+	assert.equal(model.inheritedValue, undefined, "未通过清洗的继承值不得输出");
+	assert.ok(model.source === "user");
+	const name = view.fields.find((field) => field.path.join(".") === "name");
+	assert.equal(name.inheritedValue, "safe-base-name");
+	const raw = JSON.stringify(view);
+	assert.equal(raw.includes("INHERITED-SCRUB-LEAK"), false);
+	assert.equal(raw.includes("user:pass"), false);
 });
 
 test("P1 根节点 meta.hidden 先检查：complete:false、空字段、稳定原因、不展开且不用动态标题", () => {
