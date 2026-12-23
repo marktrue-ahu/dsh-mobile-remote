@@ -476,3 +476,15 @@
 | B3 锁与目录 | 锁释放校验 token/dev/ino；死 pid 锁原子恢复；rename 竞态发现移走新锁时恢复且不删除他人锁；目录身份固定 dev/ino；目录 fsync 失败关闭写；外来活锁超时不删除；均含测试 |
 | B1/P3-2 指纹/attestation | 删除源码正则授权；`verifySettingsCasMethodShape` 仅接受已知 DSH SettingsForms 运行时完整源码指纹（真实安装包夹具 `test/fixtures/dsh-settings-forms-runtime.json`）；真实 Cordis Service/ctx.get 代理解包握手 scalarWrite=true；打包空白变化/关键字伪造 fail-closed 只读；runtime attestation `dsh-settings-cas-v1` 正向 prepare→mutate→审计 applied 集成测试 |
 | P2-4 补齐断言 | 控制符 `\u0000`/换行拒绝、trim 后 512 合法与 513 too-long 边界；文件/dir 身份、目录 fsync、锁所有权/竞态测试与文档对齐 |
+
+
+### 6.3 第三轮审查回归（#246 reviewer-8 / backend-architect-7）
+
+| 项目 | 内容 |
+|---|---|
+| P1 性能快照 | 10 字段 `describe`（慢 load 150ms 模拟真实 profile 规模）每请求 `editor.load()`/`editor.entries()` 各仅 1 次且耗时 <1s（断言 1 次加载）；prepare/mutate 锁内与回读共用 1 次快照；第二次请求重新采样（无跨请求缓存）；blocked/明显不可写字段跳过身份解析 |
+| P2 锁恢复 TOCTOU | stale 恢复用 `linkSync(stale, lock)` 不覆盖；竞态测试在恢复窗口内以新 inode 创建新锁 B2 → EEXIST，保留隔离文件 B1，B2 内容与 dev/ino 不变；锁创建写入/fsync 失败清理自己刚建的锁；释放校验所有权测试（期间替换锁为新 inode/token 不删除）；目录 dev/ino 固定 |
+| B2 来源证明 | `PatchIndex` 缺失/`index.entry` 为空或非 embedded insert 均 false 不回退扫描；`metadata.insert`、非语义 insert、同名覆盖/归属层不符负例均默认 strong；bundle insert 正向 action-cards normal/review 测试保持 |
+| B3 生命周期 | `slice(-0)` 修复：500 pending 满时再加终态记录总数仍 500 全为 pending、终态不保留；`close()`/插件 `dispose()` 接线测试：dispose 后新实例 init 将旧 pending 标 `unknown(process-restart)` |
+| B1/P3 Cordis 完整链路 | 真实已安装 DSH SettingsForms 完整方法源码夹具 + 真实 Cordis Service/ctx.get 代理 + 最小可控 Class 覆盖 `prepare→mutate→审计 applied`（不只 prepare）；attestation 绑定实例测试：`{contract,service}` 热替换服务后能力重新验证失败只读；打包空白变化 fail-closed；固定字符串 attestation 残余宿主信任边界写入 docs/03 与风险 |
+| 文档/契约差异 | llm 抛错/非数组补 mutate 503 断言（与 prepare 同）并保留零宿主写断言；docs/03 §6.35、02-architecture、05-test-cases 与测试一致 |

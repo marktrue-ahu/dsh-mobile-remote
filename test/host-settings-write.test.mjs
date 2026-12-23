@@ -206,6 +206,7 @@ async function withHarness(options, fn) {
 	const settings = options.settings ?? new SettingsForms(options.rows ?? [thirdPartyRow()], { writable: options.writable ?? true });
 	const routes = [];
 	const provided = new Map();
+	const effectDisposers = [];
 	provided.set("settings", settings);
 	if (options.profileContext !== false) {
 		provided.set("profileContext", {
@@ -228,7 +229,11 @@ async function withHarness(options, fn) {
 		get(name) { return provided.get(name); },
 		provide(name, value) { provided.set(name, value); },
 		on() { return () => {}; },
-		effect(callback) { const d = callback?.(); return typeof d === "function" ? d : () => {}; },
+		effect(callback) {
+			const d = callback?.();
+			if (typeof d === "function") effectDisposers.push(d);
+			return () => {};
+		},
 		inject() {},
 	};
 	const runtime = { ...(options.runtime ?? {}) };
@@ -237,7 +242,12 @@ async function withHarness(options, fn) {
 		// 或由宿主在核验已安装契约后显式注入。attestation:false 用于验证未 attestation 的只读/指纹路径。
 		runtime.settingsWriteAttestation = "dsh-settings-cas-v1";
 	}
-	const dispose = apply(ctx, CONFIG, runtime);
+	apply(ctx, CONFIG, runtime);
+	const dispose = () => {
+		for (const disposer of effectDisposers.splice(0).reverse()) {
+			try { disposer(); } catch { /* ignore */ }
+		}
+	};
 	const route = routes.find((r) => r.path === "/m/api").handler;
 	const call = async (path, { method = "POST", headers = {}, body, rawBody } = {}) => {
 		const req = new FakeRequest(`/m/api${path}`, method, { "content-type": "application/json", ...headers });
@@ -261,7 +271,9 @@ async function withHarness(options, fn) {
 	try {
 		return await fn({ call, settings, profileDir, routes, dispose, ctx });
 	} finally {
-		try { dispose?.(); } catch { /* ignore */ }
+		if (options.manageDispose !== false) {
+			try { dispose?.(); } catch { /* ignore */ }
+		}
 		if (!options.keepProfile && options.profileDir === undefined) await rm(profileDir, { recursive: true, force: true }).catch(() => {});
 	}
 }
@@ -567,6 +579,35 @@ test("策略与插件身份：仅显式可信来源/包/entry/路径/动作映�
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, action: "unset" }), null, "unset/恢复继承永远不走可信映射");
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, startedBundles: ["@marktrue/evil-bundle"] }), null);
 	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: null }), null, "无 entry 来源证明不得可信");
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: { profile: loaded.profile } }), null, "缺 PatchIndex 归属不得回退扫描 insert");
+	assert.equal(matchTrustedWritePolicy({
+		...baseMatch,
+		loaded: { ...loaded, index: { entry: () => null } },
+	}), null, "index.entry 为空归属不得可信");
+	assert.equal(matchTrustedWritePolicy({
+		...baseMatch,
+		loaded: { ...loaded, index: { entry: () => ({ type: "patch", index: 0 }) } },
+	}), null, "非 embedded insert 归属不得可信");
+	const metadataOnly = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-base", patches: [{ metadata: { insert: [{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" }] } }] }] },
+		index: { entry: () => ({ type: "embedded", index: 0, key: "insert" }) },
+	};
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: metadataOnly }), null, "metadata.insert 不是真实 insert 语法");
+	const nonSemanticInsert = {
+		profile: { layers: [{ packageName: "@deepseek-ai/dsh-base", patches: [{ insert: ["not-a-row", { id: "other", name: "x" }] }] }] },
+		index: { entry: () => ({ type: "embedded", index: 0, key: "insert" }) },
+	};
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: nonSemanticInsert }), null, "非语义 insert 行不得可信");
+	const overriddenByOtherLayer = {
+		profile: {
+			layers: [
+				{ packageName: "@deepseek-ai/dsh-base", patches: [{ insert: [{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" }] }] },
+				{ packageName: "@other/bundle", patches: [{ insert: [{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" }] }] },
+			],
+		},
+		index: { entry: () => ({ type: "embedded", index: 1, key: "insert" }) },
+	};
+	assert.equal(matchTrustedWritePolicy({ ...baseMatch, loaded: overriddenByOtherLayer }), null, "同名覆盖后归属层不符不得可信");
 	// 仅出现在 startedBundles、但该 bundle patch 并未 insert 该 entry → 不可信
 	const otherBundle = {
 		profile: { layers: [{ packageName: "@deepseek-ai/dsh-base", patches: [{ insert: [{ id: "other", name: "@deepseek-ai/dsh-other" }] }] }] },
@@ -1015,6 +1056,50 @@ test("审计存储单元：留存 500/90 天、pending 重启标 unknown、文�
 
 const fixtureMethod = (source, name) => new Function(`return ({ ${source} }).${name}`)();
 
+const installSettingsFormsFixtureGlobals = () => {
+	const saved = new Map();
+	const put = (name, value) => {
+		if (!saved.has(name)) saved.set(name, Object.hasOwn(globalThis, name)
+			? { had: true, value: globalThis[name] }
+			: { had: false });
+		globalThis[name] = value;
+	};
+	put("applyPathOp", (value, op) => {
+		const next = structuredClone(value);
+		if (op.op === "set") {
+			let node = next;
+			for (let index = 0; index < op.path.length - 1; index += 1) {
+				if (!node || typeof node !== "object") throw new Error("bad path");
+				node = node[op.path[index]];
+			}
+			if (node && typeof node === "object") node[op.path[op.path.length - 1]] = op.value;
+		}
+		return next;
+	});
+	put("member", (node, key) => node?.[key]);
+	put("volatileForm", (schema) => schema?.form);
+	put("isVolatilePath", (_schema, path) => Array.isArray(path) && path.length > 0);
+	put("projectForm", (_form, value) => value);
+	put("cloneJsonShaped", (value) => structuredClone(value));
+	put("isPlainObject", (value) => value !== null && typeof value === "object" && !Array.isArray(value));
+	put("mergeLayers", (a, b) => ({ ...a, ...b }));
+	put("SettingsConflictError", class SettingsConflictError extends Error {
+		constructor(ns, expected, actual) {
+			super(`conflict ${ns}`);
+			this.name = "SettingsConflictError";
+			this.code = "SETTINGS_CONFLICT";
+			this.expected = expected;
+			this.actual = actual;
+		}
+	});
+	return () => {
+		for (const [name, original] of saved.entries()) {
+			if (original.had) globalThis[name] = original.value;
+			else delete globalThis[name];
+		}
+	};
+};
+
 test("P0/B1 Cordis 代理 + 真实已安装 DSH SettingsForms 形状夹具：真实指纹可用、代理 toString native code 解包后能力握手 scalarWrite=true", async () => {
 	assert.equal(DSH_FORMS_FIXTURE.capturedFrom, "@deepseek-ai/dsh-settings@0.3.0-rc.4");
 	assert.equal(DSH_FORMS_FIXTURE.mutateSha256, KNOWN_DSH_SETTINGS_FORMS_FINGERPRINTS[0].mutateSha256);
@@ -1030,8 +1115,22 @@ test("P0/B1 Cordis 代理 + 真实已安装 DSH SettingsForms 形状夹具：真
 		constructor(ctx) {
 			super(ctx, "settings");
 			this.rows = [thirdPartyRow()];
+			this.form = { dict: Object.fromEntries(Object.keys(this.rows[0].value).map((key) => [key, {}])) };
+			const row = this.rows[0];
+			this.ownerContext = {
+				configEditor: {
+					entries: () => [{ options: { id: "aten-notes", name: "@fixture/dsh-forms" }, row }],
+					edit: async (entry, callback) => {
+						const next = callback(structuredClone(entry.row.value), structuredClone(entry.row.base));
+						entry.row.value = next;
+						entry.row.user = next;
+						entry.row.revision += 1;
+					},
+				},
+			};
 		}
 		get writable() { return true; }
+		schema() { return { form: this.form }; }
 		describe() { return structuredClone(this.rows); }
 	}
 	Object.defineProperty(SettingsForms.prototype, "mutate", {
@@ -1049,16 +1148,27 @@ test("P0/B1 Cordis 代理 + 真实已安装 DSH SettingsForms 形状夹具：真
 	assert.ok(String(proxy.mutate).includes("[native code]"), "代理上的方法源码为 native code，不能直接哈希");
 	assert.equal(unwrapCordisOriginal(proxy), raw);
 	assert.equal(verifySettingsCasContract(proxy), true);
-	await withHarness({ settings: proxy, attestation: false }, async ({ call }) => {
-		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
-		assert.equal(caps.features.scalarWrite, true, JSON.stringify(caps.reasons));
-		const view = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
-		const title = fieldOf(view, "title");
-		assert.equal(title.writable, true);
-		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(801), ops: [{ op: "set", fieldId: title.fieldId, value: "fixture-title" }] });
-		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
-		assert.equal(prep.status, 200, JSON.stringify(prep.body));
-	});
+	const restoreGlobals = installSettingsFormsFixtureGlobals();
+	try {
+		await withHarness({ settings: proxy, attestation: false }, async ({ call, profileDir }) => {
+			const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+			assert.equal(caps.features.scalarWrite, true, JSON.stringify(caps.reasons));
+			const view = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
+			const title = fieldOf(view, "title");
+			assert.equal(title.writable, true);
+			const body = prepareBody({ epoch: caps.epoch, requestId: requestId(801), ops: [{ op: "set", fieldId: title.fieldId, value: "fixture-title" }] });
+			const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			assert.equal(res.status, 200, JSON.stringify(res.body));
+			assert.equal(fieldOf(res.body.view, "title").value, "fixture-title");
+			const records = await auditRecords(profileDir);
+			assert.equal(records.at(-1).result, "applied");
+			assert.equal(records.at(-1).reasonCode, undefined);
+		});
+	} finally {
+		restoreGlobals();
+	}
 });
 
 test("B1 CAS 指纹 fail-closed 与 attestation 正向：未知实现/打包格式变化只读；显式 attestation 可完成 prepare→mutate 集成", async () => {
@@ -1132,6 +1242,103 @@ test("B1 CAS 指纹 fail-closed 与 attestation 正向：未知实现/打包格�
 		assert.equal(fieldOf(res.body.view, "title").value, "attested-title");
 		const records = await auditRecords(profileDir);
 		assert.equal(records.at(-1).result, "applied");
+	});
+});
+
+test("B1 attestation 绑定具体实例：服务热替换后重新验证失败只读（不沿用旧实例 attestation）", async () => {
+	const rows1 = [thirdPartyRow()];
+	const rows2 = [thirdPartyRow()];
+	const service1 = {
+		get writable() { return true; },
+		describe() { return structuredClone(rows1); },
+		async mutate(ns, ops, expectedRevision) { rows1[0].revision = expectedRevision + 1; },
+	};
+	const service2 = {
+		get writable() { return true; },
+		describe() { return structuredClone(rows2); },
+		async mutate(ns, ops, expectedRevision) { rows2[0].revision = expectedRevision + 1; },
+	};
+	const boundAttestation = { contract: "dsh-settings-cas-v1", service: service1 };
+	await withHarness({
+		settings: service1,
+		attestation: false,
+		runtime: { settingsWriteAttestation: boundAttestation },
+	}, async ({ call, ctx }) => {
+		const before = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(before.features.scalarWrite, true, JSON.stringify(before.reasons));
+		ctx.provide("settings", service2);
+		const after = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(after.features.scalarWrite, false, "服务热替换后旧 attestation 不得继续放行");
+		assert.equal(after.reasons.scalarWrite, "mutate-cas-unverified");
+	});
+});
+
+test("P1 性能：10 字段 describe 每请求仅 1 次 editor.load/entries；prepare/mutate 各自最多 1 次；不跨请求缓存；模拟真实 profile 加载耗时的性能断言", async () => {
+	const keys = ["title", "displayName", "label", "name", "value", "text", "note", "mode", "level", "language"];
+	const perfRow = () => ({
+		ns: "scale-plugin",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: envelope({
+			1: { type: "string", meta: {} },
+			2: { type: "object", meta: {}, dict: Object.fromEntries(keys.map((key) => [key, 1])) },
+		}, 2),
+		value: Object.fromEntries(keys.map((key) => [key, "ok"])),
+		base: {},
+		user: {},
+		secrets: [],
+	});
+	let entriesCalls = 0;
+	let loadCalls = 0;
+	const slowLoad = () => {
+		loadCalls += 1;
+		// 模拟实测 150ms 级真实 profile 全量磁盘重载；10 字段若逐字段加载将 ≥1.5s。
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 150);
+		return null;
+	};
+	const configEditor = {
+		entries: () => {
+			entriesCalls += 1;
+			return [{ options: { id: "scale-plugin", name: "@test/scale" } }];
+		},
+		load: slowLoad,
+	};
+	await withHarness({ rows: [perfRow()], configEditor }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, true);
+		const startedAt = Date.now();
+		const describe1 = await call("/host-settings/v2/describe?ns=scale-plugin", { method: "GET" });
+		const elapsed = Date.now() - startedAt;
+		assert.equal(describe1.status, 200);
+		assert.equal(describe1.body.view.fields.length, 10);
+		assert.equal(loadCalls, 1, "10 字段 describe 只能加载一次 editor.load()");
+		assert.equal(entriesCalls, 1, "10 字段 describe 只能读取一次 editor.entries()");
+		assert.ok(elapsed < 1000, `单次请求应仅一次 150ms 级加载，实际 ${elapsed}ms`);
+		// 下一次请求重新采样（不跨请求持久缓存）
+		const describe2 = await call("/host-settings/v2/describe?ns=scale-plugin", { method: "GET" });
+		assert.equal(describe2.status, 200);
+		assert.equal(loadCalls, 2);
+		assert.equal(entriesCalls, 2);
+		const view = describe2.body.view;
+		const title = fieldOf(view, "title");
+		const reqBody = prepareBody({
+			epoch: caps.epoch,
+			requestId: requestId(860),
+			ns: "scale-plugin",
+			expectedRevision: 1,
+			ops: [{ op: "set", fieldId: title.fieldId, value: "next" }],
+		});
+		const prep = await call("/host-settings/v2/prepare", { body: { ...reqBody, ops: [{ op: "set", fieldId: title.fieldId }] } });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(loadCalls, 3, "prepare 与 describe 各自每请求最多 1 次加载");
+		assert.equal(entriesCalls, 3);
+		const res = await call("/host-settings/v2/mutate", {
+			body: { ...reqBody, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(loadCalls, 4, "mutate 在锁内与回读共用同一快照（仅 1 次加载）");
+		assert.equal(entriesCalls, 4);
 	});
 });
 
@@ -1528,14 +1735,29 @@ test("P2-1 动态专用页目录 fail-closed：llm 缺失/抛错/非数组→503
 		assert.equal(rec.ns, "unknown");
 	});
 	// llm 抛错 / 非数组
-	await withHarness({ llm: { async listConfigurableProviders() { throw new Error("llm dir down"); } } }, async ({ call }) => {
+	const mutateBodyWith = (requestIdValue) => ({
+		...validBody(),
+		requestId: requestIdValue,
+		ops: [{ op: "set", fieldId: "f_placeholder", value: "x" }],
+		ticket: "ticket-x",
+		confirmation: "strong",
+	});
+	await withHarness({ llm: { async listConfigurableProviders() { throw new Error("llm dir down"); } } }, async ({ call, settings }) => {
 		const prep = await call("/host-settings/v2/prepare", { body: validBody() });
 		assert.equal(prep.status, 503);
 		assert.equal(prep.body.error, "capability-unavailable");
+		const mut = await call("/host-settings/v2/mutate", { body: mutateBodyWith(requestId(833)) });
+		assert.equal(mut.status, 503, JSON.stringify(mut.body));
+		assert.equal(mut.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
 	});
-	await withHarness({ llm: { async listConfigurableProviders() { return { not: "array" }; } } }, async ({ call }) => {
+	await withHarness({ llm: { async listConfigurableProviders() { return { not: "array" }; } } }, async ({ call, settings }) => {
 		const prep = await call("/host-settings/v2/prepare", { body: validBody() });
 		assert.equal(prep.status, 503);
+		const mut = await call("/host-settings/v2/mutate", { body: mutateBodyWith(requestId(834)) });
+		assert.equal(mut.status, 503, JSON.stringify(mut.body));
+		assert.equal(mut.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
 	});
 	// prepare 时目录 ok([])，mutate 路由第一次 ok([])、锁内第二次抛错 → 503，不能沿用旧空集合
 	let prepared = false;
@@ -1700,7 +1922,166 @@ test("B3 审计身份/fsync/锁回收：权限变化、目录 dev/ino 变化、�
 		assert.equal(liveLock.token, "new-live-owner", "发现不是原锁时必须恢复，不得删除他人新锁");
 		assert.equal(s4.status().available, false);
 		await rm(lockPath, { force: true });
+		// 5) 恢复窗口内出现**新 inode 新锁**：linkSync 恢复必须 EEXIST 失败且绝不覆盖/删除新锁
+		const p5 = join(root, "p5");
+		await mkdir(p5, { recursive: true });
+		const s5 = createHostSettingsAuditStore({ profileDir: p5, lockWaitMs: 100 });
+		assert.equal(s5.status().available, true);
+		const lock5 = `${settingsAuditPath(p5)}.lock`;
+		await writeFile(lock5, JSON.stringify({ pid: 99999999, token: "dead-owner-5", at: Date.now() }), "utf8");
+		const originalRename5 = fs.renameSync;
+		let injected5 = false;
+		let staleOut = null;
+		fs.renameSync = function patchedRename5(from, to) {
+			if (!injected5 && from === lock5 && String(to).includes(".stale.")) {
+				injected5 = true;
+				staleOut = to;
+				const b1Tmp = `${lock5}.b1tmp`;
+				fs.writeFileSync(b1Tmp, JSON.stringify({ pid: process.pid, token: "owner-b1", at: Date.now() }), "utf8");
+				originalRename5.call(this, b1Tmp, lock5);
+				originalRename5.call(this, lock5, to); // 移走的是被替换的 B1（非观察到死锁）
+				const b2Tmp = `${lock5}.b2tmp`;
+				fs.writeFileSync(b2Tmp, JSON.stringify({ pid: process.pid, token: "owner-b2", at: Date.now() }), "utf8");
+				originalRename5.call(this, b2Tmp, lock5); // 恢复窗口内出现新 inode 新锁 B2
+				return;
+			}
+			return originalRename5.call(this, from, to);
+		};
+		let newLockIdentity;
+		try {
+			assert.throws(() => s5.record({ ...entry(5), result: "applied" }));
+			newLockIdentity = fs.lstatSync(lock5);
+		} finally {
+			fs.renameSync = originalRename5;
+		}
+		assert.equal(injected5, true);
+		assert.ok(staleOut);
+		const currentLock = JSON.parse(fs.readFileSync(lock5, "utf8"));
+		const currentStat = fs.lstatSync(lock5);
+		assert.equal(currentLock.token, "owner-b2", "恢复窗口内创建的新锁内容不得被覆盖");
+		assert.equal(currentStat.dev, newLockIdentity.dev);
+		assert.equal(currentStat.ino, newLockIdentity.ino, "新锁 inode 必须保持不变");
+		assert.equal(fs.existsSync(staleOut), true, "错移的锁保留隔离，不得删除");
+		await rm(lock5, { force: true });
+		await rm(staleOut, { force: true });
 	} finally {
 		fs.rmSync(root, { recursive: true, force: true });
+	}
+});
+
+test("B3 锁创建失败安全清理、释放所有权校验、slice(-0) pending 留存边界与 dispose 后新实例恢复 pending", async () => {
+	const root = await mkdtemp(join(tmpdir(), "dsh-mobile-settings-audit-lock-extra-"));
+	const entry = (n) => ({ ns: "aten-notes", fields: [{ path: "title", action: "set" }], requestId: requestId(900 + n), source: "mobile" });
+	try {
+		// 1) 创建锁写入/fsync 失败：清理自己刚创建的锁
+		const p1 = join(root, "p1");
+		await mkdir(p1, { recursive: true });
+		const s1 = createHostSettingsAuditStore({ profileDir: p1 });
+		assert.equal(s1.status().available, true);
+		const lock1 = `${settingsAuditPath(p1)}.lock`;
+		const originalOpen = fs.openSync;
+		const originalFsync = fs.fsyncSync;
+		let createdLockFd = null;
+		fs.openSync = function patchedOpen(path, flags, ...rest) {
+			const fd = originalOpen.call(this, path, flags, ...rest);
+			if (String(path) === lock1 && flags === "wx") createdLockFd = fd;
+			return fd;
+		};
+		fs.fsyncSync = function patchedFsync(fd) {
+			if (createdLockFd !== null && fd === createdLockFd) throw new Error("lock fsync failed");
+			return originalFsync.call(this, fd);
+		};
+		try {
+			assert.throws(() => s1.record({ ...entry(1), result: "applied" }));
+		} finally {
+			fs.openSync = originalOpen;
+			fs.fsyncSync = originalFsync;
+		}
+		assert.equal(fs.existsSync(lock1), false, "创建锁写入/fsync 失败必须清理自己刚创建的锁");
+		assert.equal(s1.status().available, false);
+		// 2) 释放所有权：操作期间锁被他人替换（新 inode/token）→ release 不得删除他人锁
+		const p2 = join(root, "p2");
+		await mkdir(p2, { recursive: true });
+		const s2 = createHostSettingsAuditStore({ profileDir: p2 });
+		const file2 = settingsAuditPath(p2);
+		const lock2 = `${file2}.lock`;
+		assert.equal(fs.existsSync(lock2), false);
+		const originalRename = fs.renameSync;
+		let injected = false;
+		fs.renameSync = function patchedRename(from, to) {
+			if (!injected && to === file2) {
+				injected = true;
+				const foreignTmp = `${lock2}.foreign`;
+				fs.writeFileSync(foreignTmp, JSON.stringify({ pid: process.pid, token: "foreign-release-owner", at: Date.now() }), "utf8");
+				originalRename.call(this, foreignTmp, lock2);
+			}
+			return originalRename.call(this, from, to);
+		};
+		try {
+			const rec = s2.record({ ...entry(2), result: "applied" });
+			assert.ok(rec.id);
+		} finally {
+			fs.renameSync = originalRename;
+		}
+		assert.equal(injected, true);
+		assert.equal(fs.existsSync(lock2), true, "释放时发现锁不属于自己不得删除");
+		assert.equal(JSON.parse(fs.readFileSync(lock2, "utf8")).token, "foreign-release-owner");
+		s2.close();
+		await rm(lock2, { force: true });
+		// 正常释放会删除自己的锁
+		const p3 = join(root, "p3");
+		await mkdir(p3, { recursive: true });
+		const s3 = createHostSettingsAuditStore({ profileDir: p3 });
+		s3.record({ ...entry(3), result: "applied" });
+		assert.equal(fs.existsSync(`${settingsAuditPath(p3)}.lock`), false);
+		s3.close();
+		// 3) slice(-0)：500 pending 已满时不得保留全部终态记录
+		const p4 = join(root, "p4");
+		await mkdir(p4, { recursive: true });
+		const s4 = createHostSettingsAuditStore({ profileDir: p4 });
+		for (let i = 0; i < 500; i += 1) s4.begin(entry(i));
+		s4.record({ ...entry(501), result: "applied" });
+		const parsed4 = JSON.parse(await readFile(settingsAuditPath(p4), "utf8"));
+		assert.equal(parsed4.records.length, 500, "pending 满 500 时总留存不得超过 500");
+		assert.equal(parsed4.records.every((record) => record.result === "pending"), true);
+		assert.equal(parsed4.records.some((record) => record.result === "applied"), false, "slice(-0) 不得保留全部终态");
+		s4.close();
+	} finally {
+		fs.rmSync(root, { recursive: true, force: true });
+	}
+	// 4) 插件 dispose 接线：dispose 关闭审计实例；新插件实例 init 将旧 pending 标 unknown(process-restart)
+	const shared = await mkdtemp(join(tmpdir(), "dsh-mobile-settings-dispose-"));
+	try {
+		await withHarness({ profileDir: shared, keepProfile: true, manageDispose: false }, async ({ call, settings, dispose }) => {
+			const { caps, view } = await capsAndView(call, "aten-notes");
+			const title = fieldOf(view, "title");
+			let enteredResolve;
+			const entered = new Promise((resolve) => { enteredResolve = resolve; });
+			let gateResolve;
+			const gate = new Promise((resolve) => { gateResolve = resolve; });
+			settings.beforeMutate = async () => { enteredResolve(); await gate; };
+			const body = prepareBody({ epoch: caps.epoch, requestId: requestId(990), ops: [{ op: "set", fieldId: title.fieldId, value: "pending-dispose" }] });
+			const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const pendingCall = call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			await entered;
+			dispose();
+			gateResolve();
+			const res = await pendingCall;
+			assert.equal(res.status, 503, JSON.stringify(res.body));
+			assert.equal(res.body.error, "audit-unavailable");
+			assert.equal(res.body.result, "applied");
+			const records = await auditRecords(shared);
+			assert.equal(records.some((record) => record.result === "pending" && record.requestId === requestId(990)), true);
+		});
+		await withHarness({ profileDir: shared, keepProfile: true }, async ({ profileDir }) => {
+			const records = await auditRecords(profileDir);
+			const recovered = records.find((record) => record.requestId === requestId(990));
+			assert.ok(recovered);
+			assert.equal(recovered.result, "unknown", "dispose 后新实例 init 必须恢复旧 pending");
+			assert.equal(recovered.reasonCode, "process-restart");
+		});
+	} finally {
+		fs.rmSync(shared, { recursive: true, force: true });
 	}
 });
