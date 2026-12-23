@@ -45,7 +45,7 @@ import '../widgets/voice_settings_card.dart';
 import 'sheets.dart';
 import 'log_sheet.dart';
 import 'providers_screen.dart';
-import 'host_settings_screen.dart';
+import 'host_settings_v2_screen.dart';
 import 'usage_screen.dart';
 
 /// issue #116：宿主拒绝后的稳定动作 → 可执行文案（未知动作返回空串，由调用方回退到 reason 文案）。
@@ -2821,22 +2821,22 @@ class _SettingsScreenState extends State<SettingsScreen>
                 ]),
               if (_tabIndex == 3)
                 _card(L10n.t('电脑端设置', 'Computer settings'), [
-                  // #106：DSH 设置只读查看器（唯一主入口；固定白名单 + 全链脱敏）。
+                  // #231 / #245：电脑端设置（v2 只读发现；旧宿主降级既有只读页）。
                   _row(
                     key: const Key('settings-host-settings'),
                     leading: const Icon(Icons.tune_outlined),
-                    title: L10n.t('电脑端设置（只读）', 'Computer settings (read-only)'),
+                    title: L10n.t('电脑端设置', 'Computer settings'),
                     sub: L10n.t(
-                      '查看当前电脑允许查看的 DSH 设置；本页不修改任何配置',
-                      'View the DSH settings this computer allows; nothing is modified',
+                      '仅查看这台电脑的 DSH 设置（修改将在后续版本提供）',
+                      'View DSH settings on this computer (editing comes in a future version)',
                     ),
                     trailing: Text(
-                      L10n.t('查看 ▸', 'View ▸'),
+                      L10n.t('进入 ▸', 'Open ▸'),
                       style: TextStyle(fontSize: 12, color: brand),
                     ),
                     onTap: () => Navigator.of(context).push(
                       MaterialPageRoute(
-                        builder: (_) => HostSettingsScreen(store: widget.store),
+                        builder: (_) => HostSettingsV2Screen(store: widget.store),
                       ),
                     ),
                   ),

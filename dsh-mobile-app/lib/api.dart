@@ -18,6 +18,7 @@ import 'models.dart';
 import 'team_tasks.dart';
 import 'plugin_inventory.dart';
 import 'host_settings.dart';
+import 'host_settings_v2.dart';
 import 'turn_tail.dart';
 import 'git_models.dart';
 import 'turn_outline.dart';
@@ -1940,6 +1941,43 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       }
       rethrow;
     }
+  }
+
+  /// #231 / #245：宿主设置 v2 能力握手（只读发现；未知/旧宿主由调用方决定降级）。
+  Future<HostSettingV2Capabilities> hostSettingsV2Capabilities() async {
+    final data = await getJson(
+      '/api/host-settings/v2/capabilities',
+      timeout: const Duration(seconds: 8),
+      logFailure: false,
+    );
+    return HostSettingV2Capabilities.fromJson(data);
+  }
+
+  /// #231 / #245：v2 命名空间目录（游标由宿主签发，App 不解释；不包含设置值）。
+  Future<HostSettingV2Page> hostSettingsV2Namespaces({
+    int limit = 50,
+    String? cursor,
+  }) async {
+    final query = <String>['limit=$limit'];
+    if (cursor != null && cursor.isNotEmpty) {
+      query.add('cursor=${Uri.encodeQueryComponent(cursor)}');
+    }
+    final data = await getJson(
+      '/api/host-settings/v2/namespaces?${query.join('&')}',
+      timeout: const Duration(seconds: 12),
+      logFailure: false,
+    );
+    return HostSettingV2Page.fromJson(data);
+  }
+
+  /// #231 / #245：v2 命名空间详情（脱敏字段描述；secret 只给配置状态）。
+  Future<HostSettingV2View> hostSettingsV2Describe(String ns) async {
+    final data = await getJson(
+      '/api/host-settings/v2/describe?ns=${Uri.encodeQueryComponent(ns)}',
+      timeout: const Duration(seconds: 12),
+      logFailure: false,
+    );
+    return HostSettingV2View.fromJson(data);
   }
 
   /// #146：从宿主配置渠道安装一个 bundle（spec 由宿主清单决定，App 只传 name）。
