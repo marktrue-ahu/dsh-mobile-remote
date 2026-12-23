@@ -434,7 +434,57 @@
 | 项目 | 内容 |
 |---|---|
 | 宿主契约 | `node --test test/host-settings-v2.test.mjs`：capabilities 握手与旧宿主/无 settings 降级（`dynamicRead=false` + 稳定原因）；`namespaces` 动态发现第三方命名空间（含 `autoGenerate:false`）、排序、游标绑定 epoch/篡改拒绝、重复描述符 fail-closed、`overrideCount/deltaCount/fieldCount` 与 describe 同源一致且 `deltaCount` 为来源口径；`describe` 字段类型/约束/enum/嵌套 object/array、来源证据判定（base 路径存在即 inherited、不按值相等猜 default、非法层 hasUserOverride=null）、fieldId 同快照稳定、结构不完整 `complete:false`、根 `meta.hidden` → `hidden-root` 空字段且不用动态标题、union 分支 hidden/secret/credential-ref/策略拒绝降级、object 层形状 shape-mismatch |
-| 策略与脱敏负例 | 显式 policyVersion=3 closed-world：归一化键名后显式敏感 denylist 覆盖旧 DENY_KEY_NAMES 全部 + apikey/accesstoken/refreshtoken/sessiontoken/bearertoken/apitoken/apikeyenv/clientsecret/privatekey/httpheaders/trustedhosts/memberaccountids/autoReviewDisclosureAcknowledged 等单复数、大小写、分隔符与无分隔符小写拼接（矩阵断言 readable:false、无值且 raw 无哨兵）；未列入安全 allowlist 的静态键拒绝（unclassifiedKey）；自由 dict 默认拒绝不暴露 PRIVATE_VAR/普通账号名 alice/值/键；role=secret+hidden 先走 hidden 占位（无状态/原始描述/引用名）；父对象不下发原值防旁路；secret/credential-ref 只给 configured（值/默认/继承/来源/schema 默认旁路全不出现）；默认/继承值清洗失败与缺失/非法层同步标 incomplete；绝对/相对路径、URL、连接串、凭据/引用名值逐字段擦除；标题/描述/枚举标签/根标题统一清洗并拒绝引用名/URL/路径 |
+| 策略与脱敏负例 | 显式 policyVersion=4 closed-world：ASCII 键归一化后显式敏感 denylist 覆盖旧 DENY_KEY_NAMES 全部 + apikey/accesstoken/refreshtoken/sessiontoken/bearertoken/apitoken/apikeyenv/clientsecret/privatekey/httpheaders/trustedhosts/memberaccountids/autoReviewDisclosureAcknowledged 等单复数、大小写、分隔符与无分隔符小写拼接（矩阵断言 readable:false、无值且 raw 无哨兵）；非 ASCII/全角/组合字符不剥成别名（titleπ/ｔｉｔｌｅ 不匹配 allowlist、不泄漏原名/值/键）；maxTokens 例外仅 number/integer 节点（字符串同名仍 policy-denied）；未列入安全 allowlist 的静态键拒绝（unclassifiedKey）；自由 dict 默认拒绝不暴露 PRIVATE_VAR/普通账号名 alice/值/键；role=secret+hidden 先走 hidden 占位（无状态/原始描述/引用名）；父对象不下发原值防旁路；secret/credential-ref 只给 configured（值/默认/继承/来源/schema 默认旁路全不出现）；默认值清洗失败与**继承值清洗失败独立测试**、缺失/非法层同步标 incomplete；绝对/相对路径、URL、连接串、凭据/引用名值逐字段擦除；标题/描述/枚举标签/根标题统一清洗并拒绝引用名/URL/路径 |
 | 传输与兼容 | 只 GET/HEAD，显式 `x-mobile-token`（Cookie-only 401）、POST 等 405、HEAD 无 body、`cache-control: no-store`；旧 `/m/api/host-settings` 白名单只读响应与 405 保持不变；旧宿主 v2 capabilities 200 `dynamicRead=false`、v2 列表 503 |
 | App 模型/Widget | `flutter test --no-pub test/issue245_host_settings_v2_test.dart`：模型先判 hidden/业务对象/不可读再进 secret 分支（清 description/configured、保留标志、readable:false）、丢弃 secret/hidden 值、搜索不搜值；列表展示非白名单第三方命名空间与 `autoGenerate:false`、只读徽标、目标电脑、已知自定义页「电脑端操作」与通用提示、搜索/筛选（含「有覆盖/继承」来源口径标签）/空态/加载/错误重试/离线过期横幅；入口/旧宿主只承诺仅查看与后续版本、不承诺可修改；详情字段/来源/默认/secret 状态/复杂递归、策略拒绝占位、结构不完整局部字段提示、无写控件；详情 404 `namespace-gone` 显示设置已不可用/返回列表（不误报升级）；宿主 `anyWrite=true` 时本切片仍只读；旧宿主 `dynamicRead=false` 或 404 回退旧只读页（含仅失败命名空间时错误卡不被隐藏）；401/500/网络不伪装旧宿主；320dp + 2.0x + 深色无溢出。旧查看器回归：`issue106_host_settings_view_test.dart` / `issue106_host_settings_model_test.dart` |
 | 未验证 | 真机/真实运行中 DSH 宿主下的第三方插件命名空间实测与截图、TalkBack/键盘/真机网络中断；需真机授权后补验（本切片测试以真实 schema 形状夹具与本地模拟路由覆盖） |
+
+
+## 6. 电脑端设置标量写入（GitLab #246 / #231 Slice 2）
+
+| 项目 | 内容 |
+|---|---|
+| 宿主写入 | `node --test test/host-settings-write.test.mjs`：CAS+writable+审计齐备才开 `scalarWrite`（缺任一 fail-closed、无 expectedRevision 的 mutate 不认可、同名无 CAS 实现不认可）；`prepare` 不含值/不写配置/不写审计、票据绑定上下文/revision/有序字段动作；`mutate` 单次调用 `settings.mutate(ns,ops,expectedRevision)`、写前 pending 审计、成功回读脱敏 view、unset 回落继承、静态 object 下嵌套标量叶、错误整批零写、宿主 CAS/预检冲突返回最新 revision+脱敏 view、票据消费/篡改/错确认/去重重放/request-reused/in-progress、epoch/schema/unknown-field/策略拒绝/专用页/桌面页/不完整/非标量/密钥拒绝、宿主异常 outcome-unknown 不自动重试、回读失败 applied+refreshRequired |
+| 策略与信任 | 已知内置命名空间未证明包归属（configEditor 无 `@deepseek-ai/dsh-*`）→ `packageUnverified`/sensitive/strong；可信包正常字段 review；未知第三方默认 sensitive/strong；敏感类别（search→networkProxy 等）强化确认；专用页/桌面页/模型页从通用写排除 |
+| 审计 | `<profileDir>/mobile-remote/settings-audit/v1.json` 目录 0700/文件 0600；保留 500 条/90 天、启动遗留 pending→unknown(process-restart)、损坏文件关闭写、锁/原子替换、额外 value/draft 不落盘；写前 pending 已持久化、终态失败保留 pending 且响应 `result:"applied"`/关闭后续写、审计不可用时 `scalarWrite:false` 且 mutate 不调用宿主；全部成功/冲突/校验/未知路径审计不含值/密钥/草稿 |
+| 传输与鉴权 | POST only（GET 405）、显式 x-mobile-token（Cookie-only 401）、非 JSON 415、>65536B/超 ops 413、20 次/分钟 per 来源 429+Retry-After、跨站与既有 Host/Origin/口令桶复用 |
+| App Widget/模型 | `flutter test --no-pub test/issue246_host_settings_write_test.dart`：只 writable 标量叶显示控件（只读/密钥/非标量/专用页无控件）；冷启动 scalarWrite=false 无保存栏；草稿→prepare 不含值→diff 确认→强确认勾选→mutate 带值与票据→清草稿刷新；review 确认/取消保留草稿；恢复继承 unset；本地校验拦截不发 prepare；422 fieldErrors 显示并保留草稿不自动重试；409 弹层保留草稿/重新加载（按路径映射新 fieldId/revision）/显式覆盖（重新 prepare+确认）；离线禁写；mutate 网络异常结果未知不自动重试、禁重复提交、刷新恢复；审计异常已生效清草稿/提示/关闭后续写；T7 只读与旧查看器回归（`issue245_host_settings_v2_test.dart`、`issue106_*`） |
+| 未验证 | 真机/真实 DSH 宿主（含真实第三方插件 settings namespace）端到端写入与审计文件实际落盘、TalkBack/软键盘/真机断网切换、并发跨进程审计锁压测；需真机/宿主授权后补验 |
+
+
+### 6.1 审查修复回归（#246 复审）
+
+| 项目 | 内容 |
+|---|---|
+| P0 Cordis 代理 | `test/host-settings-write.test.mjs`：真实 `@deepseek-ai/cordis` `Context`+`Service` 的 `ctx.get("settings")` 代理（方法 `toString()` 为 `[native code]`）解包后严格 CAS 验证通过，capabilities `scalarWrite=true`，prepare→mutate→回读成功；真实已安装 DSH `SettingsForms` 原型离线核验通过 |
+| B1 CAS 证明 | 仅同名/参数个数/关键字/注释/伪造写方法（实际不比较 revision）的 fake 一律 `mutate-cas-unverified` 只读；无宽松正则放行 |
+| P1 写读同源 | `checkScalarContent` 共享：`sk-…`/40+ 令牌/`Server=db;Password=…`/URL/路径/环境变量引用/控制符 → 422 `invalid-value` 整批零写且审计 `validation-failed`；合法 `  hello world  ` trim 后成功、`complete:true`、可继续第二次写入 |
+| B2 身份/动作 | 仅显式 source+package+entry+path+action 且来源在 startedBundles 才 normal；同名前缀/错误包/错误路径/unset 不走可信映射；包/entry 身份变化旧票据 403 需重新 prepare；unset 强制 strong + `unsetOverride`；动态专用页集合锁内复核 403 |
+| 票据/协议 | 锁内排队超 60s 的票据在消费时过期被拒（不调用宿主写）；requestId 非 UUID 400；Content-Type 缺失/非规范 `application/json`→415（prepare 不写审计，mutate 写 rejected 占位 ns=unknown）；prepare malformed/415/413/409 全路径零审计；冲突 latestRevision 与最新 view.revision 同源 |
+| B3 审计 | 另一活跃实例 pending 不被新实例改 unknown；pending 不受 500/90 天留存淘汰；文件被删除/身份变化 fail-closed 不重建；目录 fsync 失败关闭写；死 pid 残留锁原子核验清理；每日/手动 cleanup 清理 90 天；锁释放校验 token/dev/ino |
+| App | `test/issue246_host_settings_write_test.dart`：409 epoch-changed / schema-changed 重新拉 capabilities 更新 epoch/policyVersion 后重基草稿、重新 prepare/确认成功；audit/capability blocked 普通 describe 刷新不清除，刷新重新握手仍 blocked 保持、握手 scalarWrite=true 才解除并恢复控件 |
+
+
+### 6.2 第二轮审查回归（#246 reviewer-7 / backend-architect-6）
+
+| 项目 | 内容 |
+|---|---|
+| P2-1 专用页 fail-closed | llm 缺失/抛错/非数组 → prepare 503 且零审计、mutate 503 rejected 占位；prepare 后锁内目录解析抛错 → 503 不写；锁内新增专用 ns → 403 policy-denied；目录不可用不再回落空数组 |
+| P2-2 审计 inode | 移除跨实例 inode 缓存不变量；A/B 同 profile 交替 record/begin/finish 经原子替换全部成功；目录 dev/ino 变化/文件权限变化/文件消失仍 fail-closed |
+| P2-3 实例生命周期 | 审计 `close()` 从 ACTIVE_AUDIT_INSTANCES 移除并接入 `lib/index.js` dispose；同 pid 旧 store close 后新 store init 将旧 pending 标 unknown(process-restart)（测试）；活跃实例 pending 仍不被误改 |
+| B2 entry 来源 | 仅 `startedBundles` 含来源不足；必须 `configEditor.load()` 证明该 bundle 层 patch insert 提供同 id+包 entry；`@deepseek-ai/dsh-web-app → action-cards/enabled` 显式映射 normal/review set 成功集成测试；无 insert 证明/仅前缀/缺来源默认 strong |
+| B3 锁与目录 | 锁释放校验 token/dev/ino；死 pid 锁原子恢复；rename 竞态发现移走新锁时恢复且不删除他人锁；目录身份固定 dev/ino；目录 fsync 失败关闭写；外来活锁超时不删除；均含测试 |
+| B1/P3-2 指纹/attestation | 删除源码正则授权；`verifySettingsCasMethodShape` 仅接受已知 DSH SettingsForms 运行时完整源码指纹（真实安装包夹具 `test/fixtures/dsh-settings-forms-runtime.json`）；真实 Cordis Service/ctx.get 代理解包握手 scalarWrite=true；打包空白变化/关键字伪造 fail-closed 只读；runtime attestation `dsh-settings-cas-v1` 正向 prepare→mutate→审计 applied 集成测试 |
+| P2-4 补齐断言 | 控制符 `\u0000`/换行拒绝、trim 后 512 合法与 513 too-long 边界；文件/dir 身份、目录 fsync、锁所有权/竞态测试与文档对齐 |
+
+
+### 6.3 第三轮审查回归（#246 reviewer-8 / backend-architect-7）
+
+| 项目 | 内容 |
+|---|---|
+| P1 性能快照 | 10 字段 `describe`（慢 load 150ms 模拟真实 profile 规模）每请求 `editor.load()`/`editor.entries()` 各仅 1 次且耗时 <1s（断言 1 次加载）；prepare/mutate 锁内与回读共用 1 次快照；第二次请求重新采样（无跨请求缓存）；blocked/明显不可写字段跳过身份解析 |
+| P2 锁恢复 TOCTOU | stale 恢复用 `linkSync(stale, lock)` 不覆盖；竞态测试在恢复窗口内以新 inode 创建新锁 B2 → EEXIST，保留隔离文件 B1，B2 内容与 dev/ino 不变；锁创建写入/fsync 失败清理自己刚建的锁；释放校验所有权测试（期间替换锁为新 inode/token 不删除）；目录 dev/ino 固定 |
+| B2 来源证明 | `PatchIndex` 缺失/`index.entry` 为空或非 embedded insert 均 false 不回退扫描；`metadata.insert`、非语义 insert、同名覆盖/归属层不符负例均默认 strong；bundle insert 正向 action-cards normal/review 测试保持 |
+| B3 生命周期 | `slice(-0)` 修复：500 pending 满时再加终态记录总数仍 500 全为 pending、终态不保留；`close()`/插件 `dispose()` 接线测试：dispose 后新实例 init 将旧 pending 标 `unknown(process-restart)` |
+| B1/P3 Cordis 完整链路 | 真实已安装 DSH SettingsForms 完整方法源码夹具 + 真实 Cordis Service/ctx.get 代理 + 最小可控 Class 覆盖 `prepare→mutate→审计 applied`（不只 prepare）；attestation 绑定实例测试：`{contract,service}` 热替换服务后能力重新验证失败只读；打包空白变化 fail-closed；固定字符串 attestation 残余宿主信任边界写入 docs/03 与风险 |
+| 文档/契约差异 | llm 抛错/非数组补 mutate 503 断言（与 prepare 同）并保留零宿主写断言；docs/03 §6.35、02-architecture、05-test-cases 与测试一致 |

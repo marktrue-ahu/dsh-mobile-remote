@@ -1980,6 +1980,24 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     return HostSettingV2View.fromJson(data);
   }
 
+  /// #231 / #246：v2 写入预检（仅返回短期票据/风险；不携带值、不写配置）。
+  Future<Map<String, dynamic>> hostSettingsV2Prepare(Map<String, dynamic> body) {
+    return postJson(
+      '/api/host-settings/v2/prepare',
+      body,
+      timeout: const Duration(seconds: 12),
+    );
+  }
+
+  /// #231 / #246：v2 标量提交（带票据/确认与 set 值；单命名空间原子）。
+  Future<Map<String, dynamic>> hostSettingsV2Mutate(Map<String, dynamic> body) {
+    return postJson(
+      '/api/host-settings/v2/mutate',
+      body,
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
   /// #146：从宿主配置渠道安装一个 bundle（spec 由宿主清单决定，App 只传 name）。
   ///
   /// #153：`registry` 只改变解析该 spec 的源，**不能**安装任意包。
