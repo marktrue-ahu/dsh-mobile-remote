@@ -17,8 +17,8 @@ import {
 	restoreOwnedProfile,
 	switchOwnedDependency,
 	updateLockPath,
-} from "../lib/plugin-update-transaction.js";
-import { switchDependencySpecifier } from "../lib/plugin-self-update.js";
+} from "../lib/update/plugin-update-transaction.js";
+import { switchDependencySpecifier } from "../lib/update/plugin-self-update.js";
 
 const SCOPED = "@marktrue/dsh-mobile-remote";
 

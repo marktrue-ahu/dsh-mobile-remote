@@ -69,7 +69,7 @@ graph TB
 | 认证 | 口令比对（常量时间，`X-Mobile-Token` 头）→ 401 语义 |
 | 二维码 | `qrcode` 生成 PNG（桌面设置页扫码用） |
 | 地址发现 | `os.networkInterfaces()` 枚举 IPv4（含虚拟组网段，过滤 VMware 等虚拟网卡），port 取自 `lanBridge.port`（桥监听成功时）否则 `ctx.webServer.port` |
-| 会话文件浏览·关联检出（#233） | `lib/session-file-roots.js` + `lib/index.js`：从会话 cwd 用宿主可信 Git 发现主检出/链接工作树（含仓库外），根 id 不透明、每次读取重验；`/file-roots`、`/session-directories`、`/session-files`、`/session-image` 只读端点；目录/文件/图片读取走句柄绑定路径守卫（逐段 lstat 拒符号链接、`/proc/self/fd` 身份复核、同 fd 读取）；旧 `/directories`、`/files`、`/workspace-image` 不接 rootId |
+| 会话文件浏览·关联检出（#233） | `lib/session/session-file-roots.js` + `lib/index.js`：从会话 cwd 用宿主可信 Git 发现主检出/链接工作树（含仓库外），根 id 不透明、每次读取重验；`/file-roots`、`/session-directories`、`/session-files`、`/session-image` 只读端点；目录/文件/图片读取走句柄绑定路径守卫（逐段 lstat 拒符号链接、`/proc/self/fd` 身份复核、同 fd 读取）；旧 `/directories`、`/files`、`/workspace-image` 不接 rootId |
 
 ### 4.2 客户端（`dsh-mobile-app` Flutter + `lib/client.js` 桌面模块）
 | 模块 | 职责 |
@@ -256,7 +256,7 @@ sequenceDiagram
 **问题**：会话文件浏览此前只以「会话 cwd」为浏览根；同一仓库的其它工作树（常位于仓库外，如 `dsh-mobile-remote-worktrees/*`）无法只读浏览。需求要求在不改变会话 cwd/Git 导航/写操作的前提下，提供**文件浏览根切换**：会话目录 + 主检出 + 全部已登记链接工作树。完整 API 契约见 `docs/03-api.md` §6.33。
 
 **服务端分层**
-- `lib/session-file-roots.js`（新增 helper，纯 Node + `node:child_process`/`node:fs`）：
+- `lib/session/session-file-roots.js`（新增 helper，纯 Node + `node:child_process`/`node:fs`）：
   - 根发现：以 canonical 会话 cwd 运行受控 Git（固定参数、`shell:false`、清理覆盖环境、禁 pager/可选锁/fsmonitor、不绕过 safe.directory；单条 2s/1MiB、总预算 6s、并发 ≤4、可取消；同会话同轮在途发现合并，不缓存已完成结果）；严格解析 `worktree list --porcelain -z`；逐候选做真实目录/可读可遍历/重查 `show-toplevel`/common-dir/`.git` 回指校验；产出 `cwd` 根 + 主根 + 链接根（含 detached/locked，跳过 prunable/缺失/不可读）。根 id = base64url(SHA256(规范元组))，不含分支/序号，是选择器不是授权令牌。
   - 根内安全浏览：`validateBrowseRelativePath`（单次解码后拒残余编码、绝对/盘符/反斜杠/冒号/空段/`.`/`..`/`.git` 别名）；`openBoundDirectory` / `listBrowseDirectory` / `openBrowseFile` / `readOpenedFileBytes`（逐段 lstat + `O_NOFOLLOW|O_DIRECTORY` 打开子目录，核对 fstat 身份与 `/proc/self/fd/N` 实际路径；目录列举经已验证目录 fd 枚举、子项 nofollow、回包前复验身份/路径；文件读取绑定同一打开 fd 流式输出；图片从同一 fd 有界读取）。
   - 平台门控：仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 宣告 `files.checkoutRoots=1` 并开放端点；其它平台 fail-closed（`503 file-roots-unavailable`）。
@@ -278,4 +278,4 @@ sequenceDiagram
 - 旧 App（无能力位）→ 继续旧协议；新 App 连旧宿主 → 不发新端点、保持旧单根行为；新 App 在新宿主 → 只用 `/api/session-*`，`rootId=cwd` 也走新端点（旧路由带 rootId 被拒）。
 - 不依赖 workspaceRegistry 登记关联检出（允许仓库外链接工作树，但根必须来自会话 cwd 同仓库的 Git 元数据并经校验）；不把本次隔离宣称为整个宿主沙箱（旧目录选择器仍允许主机绝对路径，属既有契约，不在 #233 改动）。
 - 信任边界：只信任宿主维护的 Git 管理数据；不声称抗拥有宿主任意写权限者。根 id 不是秘密/令牌；权限由每次读取的会话重解析 + 成员资格重验 + 根内路径守卫共同约束。
-- 与 #235（用量/停用账号）完全独立：不触碰 `lib/account-usage.js`、`screens/usage_screen.dart`、`models.dart` 等。
+- 与 #235（用量/停用账号）完全独立：不触碰 `lib/account/account-usage.js`、`screens/usage_screen.dart`、`models.dart` 等。

@@ -27,11 +27,11 @@ const {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, releaseMutationLock,
   transferMutationLock,
-} = await import('../lib/plugin-mutation-lock.js');
+} = await import('../lib/plugins/plugin-mutation-lock.js');
 const {
   readTransaction, releaseLock, transactionFile, updateLockPath, writeTransaction, readLock,
-} = await import('../lib/plugin-update-transaction.js');
-const { createPluginUpdateController } = await import('../lib/plugin-update-controller.js');
+} = await import('../lib/update/plugin-update-transaction.js');
+const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
 
 const AUTH = 'mutation-fixture-token-1234';
 let seq = 0;
@@ -104,7 +104,7 @@ function openRequest(route, path, { method = 'GET', body } = {}) {
 
 const request = (route, path, options) => openRequest(route, path, options).finished;
 
-// 宿主事务锁的仲裁走 `flock` + 子进程（lib/update-lock-arbiter.js），在**整机高负载**下
+// 宿主事务锁的仲裁走 `flock` + 子进程（lib/update/update-lock-arbiter.js），在**整机高负载**下
 // 可能返回 lock-arbitration-unavailable（fail-closed）。这不是本用例要测的逻辑，
 // 只对这类环境性失败重试一次，最终断言仍是期望的状态。
 async function stable(run, tries = 3) {

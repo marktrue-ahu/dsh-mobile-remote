@@ -9,7 +9,7 @@ import {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, reconcileMutationLock,
   releaseFinishedMutationLock, releaseMutationLock, transferMutationLock,
-} from '../lib/plugin-mutation-lock.js';
+} from '../lib/plugins/plugin-mutation-lock.js';
 
 let testHome;
 test.before(async () => { testHome = await mkdtemp(join(tmpdir(), 'dsh-mutation-lock-')); });
@@ -193,7 +193,7 @@ test('进程重启遗留锁：写入 fail-closed 未知，查询给出人工核�
 });
 
 test('手机自身升级与管理操作共用同一把锁：管理进行中时 submit 稳定 409 且不启动 worker', async () => {
-  const { createPluginUpdateController } = await import('../lib/plugin-update-controller.js');
+  const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
   const dir = await profile('self-update-cross');
   const grant = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'mgmt-1' });
   let scheduled = 0;
@@ -273,7 +273,7 @@ test('宿主身份用 pid+/proc starttime：同进程内模块热重载仍认作
   assert.equal(identity.pid, process.pid);
   assert.equal(identity.start, first.record.hostStart, '进程身份的 starttime 必须与记录一致');
   // 同一进程里重新求值模块（插件热重载）不得把在跑的锁误判成重启遗留。
-  const reloaded = await import(`../lib/plugin-mutation-lock.js?reload=${Date.now()}`);
+  const reloaded = await import(`../lib/plugins/plugin-mutation-lock.js?reload=${Date.now()}`);
   const view = reloaded.readMutationLock({ profileDir: dir });
   assert.equal(view.error, MUTATION_LOCK_BUSY);
   assert.equal(view.lock.sameHost, true);

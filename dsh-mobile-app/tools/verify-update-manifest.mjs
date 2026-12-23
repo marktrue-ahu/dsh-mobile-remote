@@ -40,8 +40,8 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { pluginContentDigest } from "../../lib/plugin-content-digest.js";
-import { verifyRuntimeClosure } from "../../lib/runtime-dependency-snapshot.js";
+import { pluginContentDigest } from "../../lib/artifacts/plugin-content-digest.js";
+import { verifyRuntimeClosure } from "../../lib/artifacts/runtime-dependency-snapshot.js";
 import {
 	apkInternalVersionChecks,
 	apkManifestIdentityChecks,

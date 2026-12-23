@@ -12,7 +12,7 @@ import {
 	resolvePluginUpdateSource,
 	synthesizeFromGithubRelease,
 	UPSTREAM_MANIFEST_URL,
-} from "../lib/plugin-self-update.js";
+} from "../lib/update/plugin-self-update.js";
 
 const HASH_A = "a".repeat(64);
 const HASH_B = "b".repeat(64);

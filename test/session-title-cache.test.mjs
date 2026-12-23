@@ -8,7 +8,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createTitleCache, DEFAULT_MAX_ENTRIES } from "../lib/session-title-cache.js";
+import { createTitleCache, DEFAULT_MAX_ENTRIES } from "../lib/session/session-title-cache.js";
 
 const withDir = (fn) => {
 	const dir = mkdtempSync(join(tmpdir(), "title-cache-"));

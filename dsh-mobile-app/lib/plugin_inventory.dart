@@ -32,7 +32,7 @@ class PluginSource {
 /// #153：插件分类（内置 / 实验性 / 自定义 / 未分类）。
 ///
 /// **事实来自宿主**（`plugins[].category`），App 只渲染，不重算：
-/// 分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/experimental-bundles.js`），
+/// 分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/plugins/experimental-bundles.js`），
 /// 因为 App 拿不到当前 DSH 版本，重算必然与宿主漂移。
 class PluginCategory {
   /// `builtin` / `experimental` / `custom` / `unclassified`。

@@ -24,7 +24,7 @@ import {
 	resolveRuntimeFormEvidence,
 	sameHostPath,
 	selectBridgeEndpoint,
-} from "../lib/desktop-form.js";
+} from "../lib/transport/desktop-form.js";
 
 /** root 无视文件权限位，两个依赖 EACCES 的用例需要跳过（本地/CI 通常非 root）。 */
 const asRoot = process.getuid?.() === 0;
@@ -524,7 +524,7 @@ test("公开函数对 null/undefined 参数不抛异常（失败路径一律返�
 test("模块不向 stdout 写任何内容（日志只经注入回调，不污染宿主输出）", async () => {
 	const home = await makeHome();
 	try {
-		const moduleUrl = new URL("../lib/desktop-form.js", import.meta.url).href;
+		const moduleUrl = new URL("../lib/transport/desktop-form.js", import.meta.url).href;
 		const script = `
 			import { listPrivateIpv4, pickPrivateAddress, readPersistedBridge, persistBridge, selectBridgeEndpoint } from ${JSON.stringify(moduleUrl)};
 			const dshHome = process.env.DSH_HOME;

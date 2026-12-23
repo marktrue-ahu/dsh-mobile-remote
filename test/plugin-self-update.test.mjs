@@ -14,7 +14,7 @@ import { dirname as dirnamePath, join } from "node:path";
 import { once } from "node:events";
 import { test } from "node:test";
 import { spawnSync } from "node:child_process";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 import {
 	TRANSACTION_PHASE,
 	buildRestartScript,
@@ -32,8 +32,8 @@ import {
 	switchDependencySpecifier,
 	transactionFile,
 	updateLockPath,
-} from "../lib/plugin-self-update.js";
-import { acquireLock, artifactDir, artifactRoot, releaseLock, snapshotDir, snapshotRoot } from "../lib/plugin-update-transaction.js";
+} from "../lib/update/plugin-self-update.js";
+import { acquireLock, artifactDir, artifactRoot, releaseLock, snapshotDir, snapshotRoot } from "../lib/update/plugin-update-transaction.js";
 
 
 /** 测试替身：冻结 + 逃逸 + 就绪握手都不真跑子进程（那部分由监督器测试覆盖）。 */
@@ -286,7 +286,7 @@ test("runSelfUpdate：同版本不同内容的第二次更新不会毁掉旧回�
 		const snapshotOfA = r1.transaction.previousSnapshotDir;
 		assert.equal(await readFile(join(snapshotOfA, "lib", "index.js"), "utf8"), "export const v = 'A';\n");
 		// 监督器把首个事务收敛为终态（真实流程里由它确认健康并释放锁）
-		const { superviseUpdate } = await import("../lib/update-supervisor.js");
+		const { superviseUpdate } = await import("../lib/update/update-supervisor.js");
 		const settled = await superviseUpdate({
 			stateFile: transactionFile(env.home),
 			waitForHost: async () => ({ ok: true, matched: "content" }),

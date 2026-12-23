@@ -13,8 +13,8 @@ import {
 	classifyDeepSeekStatus,
 	createDeepSeekSpeechProvider,
 	registerDeepSeekSpeechProvider,
-} from '../lib/voice-cloud-provider.js';
-import { VOICE_REASONS, VoiceError } from '../lib/voice-capabilities.js';
+} from '../lib/voice/voice-cloud-provider.js';
+import { VOICE_REASONS, VoiceError } from '../lib/voice/voice-capabilities.js';
 import { canonicalWav, wavOfSeconds } from './fixtures/voice-wav.mjs';
 
 const KEY = 'sk-super-secret-key';

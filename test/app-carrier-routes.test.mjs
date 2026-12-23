@@ -18,12 +18,12 @@ import { join, basename } from "node:path";
 import { Writable } from "node:stream";
 import { once } from "node:events";
 import { test } from "node:test";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 import {
 	publishRelease,
 	releaseIdentityFromManifest,
 	selectRelease,
-} from "../lib/app-carrier-store.js";
+} from "../lib/artifacts/app-carrier-store.js";
 
 const TOKEN = "0123456789abcdef0123456789abcdef";
 const COOKIE_NAME = "dsh_mobile_token";
@@ -161,7 +161,7 @@ function request(route, {
 /**
  * 载体发现隔离（本文件所有用例的默认前提）。
  *
- * `discoverAppCarrier()` 默认扫描**本插件根**的 `node_modules`（`lib/app-carrier.js`
+ * `discoverAppCarrier()` 默认扫描**本插件根**的 `node_modules`（`lib/artifacts/app-carrier.js`
  * `collectCarrierCandidates`）。开发工作树按根 `package.json` 的精确载体别名装了
  * `@marktrue/dsh-mobile-remote-app`（真实 89MB APK），因此不显式隔离时：
  *   - 这些 HTTP 契约用例会读到宿主环境里的真载体，而不是本文件用 `updateDir` 建的夹具

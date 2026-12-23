@@ -12,7 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { pluginContentDigest } from "../../../../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../../../../lib/artifacts/plugin-content-digest.js";
 import { sha256Buffer, sha256File, tarExtract } from "../../../../dsh-mobile-app/tools/lib/release-checks.mjs";
 import {
 	ensureDir, existsFile, linkOrCopyFile, readTextFile, runCommand, writeTextFile,

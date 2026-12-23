@@ -16,9 +16,9 @@ import { fileURLToPath } from "node:url";
 import { Writable } from "node:stream";
 import { once } from "node:events";
 import { test } from "node:test";
-import { readPersistedBridge } from "../lib/desktop-form.js";
-import { publishRelease, selectRelease } from "../lib/app-carrier-store.js";
-import { pluginContentDigest } from "../lib/plugin-content-digest.js";
+import { readPersistedBridge } from "../lib/transport/desktop-form.js";
+import { publishRelease, selectRelease } from "../lib/artifacts/app-carrier-store.js";
+import { pluginContentDigest } from "../lib/artifacts/plugin-content-digest.js";
 
 const TOKEN = "0123456789abcdef0123456789abcdef";
 const COOKIE_NAME = "dsh_mobile_token";

@@ -1,4 +1,4 @@
-// App 载体托管区（lib/app-carrier-store.js）的对外契约测试。
+// App 载体托管区（lib/artifacts/app-carrier-store.js）的对外契约测试。
 //
 // 只测外部可观察行为：布局/所有权、提交协议（暂存 → 校验 → 不可变对象 → 原子指针）、
 // profile 隔离、releaseId/v1 固定向量、24h 保留与 GC（含租约/句柄保护、profile 存活性、
@@ -11,7 +11,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import * as store from "../lib/app-carrier-store.js";
+import * as store from "../lib/artifacts/app-carrier-store.js";
 
 // ── 固定测试向量（P0 契约，禁止随实现"顺手重算"）─────────────────────────────
 // 这些值冻结了 releaseId/v1 的规范序列化（字段顺序 + 归一化规则）。任何顺序/归一化变化

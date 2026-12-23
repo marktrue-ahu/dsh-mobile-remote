@@ -12,7 +12,7 @@ import {
 	diffRegisteredEndpoints,
 	extractDeclaredCapabilities,
 	extractEndpointDetails,
-} from "../lib/endpoint-registry.js";
+} from "../lib/transport/endpoint-registry.js";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const source = readFileSync(join(ROOT, ENDPOINT_DISPATCH_SOURCE), "utf8");

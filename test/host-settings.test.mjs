@@ -26,7 +26,7 @@ test.before(async () => {
 	testHome = await mkdtemp(join(tmpdir(), "dsh-mobile-host-settings-"));
 	process.env.HOME = testHome;
 	({ apply } = await import("../lib/index.js"));
-	({ buildHostSettingsView } = await import("../lib/host-settings.js"));
+	({ buildHostSettingsView } = await import("../lib/settings/host-settings.js"));
 });
 test.after(async () => { await rm(testHome, { recursive: true, force: true }); });
 

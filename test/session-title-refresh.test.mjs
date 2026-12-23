@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createSessionTitleRefresher } from "../lib/session-title-refresh.js";
+import { createSessionTitleRefresher } from "../lib/session/session-title-refresh.js";
 
 const deferred = () => {
 	let resolve;

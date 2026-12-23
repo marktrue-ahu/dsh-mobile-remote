@@ -12,14 +12,14 @@ import {
 	VoiceCancelled,
 	createVoiceAdapter,
 	voiceBodyLimit,
-} from '../lib/voice-adapter.js';
+} from '../lib/voice/voice-adapter.js';
 import {
 	DEFAULT_VOICE_LIMITS,
 	VOICE_REASONS,
 	VoiceError,
 	buildVoiceCatalog,
 	voiceErrorStatus,
-} from '../lib/voice-capabilities.js';
+} from '../lib/voice/voice-capabilities.js';
 import { canonicalWav, wavOfSeconds } from './fixtures/voice-wav.mjs';
 
 const MiB = 1024 * 1024;

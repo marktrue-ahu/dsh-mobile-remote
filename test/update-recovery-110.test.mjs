@@ -20,11 +20,11 @@ import {
 	transactionFile,
 	updateLockPath,
 	writeOwnedTransaction,
-} from "../lib/plugin-update-transaction.js";
-import { reportPendingUpdate } from "../lib/plugin-self-update.js";
-import { defaultRestart } from "../lib/update-supervisor.js";
-import { createPluginUpdateController } from "../lib/plugin-update-controller.js";
-import { respawnCommandOf } from "../lib/plugin-self-update.js";
+} from "../lib/update/plugin-update-transaction.js";
+import { reportPendingUpdate } from "../lib/update/plugin-self-update.js";
+import { defaultRestart } from "../lib/update/update-supervisor.js";
+import { createPluginUpdateController } from "../lib/update/plugin-update-controller.js";
+import { respawnCommandOf } from "../lib/update/plugin-self-update.js";
 
 const TARGET = "a".repeat(64);
 const OTHER = "b".repeat(64);

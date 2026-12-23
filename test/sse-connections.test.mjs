@@ -13,7 +13,7 @@ import {
 	SSE_EVICT_MIN_AGE_MS,
 	SSE_STALL_IDLE_MS,
 	sseConnectionStats,
-} from "../lib/sse-connections.js";
+} from "../lib/transport/sse-connections.js";
 
 const NOW = 1_000_000;
 const MIN_AGE = SSE_EVICT_MIN_AGE_MS;

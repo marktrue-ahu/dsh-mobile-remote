@@ -21,7 +21,7 @@ import {
 	parseOpenCodeAccounts,
 	sanitizeAccountLabel,
 	sanitizeMaskedEmail,
-} from "../lib/account-usage.js";
+} from "../lib/account/account-usage.js";
 import {
 	OPENCODE_ACCOUNT_TIMEOUT_MS,
 	OPENCODE_MULTI_ACCOUNT_BUDGET_MS,
@@ -30,7 +30,7 @@ import {
 	queryDeepSeekUsage,
 	queryOpenCodeUsage,
 } from "../lib/index.js";
-import { createAccountUsageCache } from "../lib/account-usage-cache.js";
+import { createAccountUsageCache } from "../lib/account/account-usage-cache.js";
 
 const SECRET_A = "sk-synthetic-secret-A\nvalue";
 const SECRET_B = "sk-synthetic-secret-B";

@@ -1,7 +1,7 @@
 // issue #106：DSH 设置只读查看器的 App 侧模型。
 //
 // **安全契约（不可妥协）**：本文件**不保存白名单副本、不拼路径、不猜 schema**。
-// 服务端（宿主 `lib/host-settings-whitelist.js`）只返回固定白名单投影过的项；
+// 服务端（宿主 `lib/settings/host-settings-whitelist.js`）只返回固定白名单投影过的项；
 // 响应里没有的项在 App 侧就是不可见：
 //   - 不补默认值、不对未知字段做兜底展示、不显示原始 JSON；
 //   - `kind == "secret"` 只渲染「已设置/未设置」，永不带值/长度/前缀；

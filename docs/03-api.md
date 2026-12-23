@@ -1730,7 +1730,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 #### 6.25.1 插件三分类与隐藏项（v3.3.1，issue #153）
 
-分类**事实由宿主下发**，App 只渲染、不重算：分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/experimental-bundles.js`），因为 App 拿不到当前 DSH 版本。
+分类**事实由宿主下发**，App 只渲染、不重算：分类谓词与 `EXPERIMENTAL_BUNDLES` 静态表都在插件宿主侧（`lib/plugins/experimental-bundles.js`），因为 App 拿不到当前 DSH 版本。
 
 - 每个行（`plugins[]` 与 `installable[]`）新增**顶层**字段 `official`/`optional`（`boolean|null`，取宿主 `BundleInfo` 同名字段）、`availability`（`installation|profile|missing|null`）、`installed`（`boolean|null`）、`hidden`（`boolean`）、`category`（`{kind,label,reason}`）。**不得塞进 `source`**：`source` 是既有契约（App 与测试都按形状断言）。
 - 分类谓词（互斥，一行只落一个 kind；优先级自上而下）：
@@ -1934,7 +1934,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
   字段纪律：
   - `available`/`reason` 是**纯增量**字段：只在宿主明确标记不可用时出现；旧 App 忽略即可（仍按 provider 是否存在 + `preparation` 推导，不会崩）。形状不变（不新增字段名）。
-  - `reason` 只允许 `voice-capabilities.js` 的稳定原因码，不含路径、凭据或底层错误原文：
+  - `reason` 只允许 `lib/voice/voice-capabilities.js` 的稳定原因码，不含路径、凭据或底层错误原文：
 
     | `reason` | 含义 | 用户可操作项 |
     |---|---|---|
@@ -2045,7 +2045,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 **能力位**：`capabilities.files.checkoutRoots = 1`（与 `version/sessionRelative/imagePreview` 同对象，bootstrap 与 SSE hello 共用）。仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 平台宣告；其它平台不宣告且四个新端点均 `503 file-roots-unavailable`（不宣告也不开放）。App 同时要求 `files.sessionRelative` 才进入新读链；旧宿主（缺失能力位）不探测 `/api/file-roots`，保持旧单根行为。
 
-#### 6.33.1 根发现与根 id（服务端 `lib/session-file-roots.js`）
+#### 6.33.1 根发现与根 id（服务端 `lib/session/session-file-roots.js`）
 
 - **会话解析**沿用 `/files`：`sessionId` 必填唯一；`agents.session` → `sessions` → `sessionQuery`/`loadDormantSession`（`snapshot.session/header.cwd`）；错误沿用 `session-not-found` / `session-corrupt` / `session-read-failed` / `workspace-not-found`。cwd 必须 canonicalize 为目录且可读可遍历；当前不可用直接报错，不找其它仓库替代。
 - **宿主可信 Git**：`execFile`（`shell:false`、固定参数；清理 `GIT_DIR/GIT_WORK_TREE/GIT_COMMON_DIR/GIT_INDEX_FILE/GIT_OBJECT_DIRECTORY/GIT_ALTERNATE_OBJECT_DIRECTORIES/GIT_CONFIG*/GIT_TRACE*` 等覆盖；`--no-pager`、`-c core.fsmonitor=false`、`-c core.quotepath=false`、`--no-optional-locks`；不绕过 `safe.directory`）。命令：`rev-parse --show-toplevel`、`rev-parse --path-format=absolute --git-common-dir`、`worktree list --porcelain -z`、候选复核的 `rev-parse` 两条。单条 2s / 1MiB；发现总预算 6s、并发 ≤4；同会话同一轮在途发现合并（不缓存已完成列表，避免过期授权）；等待方全部取消时终止子进程；错误与日志不含原始路径/Git stderr/异常。

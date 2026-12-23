@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { quoteShellArgument, shellOptions } from "../lib/tool-process.js";
+import { quoteShellArgument, shellOptions } from "../lib/update/tool-process.js";
 
 test("shellOptions only enables a shell on Windows (.cmd tools)", () => {
 	assert.deepEqual(shellOptions("win32"), { shell: true });

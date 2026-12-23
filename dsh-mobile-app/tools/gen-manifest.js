@@ -6,7 +6,7 @@
 // 本仓库 develop 的插件版本号都是 3.2.0）。所以清单里同时给出：
 //   - `sha256`       产物的字节哈希（tgz 与 GitHub Release asset 自带的 digest 一致）
 //   - `contentSha256` 插件**内容**标识（`package.json` + `lib/**` 的规范化哈希，运行中的
-//                     插件能从已安装副本自行复算，见 lib/plugin-content-digest.js）
+//                     插件能从已安装副本自行复算，见 lib/artifacts/plugin-content-digest.js）
 // 决定「要不要下载新版本」只看内容标识；版本号只用于生成对齐提示文案。
 //
 // package-release.sh 调用本生成器产出清单（Windows 手工打包入口已于 issue #113 退役）：
@@ -20,7 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { pluginContentDigest } from "../../lib/plugin-content-digest.js";
+import { pluginContentDigest } from "../../lib/artifacts/plugin-content-digest.js";
 import { parsePluginVersion, parseVersion, pluginCoreVersion } from "./lib/release-checks.mjs";
 
 /** 清单 schema 版本；结构变化时递增。 */

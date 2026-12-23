@@ -26,13 +26,13 @@ import {
 	hostLocalUnavailableReasonFor,
 	readVoiceSnapshot,
 	unavailableHostLocalProvider,
-} from '../lib/voice-capabilities.js';
+} from '../lib/voice/voice-capabilities.js';
 import {
 	VOICE_INPUT_BUNDLE_STATE,
 	readVoiceInputBundleState,
 	resolveHostLocalUnavailableReason,
-} from '../lib/voice-bundle-state.js';
-import { createVoiceAdapter } from '../lib/voice-adapter.js';
+} from '../lib/voice/voice-bundle-state.js';
+import { createVoiceAdapter } from '../lib/voice/voice-adapter.js';
 
 const BUNDLE = '@deepseek-ai/dsh-experimental-voice-input-bundle';
 

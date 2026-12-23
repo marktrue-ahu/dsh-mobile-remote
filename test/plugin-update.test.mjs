@@ -17,7 +17,7 @@ import {
 	parseVersion,
 	planForShape,
 	resolvePluginUrl,
-} from "../lib/plugin-update.js";
+} from "../lib/artifacts/plugin-update.js";
 
 const DIGEST_A = "a".repeat(64);
 const DIGEST_B = "b".repeat(64);

@@ -19,14 +19,14 @@ import {
 	probeHostHmr,
 	probeHostPluginManager,
 	UPDATE_CHANNEL,
-} from "../lib/host-update-capabilities.js";
+} from "../lib/update/host-update-capabilities.js";
 import {
 	HOST_MANAGER_ERROR,
 	interpretHostManagerUpdate,
 	runHostManagerUpdate,
 	validateHostManagerTarget,
-} from "../lib/host-manager-update.js";
-import { detectRestartForm, firstDshPositional, isDshWebCommandLine, respawnCommandOf } from "../lib/plugin-self-update.js";
+} from "../lib/update/host-manager-update.js";
+import { detectRestartForm, firstDshPositional, isDshWebCommandLine, respawnCommandOf } from "../lib/update/plugin-self-update.js";
 
 /** 造一个带 `get()` 的假 ctx。 */
 function fakeCtx(services = {}) {

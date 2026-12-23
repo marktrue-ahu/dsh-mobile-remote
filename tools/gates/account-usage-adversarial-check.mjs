@@ -1,5 +1,5 @@
 // 维护者对抗性复核（PR #18 用量与额度）：补 tools/gates/account-usage-check.mjs 未覆盖的边界。
-// 只调 lib/account-usage.js 的纯函数，无网络、不读凭据。
+// 只调 lib/account/account-usage.js 的纯函数，无网络、不读凭据。
 // 关注点：脏值不得变成错误的“健康”数字、耗尽的额度不得被丢掉、占位重置时间不得展示。
 import assert from "node:assert/strict";
 
@@ -8,7 +8,7 @@ import {
   normalizeDeepSeekBalance,
   normalizeOpenCodeUsage,
   usageWindowLabel,
-} from "../../lib/account-usage.js";
+} from "../../lib/account/account-usage.js";
 
 let passed = 0;
 const cases = [];

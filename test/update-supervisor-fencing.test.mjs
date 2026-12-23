@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { acquireLock, releaseLock, restoreOwnedProfile, switchOwnedDependency, updateLockPath, transactionFile, serverOperationPath, writeOwnedTransaction, finishOwnedTerminal, readTransaction, readLock } from '../lib/plugin-update-transaction.js';
-import { freezeSupervisor, supervisorRoot, waitForSupervisorReady } from '../lib/plugin-self-update.js';
-import { superviseUpdate } from '../lib/update-supervisor.js';
+import { acquireLock, releaseLock, restoreOwnedProfile, switchOwnedDependency, updateLockPath, transactionFile, serverOperationPath, writeOwnedTransaction, finishOwnedTerminal, readTransaction, readLock } from '../lib/update/plugin-update-transaction.js';
+import { freezeSupervisor, supervisorRoot, waitForSupervisorReady } from '../lib/update/plugin-self-update.js';
+import { superviseUpdate } from '../lib/update/update-supervisor.js';
 const root=new URL('..',import.meta.url).pathname;
 
 test('C3: real frozen supervisor ready is generation-bound; old supervisor cannot follow new operation',async()=>{

@@ -13,7 +13,7 @@ import {
 	readVoiceSnapshot,
 	validateCanonicalWave,
 	validateTranscriptionRequest,
-} from '../lib/voice-capabilities.js';
+} from '../lib/voice/voice-capabilities.js';
 
 /** 构造一个规范 WAV（16kHz 单声道 PCM16）。 */
 function wav(sampleCount = 3200) {

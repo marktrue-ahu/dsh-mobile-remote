@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn, spawnSync } from "node:child_process";
-import { createGitReadService } from "../lib/git-read-service.js";
+import { createGitReadService } from "../lib/git/git-read-service.js";
 
 function git(cwd, ...args) {
   const result = spawnSync("git", ["-C", cwd, ...args], { encoding: "utf8" });
@@ -98,7 +98,7 @@ test("read facade cannot expose provider command execution or internal authoriza
     assert.equal(service._bindings, undefined);
     assert.equal(service._now, undefined);
     assert.equal(service._snapshotTtlMs, undefined);
-    const provider = (await import("../lib/git-read-bundled-provider.js")).createBundledGitReadProvider(context(root));
+    const provider = (await import("../lib/git/git-read-bundled-provider.js")).createBundledGitReadProvider(context(root));
     assert.equal(provider.run, undefined);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
@@ -170,7 +170,7 @@ test("optional external change subscription failure falls back without breaking 
   try {
     fixture(root);
     const ctx = context(root);
-    const bundled = (await import("../lib/git-read-bundled-provider.js")).createBundledGitReadProvider(ctx);
+    const bundled = (await import("../lib/git/git-read-bundled-provider.js")).createBundledGitReadProvider(ctx);
     const external = { ...bundled, subscribeChanges() { throw Error("subscription unavailable"); } };
     const get = ctx.get;
     ctx.get = (name) => name === "gitReadProvider" ? external : get(name);
@@ -187,7 +187,7 @@ test("provider subscriptions do not require server-side worktree polling", async
     fixture(root);
     const { writeFileSync } = await import("node:fs");
     writeFileSync(`${root}/tracked`, "base"); git(root, "add", "tracked"); git(root, "commit", "-m", "base");
-    const ctx = context(root); const bundled = (await import("../lib/git-read-bundled-provider.js")).createBundledGitReadProvider(ctx);
+    const ctx = context(root); const bundled = (await import("../lib/git/git-read-bundled-provider.js")).createBundledGitReadProvider(ctx);
     const external = { ...bundled, subscribeChanges: () => () => {} };
     const get = ctx.get; ctx.get = (name) => name === "gitReadProvider" ? external : get(name);
     const events = []; const service = createGitReadService(ctx, { pollIntervalMs: 10, onChanged: (...args) => events.push(args) });
