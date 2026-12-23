@@ -336,6 +336,96 @@ void main() {
       expect(rich.matchesQuery('visible-value', ns: 'ns'), isFalse, reason: '搜索绝不匹配值');
       expect(rich.matchesFilter(HostSettingV2Filter.overridden), isTrue);
     });
+
+    test('模型先判 hidden/业务对象/不可读再进 secret 分支：清 description/configured，保留标志', () {
+      final hiddenSecret = HostSettingV2Field.fromJson({
+        'fieldId': 'f_hidden_secret',
+        'path': ['secretHidden'],
+        'title': 'API 密钥',
+        'description': 'sk-DESC-LEAK',
+        'kind': 'string',
+        'role': 'secret',
+        'hidden': true,
+        'readable': true,
+        'configured': true,
+        'value': 'sk-VALUE-LEAK',
+        'defaultValue': 'sk-DEFAULT-LEAK',
+        'inheritedValue': 'sk-INHERITED-LEAK',
+        'source': 'user',
+        'hasUserOverride': true,
+        'children': [
+          {'fieldId': 'f_child', 'path': ['secretHidden', 'x'], 'title': 'x', 'kind': 'string', 'readable': true},
+        ],
+        'options': [
+          {'value': 'x', 'label': 'x'},
+        ],
+      })!;
+      expect(hiddenSecret.hidden, isTrue);
+      expect(hiddenSecret.readable, isFalse);
+      expect(hiddenSecret.description, '');
+      expect(hiddenSecret.configured, isNull);
+      expect(hiddenSecret.value, isNull);
+      expect(hiddenSecret.hasValue, isFalse);
+      expect(hiddenSecret.hasDefaultValue, isFalse);
+      expect(hiddenSecret.hasInheritedValue, isFalse);
+      expect(hiddenSecret.children, isEmpty);
+      expect(hiddenSecret.options, isEmpty);
+      expect(hiddenSecret.source, HostSettingV2Source.unknown);
+      expect(hiddenSecret.hasUserOverride, isNull);
+      expect(hiddenSecret.isSecret, isFalse);
+
+      final unreadableSecret = HostSettingV2Field.fromJson({
+        'fieldId': 'f_unreadable_secret',
+        'path': ['clientSecret'],
+        'title': 'Client Secret',
+        'description': 'CLIENT-DESC-LEAK',
+        'kind': 'string',
+        'role': 'secret',
+        'readable': false,
+        'configured': false,
+        'value': 'sk-UNREADABLE-LEAK',
+      })!;
+      expect(unreadableSecret.readable, isFalse);
+      expect(unreadableSecret.description, '');
+      expect(unreadableSecret.configured, isNull);
+      expect(unreadableSecret.value, isNull);
+      expect(unreadableSecret.isSecret, isFalse);
+
+      final bizSecret = HostSettingV2Field.fromJson({
+        'fieldId': 'f_biz_secret',
+        'path': ['accounts'],
+        'title': 'Accounts',
+        'description': 'BIZ-DESC-LEAK',
+        'kind': 'string',
+        'role': 'credential-ref',
+        'businessObject': true,
+        'readable': true,
+        'configured': true,
+      })!;
+      expect(bizSecret.businessObject, isTrue);
+      expect(bizSecret.readable, isFalse);
+      expect(bizSecret.description, '');
+      expect(bizSecret.configured, isNull);
+      expect(bizSecret.isCredentialRef, isFalse);
+
+      final normalSecret = HostSettingV2Field.fromJson({
+        'fieldId': 'f_normal_secret',
+        'path': ['apiKey'],
+        'title': 'API Key',
+        'description': 'SK-SECRET-DESCRIPTION',
+        'kind': 'string',
+        'role': 'secret',
+        'readable': true,
+        'configured': true,
+        'value': 'sk-VALUE',
+      })!;
+      expect(normalSecret.isSecret, isTrue);
+      expect(normalSecret.readable, isTrue);
+      expect(normalSecret.configured, isTrue);
+      expect(normalSecret.description, '');
+      expect(normalSecret.value, isNull);
+      expect(normalSecret.hasValue, isFalse);
+    });
   });
 
   group('列表与详情', () {
@@ -355,6 +445,8 @@ void main() {
       expect(find.text('联网搜索'), findsOneWidget);
       expect(find.text('电脑端操作'), findsWidgets);
       expect(find.text('由专用页面管理'), findsWidgets);
+      expect(find.text('有覆盖/继承'), findsOneWidget);
+      expect(find.text('有默认差异'), findsNothing);
       // 未知 autoGenerate:false 不应被标成电脑端自定义页。
       final unknownTile = find.byKey(const ValueKey('host-settings-v2-ns-aten-notes'));
       expect(find.descendant(of: unknownTile, matching: find.text('电脑端操作')), findsNothing);
@@ -588,6 +680,8 @@ void main() {
       expect(legacyCalls, 1);
       expect(find.byKey(const ValueKey('host-settings-v2-legacy-hint')), findsOneWidget);
       expect(find.textContaining('当前电脑端插件仅支持只读查看'), findsOneWidget);
+      expect(find.textContaining('升级后可修改'), findsNothing);
+      expect(find.textContaining('查看或修改'), findsNothing);
       expect(find.text('联网搜索'), findsOneWidget);
       expect(find.text('deepseek-v4-flash'), findsOneWidget);
       expect(find.byType(Switch), findsNothing);

@@ -76,7 +76,7 @@ graph TB
 | 模块 | 职责 |
 |---|---|
 | App 状态层（`store.dart`） | bootstrap 缓存、当前会话、SSE 重连（指数退避）、事件去重（messageId/seq） |
-| App 电脑端设置（`screens/host_settings_v2_screen.dart` + `host_settings_v2.dart`） | 设置 → 通用 → 电脑端设置：v2 能力握手 → 命名空间列表 → 详情只读；搜索/筛选、加载/错误/离线过期/只读、旧宿主回退旧只读页与升级提示；已知自定义页「电脑端操作」标注、未知通用提示；无写入控件 |
+| App 电脑端设置（`screens/host_settings_v2_screen.dart` + `host_settings_v2.dart`） | 设置 → 通用 → 电脑端设置：v2 能力握手 → 命名空间列表 → 详情只读；搜索/筛选（来源口径）、加载/错误/离线过期/只读、旧宿主回退旧只读页与「仅查看/后续版本提供修改」提示；已知自定义页「电脑端操作」标注、未知通用提示；无写入控件 |
 | App 消息流（`chat_screen.dart`） | user/assistant 气泡、流式合并（节流）、Markdown 渲染、活动条（思考/工具过程，v2.6）、轮次分隔 |
 | App 通知页 | turn/end 分类通知（完成/失败/需回答）、已读持久化、未读角标 |
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |

@@ -88,9 +88,13 @@ test("capabilities：动态读可用；写/秘密/凭据/审计能力在 T7 恒 
 	assert.equal(body.contractVersion, HOST_SETTINGS_V2_CONTRACT_VERSION);
 	assert.equal(body.epoch, "epoch-1");
 	assert.equal(body.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
-	assert.equal(body.policyVersion, 2);
-	assert.equal(HOST_SETTINGS_V2_POLICY.version, 2);
+	assert.equal(body.policyVersion, 3);
+	assert.equal(HOST_SETTINGS_V2_POLICY.version, 3);
 	assert.equal(HOST_SETTINGS_V2_POLICY.dynamicDictDefault, "deny");
+	assert.equal(HOST_SETTINGS_V2_POLICY.unclassifiedKeyDefault, "deny");
+	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikey"));
+	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("accesstoken"));
+	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikeyenv"));
 	assert.deepEqual(HOST_SETTINGS_V2_POLICY.allowedDynamicDictPaths, []);
 	assert.deepEqual(body.features, {
 		dynamicRead: true,
@@ -183,14 +187,14 @@ test("namespaces counts（fieldCount/overrideCount/deltaCount）与 describe 同
 		1: { type: "string", meta: {} },
 		2: { type: "string", meta: {} },
 		3: { type: "string", meta: { default: "d" } },
-		4: { type: "object", meta: {}, dict: { a: 1, b: 2, c: 3 } },
+		4: { type: "object", meta: {}, dict: { count: 1, value: 2, text: 3 } },
 	}, 4);
 	const settings = makeSettings([row({
 		ns: "third-party-counts",
 		schema,
-		value: { a: "x", b: "y", c: "z" },
-		base: { a: "a-base", b: "b-base", c: "d" },
-		user: { a: "x" },
+		value: { count: "x", value: "y", text: "z" },
+		base: { count: "a-base", value: "b-base", text: "d" },
+		user: { count: "x" },
 	})]);
 	const r = reader();
 	const item = r.namespaces(settings).body.items[0];
@@ -266,7 +270,7 @@ const richSchema = () => envelope({
 	13: { type: "object", meta: {}, dict: { title: 1 } },
 	14: { type: "array", meta: {}, inner: 13 },
 	15: { type: "object", meta: {}, dict: {
-		title: 1, enabled: 2, count: 3, model: 4, weird: 5, level: 8, tags: 10, labels: 12, entries: 14,
+		title: 1, enabled: 2, count: 3, model: 4, mode: 5, level: 8, tags: 10, labels: 12, entries: 14,
 	} },
 }, 15);
 
@@ -276,7 +280,7 @@ test("describe：字段类型/约束/enum options/嵌套 object-array-dict；未
 		ns: "third-party-rich",
 		schema: richSchema(),
 		value: {
-			title: "hello", enabled: true, count: 7, model: "pro", weird: "do-not-show", level: "high",
+			title: "hello", enabled: true, count: 7, model: "pro", mode: "do-not-show", level: "high",
 			tags: ["a", "b"], labels: { routeA: "value-a" }, entries: [{ title: "nested" }],
 		},
 		base: { title: "old", enabled: false, count: 5, model: "flash", tags: ["a"] },
@@ -329,11 +333,11 @@ test("describe：字段类型/约束/enum options/嵌套 object-array-dict；未
 	assert.equal(entries.children[0].kind, "object");
 	assert.equal(entries.children[0].children[0].path.join("."), "entries.0.title");
 	assert.equal(entries.children[0].children[0].value, "nested");
-	const weird = fields.find((f) => f.path.join(".") === "weird");
-	assert.equal(weird.kind, "unsupported");
-	assert.equal(weird.readable, false);
-	assert.equal(weird.readOnlyReason, "unsupported-shape");
-	assert.equal(weird.value, undefined);
+	const mode = fields.find((f) => f.path.join(".") === "mode");
+	assert.equal(mode.kind, "unsupported");
+	assert.equal(mode.readable, false);
+	assert.equal(mode.readOnlyReason, "unsupported-shape");
+	assert.equal(mode.value, undefined);
 	const raw = JSON.stringify(body);
 	assert.equal(raw.includes("do-not-show"), false, "未知形状字段的值不得下发");
 	assert.equal(raw.includes("value-a"), false, "自由 dict 的值/键不得下发");
@@ -351,20 +355,20 @@ test("来源判定：user own-property → user；base 路径存在 → inherite
 		1: { type: "number", meta: { default: 0 } },
 		2: { type: "boolean", meta: { default: false } },
 		3: { type: "string", meta: { default: "x" } },
-		4: { type: "object", meta: {}, dict: { zero: 1, off: 2, text: 3, missing: 1 } },
+		4: { type: "object", meta: {}, dict: { count: 1, enabled: 2, title: 3, other: 1 } },
 	}, 4);
 	const r = reader();
 	const mk = (rowData) => r.describe(makeSettings([rowData]), { ns: "third-party-zero" }).body.view.fields;
 	const withLayers = mk(row({
 		ns: "third-party-zero", schema,
-		value: { zero: 0, off: false, text: "y" },
-		base: { zero: 0, off: false, text: "x" },
-		user: { text: "y" },
+		value: { count: 0, enabled: false, title: "y" },
+		base: { count: 0, enabled: false, title: "x" },
+		user: { title: "y" },
 	}));
-	const zero = withLayers.find((f) => f.path.join(".") === "zero");
-	const off = withLayers.find((f) => f.path.join(".") === "off");
-	const text = withLayers.find((f) => f.path.join(".") === "text");
-	const missing = withLayers.find((f) => f.path.join(".") === "missing");
+	const zero = withLayers.find((f) => f.path.join(".") === "count");
+	const off = withLayers.find((f) => f.path.join(".") === "enabled");
+	const text = withLayers.find((f) => f.path.join(".") === "title");
+	const missing = withLayers.find((f) => f.path.join(".") === "other");
 	assert.equal(zero.source, "inherited", "base=0 与默认相等也不能按值相等判 default");
 	assert.equal(off.source, "inherited");
 	assert.equal(text.source, "user");
@@ -372,38 +376,38 @@ test("来源判定：user own-property → user；base 路径存在 → inherite
 	assert.equal(missing.value, undefined);
 	assert.equal(zero.value, 0);
 	assert.equal(off.value, false);
-	const unknown = mk(row({ ns: "third-party-zero", schema, value: { zero: 1 }, omitLayers: true }));
-	const unknownZero = unknown.find((f) => f.path.join(".") === "zero");
+	const unknown = mk(row({ ns: "third-party-zero", schema, value: { count: 1 }, omitLayers: true }));
+	const unknownZero = unknown.find((f) => f.path.join(".") === "count");
 	assert.equal(unknownZero.source, "unknown");
 	assert.equal(unknownZero.hasUserOverride, null);
 	// base 存在但路径缺失、user 层合法且无路径：有 schema 默认才判 default。
-	const defaults = mk(row({ ns: "third-party-zero", schema, value: { zero: 0 }, base: {}, user: {} }));
-	assert.equal(defaults.find((f) => f.path.join(".") === "zero").source, "default");
-	assert.equal(defaults.find((f) => f.path.join(".") === "zero").hasUserOverride, false);
+	const defaults = mk(row({ ns: "third-party-zero", schema, value: { count: 0 }, base: {}, user: {} }));
+	assert.equal(defaults.find((f) => f.path.join(".") === "count").source, "default");
+	assert.equal(defaults.find((f) => f.path.join(".") === "count").hasUserOverride, false);
 	// base 层缺失（旧宿主/形状漂移）→ 证据不足 unknown，不猜 default。
-	const noBaseRow = row({ ns: "third-party-zero", schema, value: { zero: 1 }, user: {} });
+	const noBaseRow = row({ ns: "third-party-zero", schema, value: { count: 1 }, user: {} });
 	delete noBaseRow.base;
-	const noBase = mk(noBaseRow).find((f) => f.path.join(".") === "zero");
+	const noBase = mk(noBaseRow).find((f) => f.path.join(".") === "count");
 	assert.equal(noBase.source, "unknown");
 	assert.equal(noBase.hasUserOverride, false);
 	// user 层缺失 → hasUserOverride=null、source=unknown（即使 base 有值也不能证明无用户覆盖）。
-	const noUserRow = row({ ns: "third-party-zero", schema, value: { zero: 1 }, base: { zero: 1 } });
+	const noUserRow = row({ ns: "third-party-zero", schema, value: { count: 1 }, base: { count: 1 } });
 	delete noUserRow.user;
-	const noUser = mk(noUserRow).find((f) => f.path.join(".") === "zero");
+	const noUser = mk(noUserRow).find((f) => f.path.join(".") === "count");
 	assert.equal(noUser.source, "unknown");
 	assert.equal(noUser.hasUserOverride, null);
 	// 层形状非法 → hasUserOverride=null，不输出 inheritedValue。
-	const badUser = mk(row({ ns: "third-party-zero", schema, value: { zero: 1 }, base: { zero: 0 }, user: ["bad"] })).find((f) => f.path.join(".") === "zero");
+	const badUser = mk(row({ ns: "third-party-zero", schema, value: { count: 1 }, base: { count: 0 }, user: ["bad"] })).find((f) => f.path.join(".") === "count");
 	assert.equal(badUser.source, "unknown");
 	assert.equal(badUser.hasUserOverride, null);
 	assert.equal(badUser.inheritedValue, undefined);
-	const badBase = mk(row({ ns: "third-party-zero", schema, value: { zero: 1 }, base: "bad", user: {} })).find((f) => f.path.join(".") === "zero");
+	const badBase = mk(row({ ns: "third-party-zero", schema, value: { count: 1 }, base: "bad", user: {} })).find((f) => f.path.join(".") === "count");
 	assert.equal(badBase.source, "unknown");
 	assert.equal(badBase.hasUserOverride, false);
 	// user 层 own-property 可独立证明 user（base 缺失也不掩盖）。
-	const userOnlyRow = row({ ns: "third-party-zero", schema, value: { zero: 1 }, user: { zero: 1 } });
+	const userOnlyRow = row({ ns: "third-party-zero", schema, value: { count: 1 }, user: { count: 1 } });
 	delete userOnlyRow.base;
-	const userOnly = mk(userOnlyRow).find((f) => f.path.join(".") === "zero");
+	const userOnly = mk(userOnlyRow).find((f) => f.path.join(".") === "count");
 	assert.equal(userOnly.source, "user");
 	assert.equal(userOnly.hasUserOverride, true);
 });
@@ -555,6 +559,192 @@ test("显式版本化策略表：未标 role=secret 的敏感键与自由字典 
 	}
 });
 
+test("P1 敏感键矩阵：旧 DENY_KEY_NAMES 全部 + 单复数/大小写/分隔符/小写拼接均 fail-closed、无值无哨兵", () => {
+	const keys = [
+		"key", "apiKey", "apikey", "API_KEY", "api-key", "api_key", "apiKeys", "apikeys",
+		"secret", "clientSecret", "clientsecret", "client_secret", "secrets",
+		"token", "accessToken", "accesstoken", "access_token", "refreshToken", "refreshtoken",
+		"sessionToken", "sessiontoken", "bearerToken", "bearertoken", "apiToken", "apitoken",
+		"password", "passwd", "passphrase", "authorization", "cookie", "cookies", "credential", "credentials",
+		"privateKey", "privatekey", "apiKeyEnv", "apikeyenv",
+	];
+	const dict = { model: 1 };
+	const value = { model: "safe-model" };
+	keys.forEach((key, i) => {
+		dict[key] = 1;
+		value[key] = `SENSITIVE-KEY-SENTINEL-${i}`;
+	});
+	const schema = envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict } }, 2);
+	const { body } = reader().describe(makeSettings([row({ ns: "third-party-key-matrix", schema, value })]), { ns: "third-party-key-matrix" });
+	for (const key of keys) {
+		const field = body.view.fields.find((f) => f.path.length === 1 && f.path[0] === key);
+		assert.ok(field, `missing ${key}`);
+		assert.equal(field.readable, false, key);
+		assert.equal(field.readOnlyReason, "policy-denied", key);
+		assert.equal(field.value, undefined, key);
+		assert.equal(field.defaultValue, undefined, key);
+		assert.equal(field.inheritedValue, undefined, key);
+		assert.equal(field.children, undefined, key);
+		assert.ok(field.riskReasons.includes("sensitivePolicy"), `${key}: ${JSON.stringify(field.riskReasons)}`);
+		assert.equal(JSON.stringify(body).includes(value[key]), false, `sentinel leaked for ${key}`);
+	}
+	const normal = body.view.fields.find((f) => f.path.join(".") === "model");
+	assert.equal(normal.readable, true);
+	assert.equal(normal.value, "safe-model");
+	assert.equal(body.view.complete, false);
+});
+
+test("P1 敏感键变体矩阵：headers/hosts/url/path/memberAccountIds/自动披露确认等拼接形式全部拒绝", () => {
+	const keys = [
+		"headers", "httpHeaders", "httpheaders", "X-API-Key", "requestHeaders", "requestheaders",
+		"accountRequestHeaders", "trustedHosts", "trustedhosts", "trusted_hosts", "host", "hostname",
+		"hostPort", "port", "baseURL", "baseurl", "base_url", "relativePath", "relativepath", "relative_path",
+		"path", "cwd", "file", "filePath", "endpoint", "origin", "proxy", "address",
+		"memberAccountIds", "memberaccountids", "member_account_ids", "accountIds", "accountids",
+		"account_id", "autoReviewDisclosureAcknowledged", "autoreviewdisclosureacknowledged",
+		"auto_review_disclosure_acknowledged",
+	];
+	const dict = { model: 1 };
+	const value = { model: "safe-model" };
+	keys.forEach((key, i) => {
+		dict[key] = 1;
+		value[key] = `VARIANT-SENTINEL-${i}`;
+	});
+	const schema = envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict } }, 2);
+	const { body } = reader().describe(makeSettings([row({ ns: "third-party-key-variants", schema, value })]), { ns: "third-party-key-variants" });
+	for (const key of keys) {
+		const field = body.view.fields.find((f) => f.path.length === 1 && f.path[0] === key);
+		assert.ok(field, key);
+		assert.equal(field.readable, false, key);
+		assert.equal(field.readOnlyReason, "policy-denied", key);
+		assert.equal(field.value, undefined, key);
+		assert.equal(field.defaultValue, undefined, key);
+		assert.equal(field.inheritedValue, undefined, key);
+		assert.ok(field.riskReasons.includes("sensitivePolicy"), `${key}: ${JSON.stringify(field.riskReasons)}`);
+		assert.equal(JSON.stringify(body).includes(value[key]), false, `sentinel leaked for ${key}`);
+	}
+	assert.equal(body.view.complete, false);
+});
+
+test("P1 closed-world：未列入显式安全 allowlist 的静态键默认不可读（unclassifiedKey）", () => {
+	const keys = ["mysteryField", "fooBar", "harmlessLooking", "customThing", "unlistedSetting"];
+	const dict = { model: 1 };
+	const value = { model: "safe-model" };
+	keys.forEach((key, i) => {
+		dict[key] = 1;
+		value[key] = `UNCLASSIFIED-SENTINEL-${i}`;
+	});
+	const schema = envelope({ 1: { type: "string", meta: {} }, 2: { type: "object", meta: {}, dict } }, 2);
+	const { body } = reader().describe(makeSettings([row({ ns: "third-party-closed-world", schema, value })]), { ns: "third-party-closed-world" });
+	for (const key of keys) {
+		const field = body.view.fields.find((f) => f.path.length === 1 && f.path[0] === key);
+		assert.ok(field, key);
+		assert.equal(field.readable, false, key);
+		assert.equal(field.readOnlyReason, "policy-denied", key);
+		assert.equal(field.value, undefined, key);
+		assert.ok(field.riskReasons.includes("unclassifiedKey"), `${key}: ${JSON.stringify(field.riskReasons)}`);
+		assert.equal(JSON.stringify(body).includes(value[key]), false, `sentinel leaked for ${key}`);
+	}
+	assert.equal(body.view.fields.find((f) => f.path.join(".") === "model").readable, true);
+	assert.equal(body.view.complete, false);
+});
+
+test("P1 根节点 meta.hidden 先检查：complete:false、空字段、稳定原因、不展开且不用动态标题", () => {
+	const schema = envelope({
+		1: { type: "object", meta: { hidden: true, title: "HIDDEN-ROOT-TITLE-LEAK", description: "HIDDEN-ROOT-DESC-LEAK" }, dict: { model: 2 } },
+		2: { type: "string", meta: {} },
+	}, 1);
+	const r = reader();
+	const settings = makeSettings([row({ ns: "third-party-root-hidden", schema, value: { model: "HIDDEN-ROOT-VALUE-LEAK" } })]);
+	const { body } = r.describe(settings, { ns: "third-party-root-hidden" });
+	assert.equal(body.view.complete, false);
+	assert.equal(body.view.readOnlyReason, "hidden-root");
+	assert.deepEqual(body.view.fields, []);
+	assert.equal(body.view.title, "third-party-root-hidden");
+	const item = r.namespaces(settings).body.items.find((entry) => entry.ns === "third-party-root-hidden");
+	assert.equal(item.readOnlyReason, "hidden-root");
+	assert.equal(item.fieldCount, 0);
+	assert.equal(item.overrideCount, 0);
+	assert.equal(item.deltaCount, 0);
+	const raw = JSON.stringify(body);
+	for (const leaked of ["HIDDEN-ROOT-TITLE-LEAK", "HIDDEN-ROOT-DESC-LEAK", "HIDDEN-ROOT-VALUE-LEAK"]) {
+		assert.equal(raw.includes(leaked), false, leaked);
+	}
+});
+
+test("P1 union 枚举分支任一 hidden/secret/credential-ref/策略拒绝 → 整字段只读降级并标 incomplete", () => {
+	const cases = [
+		{ name: "hidden-branch", branchMeta: { hidden: true }, value: "HIDDEN-BRANCH-LEAK" },
+		{ name: "secret-branch", branchMeta: { role: "secret" }, value: "SECRET-BRANCH-LEAK" },
+		{ name: "credential-ref-branch", branchMeta: { role: "credential-ref" }, value: "CRED-BRANCH-LEAK" },
+		{ name: "policy-branch", branchMeta: {}, value: "../UNION-POLICY-PATH-LEAK" },
+	];
+	for (const item of cases) {
+		const schema = envelope({
+			1: { type: "const", meta: { description: "低" }, value: "low" },
+			2: { type: "const", meta: { description: "高", ...item.branchMeta }, value: item.value },
+			3: { type: "union", meta: {}, list: [1, 2] },
+			4: { type: "object", meta: {}, dict: { level: 3 } },
+		}, 4);
+		const { body } = reader().describe(makeSettings([row({ ns: "third-party-union", schema, value: { level: "low" } })]), { ns: "third-party-union" });
+		const field = body.view.fields.find((f) => f.path.join(".") === "level");
+		assert.ok(field, item.name);
+		assert.equal(field.readable, false, item.name);
+		assert.equal(field.readOnlyReason, "policy-denied", item.name);
+		assert.equal(field.value, undefined, item.name);
+		assert.equal(field.options, undefined, item.name);
+		assert.ok(field.riskReasons.includes("unionBranchPolicy"), `${item.name}: ${JSON.stringify(field.riskReasons)}`);
+		assert.equal(body.view.complete, false, item.name);
+		assert.equal(JSON.stringify(body).includes(item.value), false, item.name);
+	}
+});
+
+test("P2 object 分支层形状校验：value/base/user 在对象路径非普通对象 → shape-mismatch 只读占位不 complete", () => {
+	const schema = envelope({
+		1: { type: "object", meta: {}, dict: { nested: 2 } },
+		2: { type: "object", meta: {}, dict: { count: 3 } },
+		3: { type: "number", meta: {} },
+	}, 1);
+	const cases = [
+		{ value: { nested: "not-an-object" }, base: { nested: { count: 1 } }, user: {} },
+		{ value: { nested: { count: 1 } }, base: { nested: "bad-base-object" }, user: {} },
+		{ value: { nested: { count: 1 } }, base: { nested: { count: 1 } }, user: { nested: ["bad-user-object"] } },
+	];
+	for (const item of cases) {
+		const r = reader();
+		const { body } = r.describe(makeSettings([row({ ns: "third-party-object-shape", schema, ...item })]), { ns: "third-party-object-shape" });
+		const nested = body.view.fields.find((f) => f.path.join(".") === "nested");
+		assert.equal(nested.kind, "object");
+		assert.equal(nested.readable, false);
+		assert.equal(nested.readOnlyReason, "shape-mismatch");
+		assert.equal(nested.children, undefined);
+		assert.ok(nested.riskReasons.includes("shapeMismatch"));
+		assert.equal(body.view.complete, false);
+	}
+});
+
+test("P2 缺失/非法层与默认值/继承值清洗失败同步标 incomplete；complete 不是写授权", () => {
+	const schema = envelope({
+		1: { type: "object", meta: {}, dict: { model: 2 } },
+		2: { type: "string", meta: { default: "/home/mark/DEFAULT-SCRUB-LEAK" } },
+		3: { type: "object", meta: {}, dict: { model: 2 } },
+	}, 3);
+	const r = reader();
+	const missingLayers = r.describe(makeSettings([row({ ns: "third-party-incomplete", schema, value: { model: "safe" }, omitLayers: true })]), { ns: "third-party-incomplete" }).body.view;
+	assert.equal(missingLayers.complete, false);
+	assert.equal(missingLayers.readOnlyReason, "projection-incomplete");
+	assert.equal(missingLayers.fields.find((f) => f.path.join(".") === "model").readable, true);
+	const badBaseRow = row({ ns: "third-party-incomplete", schema, value: { model: "safe" }, base: "bad", user: {} });
+	const badBase = r.describe(makeSettings([badBaseRow]), { ns: "third-party-incomplete" }).body.view;
+	assert.equal(badBase.complete, false);
+	const badDefault = r.describe(makeSettings([row({ ns: "third-party-incomplete", schema, value: { model: "safe" }, base: {}, user: {} })]), { ns: "third-party-incomplete" }).body.view;
+	assert.equal(badDefault.complete, false, "默认值清洗失败也必须标 incomplete");
+	assert.equal(badDefault.fields.find((f) => f.path.join(".") === "model").defaultValue, undefined);
+	assert.equal(JSON.stringify(badDefault).includes("DEFAULT-SCRUB-LEAK"), false);
+	// 即使 complete:true，本切片也没有写能力；writable 恒 false、features 写位恒 false。
+	assert.equal(badDefault.fields.find((f) => f.path.join(".") === "model").writable, false);
+});
+
 test("hidden/业务对象先于 secret 分支：role=secret+hidden 不得返回状态/原始描述/默认/引用名", () => {
 	const schema = envelope({
 		1: { type: "string", meta: {
@@ -672,22 +862,22 @@ test("标题/描述/枚举标签/根标题统一清洗：不借元数据带出�
 test("值擦除：绝对路径/URL/连接串/凭据长串逐字段降级，只还原因码且不泄漏原文；同级正常字段仍可读", () => {
 	const schema = envelope({
 		1: { type: "object", meta: {}, dict: {
-			alpha: 2, beta: 2, gamma: 2, delta: 2, epsilon: 2, zeta: 2, normal: 2, number: 3, flag: 4, empty: 2,
+			value: 2, text: 2, model: 2, timeout: 2, interval: 2, count: 2, normal: 2, number: 3, flag: 4, empty: 2,
 		} },
 		2: { type: "string", meta: {} },
 		3: { type: "number", meta: {} },
 		4: { type: "boolean", meta: {} },
 	}, 1);
 	const cases = [
-		["alpha", "/home/mark/.dsh/auth-token"],
-		["beta", "https://user:pass@nas.local/api"],
-		["gamma", "Server=db;User=sa;Password=hunter2"],
-		["delta", "sk-live-super-secret-123456"],
-		["epsilon", "../relative/REL-PATH-VALUE-LEAK.txt"],
-		["zeta", "host.example:3080"],
+		["value", "/home/mark/.dsh/auth-token"],
+		["text", "https://user:pass@nas.local/api"],
+		["model", "Server=db;User=sa;Password=hunter2"],
+		["timeout", "sk-live-super-secret-123456"],
+		["interval", "../relative/REL-PATH-VALUE-LEAK.txt"],
+		["count", "host.example:3080"],
 	];
 	const r = reader();
-	const value = { alpha: "LEAK", beta: "LEAK", gamma: "LEAK", delta: "LEAK", epsilon: "LEAK", zeta: "LEAK", normal: "ok", number: 0, flag: false, empty: "" };
+	const value = { value: "LEAK", text: "LEAK", model: "LEAK", timeout: "LEAK", interval: "LEAK", count: "LEAK", normal: "ok", number: 0, flag: false, empty: "" };
 	for (const [key, bad] of cases) value[key] = bad;
 	const { body } = r.describe(makeSettings([row({ ns: "third-party-values", schema, value })]), { ns: "third-party-values" });
 	for (const [key] of cases) {
@@ -713,7 +903,7 @@ test("值擦除：绝对路径/URL/连接串/凭据长串逐字段降级，只�
 
 test("默认值旁路：schema 默认值为路径/URL/凭据时不出现在 defaultValue；actual 值安全时仅省略默认层", () => {
 	const schema = envelope({
-		1: { type: "object", meta: {}, dict: { safe: 2, dangerous: 3 } },
+		1: { type: "object", meta: {}, dict: { value: 2, model: 3 } },
 		2: { type: "string", meta: { default: "https://user:pass@DEFAULT-URL-LEAK" } },
 		3: { type: "string", meta: { default: "/home/mark/.ssh/DEFAULT-PATH-LEAK" } },
 	}, 1);
@@ -721,17 +911,18 @@ test("默认值旁路：schema 默认值为路径/URL/凭据时不出现在 defa
 	const { body } = r.describe(makeSettings([row({
 		ns: "third-party-default",
 		schema,
-		value: { safe: "user-value", dangerous: "/home/mark/actual-LEAK" },
-		base: { safe: "https://base-LEAK" },
-		user: { safe: "user-value" },
+		value: { value: "user-value", model: "/home/mark/actual-LEAK" },
+		base: { value: "https://base-LEAK" },
+		user: { value: "user-value" },
 	})]), { ns: "third-party-default" });
-	const safe = body.view.fields.find((f) => f.name === "safe" || f.path.join(".") === "safe");
-	const dangerous = body.view.fields.find((f) => f.path.join(".") === "dangerous");
+	const safe = body.view.fields.find((f) => f.path.join(".") === "value");
+	const dangerous = body.view.fields.find((f) => f.path.join(".") === "model");
 	assert.equal(safe.value, "user-value");
 	assert.equal(safe.defaultValue, undefined);
 	assert.equal(safe.inheritedValue, undefined);
 	assert.equal(dangerous.value, undefined);
 	assert.equal(dangerous.readable, false);
+	assert.equal(body.view.complete, false, "默认值/继承值清洗失败也属于不完整，不得 complete:true");
 	const raw = JSON.stringify(body);
 	for (const leaked of ["DEFAULT-URL-LEAK", "DEFAULT-PATH-LEAK", "base-LEAK", "actual-LEAK"]) {
 		assert.equal(raw.includes(leaked), false);
@@ -772,10 +963,10 @@ test("自由 dict/动态键默认策略拒绝：普通账号名/PRIVATE_VAR 与�
 test("文本卫生：标题/描述去控制字符与标签、截断；描述/标题不透传脚本", () => {
 	const schema = envelope({
 		1: { type: "string", meta: { title: "标题\u0000<script>alert(1)</script>", description: "说明\u0007" + "x".repeat(700) } },
-		2: { type: "object", meta: {}, dict: { field: 1 } },
+		2: { type: "object", meta: {}, dict: { name: 1 } },
 	}, 2);
 	const r = reader();
-	const { body } = r.describe(makeSettings([row({ ns: "third-party-text", schema, value: { field: "v" } })]), { ns: "third-party-text" });
+	const { body } = r.describe(makeSettings([row({ ns: "third-party-text", schema, value: { name: "v" } })]), { ns: "third-party-text" });
 	const field = body.view.fields[0];
 	assert.equal(field.title.includes("<script>"), false);
 	assert.equal(field.title.includes("\u0000"), false);
@@ -789,24 +980,24 @@ test("集合超限：>50 项的 dict/array 标记 limit-exceeded 不下发子项
 		2: { type: "dict", meta: {}, inner: 1 },
 		3: { type: "array", meta: {}, inner: 1 },
 		4: { type: "union", meta: {}, list: [1, 2] },
-		5: { type: "object", meta: {}, dict: { bigDict: 2, bigArray: 3, mixed: 4 } },
+		5: { type: "object", meta: {}, dict: { mapping: 2, items: 3, value: 4 } },
 	}, 5);
 	const big = Object.fromEntries(Array.from({ length: 51 }, (_, i) => [`k${i}`, `v${i}`]));
 	const r = reader();
 	const { body } = r.describe(makeSettings([row({
 		ns: "third-party-limit", schema,
-		value: { bigDict: big, bigArray: Array.from({ length: 51 }, (_, i) => `v${i}`), mixed: "x" },
+		value: { mapping: big, items: Array.from({ length: 51 }, (_, i) => `v${i}`), value: "x" },
 	})]), { ns: "third-party-limit" });
-	const bigDict = body.view.fields.find((f) => f.path.join(".") === "bigDict");
+	const bigDict = body.view.fields.find((f) => f.path.join(".") === "mapping");
 	assert.equal(bigDict.readable, false);
 	assert.equal(bigDict.readOnlyReason, "policy-denied");
 	assert.equal(bigDict.children, undefined);
-	const bigArray = body.view.fields.find((f) => f.path.join(".") === "bigArray");
+	const bigArray = body.view.fields.find((f) => f.path.join(".") === "items");
 	assert.equal(bigArray.readable, false);
 	assert.equal(bigArray.readOnlyReason, "limit-exceeded");
 	assert.equal(bigArray.children, undefined);
 	assert.equal(bigArray.value, undefined);
-	const mixed = body.view.fields.find((f) => f.path.join(".") === "mixed");
+	const mixed = body.view.fields.find((f) => f.path.join(".") === "value");
 	assert.equal(mixed.kind, "unsupported");
 	assert.equal(mixed.readable, false);
 	assert.equal(mixed.readOnlyReason, "unsupported-shape");

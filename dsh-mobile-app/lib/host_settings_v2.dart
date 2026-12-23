@@ -23,7 +23,7 @@ enum HostSettingV2Filter { all, overridden, delta }
 String hostSettingV2FilterLabel(HostSettingV2Filter filter) => switch (filter) {
   HostSettingV2Filter.all => L10n.t('全部', 'All'),
   HostSettingV2Filter.overridden => L10n.t('已覆盖', 'Overridden'),
-  HostSettingV2Filter.delta => L10n.t('有默认差异', 'Differs'),
+  HostSettingV2Filter.delta => L10n.t('有覆盖/继承', 'Overridden/inherited'),
 };
 
 enum HostSettingV2FieldKind {
@@ -145,8 +145,11 @@ class HostSettingV2Field {
     this.options = const [],
   });
 
-  bool get isSecret => role == 'secret';
-  bool get isCredentialRef => role == 'credential-ref';
+  /// 只有可读且未被 hidden/业务对象/策略拒绝的 secret 才进入状态分支。
+  bool get isSecret =>
+      role == 'secret' && readable && !hidden && !businessObject;
+  bool get isCredentialRef =>
+      role == 'credential-ref' && readable && !hidden && !businessObject;
   bool get isContainer =>
       children.isNotEmpty ||
       item != null ||
@@ -305,19 +308,28 @@ class HostSettingV2Field {
             : 'strong';
     final readOnlyReason = (json['readOnlyReason'] as String?)?.trim() ?? '';
 
-    // secret / credential-ref：任何值/默认/继承/子项都不保留。
-    if (role == 'secret' || role == 'credential-ref') {
+    // 先判 hidden / 业务对象 / 不可读 / 未知角色 / 不支持形状，再进入
+    // secret/credential-ref 状态分支；不可用节点清空 description/configured/值，
+    // 保留 hidden/businessObject/readable 标志，防止宿主元数据借状态分支泄漏。
+    final unavailable = hidden ||
+        businessObject ||
+        !readable ||
+        role == 'unknown' ||
+        kind == HostSettingV2FieldKind.unsupported;
+
+    // 可用的 secret / credential-ref：只给配置状态，不保留任何值/默认/继承/描述。
+    if ((role == 'secret' || role == 'credential-ref') && !unavailable) {
       return HostSettingV2Field(
         fieldId: fieldId,
         path: path,
         title: title,
-        description: description,
+        description: '',
         kind: kind == HostSettingV2FieldKind.unsupported
             ? HostSettingV2FieldKind.string
             : kind,
         role: role,
         hidden: false,
-        businessObject: businessObject,
+        businessObject: false,
         readable: true,
         writable: writable,
         allowedOps: allowedOps,
@@ -330,11 +342,7 @@ class HostSettingV2Field {
       );
     }
 
-    final mustClear = role != 'plain' ||
-        hidden ||
-        businessObject ||
-        !readable ||
-        kind == HostSettingV2FieldKind.unsupported;
+    final mustClear = unavailable || role != 'plain';
     final isLeaf = kind == HostSettingV2FieldKind.string ||
         kind == HostSettingV2FieldKind.integer ||
         kind == HostSettingV2FieldKind.number ||
@@ -392,13 +400,13 @@ class HostSettingV2Field {
       fieldId: fieldId,
       path: path,
       title: title,
-      description: description,
+      description: mustClear ? '' : description,
       kind: kind,
       role: role,
       hidden: hidden,
       businessObject: businessObject,
-      readable: readable,
-      writable: writable,
+      readable: mustClear ? false : readable,
+      writable: mustClear ? false : writable,
       allowedOps: allowedOps,
       constraints: constraints,
       value: value,
@@ -416,7 +424,7 @@ class HostSettingV2Field {
       readOnlyReason: readOnlyReason.isEmpty ? 'write-unavailable' : readOnlyReason,
       children: children,
       item: item,
-      options: options,
+      options: mustClear ? const [] : options,
     );
   }
 }
@@ -632,6 +640,7 @@ class HostSettingV2View {
   final String applies;
   final String editor;
   final String desktopUi;
+  /// 投影完整性诊断，不是写授权；本切片不消费它开启任何写入口。
   final bool complete;
   final String readOnlyReason;
   final List<HostSettingV2Field> fields;

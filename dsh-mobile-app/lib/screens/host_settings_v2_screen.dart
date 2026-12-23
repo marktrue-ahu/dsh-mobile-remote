@@ -456,8 +456,8 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
       _Banner(
         key: const ValueKey('host-settings-v2-legacy-hint'),
         text: L10n.t(
-          '当前电脑端插件仅支持只读查看，升级后可修改',
-          "This computer's plugin only supports viewing; update it to edit settings",
+          '当前电脑端插件仅支持只读查看；修改将在后续版本提供',
+          "This computer's plugin only supports viewing; editing will be available in a future version",
         ),
         icon: Icons.info_outline,
       ),
@@ -1260,7 +1260,12 @@ class _ContainerFieldCard extends StatelessWidget {
                       field.displayTitle,
                       style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
                     ),
-                    if (field.description.isNotEmpty)
+                    if (field.readable &&
+                        !field.hidden &&
+                        !field.businessObject &&
+                        !field.isSecret &&
+                        !field.isCredentialRef &&
+                        field.description.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(field.description, style: TextStyle(fontSize: 11.5, color: ink3, height: 1.35)),
@@ -1323,7 +1328,7 @@ class _LeafFieldCard extends StatelessWidget {
     final ink = DshColors.ink(context);
     final ink2 = DshColors.ink2(context);
     final ink3 = DshColors.ink3(context);
-    final isSecret = field.role == 'secret' || field.role == 'credential-ref';
+    final isSecret = field.isSecret || field.isCredentialRef;
     final isPlaceholder = field.hidden ||
         field.businessObject ||
         field.kind == HostSettingV2FieldKind.unsupported ||
@@ -1360,7 +1365,7 @@ class _LeafFieldCard extends StatelessWidget {
                       field.displayTitle,
                       style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
                     ),
-                    if (field.description.isNotEmpty)
+                    if (!isPlaceholder && !isSecret && field.description.isNotEmpty)
                       Padding(
                         padding: const EdgeInsets.only(top: 2),
                         child: Text(field.description, style: TextStyle(fontSize: 11.5, color: ink3, height: 1.35)),
