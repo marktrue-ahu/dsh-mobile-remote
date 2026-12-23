@@ -32,7 +32,9 @@ run_fail_with() { # run_fail_with <描述> <期望输出片段> <命令...>：�
   local desc="$1" want="$2"; shift 2
   local out rc
   out="$("$@" 2>&1)"; rc=$?
-  if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -qF -- "$want"; then
+  # 用 here-string 代替管道：selftest 开启了 pipefail，grep -q 提前退出可能让上游
+  # printf 收到 SIGPIPE 而把已命中的用例误判为失败。
+  if [ "$rc" -ne 0 ] && grep -qF -- "$want" <<<"$out"; then
     PASS=$((PASS+1)); say "  PASS  $desc"
     [ "$VERBOSE" = "-v" ] && printf '%s\n' "$out" | sed 's/^/        /'
   else
@@ -46,6 +48,30 @@ slot_is_locked() { # exclusive try fails while any shared/exclusive holder owns 
   if flock -n 5; then flock -u 5; exec 5>&-; return 1; fi
   exec 5>&-
   return 0
+}
+
+# 合成 GitHub PR JSON payload（经 DSH_WT_TEST_PR_JSON 注入；走与真实 payload 完全相同的
+# base/head/SHA/merged 校验，仅用于自测，不绕过任何校验）。
+# 参数：<PR> <head SHA> <head ref> <base ref> <merge SHA> [state] [merged_at|-] [head repo] [base repo]
+pr_payload_json() {
+  python3 - "$@" <<'PY'
+import json,sys
+pr,head_sha,head_ref,base_ref,merge_sha=sys.argv[1:6]
+state=sys.argv[6] if len(sys.argv) > 6 else "closed"
+merged_at=sys.argv[7] if len(sys.argv) > 7 else "2026-12-23T00:00:00Z"
+if merged_at in ("", "-", "null"):
+    merged_at=None
+head_repo=sys.argv[8] if len(sys.argv) > 8 else "marktrue-ahu/dsh-mobile-remote"
+base_repo=sys.argv[9] if len(sys.argv) > 9 else "201222-L/dsh-mobile-remote"
+print(json.dumps({
+    "number": int(pr),
+    "state": state,
+    "merged_at": merged_at,
+    "merge_commit_sha": merge_sha,
+    "base": {"ref": base_ref, "repo": {"full_name": base_repo}},
+    "head": {"ref": head_ref, "sha": head_sha, "repo": {"full_name": head_repo}},
+}))
+PY
 }
 
 # ── 夹具：临时克隆 + main 上游镜像与 github/develop PR 目标 ──
@@ -208,6 +234,11 @@ PY
 else
   FAIL=$((FAIL+1)); say "  FAIL  upstream-main 工作树未创建";
 fi
+run "create 第二条 upstream-main 任务（用于 base=develop 合并验收）" 0 bash "$WT" create 909 dev-probe --target upstream-main
+WT_UPSTREAM_DEV="$DSH_WT_ROOT/issue-909-dev-probe"
+[ -d "$WT_UPSTREAM_DEV" ] && [ "$(git -C "$WT_UPSTREAM_DEV" rev-parse --abbrev-ref HEAD)" = "upstream/dev-probe" ] \
+  && { PASS=$((PASS+1)); say "  PASS  第二条 upstream 工作树已创建（upstream/dev-probe）"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  第二条 upstream 工作树未创建"; }
 run "upstream-main 禁止依赖 develop feature 分支" fail bash "$WT" create 905 unsafe-base --target upstream-main --base feature/selftest-one
 
 section "develop 基线决策文件继承，但 feature PR 不得改动它们"
@@ -390,7 +421,12 @@ run "干净已提交树 verify 通过" 0 bash "$WT" verify
 # BLOCKING 回归：同一 HEAD 先绿灯、再被中断的 verify，绝不能沿用旧绿灯交付。
 # 用会 sleep 的合成门禁并在中途杀掉 verify，模拟进程被杀/状态写入失败的窗口。
 env DSH_WT_TEST_GATE_SLEEP=5 bash "$WT" verify >"$TMP/interrupted.log" 2>&1 & INTERRUPTED=$!
-sleep 1
+# 等 verify 真正进入 running 事务再中断，避免机器负载高时启动慢导致误判；最多等 10s。
+for _ in $(seq 1 100); do
+  STATE_NOW="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("verification_state",""))' "$DSH_WT_STATE/tasks/900.json")"
+  [ "$STATE_NOW" = "running" ] && break
+  sleep 0.1
+done
 kill -TERM "$INTERRUPTED" 2>/dev/null || true
 wait "$INTERRUPTED" 2>/dev/null || true
 STATE_AFTER="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("verification_state",""))' "$DSH_WT_STATE/tasks/900.json")"
@@ -688,6 +724,99 @@ git checkout --quiet develop
 git branch -D simulate-upstream-pr >/dev/null 2>&1
 git fetch --quiet github main
 UPSTREAM_PR_FAKE="904:$UPSTREAM_DELIVERED_SHA:upstream/upstream-probe:main:$UPSTREAM_PR_MERGE_SHA"
+
+# ── 上游 PR base=develop 的严格拒绝路径（先于 base=main 正向用例；不改变任务/镜像）──
+UPSTREAM_MAIN_BEFORE="$(git rev-parse main)"
+# 构造一个「改基到上游 develop 合并、但还没随 release 进 main」的 merge commit（与 main 上的
+# 同一 PR 合并不是同一个 commit）。
+git checkout --quiet -b simulate-upstream-develop-pr "$UPSTREAM_MAIN_BASE"
+git merge --no-ff --no-edit -m "simulate: PR merged into upstream develop (not in main)" upstream/upstream-probe >/dev/null
+NOT_IN_MAIN_MERGE="$(git rev-parse HEAD)"
+git checkout --quiet develop
+git branch -D simulate-upstream-develop-pr >/dev/null 2>&1
+PR_JSON_DEV_NOT_IN_MAIN="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe develop "$NOT_IN_MAIN_MERGE")"
+run_fail_with "upstream-main：base=develop 但 merge 尚未进入 main 时拒绝 integrate" "不在 github/main" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_NOT_IN_MAIN" bash "$WT" integrate 904 904
+[ "$(git rev-parse main)" = "$UPSTREAM_MAIN_BEFORE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  merge 未进 main 被拒后本地 main 未变"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  merge 未进 main 被拒却改动了 main"; }
+[ "$(git rev-parse develop)" = "$UPSTREAM_DEVELOP_BEFORE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  merge 未进 main 被拒后 develop 未变"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  merge 未进 main 被拒却改动了 develop"; }
+[ -d "$WT_UPSTREAM" ] \
+  && { PASS=$((PASS+1)); say "  PASS  merge 未进 main 被拒后工作树保留"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  merge 未进 main 被拒却删除工作树"; }
+run "merge 未进 main 被拒后任务仍是 delivered 且无集成记录" 0 python3 - "$DSH_WT_STATE/tasks/904.json" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="delivered", d.get("status")
+for k in ("integrated_sha","integrated_pr","pr_merge_sha","integrated_at"):
+    assert not d.get(k), (k,d.get(k))
+PY
+
+# 其余严格校验负例：payload 除目标字段外均合法，且 merge commit 已在 github/main；
+# 任何一项校验缺失都会让该负例错误通过并污染任务/镜像。
+PR_JSON_UNMERGED="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe develop "$UPSTREAM_PR_MERGE_SHA" open -)"
+PR_JSON_WRONG_SHA="$(pr_payload_json 904 "0000000000000000000000000000000000000000" upstream/upstream-probe develop "$UPSTREAM_PR_MERGE_SHA")"
+PR_JSON_WRONG_HEAD_REF="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/other-probe develop "$UPSTREAM_PR_MERGE_SHA")"
+PR_JSON_WRONG_HEAD_REPO="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe develop "$UPSTREAM_PR_MERGE_SHA" closed "2026-12-23T00:00:00Z" attacker/dsh-mobile-remote)"
+PR_JSON_WRONG_BASE_REPO="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe develop "$UPSTREAM_PR_MERGE_SHA" closed "2026-12-23T00:00:00Z" marktrue-ahu/dsh-mobile-remote attacker/dsh-mobile-remote)"
+PR_JSON_OTHER_BASE="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe release/next "$UPSTREAM_PR_MERGE_SHA")"
+run_fail_with "upstream-main：未合并（open）PR 被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_UNMERGED" bash "$WT" integrate 904 904
+run_fail_with "upstream-main：错误 head SHA 被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_WRONG_SHA" bash "$WT" integrate 904 904
+run_fail_with "upstream-main：错误 head 分支被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_WRONG_HEAD_REF" bash "$WT" integrate 904 904
+run_fail_with "upstream-main：错误 head 仓库被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_WRONG_HEAD_REPO" bash "$WT" integrate 904 904
+run_fail_with "upstream-main：错误 base 仓库被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_WRONG_BASE_REPO" bash "$WT" integrate 904 904
+run_fail_with "upstream-main：其它 base（非 main/develop）被拒" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_OTHER_BASE" bash "$WT" integrate 904 904
+run "全部严格校验负例后任务/镜像/工作树保持不变" 0 bash -c '
+  set -e
+  test "$(git -C "$1" rev-parse main)" = "$2"
+  test "$(git -C "$1" rev-parse develop)" = "$3"
+  test -d "$4"
+  python3 - "$5" <<"PY"
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="delivered", d.get("status")
+for k in ("integrated_sha","integrated_pr","pr_merge_sha","integrated_at"):
+    assert not d.get(k), (k,d.get(k))
+PY
+' _ "$CLONE" "$UPSTREAM_MAIN_BEFORE" "$UPSTREAM_DEVELOP_BEFORE" "$WT_UPSTREAM" "$DSH_WT_STATE/tasks/904.json"
+
+# cleanup 也要复验：base=develop 的 merge 尚未进入 main 时拒绝且不改变任务/工作树。
+# cleanup 只接受已集成任务，故先以夹具方式准备「已集成、记录的 pr_merge_sha 未进 main」
+# 的任务状态（真实集成会写这些字段），再走真实 cleanup 路径；最后恢复任务快照。
+cp "$DSH_WT_STATE/tasks/904.json" "$TMP/904-before-cleanup-negative.json"
+python3 - "$DSH_WT_STATE/tasks/904.json" "$NOT_IN_MAIN_MERGE" "$UPSTREAM_MAIN_BEFORE" <<'PY'
+import json,sys
+p,merge,sha=sys.argv[1:4]
+d=json.load(open(p))
+d.update({"status":"integrated","integrated_pr":"904","pr_merge_sha":merge,
+          "integrated_sha":sha,"integrated_at":"2026-12-23 00:00:00"})
+json.dump(d,open(p,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+PY
+run "为 cleanup 负例登记 cleanup 授权" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 904 cleanup "验证 merge 未进 main 时 cleanup 拒绝"
+run_fail_with "upstream-main：base=develop 的 merge 未进 main 时 cleanup 被拒" "不在 github/main" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_NOT_IN_MAIN" bash "$WT" cleanup 904 904
+run "cleanup 被拒后任务/工作树/main 不变" 0 python3 - "$DSH_WT_STATE/tasks/904.json" "$WT_UPSTREAM" <<'PY'
+import json,os,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="integrated", d.get("status")
+assert d.get("pr_merge_sha"), d.get("pr_merge_sha")
+assert not d.get("cleaned_at"), d.get("cleaned_at")
+assert not d.get("cleanup_pr"), d.get("cleanup_pr")
+assert os.path.isdir(sys.argv[2]), "worktree removed"
+PY
+[ "$(git rev-parse main)" = "$UPSTREAM_MAIN_BEFORE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  cleanup 被拒后本地 main 未变"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  cleanup 被拒却改动了 main"; }
+cp "$TMP/904-before-cleanup-negative.json" "$DSH_WT_STATE/tasks/904.json"
+
 run "upstream-main PR merge 后只快进本地 main" 0 env DSH_WT_ROLE=integrator DSH_WT_TEST_MERGED_PR="$UPSTREAM_PR_FAKE" bash "$WT" integrate 904 904
 [ "$(git rev-parse main)" = "$UPSTREAM_PR_MERGE_SHA" ] \
   && { PASS=$((PASS+1)); say "  PASS  本地 main mirror 已快进到 PR merge"; } \
@@ -696,8 +825,105 @@ run "upstream-main PR merge 后只快进本地 main" 0 env DSH_WT_ROLE=integrato
   && { PASS=$((PASS+1)); say "  PASS  upstream-main integrate 未改动 develop"; } \
   || { FAIL=$((FAIL+1)); say "  FAIL  upstream-main integrate 改动了 develop"; }
 run "授权 upstream-main cleanup" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 904 cleanup "用户批准清理已合入上游的工作树"
+PR_JSON_UPSTREAM_WRONG_HEAD_REPO="$(pr_payload_json 904 "$UPSTREAM_DELIVERED_SHA" upstream/upstream-probe main "$UPSTREAM_PR_MERGE_SHA" closed "2026-12-23T00:00:00Z" attacker/dsh-mobile-remote)"
+run_fail_with "upstream-main cleanup：错误 head 仓库被拒且保留工作树" "未合入 201222-L/dsh-mobile-remote:main/develop" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_UPSTREAM_WRONG_HEAD_REPO" bash "$WT" cleanup 904 904
+run "upstream-main cleanup 被拒后任务仍 integrated 且工作树保留" 0 python3 - "$DSH_WT_STATE/tasks/904.json" "$WT_UPSTREAM" <<'PY'
+import json,os,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="integrated", d.get("status")
+assert d.get("integrated_pr")=="904", d.get("integrated_pr")
+assert not d.get("cleaned_at"), d.get("cleaned_at")
+assert os.path.isdir(sys.argv[2]), "worktree removed"
+PY
 run "核验 upstream-main PR 后 cleanup 成功" 0 env DSH_WT_ROLE=integrator DSH_WT_TEST_MERGED_PR="$UPSTREAM_PR_FAKE" bash "$WT" cleanup 904 904
 [ -d "$WT_UPSTREAM" ] && { FAIL=$((FAIL+1)); say "  FAIL  upstream 工作树仍在"; } || { PASS=$((PASS+1)); say "  PASS  upstream 工作树已清理"; }
+
+section "upstream-main PR base=develop 且 merge 已随 release 进入 main → 通过"
+cd "$WT_UPSTREAM_DEV"
+printf 'upstream dev contribution\n' > upstream-dev-contribution.txt
+git add upstream-dev-contribution.txt >/dev/null 2>&1
+git -c user.email=t@t -c user.name=t commit -qm "feat: upstream contribution fixture (base=develop flow)"
+git -c user.email=t@t -c user.name=t rebase --quiet github/main
+run "登记 909 refresh-baseline 授权" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 909 refresh-baseline "用户批准 rebase 后刷新上游基线"
+run "909 刷新基线到当前 github/main" 0 bash "$WT" refresh-baseline 909
+run "909 verify" 0 bash "$WT" verify
+run "909 deliver" 0 bash "$WT" deliver
+UPSTREAM_DEV_DELIVERED_SHA="$(git rev-parse HEAD)"
+cd "$CLONE"
+run "授权 909 integrate" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 909 integrate "用户批准核验 base=develop 的上游 main PR"
+UPSTREAM_DEV_DEVELOP_BEFORE="$(git rev-parse develop)"
+UPSTREAM_MAIN_BEFORE_909="$(git rev-parse main)"
+# 模拟上游 develop 分支的 PR 合并：以不包含 909 分支的旧 main 为 develop base，
+# 合并 909 分支得到 PR merge commit；再把这棵 develop 经 release merge 进 main。
+git checkout --quiet -b simulate-dev-merge "$UPSTREAM_MAIN_BASE"
+git merge --no-ff --no-edit -m "simulate: PR merged into upstream develop (released)" upstream/dev-probe >/dev/null
+UPSTREAM_DEV_PR_MERGE="$(git rev-parse HEAD)"
+git checkout --quiet -b simulate-dev-release main
+git merge --no-ff --no-edit -m "release: merge upstream develop into main" simulate-dev-merge >/dev/null
+UPSTREAM_DEV_RELEASE="$(git rev-parse HEAD)"
+git checkout --quiet develop
+PR_JSON_DEV_RELEASED="$(pr_payload_json 909 "$UPSTREAM_DEV_DELIVERED_SHA" upstream/dev-probe develop "$UPSTREAM_DEV_PR_MERGE")"
+run_fail_with "909：base=develop 但 release 尚未进 main 时 integrate 被拒" "不在 github/main" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_RELEASED" bash "$WT" integrate 909 909
+[ "$(git rev-parse main)" = "$UPSTREAM_MAIN_BEFORE_909" ] \
+  && { PASS=$((PASS+1)); say "  PASS  909 负例被拒后本地 main 未变"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  909 负例被拒却改动了 main"; }
+[ "$(git rev-parse develop)" = "$UPSTREAM_DEV_DEVELOP_BEFORE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  909 负例被拒后 develop 未变"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  909 负例被拒却改动了 develop"; }
+[ -d "$WT_UPSTREAM_DEV" ] \
+  && { PASS=$((PASS+1)); say "  PASS  909 负例被拒后工作树保留"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  909 负例被拒却删除工作树"; }
+# cleanup 复验：准备「已集成、记录的 merge 尚未进 main」的任务状态后走真实 cleanup。
+cp "$DSH_WT_STATE/tasks/909.json" "$TMP/909-before-cleanup-negative.json"
+python3 - "$DSH_WT_STATE/tasks/909.json" "$UPSTREAM_DEV_PR_MERGE" "$UPSTREAM_MAIN_BEFORE_909" <<'PY'
+import json,sys
+p,merge,sha=sys.argv[1:4]
+d=json.load(open(p))
+d.update({"status":"integrated","integrated_pr":"909","pr_merge_sha":merge,
+          "integrated_sha":sha,"integrated_at":"2026-12-23 00:00:00"})
+json.dump(d,open(p,"w",encoding="utf-8"),ensure_ascii=False,indent=2)
+PY
+run "为 909 cleanup 负例登记 cleanup 授权" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 909 cleanup "验证 base=develop 未进 main 时 cleanup 拒绝"
+run_fail_with "909：base=develop 的 merge 未进 main 时 cleanup 被拒" "不在 github/main" \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_RELEASED" bash "$WT" cleanup 909 909
+run "909 cleanup 被拒后任务/工作树不变" 0 python3 - "$DSH_WT_STATE/tasks/909.json" "$WT_UPSTREAM_DEV" <<'PY'
+import json,os,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="integrated", d.get("status")
+assert not d.get("cleaned_at"), d.get("cleaned_at")
+assert os.path.isdir(sys.argv[2]), "worktree removed"
+PY
+cp "$TMP/909-before-cleanup-negative.json" "$DSH_WT_STATE/tasks/909.json"
+# 现在 release 进入 github/main；本地 main 保持旧 tip，integrate 负责快进 main 镜像。
+git push --quiet --force "$GITHUB_BARE" simulate-dev-release:refs/heads/main
+git fetch --quiet github main
+git branch -D simulate-dev-merge simulate-dev-release >/dev/null 2>&1
+run "909：base=develop 且 merge 已随 release 进入 main → integrate 通过" 0 \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_RELEASED" bash "$WT" integrate 909 909
+[ "$(git rev-parse main)" = "$UPSTREAM_DEV_RELEASE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  base=develop merge 后本地 main mirror 快进到 release"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  base=develop integrate 未把 main mirror 快进到 release"; }
+[ "$(git merge-base --is-ancestor "$UPSTREAM_DEV_PR_MERGE" main && echo yes)" = "yes" ] \
+  && { PASS=$((PASS+1)); say "  PASS  本地 main 包含 base=develop 的 PR merge commit"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  本地 main 不含 base=develop 的 PR merge commit"; }
+[ "$(git rev-parse develop)" = "$UPSTREAM_DEV_DEVELOP_BEFORE" ] \
+  && { PASS=$((PASS+1)); say "  PASS  base=develop integrate 未改动本地 develop"; } \
+  || { FAIL=$((FAIL+1)); say "  FAIL  base=develop integrate 改动了本地 develop"; }
+run "909 集成记录：integrated_sha=github/main、pr_merge_sha=PR merge" 0 python3 - "$DSH_WT_STATE/tasks/909.json" "$UPSTREAM_DEV_RELEASE" "$UPSTREAM_DEV_PR_MERGE" <<'PY'
+import json,sys
+d=json.load(open(sys.argv[1]))
+assert d.get("status")=="integrated", d.get("status")
+assert d.get("integrated_sha")==sys.argv[2], (d.get("integrated_sha"),sys.argv[2])
+assert d.get("pr_merge_sha")==sys.argv[3], (d.get("pr_merge_sha"),sys.argv[3])
+assert d.get("integrated_pr")=="909", d.get("integrated_pr")
+PY
+run "授权 909 cleanup" 0 env DSH_WT_ROLE=integrator bash "$WT" authorize 909 cleanup "用户批准清理 base=develop 已合入上游的工作树"
+run "909 核验 base=develop PR 后 cleanup 成功" 0 \
+  env DSH_WT_ROLE=integrator DSH_WT_TEST_PR_JSON="$PR_JSON_DEV_RELEASED" bash "$WT" cleanup 909 909
+[ -d "$WT_UPSTREAM_DEV" ] && { FAIL=$((FAIL+1)); say "  FAIL  909 upstream 工作树仍在"; } || { PASS=$((PASS+1)); say "  PASS  909 upstream 工作树已清理"; }
+
 run "origin/main 镜像未同步时拒绝新 upstream 工作树" fail bash "$WT" create 906 stale-origin --target upstream-main
 
 section "develop 基线文件可继承，但 feature PR 不得修改规则文档"
