@@ -1068,3 +1068,170 @@ class HostSettingV2WriteError {
     );
   }
 }
+
+// ── #249 T11：宿主修改记录审计（只读分页；DTO 白名单；绝不展示值/密钥/ref/摘要） ──
+
+abstract class HostSettingV2AuditSource {
+  Future<HostSettingV2AuditPage> fetchAudit({
+    int limit = 50,
+    String? cursor,
+    String? ns,
+    String? requestId,
+  });
+}
+
+class HostSettingV2AuditField {
+  final String pathTemplate;
+  final String action;
+  const HostSettingV2AuditField({required this.pathTemplate, required this.action});
+
+  static HostSettingV2AuditField? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final path = json['pathTemplate'];
+    final action = json['action'];
+    if (path is! String || path.isEmpty || path.length > 512) return null;
+    if (action != 'set' && action != 'unset') return null;
+    return HostSettingV2AuditField(pathTemplate: path, action: action as String);
+  }
+}
+
+String hostSettingV2AuditResultLabel(String result) => switch (result) {
+  'pending' => L10n.t('待确认（处理中）', 'Pending (unconfirmed)'),
+  'unknown' => L10n.t('结果未知，请刷新核对', 'Outcome unknown; refresh to verify'),
+  'applied' => L10n.t('已应用', 'Applied'),
+  'conflict' => L10n.t('未覆盖（版本冲突）', 'Not applied (conflict)'),
+  'validation-failed' => L10n.t('校验未通过', 'Validation failed'),
+  'rejected' => L10n.t('已拒绝', 'Rejected'),
+  'failed' => L10n.t('执行失败（旧记录）', 'Failed (legacy record)'),
+  _ => L10n.t('未知', 'Unknown'),
+};
+
+String hostSettingV2AuditActionLabel(String action) => switch (action) {
+  'set' => L10n.t('修改', 'Set'),
+  'unset' => L10n.t('移除覆盖', 'Unset'),
+  _ => L10n.t('未知动作', 'Unknown'),
+};
+
+String hostSettingV2AuditSourceLabel(String source) => switch (source) {
+  'mobile' => L10n.t('手机端', 'Phone'),
+  'mobileDedicated' => L10n.t('手机端专用页', 'Phone dedicated page'),
+  _ => L10n.t('未知来源', 'Unknown source'),
+};
+
+class HostSettingV2AuditEntry {
+  final String id;
+  final String at;
+  final String source;
+  final String ns;
+  final List<HostSettingV2AuditField> fields;
+  final String result;
+  final String requestId;
+  final int? revisionBefore;
+  final int? revisionAfter;
+  final String reasonCode;
+
+  const HostSettingV2AuditEntry({
+    required this.id,
+    required this.at,
+    required this.source,
+    required this.ns,
+    required this.fields,
+    required this.result,
+    required this.requestId,
+    this.revisionBefore,
+    this.revisionAfter,
+    this.reasonCode = '',
+  });
+
+  DateTime? get atLocal => DateTime.tryParse(at)?.toLocal();
+
+  static HostSettingV2AuditEntry? fromJson(Object? json) {
+    if (json is! Map) return null;
+    final id = json['id'];
+    final at = json['at'];
+    final source = json['source'];
+    final ns = json['ns'];
+    final rawFields = json['fields'];
+    final result = json['result'];
+    final requestId = json['requestId'];
+    if (id is! String || id.isEmpty || id.length > 128) return null;
+    if (at is! String || DateTime.tryParse(at) == null) return null;
+    if (source != 'mobile' && source != 'mobileDedicated') return null;
+    if (ns is! String || ns.isEmpty || ns.length > 200) return null;
+    if (rawFields is! List) return null;
+    final fields = <HostSettingV2AuditField>[];
+    for (final raw in rawFields) {
+      final field = HostSettingV2AuditField.fromJson(raw);
+      if (field == null) return null;
+      fields.add(field);
+    }
+    // 未知结果枚举保守显示“未知”，不整页 fail-closed；缺失/非字符串才拒绝条目。
+    if (result is! String || result.isEmpty || result.length > 64) return null;
+    if (requestId is! String || requestId.isEmpty || requestId.length > 64) return null;
+    int? revisionOf(String key) {
+      final raw = json[key];
+      if (raw == null) return null;
+      if (raw is! num || raw < 0 || raw != raw.truncate()) return null;
+      return raw.toInt();
+    }
+    final before = revisionOf('revisionBefore');
+    final after = revisionOf('revisionAfter');
+    final rawReason = json['reasonCode'];
+    final reason = rawReason is String && RegExp(r'^[a-z][a-z0-9-]{0,47}$').hasMatch(rawReason) ? rawReason : '';
+    return HostSettingV2AuditEntry(
+      id: id,
+      at: at,
+      source: source as String,
+      ns: ns,
+      fields: fields,
+      result: result,
+      requestId: requestId,
+      revisionBefore: before,
+      revisionAfter: after,
+      reasonCode: reason,
+    );
+  }
+}
+
+class HostSettingV2AuditPage {
+  final List<HostSettingV2AuditEntry> items;
+  final String? nextCursor;
+  final int maxRecords;
+  final int maxDays;
+  const HostSettingV2AuditPage({
+    required this.items,
+    this.nextCursor,
+    this.maxRecords = 500,
+    this.maxDays = 90,
+  });
+
+  factory HostSettingV2AuditPage.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) throw const FormatException('invalid-audit-response');
+    if ((json['contractVersion'] as num?)?.toInt() != 2) {
+      throw const FormatException('unsupported-contract-version');
+    }
+    final rawItems = json['items'];
+    if (rawItems is! List) throw const FormatException('invalid-audit-response');
+    final retention = json['retention'];
+    if (retention is! Map) throw const FormatException('invalid-audit-response');
+    final maxRecords = retention['maxRecords'];
+    final maxDays = retention['maxDays'];
+    if (maxRecords is! num || maxRecords <= 0 || maxDays is! num || maxDays <= 0) {
+      throw const FormatException('invalid-audit-response');
+    }
+    final items = <HostSettingV2AuditEntry>[];
+    for (final raw in rawItems) {
+      final entry = HostSettingV2AuditEntry.fromJson(raw);
+      if (entry == null) throw const FormatException('invalid-audit-response');
+      items.add(entry);
+    }
+    final cursor = json['nextCursor'];
+    if (cursor != null && cursor is! String) throw const FormatException('invalid-audit-response');
+    return HostSettingV2AuditPage(
+      items: items,
+      nextCursor: cursor is String && cursor.isNotEmpty ? cursor : null,
+      maxRecords: maxRecords.toInt(),
+      maxDays: maxDays.toInt(),
+    );
+  }
+}

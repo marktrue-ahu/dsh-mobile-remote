@@ -58,7 +58,8 @@ class PluginMarketActions {
 
   factory PluginMarketActions.fromApi(Api api) => PluginMarketActions(
     loadIndexes: api.pluginMarketIndexes,
-    saveIndexes: api.pluginMarketSetIndexes,
+    // #249 T11：旧 setIndexes 无可靠 CAS，生产 App 不再提供写入口（保留浏览；专用页新协议未交付）。
+    saveIndexes: null,
     search: (url, {offset = 0, limit = 20, text = '', category = ''}) =>
         api.pluginMarketSearch(url, offset: offset, limit: limit, text: text, category: category),
     installBySpec: (spec, registry) =>
@@ -311,7 +312,7 @@ class _PluginMarketScreenState extends State<PluginMarketScreen> {
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
         actions: [
-          if (indexes != null && indexes.supported)
+          if (indexes != null && indexes.supported && indexes.writable && widget.actions.saveIndexes != null)
             IconButton(
               key: const ValueKey('market-manage-indexes'),
               tooltip: L10n.t('管理索引', 'Manage indexes'),
@@ -361,7 +362,7 @@ class _PluginMarketScreenState extends State<PluginMarketScreen> {
             ? L10n.t('还没有配置任何市场索引。', 'No market index is configured.')
             : L10n.t('所有已配置索引都不可用。', 'Every configured index is unusable.'),
         retry: _loadIndexes,
-        action: indexes.writable
+        action: indexes.writable && widget.actions.saveIndexes != null
             ? (L10n.t('管理索引', 'Manage indexes'), _openIndexManager)
             : null,
       );

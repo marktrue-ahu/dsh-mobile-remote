@@ -125,13 +125,15 @@
 
 **已知残余风险**：`path`/`git`/`tarball` 三类在**首次**安装时由 pnpm 在电脑端执行，等于让手机输入决定了电脑端要拉取/执行的包。宿主的 bundle 校验（`dsh.bundle` 声明）与本仓库的预校验只降低误操作，不构成代码审计——与 `dsh plugin install` 同等级。这也是「手机端不做 build scripts 授权」这条边界存在的原因。
 
-### 插件市场索引与搜索（`/m/api/plugin-inventory/market/*`，issue #175 P3）
+### 插件市场索引与搜索（`/m/api/plugin-inventory/market/*`，issue #175 P3；#249 T11 写入口关闭）
 
-**这一节的能力比前面几节更强：手机端可以修改「电脑端」的插件市场配置。** 请与 #153 的只读 registry 投影区分开。
+**现状（#249 T11）**：`POST /plugin-inventory/market/indexes` 已关闭为 `409 { "error": "dedicated-write-disabled" }`，不调用 `pluginMarket.setIndexes` / `settings.update`；`GET /plugin-inventory/market/indexes` 恒返回 `writable:false, reason:"dedicated-write-disabled"`，仅保留索引/搜索浏览。原因是 `setIndexes` 无可靠 CAS/审计，专用页新版提交协议未交付；详见 `docs/03-api.md` §6.38.2。以下为 issue #175 历史实现说明（写路径已不可用）。
 
-#### 可写边界（唯一的写操作）
+**历史能力说明**：手机端曾可修改「电脑端」的插件市场配置；请与 #153 的只读 registry 投影区分开。
 
-- `POST /plugin-inventory/market/indexes` 调宿主 `pluginMarket.setIndexes(urls)`，内部走 **`settings.update(entryId, { indexes })`**。`plugin-market` 的 Config 里 `indexes` 带 **`.volatile()`**，所以这条路**成立**——与 `pluginManager.registry` 不同（后者零 volatile，P1 因此绕开）。若宿主将来去掉 `.volatile()`，本端点会以 `409 settings-write-unavailable` fail-closed，不会静默成功。
+#### 可写边界（历史；现仅 GET 浏览）
+
+- 历史上 `POST /plugin-inventory/market/indexes` 调宿主 `pluginMarket.setIndexes(urls)`，内部走 `settings.update(entryId, { indexes })`；因无可靠 CAS，**#249 T11 起已关闭**（409 `dedicated-write-disabled`）。
 - **写的是电脑端 profile 配置**（`configEditor` 的 plugin entry），不再是「只影响本次」的临时参数。App **必须**在写前弹显式确认，文案明确写「修改电脑端」。
 - 白名单之外没有写入口：`writable` 由运行时探测决定（有 `setIndexes` 且 `settings.update` 存在），不可写时端点返回 `409`，UI 不渲染保存按钮。
 

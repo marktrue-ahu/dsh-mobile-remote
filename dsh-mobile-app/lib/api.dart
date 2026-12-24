@@ -2016,6 +2016,25 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     );
   }
 
+  /// #249 T11：宿主设置修改记录查询（只读分页；游标不透明，不传值/密钥）。
+  Future<HostSettingV2AuditPage> hostSettingsV2Audit({
+    int limit = 50,
+    String? cursor,
+    String? ns,
+    String? requestId,
+  }) async {
+    final query = <String>['limit=$limit'];
+    if (cursor != null && cursor.isNotEmpty) query.add('cursor=${Uri.encodeQueryComponent(cursor)}');
+    if (ns != null && ns.isNotEmpty) query.add('ns=${Uri.encodeQueryComponent(ns)}');
+    if (requestId != null && requestId.isNotEmpty) query.add('requestId=${Uri.encodeQueryComponent(requestId)}');
+    final data = await getJson(
+      '/api/host-settings/v2/audit?${query.join('&')}',
+      timeout: const Duration(seconds: 12),
+      logFailure: false,
+    );
+    return HostSettingV2AuditPage.fromJson(data);
+  }
+
   /// #146：从宿主配置渠道安装一个 bundle（spec 由宿主清单决定，App 只传 name）。
   ///
   /// #153：`registry` 只改变解析该 spec 的源，**不能**安装任意包。

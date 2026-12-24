@@ -326,7 +326,7 @@ test("能力握手：CAS+writable+策略+审计齐备才开 scalarWrite；缺任
 		assert.equal(caps.features.structuredWrite, true, "T9：structuredWrite 与实际结构化写能力同步");
 		assert.equal(caps.features.secretWrite, true, "T10：loopback 安全传输下 secretWrite 可用");
 		assert.equal(caps.features.credentialWrite, false, "无 credentials 服务时 credentialWrite 保持 false");
-		assert.equal(caps.features.auditRead, false);
+		assert.equal(caps.features.auditRead, true, "T11：审计存储可用时 auditRead 独立为 true");
 		assert.equal(view.complete, true);
 		const title = fieldOf(view, "title");
 		assert.equal(title.risk, "sensitive");
@@ -1560,7 +1560,7 @@ test("策略身份与锁内复核：包/entry 身份变化必须重新 prepare�
 		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(765), ops: [{ op: "set", fieldId: title.fieldId, value: "dedicated-race" }] });
 		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 		assert.equal(prep.status, 200);
-		providers = [{ settingsNs: "aten-notes" }];
+		providers = [{ provider: "custom", settingsNs: "aten-notes" }];
 		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(res.status, 403, JSON.stringify(res.body));
 		assert.equal(res.body.error, "policy-denied");
@@ -1803,7 +1803,7 @@ test("P2-1 动态专用页目录 fail-closed：llm 缺失/抛错/非数组→503
 		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(832), ops: [{ op: "set", fieldId: title.fieldId, value: "dedicated-race" }] });
 		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 		assert.equal(prep.status, 200);
-		providers = [{ settingsNs: "aten-notes" }];
+		providers = [{ provider: "custom", settingsNs: "aten-notes" }];
 		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(res.status, 403, JSON.stringify(res.body));
 		assert.equal(res.body.error, "policy-denied");
@@ -3756,4 +3756,356 @@ test("T10 契约/回读/映射交错：Config 类型校验与 LAN opt-in；带�
 			assert.equal(driftCreds.calls.filter((c) => c.op === "set" || c.op === "unset").length, 0, `${op} execute 锁内映射漂移不得写入`);
 		});
 	}
+});
+
+test("T11 审计查询路由：鉴权/方法/no-store/筛选/分页/非法参数/429/503；auditRead 独立于写能力与传输；六态+旧 failed DTO 白名单", async () => {
+	// 1) 真实写入产生 applied/pending 后查询；auditRead 独立于写能力/安全传输
+	await withHarness({ remoteAddress: "192.168.50.20" }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, false, "LAN 明文默认关写");
+		assert.equal(caps.features.scalarWrite, true, "标量写仍可用（演示审计独立于传输）");
+		assert.equal(caps.features.auditRead, true, "审计可读不依赖写/传输");
+		const { caps: c2, view } = await capsAndView(call, "aten-notes");
+		const title = fieldOf(view, "title");
+		const body = prepareBody({ epoch: c2.epoch, requestId: requestId(1501), ops: [{ op: "set", fieldId: title.fieldId }] });
+		const prep = await call("/host-settings/v2/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const res = await call("/host-settings/v2/mutate", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId, value: "AUDIT-ROUTE-VALUE" }], ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		const audit = await call("/host-settings/v2/audit?limit=10", { method: "GET" });
+		assert.equal(audit.status, 200, JSON.stringify(audit.body));
+		assert.equal(audit.headers["cache-control"], "no-store");
+		assert.equal(audit.body.ok, true);
+		assert.equal(audit.body.contractVersion, 2);
+		assert.equal(audit.body.items.length, 1);
+		assert.deepEqual(audit.body.retention, { maxRecords: 500, maxDays: 90 });
+		assert.equal(audit.body.nextCursor, null);
+		assert.equal(audit.body.items[0].result, "applied");
+		assert.equal(audit.body.items[0].source, "mobile");
+		assert.equal(audit.body.items[0].ns, "aten-notes");
+		assert.equal(audit.body.items[0].requestId, requestId(1501));
+		assert.equal(audit.raw.includes("AUDIT-ROUTE-VALUE"), false, "审计查询不得回显值");
+		// AND 过滤
+		assert.equal((await call(`/host-settings/v2/audit?ns=aten-notes&requestId=${requestId(1501)}`, { method: "GET" })).body.items.length, 1);
+		assert.equal((await call(`/host-settings/v2/audit?ns=other-ns&requestId=${requestId(1501)}`, { method: "GET" })).body.items.length, 0);
+		// HEAD 同状态无 body
+		const head = await call("/host-settings/v2/audit", { method: "HEAD" });
+		assert.equal(head.status, 200);
+		assert.equal(head.raw, "");
+		// 方法/参数/鉴权
+		assert.equal((await call("/host-settings/v2/audit", { method: "POST", body: {} })).status, 405);
+		assert.equal((await call("/host-settings/v2/audit", { method: "GET", headers: { "x-mobile-token": "bad" } })).status, 401);
+		for (const bad of ["?limit=0", "?limit=101", "?limit=abc", "?limit=1&limit=2", "?ns=", "?ns=bad%20ns", "?requestId=not-uuid", "?foo=1", "?cursor=x"]) {
+			const resBad = await call(`/host-settings/v2/audit${bad}`, { method: "GET" });
+			assert.equal(resBad.status, 400, `${bad} → ${resBad.status} ${resBad.raw}`);
+		}
+	});
+	// 2) 写能力关闭时 auditRead 仍为 true；旧 profile 缺失审计不可用 → auditRead false + 503 不伪装空列表
+	await withHarness({ writable: false }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, false);
+		assert.equal(caps.features.auditRead, true);
+		assert.equal((await call("/host-settings/v2/audit", { method: "GET" })).status, 200);
+	});
+	await withHarness({ profileContext: false }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.auditRead, false);
+		const res = await call("/host-settings/v2/audit", { method: "GET" });
+		assert.equal(res.status, 503);
+		assert.equal(res.body.error, "audit-unavailable");
+	});
+	// 3) 预置审计文件：六态+旧 failed 白名单输出、无敏感字段、分页
+	const profileDir = await mkdtemp(join(tmpdir(), "dsh-mobile-t11-audit-profile-"));
+	try {
+		const auditDir = join(profileDir, "mobile-remote", "settings-audit");
+		await mkdir(auditDir, { recursive: true, mode: 0o700 });
+		const now = Date.now();
+		const statuses = ["applied", "conflict", "validation-failed", "rejected", "failed", "unknown"];
+		const records = statuses.map((result, index) => ({
+			id: `11111111-1111-4111-8111-${String(111111111111 + index)}`,
+			at: new Date(now - (statuses.length - index) * 1000).toISOString(),
+			source: index === 0 ? "mobileDedicated" : "mobile",
+			ns: index === 1 ? "other-ns" : "aten-notes",
+			fields: [{ pathTemplate: "title", action: "set", value: "RAW-SENTINEL" }],
+			result,
+			requestId: requestId(1600 + index),
+			reasonCode: result === "rejected" ? "policy-denied" : "unknown-reason",
+			revisionBefore: 1,
+			revisionAfter: result === "applied" ? 2 : undefined,
+			value: "RAW-SENTINEL",
+			secret: "RAW-SECRET-SENTINEL",
+			ref: "DEEPSEEK_API_KEY",
+			ip: "192.168.50.77",
+			owner: { pid: 42 },
+			ticket: "ticket-raw",
+			error: "RAW-ERROR",
+		}));
+		await writeFile(settingsAuditPath(profileDir), JSON.stringify({ version: 1, records, owners: {} }), { mode: 0o600 });
+		await chmod(settingsAuditPath(profileDir), 0o600);
+		// 活跃 pending 由另一活跃实例持有（不能靠预置无 owner 的 pending：startup 会按遗留记录标 unknown）
+		const liveAudit = createHostSettingsAuditStore({ profileDir, now: () => new Date() });
+		const pendingRecord = liveAudit.begin({ ns: "aten-notes", fields: [{ pathTemplate: "count", action: "unset" }], requestId: requestId(1699), source: "mobile" });
+		await withHarness({ profileDir }, async ({ call }) => {
+			const first = await call("/host-settings/v2/audit?limit=3", { method: "GET" });
+			assert.equal(first.status, 200, JSON.stringify(first.body));
+			assert.deepEqual(first.body.items.map((x) => x.result), ["pending", "unknown", "failed"]);
+			assert.equal(first.body.items[0].id, pendingRecord.id);
+			for (const item of first.body.items) {
+				assert.deepEqual(Object.keys(item).filter((k) => !["id", "at", "source", "ns", "fields", "result", "requestId", "reasonCode", "revisionBefore", "revisionAfter"].includes(k)), []);
+			}
+			assert.equal(first.body.items[0].source, "mobile");
+			assert.equal(first.raw.includes("RAW-SENTINEL"), false);
+			assert.equal(first.raw.includes("RAW-SECRET-SENTINEL"), false);
+			assert.equal(first.raw.includes("DEEPSEEK_API_KEY"), false);
+			assert.equal(first.raw.includes("192.168.50.77"), false);
+			assert.equal(first.raw.includes("unknown-reason"), false);
+			assert.ok(first.body.nextCursor);
+			const second = await call(`/host-settings/v2/audit?limit=3&cursor=${encodeURIComponent(first.body.nextCursor)}`, { method: "GET" });
+			assert.equal(second.status, 200, JSON.stringify(second.body));
+			assert.deepEqual(second.body.items.map((x) => x.result), ["rejected", "validation-failed", "conflict"]);
+			assert.equal(second.body.items[0].reasonCode, "policy-denied");
+			const third = await call(`/host-settings/v2/audit?limit=3&cursor=${encodeURIComponent(second.body.nextCursor)}`, { method: "GET" });
+			assert.deepEqual(third.body.items.map((x) => x.result), ["applied"]);
+			assert.equal(third.body.items[0].source, "mobileDedicated");
+			assert.equal(third.body.nextCursor, null);
+			// 错筛选/错调用方游标 -> 400；旧/坏游标
+			assert.equal((await call(`/host-settings/v2/audit?limit=3&cursor=${encodeURIComponent(first.body.nextCursor)}&ns=aten-notes`, { method: "GET" })).status, 400);
+		});
+		liveAudit.close();
+	} finally {
+		await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+	}
+	// 4) 审计查询独立限流：每来源 20 次/分钟 → 第 21 次 429
+	await withHarness({}, async ({ call }) => {
+		for (let i = 0; i < 20; i += 1) {
+			assert.equal((await call("/host-settings/v2/audit?limit=1", { method: "GET" })).status, 200);
+		}
+		const limited = await call("/host-settings/v2/audit?limit=1", { method: "GET" });
+		assert.equal(limited.status, 429);
+		assert.equal(limited.body.error, "rate-limited");
+	});
+});
+
+test("T11 单一入口安全收口：旧专用写/探测路由 409；通用 prepare/mutate/secret/credential 拒绝静态+动态专页 ns；目录失败不模糊回退", async () => {
+	const provider = {
+		id: "deepseek-official",
+		provider: "deepseek-official",
+		name: "DeepSeek",
+		displayName: "DeepSeek",
+		settingsNs: "llm-deepseek",
+		settingsPath: ["providers", "deepseek"],
+	};
+	let providerWrites = 0;
+	let discoverCalls = 0;
+	const llm = {
+		async listProviders() { return [provider]; },
+		async listConfigurableProviders() { return [provider]; },
+		async discoverModels() { discoverCalls += 1; return []; },
+	};
+	const creds = fakeCredentials({ refs: {} });
+	await withHarness({ llm, credentials: creds, rows: [thirdPartyRow()] }, async ({ call, settings }) => {
+		// 旧 llm-providers 写/探测关闭（即使 body 合法，零副作用）
+		const providerWrite = await call("/llm-providers", { method: "POST", body: { provider: "deepseek-official", settingsNs: "llm-deepseek", baseURL: "https://example.test", apiKey: "T11-KEY-SENTINEL" } });
+		assert.equal(providerWrite.status, 409);
+		assert.equal(providerWrite.body.error, "dedicated-write-disabled");
+		assert.equal(providerWrite.raw.includes("T11-KEY-SENTINEL"), false);
+		const probe = await call("/llm-providers/probe", { method: "POST", body: { settingsNs: "llm-deepseek", baseURL: "https://example.test", apiKey: "T11-PROBE-KEY" } });
+		assert.equal(probe.status, 409);
+		assert.equal(probe.body.error, "dedicated-write-disabled");
+		assert.equal(discoverCalls, 0);
+		assert.equal(creds.calls.length, 0, "旧模型写路径不得触碰 credentials");
+		assert.equal(settings.mutateCalls.length, 0, "旧模型写路径不得调用 settings.mutate");
+		// 旧 defaults 写关闭
+		const defaults = await call("/defaults", { method: "POST", body: { permissionPreset: "workspace-write", agentPreset: "standard" } });
+		assert.equal(defaults.status, 409);
+		assert.equal(defaults.body.error, "dedicated-write-disabled");
+		// 动态目录中 llm-deepseek 仍标记 dedicated，通用字段不可写
+		const { caps, view } = await capsAndView(call, "aten-notes");
+		assert.equal(view.ns, "aten-notes");
+		const list = (await call("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+		assert.equal(list.some((item) => item.ns === "llm-deepseek" && item.editor === "dedicated"), false, "示例行未注册 llm-deepseek 时目录不伪造条目");
+		// 通用 prepare 对静态专页 ns（plugin-market）拒绝；不调用宿主 mutate
+		await withHarness({ rows: [secretRow({ ns: "plugin-market" })] }, async ({ call: c2, settings: s2 }) => {
+			const cv = await capsAndView(c2, "plugin-market");
+			const field = fieldOf(cv.view, "model");
+			assert.equal(cv.view.editor, "dedicated");
+			assert.equal(cv.view.readOnlyReason, "dedicated-page");
+			assert.equal(field.writable, false);
+			assert.deepEqual(field.allowedOps, []);
+			const prep = await c2("/host-settings/v2/prepare", { body: prepareBody({ epoch: cv.caps.epoch, ns: "plugin-market", expectedRevision: 1, channel: "mutate", ops: [{ op: "set", fieldId: field.fieldId }], requestId: requestId(1701) }) });
+			assert.equal(prep.status, 403, JSON.stringify(prep.body));
+			assert.equal(prep.body.error, "policy-denied");
+			const mut = await c2("/host-settings/v2/mutate", { body: { epoch: cv.caps.epoch, policyVersion: HOST_SETTINGS_V2_POLICY_VERSION, requestId: requestId(1702), ns: "plugin-market", expectedRevision: 1, channel: "mutate", ops: [{ op: "set", fieldId: field.fieldId, value: "x" }] } });
+			assert.ok([400, 403].includes(mut.status), JSON.stringify(mut.body));
+			const sec = await c2("/host-settings/v2/secret", { body: { epoch: cv.caps.epoch, policyVersion: HOST_SETTINGS_V2_POLICY_VERSION, requestId: requestId(1703), ns: "plugin-market", expectedRevision: 1, channel: "secret", slot: { op: "set", fieldId: field.fieldId, value: "SECRET" } } });
+			assert.ok([400, 403].includes(sec.status), JSON.stringify(sec.body));
+			assert.equal(s2.mutateCalls.length, 0);
+		});
+	});
+	// 静态专页 permission / agent-presets / agent-preset-registry 同样排除通用写（即使目录为空）
+	for (const ns of ["permission", "agent-presets", "agent-preset-registry", "llm-deepseek", "llm-pi-ai", "plugin-market"]) {
+		await withHarness({ rows: [secretRow({ ns })] }, async ({ call, settings }) => {
+			const { caps, view } = await capsAndView(call, ns);
+			const field = fieldOf(view, "model");
+			assert.equal(view.editor, "dedicated", ns);
+			assert.equal(view.readOnlyReason, "dedicated-page", ns);
+			assert.equal(field.writable, false, ns);
+			const prep = await call("/host-settings/v2/prepare", { body: prepareBody({ epoch: caps.epoch, ns, expectedRevision: 1, channel: "mutate", ops: [{ op: "set", fieldId: field.fieldId }], requestId: requestId(1710) }) });
+			assert.equal(prep.status, 403, `${ns}: ${JSON.stringify(prep.body)}`);
+			assert.equal(settings.mutateCalls.length, 0, ns);
+		});
+	}
+	// 动态目录失败：不得把专页当空集合/继续通用写；静态专页仍拒绝，通用 prepare/mutate 503 capability-unavailable
+	await withHarness({ rows: [secretRow({ ns: "llm-custom" }), secretRow({ ns: "aten-notes" })], llm: { async listConfigurableProviders() { throw new Error("dir-down"); } } }, async ({ call, settings }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.dynamicRead, true);
+		const desc = await call("/host-settings/v2/describe?ns=llm-custom", { method: "GET" });
+		assert.equal(desc.status, 200);
+		const field = fieldOf(desc.body.view, "model");
+		assert.equal(field.writable, false);
+		const prep = await call("/host-settings/v2/prepare", { body: prepareBody({ epoch: caps.epoch, ns: "aten-notes", expectedRevision: 1, ops: [{ op: "set", fieldId: "f_placeholder" }] }) });
+		assert.equal(prep.status, 503, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "capability-unavailable");
+		const mut = await call("/host-settings/v2/mutate", { body: { ...prepareBody({ epoch: caps.epoch, ns: "aten-notes", expectedRevision: 1, ops: [{ op: "set", fieldId: "f_placeholder", value: "x" }] }), ticket: "placeholder-ticket", confirmation: "strong" } });
+		assert.equal(mut.status, 503, JSON.stringify(mut.body));
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("T11 目录严格校验与 llm-providers：GET 不返回 apiKeyRef；目录畸形/失败 fail-closed（503/只读）", async () => {
+	const refSentinel = "REF_SENTINEL_T11_APIKEY";
+	const profileSettings = {
+		describe: () => [
+			{ ns: "llm-custom", value: { providers: { deepseek: { baseURL: "https://api.deepseek.com", apiKeyEnv: refSentinel } } } },
+		],
+	};
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek" }]; },
+		async listConfigurableProviders() {
+			return [{ provider: "deepseek-official", displayName: "DeepSeek", settingsNs: "llm-custom", settingsPath: ["providers", "deepseek"] }];
+		},
+	};
+	const creds = fakeCredentials({ refs: { [refSentinel]: { configured: true, source: "file", writable: true } } });
+	await withHarness({ settings: profileSettings, llm, credentials: creds }, async ({ call }) => {
+		const res = await call("/llm-providers", { method: "GET" });
+		assert.equal(res.status, 200, res.raw);
+		const row = res.body.providers.find((item) => item.id === "deepseek-official");
+		assert.equal(row.keyConfigured, true);
+		assert.equal(row.keyWritable, true);
+		assert.equal(Object.hasOwn(row, "apiKeyRef"), false, "GET 不得返回引用名");
+		for (const item of res.body.providers) assert.equal(Object.hasOwn(item, "apiKeyRef"), false);
+		assert.equal(res.raw.includes(refSentinel), false, "响应不得含 ref 哨兵");
+		assert.equal(res.raw.includes("apiKeyRef"), false);
+		assert.ok(creds.describeCalls.some((ref) => String(ref).includes(refSentinel)), "宿主内部仍可用 ref 查询 configured/writable");
+	});
+	// 目录含畸形项：不得静默过滤成功；capabilities/describe/namespaces 只读，写通道 503 零副作用
+	const malformedLlm = {
+		async listProviders() { return []; },
+		async listConfigurableProviders() { return [{ provider: "custom", settingsNs: "llm-custom" }, { bad: true }]; },
+	};
+	await withHarness({ rows: [secretRow({ ns: "aten-notes" })], llm: malformedLlm }, async ({ call, settings }) => {
+		const providers = await call("/llm-providers", { method: "GET" });
+		assert.equal(providers.status, 503, JSON.stringify(providers.body));
+		assert.equal(providers.body.error, "llm-providers-unavailable");
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, false);
+		assert.equal(caps.reasons.scalarWrite, "dedicated-directory-unavailable");
+		assert.equal(caps.features.structuredWrite, false);
+		assert.equal(caps.features.secretWrite, false);
+		assert.equal(caps.reasons.secretWrite, "dedicated-directory-unavailable");
+		assert.equal(caps.features.credentialWrite, false);
+		assert.equal(caps.features.auditRead, true, "目录畸形仍不依赖审计可读");
+		const desc = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
+		assert.equal(desc.readOnlyReason, "dedicated-directory-unavailable");
+		assert.equal(desc.fields.every((field) => field.writable === false), true);
+		const nsList = (await call("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+		assert.equal(nsList.find((item) => item.ns === "aten-notes").readOnlyReason, "dedicated-directory-unavailable");
+		const prep = await call("/host-settings/v2/prepare", { body: prepareBody({ epoch: caps.epoch, ns: "aten-notes", expectedRevision: 1, ops: [{ op: "set", fieldId: "f_placeholder" }] }) });
+		assert.equal(prep.status, 503, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "capability-unavailable");
+		const sec = await call("/host-settings/v2/secret", { body: { epoch: caps.epoch, policyVersion: HOST_SETTINGS_V2_POLICY_VERSION, requestId: requestId(1850), ns: "aten-notes", expectedRevision: 1, channel: "secret", slot: { op: "set", fieldId: "f_placeholder" } } });
+		assert.equal(sec.status, 503, JSON.stringify(sec.body));
+		assert.equal(sec.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("T11 T10 凭据/密钥写锁内重解析动态专页目录：execute 锁内新增专页拒绝、目录失败 503，零 credentials/settings 写", async () => {
+	// credential：prepare 前目录空；execute 路由读一次空目录，锁内重解析出现目标 ns → 403 零写
+	let phase = "before";
+	let execDirCalls = 0;
+	const llm = {
+		async listConfigurableProviders() {
+			if (phase === "before") return [];
+			execDirCalls += 1;
+			return execDirCalls === 1 ? [] : [{ provider: "custom", settingsNs: "web-deepseek-api" }];
+		},
+	};
+	const creds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), llm, rows: [credentialRow()], credentials: creds }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1860), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		phase = "exec";
+		const res = await call("/host-settings/v2/credential", {
+			body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "LOCK-DEDICATED-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(creds.calls.filter((c) => c.op === "set").length, 0);
+		assert.ok(execDirCalls >= 2, "锁内必须再次解析目录，不沿用锁前集合/路由集合");
+	});
+	// credential：execute 锁内目录抛错 → 503 capability-unavailable 零写
+	let phaseFail = "before";
+	let failDirCalls = 0;
+	const llmFail = {
+		async listConfigurableProviders() {
+			if (phaseFail === "before") return [];
+			failDirCalls += 1;
+			if (failDirCalls === 1) return [];
+			throw new Error("directory-down-in-lock");
+		},
+	};
+	const credsFail = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), llm: llmFail, rows: [credentialRow()], credentials: credsFail }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1861), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 200);
+		phaseFail = "exec";
+		const res = await call("/host-settings/v2/credential", {
+			body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "LOCK-FAIL" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 503, JSON.stringify(res.body));
+		assert.equal(res.body.error, "capability-unavailable");
+		assert.equal(credsFail.calls.filter((c) => c.op === "set").length, 0);
+		assert.ok(failDirCalls >= 2);
+	});
+	// config secret：execute 锁内新增专页目录 → 403 零 settings.mutate
+	let phaseSecret = "before";
+	let secretDirCalls = 0;
+	const llmSecret = {
+		async listConfigurableProviders() {
+			if (phaseSecret === "before") return [];
+			secretDirCalls += 1;
+			return secretDirCalls === 1 ? [] : [{ provider: "custom", settingsNs: "third-party-secret" }];
+		},
+	};
+	const row = secretRow();
+	await withHarness({ ...secretHarnessOptions({ row }), llm: llmSecret }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		const body = t10Body({ epoch: caps.epoch, requestId: requestId(1862), slot: { op: "set", fieldId: apiKey.fieldId } });
+		const prep = await call("/host-settings/v2/secret", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		phaseSecret = "exec";
+		const res = await call("/host-settings/v2/secret", {
+			body: { ...body, slot: { op: "set", fieldId: apiKey.fieldId, value: "LOCK-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.ok(secretDirCalls >= 2, "secret 锁内必须重新解析动态目录");
+	});
 });

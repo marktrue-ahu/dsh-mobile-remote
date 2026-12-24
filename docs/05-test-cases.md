@@ -536,3 +536,25 @@
 | App 503 终态/单槽位/冲突 | audit-unavailable+applied → 清输入、提示已生效、刷新 describe、关闭写；outcome-unknown（结构化 503）→ outcomeUnknown banner、禁止重复提交；多密钥槽位：输入第一槽后第二槽禁用+提示，保存成功后解锁；revision-conflict 重载/epoch-changed 重新握手后密钥草稿清空、不重放旧值；刷新清空测试保持。 |
 | 回读/映射交错/畸形审计 | credential describe 抛错 → 200 applied + configured:null + refreshRequired；describe 缺 configured → applied + configured:null + refreshRequired；配置映射回读失败 → applied + refreshRequired；锁内最终 ref 与锁 key 不一致（prepare 与 execute+ticket 的 set/unset 路径）→ 409 schema-changed + fieldErrors:[{code:"credential-mapping-changed"}]，零 set/零 unset 调用；带 ticket/confirmation 解析后畸形 → rejected 审计（无 ticket 畸形不写审计）；文档错误码统一 policy-denied + fieldErrors 细分。 |
 | 证据 | Node settings 4 文件通过（新增真实脱敏 witness、Config schema、回读失败、锁映射漂移交错、带票据畸形审计、身份漂移 describe 零调用）；App settings 4 文件通过（issue246 T10 11 用例）；T7/T8/T9 回归通过；六门 verify/selftest/actionlint 见 task-10 交付证据。 |
+
+### 6.8 T11 审计查询与单一编辑入口安全收口（#249）
+
+| 项目 | 内容 |
+|---|---|
+| 审计存储查询 | `test/host-settings-audit-query.test.mjs`：倒序分页、ns/requestId AND 过滤、同毫秒追加顺序、新增写不插队、finish 原位更新、已清理跳过；DTO 逐项重建白名单（不淘汰旧 failed；值/密钥/ref/摘要/长度/掩码/异常/IP/owner/票据/未知 reason 全部不出现）；游标绑定调用方/过滤（400）、过期/淘汰/实例重建（410 cursor-expired）、留存 500/90 天、旧 pending 内部保留但不展示、close 后 503 |
+| 审计 HTTP 路由 | `test/host-settings-write.test.mjs`：显式 token 401、POST 405、HEAD 200 无 body、no-store、limit/ns/requestId/未知/重复/坏游标 400；auditRead 独立于写能力与 LAN 传输；写能力关闭仍 auditRead=true；profile/审计不可用 auditRead=false + GET 503 不伪装空列表；预置六态+旧 failed 分页、错筛选游标 400、独立限流第 21 次 429；配置/审计文件外无值泄漏 |
+| 单一入口收口 | Node：旧 `POST /llm-providers`、`/llm-providers/probe`、`/defaults` 409 dedicated-write-disabled 且零 credentials/settings.mutate/discover；market GET writable=false+reason 且 POST 409 零 setIndexes（`test/plugin-inventory-market.test.mjs` 旧写入测试改为关闭断言，搜索保留）；静态 6 专页 + 动态目录 ns 通用 prepare/secret 403、writable=false；目录抛错不模糊回退，通用 prepare/mutate 503 零写；`test/host-compat-021` peer 测试改用只读 `session-config` 模型切换并验证旧 defaults 关闭 |
+| App 修改记录 | `dsh-mobile-app/test/issue249_host_settings_audit_test.dart`：模型六态+旧 failed 解析/标签、未知字段/额外值忽略、非法响应 fail-closed；列表 auditRead=true 显示入口并可进入、false 隐藏；加载/空/503 失败重试/刷新；分页去重、加载更多、410 cursor-expired 自动从头刷新替换、展开来源/请求 ID/结果码/unknown 提示、仅 applied 显示已应用；320dp+2.0x+深色无溢出；生产 `PluginMarketActions.fromApi` 不注入 saveIndexes |
+| App 现有回归 | `issue245_host_settings_v2_test.dart`：列表 anyWrite=true 显示可修改（旧固定只读断言更新），字段不可写详情仍只读无控件；`issue175_plugin_market_test.dart`：只读/新协议未启用时不显示管理索引/保存/添加/删除入口（旧写测试保留 fake actions 覆盖底层编辑器，生产接线关闭）；T8/T9/T10 设置测试回归 |
+| 回归/证据 | Node settings 4 文件 + audit query + endpoint registry + affected compat/market；App settings 4 文件 + audit + market；六门 verify、selftest、actionlint 记录于 task-11 交付证据。**未交付**：专用页新版 CAS 提交协议与 T12 真机验收 |
+
+### 6.9 T11 复审修复（#249）
+
+| 项目 | 内容 |
+|---|---|
+| 游标 kid/重启 | 游标带进程随机 kid 前缀 + HMAC；独立 Node 子进程生成游标、新进程查询返回 410 `cursor-expired`（不 400）；同进程实例重建/淘汰/5 分钟过期 410；错调用方/错筛选/当前 kid 坏签名 400。App 加载更多遇 410 或 400 `invalid-cursor` 自动从首页刷新替换。 |
+| llm-providers/目录 | GET `/llm-providers` 不返回 `apiKeyRef`（行与 raw 无引用名哨兵，保留 keyConfigured/keyWritable）；`listConfigurableProviders` 目录含畸形项/目录异常 fail-closed：GET `/llm-providers` 503、`/catalog` 503；capabilities 写能力 false + `reasons=dedicated-directory-unavailable`，namespaces/describe readOnlyReason=dedicated-directory-unavailable 且字段不可写，prepare/mutate/secret 503 零写；`normalizeDedicatedResult` 不再静默过滤非法项。 |
+| T10 锁内动态目录 | credential execute 路由读空目录、锁内重解析新增目标 namespace → 403 零 credentials 写；锁内目录抛错 → 503 capability-unavailable 零写；config secret 锁内新增专页 ns → 403 零 settings.mutate；断言 `listConfigurableProviders` 锁内被再次调用。 |
+| 审计容量/DTO | 500 活跃 pending 后第 501 个 begin 抛 capacity 拒绝新写且存储仍 available；已有 pending 可 finish，释放后允许新写。DTO：非 UUID id 跳过、非安全整数 revision 省略、非可信静态路径/动态账号段折叠 `unknown`，`title`/`providers.*.displayName`/`*`/`unknown` 保留。 |
+| App 审计 | 未知 result 枚举解析并显示「未知」不整页失败；`auditRead=true, dynamicRead=false` 旧只读页仍显示修改记录入口并可进入；刷新挂起时过期加载更多响应被 generation 忽略；400 invalid-cursor 自动刷新替换。 |
+| 文档 | docs/03 §6.11/§6.13/§6.38 与总览表标注旧 defaults/llm-providers POST/probe/market indexes 已关闭 409 并指向 §6.38；auditRead 动态；docs/04 市场章节标注关闭；docs/02、05、07 同步。 |

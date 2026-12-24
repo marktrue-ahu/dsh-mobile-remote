@@ -495,14 +495,12 @@ void main() {
       expect(find.byKey(const ValueKey('market-index-url-1')), findsOneWidget);
     });
 
-    testWidgets('只读宿主（writable:false）→ 无保存/添加/删除控件', (tester) async {
+    testWidgets('只读宿主（writable:false）→ 不显示管理索引/保存/添加/删除入口（#249 旧写入关闭）', (tester) async {
       final backend = FakeMarket(
         indexList: indexes([index(_urlA, title: 'A')], writable: false),
       );
       await pumpMarket(tester, backend: backend);
-      await tester.tap(find.byKey(const ValueKey('market-manage-indexes')));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('不允许修改市场索引'), findsOneWidget);
+      expect(find.byKey(const ValueKey('market-manage-indexes')), findsNothing);
       expect(find.byKey(const ValueKey('market-index-save')), findsNothing);
       expect(find.byKey(const ValueKey('market-index-add')), findsNothing);
       expect(find.byKey(const ValueKey('market-index-remove-0')), findsNothing);

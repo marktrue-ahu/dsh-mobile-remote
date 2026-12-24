@@ -58,9 +58,9 @@
 | GET | `/m/api/balance` | DeepSeek 官方余额 | 是 |
 | GET | `/m/api/account-usage` | 用量与额度（DeepSeek / Codex / OpenCode Go） | 是 |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only） | 否（loopback） |
-| POST | `/m/api/defaults` | 修改默认 Agent/权限预设 | 是 |
-| GET/POST | `/m/api/llm-providers` | 模型提供商列表 / 保存配置（v2.6） | 是 |
-| POST | `/m/api/llm-providers/probe` | 探测端点模型列表（v2.6） | 是 |
+| POST | `/m/api/defaults` | 旧默认预设写入已关闭：409 `dedicated-write-disabled`（见 §6.11/§6.38） | 是 |
+| GET/POST | `/m/api/llm-providers` | 模型提供商列表（GET 不再返回 apiKeyRef）；POST 旧写入已关闭：409 `dedicated-write-disabled`（§6.13/§6.38） | 是 |
+| POST | `/m/api/llm-providers/probe` | 旧探测入口已关闭：409 `dedicated-write-disabled`（§6.13/§6.38） | 是 |
 | GET | `/m/qr.png` | 二维码 PNG | 否 |
 | GET | `/m/api/jobs` | 会话后台任务列表（v2.7，内核 jobs 同源） | 是 |
 | POST | `/m/api/jobs/kill` | 取消任务（v2.7，映射 `jobs.kill`） | 是 |
@@ -412,7 +412,7 @@
 | GET | `/m/api/voice/catalog` | 语音识别方式能力/上限/凭据三态（只读；无宿主语音服务时仍返回云端可用子集；v3.3.2，issue #192） |
 | GET | `/m/api/turn-outline` | 会话轮次大纲（只读；完整阶梯的轮次摘要，轮次导航） |
 | GET | `/m/api/qr-config` | 桌面二维码数据（loopback only，v2.1） |
-| POST | `/m/api/defaults` | 修改默认 Agent/权限预设（v2.1） |
+| POST | `/m/api/defaults` | 已关闭：409 `dedicated-write-disabled`，见 §6.38 |
 
 > **路径风格约定（v3.1.1，issue #5）**：`GET /m/api/directories?path=`、`POST /m/api/directories {path}` 与
 > `POST /m/api/sessions {cwd}` 的路径允许按客户端平台习惯传分隔符（Windows `\` / WSL·Linux·macOS `/`）；
@@ -613,11 +613,10 @@
 > v3.0.0：`lanBridge.enabled` 且监听成功时，`urls` 首选为桥地址（`http://<电脑局域网IP>:<lanBridge.port>/m`，端口默认 3080）；绑定失败自动回退 webserver 地址（不指向死端口）。
 
 二维码内容格式：`DSHREMOTE|<地址>|<口令>`（地址取 `urls` 中首个非回环项，不含 /m 尾巴）。App 扫码解析后自动配置连接。
-### 6.11 POST /m/api/defaults（修改默认配置，v2.1）
-修改**默认 Agent 预设 / 默认权限预设**（作用于之后新建的会话），与 PC 端设置页同一写入通道（走 `/api` 调 `settings.update`，不在 HTTP 回调直接调 settings 服务）。
-**请求**：`{ "agentPreset": "code", "permissionPreset": "workspace-write" }`（两者均可选）
+### 6.11 POST /m/api/defaults（已关闭，v2.1 旧默认配置写入）
+> **#249 T11 起已关闭**：`POST /m/api/defaults` 一律返回 `409 { "error": "dedicated-write-disabled", "detail": "默认预设旧写入路径已关闭…" }`，不调用 `settings.update`/`apiRpc`、不产生凭据/配置/审计副作用。旧的无 CAS/确认/审计直调路径禁止绕过；默认 Agent/权限预设由专用页（`/defaults` 前端入口）管理，专用页新版 CAS 提交协议交付前保持只读并提示电脑端/升级。详见 §6.38.2。
 
-**响应**：`200 { "ok": true }`；失败 `400 { "error": "update-failed", "detail": "<原因>" }`
+原 v2.1 语义（仅历史记录，不再可用）：修改默认 Agent/权限预设，与 PC 端设置页同一通道（走 `/api` 调 `settings.update`），请求 `{ "agentPreset": "code", "permissionPreset": "workspace-write" }`。
 
 ### 6.11b GET /m/api/diagnostics（宿主能力自检字段）
 
@@ -646,30 +645,20 @@
 { "ok": true, "providers": [
   { "id": "deepseek-official", "name": "DeepSeek", "dormant": false,
     "settingsNs": "llm-deepseek", "settingsPath": [],
-    "baseURL": "https://api.deepseek.com", "apiKeyRef": "DEEPSEEK_API_KEY",
+    "baseURL": "https://api.deepseek.com",
     "keyConfigured": true, "keyWritable": true, "catalogModels": [{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro"}] },
   { "id": "anthropic", "name": "anthropic", "dormant": true, "settingsNs": "…", "baseURL": null, "keyConfigured": false }
 ]}
 ```
 - dormant = 配置目录已声明但未激活（配好 baseURL/密钥即生效）；37 个内置 dormant 提供商（anthropic/openai/google/groq 等）
-- `apiKeyRef` 为凭据引用名（如 `DEEPSEEK_API_KEY`），**非密钥本身**；`keyConfigured` 指示是否已存
+- **GET 不再返回 `apiKeyRef`/环境变量引用名**（#249 T11）：只保留 `keyConfigured`/`keyWritable` 等状态与展示所需信息；宿主内部从配置的 `apiKeyEnv` 解析后经 `credentials.describe` 仅投影状态，响应/错误不含引用名哨兵。
+- 目录严格校验：`llm.listConfigurableProviders()` 必须为数组且每项含合法 `provider` 字符串与合法 `settingsNs`（可选 `displayName` 字符串、`settingsPath` 字符串数组）；目录失败或任一项畸形 → `503 { "error": "llm-providers-unavailable" }`，不得静默过滤畸形项后返回成功列表（`/catalog` 同样 fail-closed 为 503 `catalog-directory-unavailable`）。
 
-**POST `/m/api/llm-providers/probe`** — 探测端点模型列表
-```json
-请求: { "settingsNs": "llm-deepseek", "baseURL": "https://…", "apiKey": "可选", "protocol": "可选" }
-响应: { "ok": true, "models": [{"id":"…","name":"…","contextWindow":…}], "fallback": true }
-```
-- 优先内核 `discoverModels`；内核未注册模型探测时回退 OpenAI 兼容 `GET {baseURL}/models`
-- 凭据一次性使用，不存储；仅允许探测配置目录声明的命名空间
+**POST `/m/api/llm-providers/probe`** — **已关闭**（#249 T11）
+- 返回 `409 { "error": "dedicated-write-disabled" }`，不读取/转发 `apiKey`、不调用 `discoverModels`/宿主探测；probe 不得成为秘密传输旁路。详见 §6.38.2。
 
-**POST `/m/api/llm-providers`** — 保存提供商配置
-```json
-请求: { "provider": "deepseek-official", "settingsNs": "llm-deepseek",
-        "baseURL": "https://…", "apiKey": "可选（留空不修改）", "removeKey": false }
-响应: { "ok": true, "provider": "…", "apiKeyRef": "…", "keyConfigured": true }
-```
-- 经 `settings.mutate` 写配置 + `credentials.set` 存密钥（引用派生规则与 PC 端一致：`<PROVIDER>_API_KEY`）
-- 仅允许写入配置目录声明的命名空间（`400 unknown-provider`）；`removeKey: true` 清除已存密钥
+**POST `/m/api/llm-providers`** — **已关闭**（#249 T11）
+- 返回 `409 { "error": "dedicated-write-disabled" }`，不读取/写入凭据、不调用 `settings.mutate`；旧“先写凭据再无 revision mutate/吞 unset”路径不得绕过。旧请求形状（历史记录）：`{ "provider": "deepseek-official", "settingsNs": "llm-deepseek", "baseURL": "https://…", "apiKey": "可选", "removeKey": false }`，原响应含 `apiKeyRef` 的契约已废弃。专用页新版 CAS 协议交付前模型页只读并提示电脑端/升级。详见 §6.38.2。
 
 ### 6.14 会话工具（v2.7：任务 / 子代理 / 目标，PC 端 GUI 同源）
 > 全部端点需鉴权；数据与 PC 端「任务 / 子代理 / 目标」同一内核服务，手机只读 + 简单操作。
@@ -2099,7 +2088,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET/HEAD /api/host-settings/v2/capabilities` | 能力握手：`{ok:true,contractVersion:2,epoch,policyVersion,features,reasons,limits,host}`；`policyVersion=6` 标识显式版本化读取/写入策略表（`HOST_SETTINGS_V2_POLICY` + #246/#247/#248 写入策略）；`features.dynamicRead` 按当前 `settings.describe` 可用性动态计算；`features.scalarWrite` 按 §6.35 的写入门禁动态计算（CAS + `settings.writable===true` + 审计可用时才是 `true`，否则 `false` 并在 `reasons.scalarWrite` 给出稳定原因）；`features.structuredWrite` 在实际结构化写能力可用时同步为 `true`（与 scalarWrite 使用同一 CAS/writable/audit 门禁，T9；失败时 `reasons.structuredWrite` 同样给稳定原因）；`features.secretWrite`/`features.credentialWrite` 按 T10 写门禁+传输策略+credentials 服务可用性动态计算（默认 LAN 明文关闭；见 §6.37），并在顶层附加 `secretWrite:{enabled,optedIn,secureTransport,transport}` 与 `credentialWrite:{...}` 状态；`auditRead` 本切片恒 `false`（T11）。旧宿主/无设置服务时仍 200，`dynamicRead:false` 并给稳定 `reasons.dynamicRead`（`settings-service-missing` / `settings-describe-unavailable` / `settings-describe-threw` / `settings-describe-shape-invalid`）。 |
+| `GET/HEAD /api/host-settings/v2/capabilities` | 能力握手：`{ok:true,contractVersion:2,epoch,policyVersion,features,reasons,limits,host}`；`policyVersion=6` 标识显式版本化读取/写入策略表（`HOST_SETTINGS_V2_POLICY` + #246/#247/#248 写入策略）；`features.dynamicRead` 按当前 `settings.describe` 可用性动态计算；`features.scalarWrite` 按 §6.35 的写入门禁动态计算（CAS + `settings.writable===true` + 审计可用时才是 `true`，否则 `false` 并在 `reasons.scalarWrite` 给出稳定原因）；`features.structuredWrite` 在实际结构化写能力可用时同步为 `true`（与 scalarWrite 使用同一 CAS/writable/audit 门禁，T9；失败时 `reasons.structuredWrite` 同样给稳定原因）；`features.secretWrite`/`features.credentialWrite` 按 T10 写门禁+传输策略+credentials 服务可用性动态计算（默认 LAN 明文关闭；见 §6.37），并在顶层附加 `secretWrite:{enabled,optedIn,secureTransport,transport}` 与 `credentialWrite:{...}` 状态；`auditRead` 由审计存储可用性决定（审计可用即 `true`，独立于设置写能力与安全传输，见 §6.38.1）。旧宿主/无设置服务时仍 200，`dynamicRead:false` 并给稳定 `reasons.dynamicRead`（`settings-service-missing` / `settings-describe-unavailable` / `settings-describe-threw` / `settings-describe-shape-invalid`）。 |
 | `GET/HEAD /api/host-settings/v2/namespaces?limit=50&cursor=…` | 目录：`{ok:true,contractVersion:2,epoch,generatedAt,items,nextCursor}`。动态发现所有可 `describe({redactSecrets:true})` 的 volatile 命名空间（含 `autoGenerate:false`），按 `ns` 稳定排序；`limit` 1–100（默认 50），游标不透明、带 HMAC 且绑定 `epoch`，篡改/换实例/非法 limit → 400。每个 item：`ns,title,revision,autoGenerate,applies,editor,desktopUi,readOnlyReason?,fieldCount,overrideCount,deltaCount`；不含配置值。`overrideCount`/`deltaCount` 为 contractVersion 2 附加字段，由与 `describe` 相同的字段投影推导：`overrideCount`=覆盖计数、`deltaCount`=来源为 user/inherited 的字段计数（**来源口径，不等于值差异**；App 筛选标签用「有覆盖/继承」），不是写授权。`editor`：`dynamic` / `dedicated`（`llm.*.settingsNs` + `permission`、`agent-preset-registry/agent-presets`、`plugin-market`）/ `desktop`；`desktopUi` 只在明确已知自定义桌面页时为 `known`，未知/纯 React/仅 `autoGenerate:false` 为 `unknown`，不伪造页面条目。 |
 | `GET/HEAD /api/host-settings/v2/describe?ns=…` | 详情：`{ok:true,contractVersion:2,view}`。`ns` 必须与当前目录精确匹配；不存在 → 404 `namespace-gone`；重复描述符 → 409 `namespace-ambiguous`；缺 ns → 400 `bad-request`。`view` 含 `epoch,policyVersion,ns,title,revision,autoGenerate,applies,editor,desktopUi,complete,readOnlyReason?,fields[]`。`complete` 仅在全部字段结构投影完整时才是 `true`；出现 hidden/业务对象/策略拒绝/未知形状/未知角色/超限/值擦除/默认值或继承值清洗失败/层缺失或非法/对象层形状不符时为 `false`（`readOnlyReason:"projection-incomplete"` 或专用页原因）；根 `meta.hidden:true` → `complete:false, fields:[], readOnlyReason:"hidden-root"` 且不使用动态根标题。**`complete:true` 只是投影完整诊断，不是写授权**：写入必须通过 §6.35 的 capability、字段级 policy、prepare 票据/确认与审计门禁；不得以 `complete` 单独放行写入。 |
 | `POST /api/host-settings/v2/prepare` / `POST /api/host-settings/v2/mutate` | T8/T9 通用单 ns 标量/结构化 set/unset（§6.35/§6.36）；不得提交 role=secret/credential-ref 字段（403 `policy-denied`）。 |
@@ -2228,3 +2217,27 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 替换流程：输入新值 →「保存修改」→ 调 `/secret` 或 `/credential` 预检（不含值）→ 强确认弹层（不含值；勾选风险确认；若为 LAN opt-in 显示 `host-settings-v2-secret-insecure-warning` 二次确认）→ 携带 ticket/`confirmation:"strong"` 与值提交 → 显示已更新提示并清空；失败显示固定字段错误/错误码、清空输入，不回显值。
 - 清除流程：独立「清除密钥覆盖 / 移除受管凭据」→ 独立确认弹层（强确认勾选；明确 config secret 可能回落继承、credential 只移除受管 file 且可能仍由 env/回退配置，不承诺变为未设置）→ 预检+提交 unset；成功后提示对应回落语义；清除后状态以重新 describe/响应 configured 为准。若入口为 LAN 明文 opt-in，页面顶部显示强风险横幅并在确认弹层再次提示。
 - 320dp + 2.0x + 深色无溢出；失败/冲突/审计异常/未知结果沿用 T8/T9 的禁写与提示策略（未知结果立即清空秘密输入且不自动重试）。
+
+### 6.38 宿主设置审计查询与单一编辑入口收口（GitLab #249 / #231 Slice 5）
+
+**范围（T11）**：交付修改记录查询（宿主读取 API + App 修改记录页）与单一编辑入口安全收口：旧专用写/探测路径关闭并保留浏览，通用动态表单不重复开放专页命名空间。**未交付项**：专用页新版 CAS 提交协议（expectedRevision/票据/强确认/审计的 `mobileDedicated` 写入）尚未实现；模型提供商、权限/默认预设、插件市场索引当前在 App 与宿主均只读，写入口关闭并提示升级/电脑端操作。不实现 T12 真机最终验收。
+
+#### 6.38.1 审计查询 `GET /host-settings/v2/audit`
+
+- 端点登记：`GET/HEAD /host-settings/v2/audit`，显式 `x-mobile-token`（401）、同 v2 鉴权/跨站防护、`Cache-Control: no-store`、仅支持 GET/HEAD（其它 405）、查询独立限流（每来源 20 次/分钟 + 全局 200 次/分钟，429 + `retry-after:60`）；审计存储不可用/读锁失败/损坏/schema 不符 → 503 `{ok:false,contractVersion:2,error:"audit-unavailable"}`，**不伪装空列表**。
+- 能力位：`features.auditRead` 仅取决于审计存储当前可用（`hostSettingsAudit.status().available`），**不依赖设置可写能力或传输安全策略**；写能力关闭或 LAN 明文 secretWrite 关闭时审计仍可读。旧宿主/审计不可用时审计入口隐藏。
+- 查询参数（精确白名单，未知参数/重复参数 400 `bad-request`）：`limit` 严格十进制整数 1–100（默认 50，非法 400 `invalid-limit`）；`ns` 可选合法命名空间（400 `invalid-ns`）；`requestId` 可选 UUID（400 `invalid-request-id`）；`cursor` 不透明短期游标；`ns` 与 `requestId` 同时存在为精确 AND。
+- 游标与快照：首次查询在锁内按记录数组追加顺序倒序取过滤后 UUID 向量（最多 500 条，不缓存详情），进程内有界快照（最多 64 份、5 分钟）；游标带**进程随机 kid 前缀** + HMAC 签名，绑定调用方认证上下文、profile/实例（旧进程/签名密钥轮换 kid 不匹配 → **410 `cursor-expired`**，不是 400；同进程实例重建/快照淘汰/过期 → 410 `cursor-expired`）、过滤条件（错筛选/错调用方/当前 kid 下坏签名/畸形 → 400 `invalid-cursor`）与下一位置。后续查询锁内按向量读取最新记录（finish 原位更新、新增写不插队、同毫秒/时钟回拨不乱序、已清理/超龄记录跳过，耗尽 `nextCursor:null`）。快照淘汰/过期/旧进程 → 410 `cursor-expired`，App 自动从首页刷新替换；App 加载更多遇到 400 `invalid-cursor` 也自动从头刷新（服务端优先统一 410）。
+- 留存/清理：沿用最近 500 条或 90 天（先到者）；启动、读写和每日定时清理（dispose 取消定时器并关闭存储）；活跃 pending 内部保留但不对外展示，超龄不展示；孤儿 pending 由既有 owner 恢复机制转 unknown 后按留存清理。**容量边界**：活跃 pending 已达 500 时 `audit.begin` 拒绝新写（不关闭存储、不删在途事务，已有 pending 仍可 `finish`）；终态完成记录按 500 上限淘汰最旧。无清空/撤销/重放接口。
+- 响应：`{ok:true,contractVersion:2,items,nextCursor:null|string,retention:{maxRecords:500,maxDays:90}}`；DTO **逐项重建白名单**，严格校验：`id` 必须 UUID（非 UUID 旧记录跳过不输出）、`revisionBefore/After` 只接受非负**安全整数**（非安全省略）、`fields[].pathTemplate` 只接受**显式可信静态路径段白名单或 `*`/`unknown`**（动态值/非白名单段如 `accounts.alice` 折叠为 `unknown`，不只靠字符过滤）。仅输出 `id,at,source("mobile"|"mobileDedicated"),ns,fields:[{pathTemplate,action("set"|"unset")}],result,requestId`，以及可选 `reasonCode`（固定稳定码枚举，未知省略）、`revisionBefore?`、`revisionAfter?`。**绝不输出**值、密钥、ref、摘要、长度、掩码、原始异常、IP、owner、票据或动态键；旧 `failed` 结果保留并单列显示。
+- result 枚举：`pending`（未确认/处理中）、`unknown`（结果未知，不重试；回读一致非成功）、`applied`（已应用，不保证重启后效果）、`conflict`（未覆盖）、`validation-failed`（校验未通过）、`rejected`（策略/前置拒绝）、`failed`（旧记录执行失败）；未知枚举保守显示「未知」不整页 fail-closed，仅 `applied` 报已保存/成功。
+
+#### 6.38.2 单一编辑入口与旧写路径关闭
+
+- 专页命名空间集合：固定保留 `llm-deepseek/llm-pi-ai/permission/agent-presets/agent-preset-registry/plugin-market` + 运行时 `llm.listConfigurableProviders().settingsNs` 动态目录；目录严格校验：必须为数组且每项为对象、`provider` 非空字符串、`settingsNs` 合法命名空间（可选 `displayName` 字符串、`settingsPath` 字符串数组）；**任一项畸形不得静默过滤后成功**，目录失败/畸形 → 写入通道 503 `capability-unavailable`、capabilities 写能力 false（`reasons.*="dedicated-directory-unavailable"`）、namespaces/describe `readOnlyReason:"dedicated-directory-unavailable"` 且字段全部不可写（`/catalog` 也 503 `catalog-directory-unavailable`）；通用 prepare/mutate/secret/credential 与 T10 凭据/密钥写**锁内重新解析**动态目录（不沿用锁前/路由集合），目录锁内失败/畸形 503 或新增专页 403，零宿主写。静态专页在 namespaces/describe 标 `editor:"dedicated"`、`readOnlyReason:"dedicated-page"`、字段 `writable:false/allowedOps:[]`。
+- 旧写/探测路由关闭（保留 GET 浏览；写 POST 返回 409 `dedicated-write-disabled`，零凭据/配置/审计副作用）：
+  - `POST /llm-providers` 与 `POST /llm-providers/probe`：关闭先写凭据再 `settings.mutate`（无 revision、吞 unset）的路径及 probe 密钥旁路；GET 仍按当前配置返回提供商浏览，且**不再返回 `apiKeyRef`/引用名**（保留 `keyConfigured`/`keyWritable`）。
+  - `POST /defaults`：关闭 `settings.update` 直调（无 CAS/确认/审计），不再修改默认 Agent/权限预设。
+  - `POST /plugin-inventory/market/indexes`：`plugin-market` 的 `setIndexes` 无可靠 CAS；GET 恒返回 `writable:false,reason:"dedicated-write-disabled"` 并保留索引浏览/市场搜索；POST 关闭且不调用 `setIndexes/settings.update`（章节见 `docs/04-security.md` 插件市场索引）。
+- App 收口：模型提供商页移除编辑/探测入口并显示旧写入关闭提示（仅浏览）；设置页默认 Agent/权限预设点击只显示电脑端/升级提示，不发 `updateDefaults`；插件市场生产 `PluginMarketActions.fromApi` 不再注入 `saveIndexes`，非可写/无新协议时不提供「管理索引」入口，搜索/安装浏览保留；通用命名空间列表/详情只对非专页显示写控件。
+- 后续专用页新协议必须：独立目标 ID 与 `expectedRevision`、票据/强确认、ns 锁与 CAS 证明、配置与凭据独立提交/结果/审计（source=`mobileDedicated`），失败不自动补偿；在此之前写入口保持关闭。
