@@ -115,6 +115,35 @@ class _PreparedOp {
   });
 }
 
+class _StructuredCheck {
+  final String? error;
+  final Object? value;
+  const _StructuredCheck({this.error, this.value});
+}
+
+bool _deepEqualStructured(Object? a, Object? b) {
+  if (identical(a, b)) return true;
+  if (a is num && b is num) return a == b;
+  if (a is List && b is List) {
+    if (a.length != b.length) return false;
+    for (var i = 0; i < a.length; i += 1) {
+      if (!_deepEqualStructured(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (a is Map && b is Map) {
+    if (a.length != b.length) return false;
+    for (final key in a.keys) {
+      if (!b.containsKey(key) || !_deepEqualStructured(a[key], b[key])) return false;
+    }
+    return true;
+  }
+  return a == b;
+}
+
+final RegExp _structuredKeyPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$');
+const Set<String> _unsafeStructuredKeys = {'__proto__', 'prototype', 'constructor'};
+
 enum _ConflictAction { keep, reload, overwrite }
 
 String _rawTextOf(Object? value) {
@@ -129,6 +158,19 @@ String _displayScalar(Object? value) {
   return '$value';
 }
 
+String _displayStructuredValue(Object? value) {
+  if (value is List) {
+    return '[${value.map(_displayStructuredValue).join(', ')}]';
+  }
+  if (value is Map) {
+    final parts = value.entries
+        .map((entry) => '${entry.key}: ${_displayStructuredValue(entry.value)}')
+        .toList();
+    return '{${parts.join(', ')}}';
+  }
+  return _displayScalar(value);
+}
+
 String _fieldErrorText(String code) => switch (code) {
   'invalid-type' => L10n.t('格式或类型不正确', 'Invalid type or format'),
   'out-of-range' => L10n.t('超出允许范围', 'Out of allowed range'),
@@ -140,6 +182,7 @@ String _fieldErrorText(String code) => switch (code) {
   'unknown-field' => L10n.t('字段已变化，请刷新', 'Field changed; refresh'),
   'not-writable' => L10n.t('该字段不可写', 'Field is not writable'),
   'policy-denied' => L10n.t('策略拒绝写入', 'Rejected by policy'),
+  'too-many-fields' => L10n.t('修改后将产生过多字段', 'Change would create too many fields'),
   'validation' => L10n.t('校验失败，请修正', 'Validation failed'),
   _ => L10n.t('写入失败：$code', 'Write failed: $code'),
 };
@@ -633,6 +676,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   final TextEditingController _searchController = TextEditingController();
   final Map<String, _DraftEntry> _drafts = {};
   final Map<String, TextEditingController> _controllers = {};
+  final Map<String, TextEditingController> _structuredControllers = {};
   final Map<String, String> _fieldErrors = {};
   String _query = '';
   HostSettingV2Filter _filter = HostSettingV2Filter.all;
@@ -667,6 +711,27 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       controller.dispose();
     }
     _controllers.clear();
+    for (final controller in _structuredControllers.values) {
+      controller.dispose();
+    }
+    _structuredControllers.clear();
+  }
+
+  void _resetStructuredControllers(String prefix) {
+    final keys = _structuredControllers.keys
+        .where((key) => key == prefix || key.startsWith('$prefix-'))
+        .toList();
+    for (final key in keys) {
+      _structuredControllers.remove(key)?.dispose();
+    }
+  }
+
+  TextEditingController _structuredController(String prefix, String initial) {
+    final existing = _structuredControllers[prefix];
+    if (existing != null) return existing;
+    final controller = TextEditingController(text: initial);
+    _structuredControllers[prefix] = controller;
+    return controller;
   }
 
   Iterable<HostSettingV2Field> _walkFields(List<HostSettingV2Field> fields) sync* {
@@ -676,15 +741,26 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     }
   }
 
+  bool get _anyWriteEnabled => _caps.scalarWrite || _caps.structuredWrite;
+
+  bool _capabilityEnabledFor(HostSettingV2Field field) =>
+      (field.isEditableCollection || field.isEditableUnion)
+          ? _caps.structuredWrite
+          : _caps.scalarWrite;
+
   List<HostSettingV2Field> _editableFields(HostSettingV2View view) => [
         for (final field in _walkFields(view.fields))
-          if (field.isEditableScalar && _caps.scalarWrite) field,
+          if ((field.isEditableScalar ||
+                  field.isEditableCollection ||
+                  field.isEditableUnion) &&
+              _capabilityEnabledFor(field))
+            field,
       ];
 
   Map<String, HostSettingV2Field> _fieldByPath(HostSettingV2View view) {
     final map = <String, HostSettingV2Field>{};
     for (final field in _walkFields(view.fields)) {
-      if (field.path.isNotEmpty && field.children.isEmpty) {
+      if (field.path.isNotEmpty) {
         map[_pathKeyOf(field.path)] = field;
       }
     }
@@ -696,15 +772,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     _drafts.removeWhere((key, _) => !paths.containsKey(key));
   }
 
-  bool _controlsEnabled(HostSettingV2View view) =>
-      _caps.scalarWrite &&
+  bool get _baseControlsEnabled =>
       _staleKind.isEmpty &&
       !_outcomeUnknown &&
       !_capabilityBlocked &&
       !_saving;
 
+  bool _controlsEnabledFor(HostSettingV2Field field) =>
+      _baseControlsEnabled && _capabilityEnabledFor(field);
+
   bool _canSave(HostSettingV2View view) =>
-      _controlsEnabled(view) &&
+      _baseControlsEnabled &&
       view.revision != null &&
       _drafts.isNotEmpty &&
       _editableFields(view).isNotEmpty;
@@ -771,12 +849,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _caps = caps;
       setState(() {
         // 只有主动重新握手才允许解除 capability/audit blocked；describe 刷新本身不清除。
-        if (_caps.scalarWrite) {
+        final writeReason = _caps.scalarWriteReason.isNotEmpty
+            ? _caps.scalarWriteReason
+            : _caps.structuredWriteReason;
+        if (_caps.scalarWrite || _caps.structuredWrite) {
           _capabilityBlocked = false;
           if (_writeError == 'capability-unavailable' || _writeError == 'audit-unavailable') _writeError = '';
         } else {
           _capabilityBlocked = true;
-          _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+          _writeError = writeReason.isNotEmpty ? writeReason : 'capability-unavailable';
         }
       });
       final view = await widget.dataSource.fetchDescribe(widget.namespace.ns);
@@ -888,8 +969,566 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     });
   }
 
+  String _structuredChildKey(HostSettingV2Field field) =>
+      field.path.isEmpty ? '' : field.path.last;
+
+  Object? _initialStructuredValue(HostSettingV2Field field) {
+    switch (field.kind) {
+      case HostSettingV2FieldKind.object:
+        return <String, Object?>{
+          for (final child in field.children)
+            if (_structuredChildKey(child).isNotEmpty)
+              _structuredChildKey(child): _initialStructuredValue(child),
+        };
+      case HostSettingV2FieldKind.array:
+        final indexed = <MapEntry<int, HostSettingV2Field>>[];
+        for (final child in field.children) {
+          if (!child.present) continue;
+          final index = int.tryParse(child.path.isEmpty ? '' : child.path.last);
+          if (index != null) indexed.add(MapEntry(index, child));
+        }
+        indexed.sort((a, b) => a.key.compareTo(b.key));
+        return <Object?>[
+          for (final entry in indexed) _initialStructuredValue(entry.value),
+        ];
+      case HostSettingV2FieldKind.dict:
+        final map = <String, Object?>{};
+        for (final child in field.children) {
+          final key = _structuredChildKey(child);
+          if (key.isNotEmpty && key != '*') {
+            map[key] = _initialStructuredValue(child);
+          }
+        }
+        return map;
+      case HostSettingV2FieldKind.string:
+        if (field.hasValue) return field.value ?? '';
+        if (field.hasDefaultValue) return field.defaultValue ?? '';
+        return '';
+      case HostSettingV2FieldKind.integer:
+        if (field.hasValue) return field.value;
+        if (field.hasDefaultValue) return field.defaultValue;
+        final min = field.constraints['min'];
+        return min is num ? min.toInt() : 0;
+      case HostSettingV2FieldKind.number:
+        if (field.hasValue) return field.value;
+        if (field.hasDefaultValue) return field.defaultValue;
+        final min = field.constraints['min'];
+        return min is num ? min : 0;
+      case HostSettingV2FieldKind.boolean:
+        if (field.hasValue) return field.value == true;
+        if (field.hasDefaultValue) return field.defaultValue == true;
+        return false;
+      case HostSettingV2FieldKind.enumValue:
+      case HostSettingV2FieldKind.union:
+        if (field.hasValue) return field.value;
+        if (field.hasDefaultValue) return field.defaultValue;
+        if (field.options.isNotEmpty) return field.options.first.value;
+        return null;
+      default:
+        return null;
+    }
+  }
+
+  Object? _containerDraftValue(HostSettingV2Field field) {
+    final draft = _drafts[_pathKeyOf(field.path)];
+    if (draft != null && !draft.unset) return draft.value;
+    return _initialStructuredValue(field);
+  }
+
+  void _setContainerDraft(HostSettingV2Field field, Object? value) {
+    final key = _pathKeyOf(field.path);
+    final initial = _initialStructuredValue(field);
+    setState(() {
+      if (_deepEqualStructured(value, initial)) {
+        _drafts.remove(key);
+      } else {
+        _drafts[key] = _DraftEntry(path: List<String>.from(field.path), value: value);
+      }
+      _fieldErrors.remove(field.fieldId);
+      _writeError = '';
+      _writeNotice = '';
+    });
+  }
+
+  void _clearContainerDraft(HostSettingV2Field field) {
+    _resetStructuredControllers('host-settings-v2-structured-${field.fieldId}');
+    setState(() {
+      _drafts.remove(_pathKeyOf(field.path));
+      _fieldErrors.remove(field.fieldId);
+      _writeError = '';
+      _writeNotice = '';
+    });
+  }
+
+  _StructuredCheck _invalidStructured(String code) => _StructuredCheck(error: code);
+
+  _StructuredCheck _validateStructuredValue(
+    HostSettingV2Field field,
+    Object? value, {
+    int depth = 0,
+    List<int>? budget,
+  }) {
+    if (depth > 12) return _invalidStructured('invalid-value');
+    final state = budget ?? <int>[0];
+    state[0] += 1;
+    if (state[0] > 1000) return _invalidStructured('invalid-value');
+    if (!field.readable ||
+        field.hidden ||
+        field.businessObject ||
+        field.role != 'plain' ||
+        field.risk == 'blocked') {
+      return _invalidStructured('not-writable');
+    }
+    switch (field.kind) {
+      case HostSettingV2FieldKind.object:
+        if (value is! Map) return _invalidStructured('invalid-type');
+        final expected = <String, HostSettingV2Field>{};
+        for (final child in field.children) {
+          final key = _structuredChildKey(child);
+          if (key.isEmpty ||
+              key == '*' ||
+              key == '__proto__' ||
+              key == 'prototype' ||
+              key == 'constructor' ||
+              expected.containsKey(key)) {
+            return _invalidStructured('not-writable');
+          }
+          expected[key] = child;
+        }
+        if (value.length != expected.length) return _invalidStructured('invalid-value');
+        final out = <String, Object?>{};
+        for (final entry in expected.entries) {
+          if (!value.containsKey(entry.key)) return _invalidStructured('invalid-value');
+          final checked = _validateStructuredValue(
+            entry.value,
+            value[entry.key],
+            depth: depth + 1,
+            budget: state,
+          );
+          if (checked.error != null) return checked;
+          out[entry.key] = checked.value;
+        }
+        return _StructuredCheck(value: out);
+      case HostSettingV2FieldKind.array:
+        if (value is! List) return _invalidStructured('invalid-type');
+        final minItems = field.constraints['minItems'];
+        final maxItems = field.constraints['maxItems'];
+        if (minItems is num && value.length < minItems) return _invalidStructured('too-short');
+        if (maxItems is num && value.length > maxItems) return _invalidStructured('too-long');
+        if (value.length > 50) return _invalidStructured('too-long');
+        final item = field.item;
+        if (item == null) return _invalidStructured('not-writable');
+        final out = <Object?>[];
+        for (final element in value) {
+          final checked = _validateStructuredValue(item, element, depth: depth + 1, budget: state);
+          if (checked.error != null) return checked;
+          out.add(checked.value);
+        }
+        return _StructuredCheck(value: out);
+      case HostSettingV2FieldKind.dict:
+        if (value is! Map) return _invalidStructured('invalid-type');
+        final minItems = field.constraints['minItems'];
+        final maxItems = field.constraints['maxItems'];
+        if (minItems is num && value.length < minItems) return _invalidStructured('too-short');
+        if (maxItems is num && value.length > maxItems) return _invalidStructured('too-long');
+        if (value.length > 50) return _invalidStructured('too-long');
+        final item = field.item;
+        if (item == null) return _invalidStructured('not-writable');
+        final out = <String, Object?>{};
+        final keys = value.keys.map((key) => key.toString()).toList()..sort();
+        for (final key in keys) {
+          if (!_structuredKeyPattern.hasMatch(key) || _unsafeStructuredKeys.contains(key)) {
+            return _invalidStructured('invalid-value');
+          }
+          final checked = _validateStructuredValue(
+            item,
+            value[key],
+            depth: depth + 1,
+            budget: state,
+          );
+          if (checked.error != null) return checked;
+          out[key] = checked.value;
+        }
+        return _StructuredCheck(value: out);
+      case HostSettingV2FieldKind.string:
+        if (value is! String) return _invalidStructured('invalid-type');
+        final chars = value.runes.length;
+        final minLength = field.constraints['minLength'];
+        final maxLength = field.constraints['maxLength'];
+        if (minLength is num && chars < minLength) return _invalidStructured('too-short');
+        if ((maxLength is num && chars > maxLength) || chars > 512) {
+          return _invalidStructured('too-long');
+        }
+        if (RegExp(r'[\u0000-\u001f\u007f]').hasMatch(value)) {
+          return _invalidStructured('invalid-value');
+        }
+        return _StructuredCheck(value: value);
+      case HostSettingV2FieldKind.integer:
+        int? parsed;
+        if (value is int) {
+          parsed = value;
+        } else if (value is num && value.isFinite && value == value.roundToDouble()) {
+          parsed = value.toInt();
+        } else if (value is String) {
+          parsed = int.tryParse(value.trim());
+        }
+        if (parsed == null) return _invalidStructured('invalid-type');
+        final min = field.constraints['min'];
+        final max = field.constraints['max'];
+        final step = field.constraints['step'];
+        if ((min is num && parsed < min) || (max is num && parsed > max)) {
+          return _invalidStructured('out-of-range');
+        }
+        if (step is num && step > 0) {
+          final base = min is num ? min : 0;
+          final ratio = (parsed - base) / step;
+          if (ratio != ratio.roundToDouble()) return _invalidStructured('invalid-step');
+        }
+        return _StructuredCheck(value: parsed);
+      case HostSettingV2FieldKind.number:
+        num? parsed;
+        if (value is num) {
+          parsed = value;
+        } else if (value is String) {
+          parsed = num.tryParse(value.trim());
+        }
+        if (parsed == null || !parsed.isFinite) return _invalidStructured('invalid-type');
+        final min = field.constraints['min'];
+        final max = field.constraints['max'];
+        final step = field.constraints['step'];
+        if ((min is num && parsed < min) || (max is num && parsed > max)) {
+          return _invalidStructured('out-of-range');
+        }
+        if (step is num && step > 0) {
+          final base = min is num ? min : 0;
+          final ratio = (parsed - base) / step;
+          if ((ratio - ratio.roundToDouble()).abs() > 1e-9) {
+            return _invalidStructured('invalid-step');
+          }
+        }
+        return _StructuredCheck(value: parsed);
+      case HostSettingV2FieldKind.boolean:
+        if (value is! bool) return _invalidStructured('invalid-type');
+        return _StructuredCheck(value: value);
+      case HostSettingV2FieldKind.enumValue:
+      case HostSettingV2FieldKind.union:
+        if (field.options.isEmpty) return _invalidStructured('not-in-enum');
+        if (!field.options.any((option) => option.value == value)) {
+          return _invalidStructured('not-in-enum');
+        }
+        return _StructuredCheck(value: value);
+      default:
+        return _invalidStructured('not-writable');
+    }
+  }
+
+  Widget _buildStructuredValueEditor({
+    required HostSettingV2Field template,
+    required Object? value,
+    required String keyPrefix,
+    required bool enabled,
+    required ValueChanged<Object?> onChanged,
+  }) {
+    switch (template.kind) {
+      case HostSettingV2FieldKind.object:
+        final map = value is Map
+            ? <String, Object?>{for (final e in value.entries) e.key.toString(): e.value}
+            : <String, Object?>{};
+        final rows = <Widget>[];
+        for (final child in template.children) {
+          final key = _structuredChildKey(child);
+          if (key.isEmpty) continue;
+          rows.add(Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  child.title,
+                  style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                ),
+                const SizedBox(height: 2),
+                _buildStructuredValueEditor(
+                  template: child,
+                  value: map.containsKey(key) ? map[key] : _initialStructuredValue(child),
+                  keyPrefix: '$keyPrefix-$key',
+                  enabled: enabled,
+                  onChanged: (next) {
+                    final updated = Map<String, Object?>.from(map);
+                    updated[key] = next;
+                    onChanged(updated);
+                  },
+                ),
+              ],
+            ),
+          ));
+        }
+        return Column(
+          key: ValueKey('$keyPrefix-object'),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: rows,
+        );
+      case HostSettingV2FieldKind.array:
+        final list = value is List ? List<Object?>.from(value) : <Object?>[];
+        final item = template.item;
+        if (item == null) {
+          return Text(
+            L10n.t('此列表暂不支持在手机上修改', 'This list cannot be edited on the phone'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+          );
+        }
+        final rows = <Widget>[];
+        for (var index = 0; index < list.length; index += 1) {
+          final currentIndex = index;
+          rows.add(Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(
+                  child: _buildStructuredValueEditor(
+                    template: item,
+                    value: list[currentIndex],
+                    keyPrefix: '$keyPrefix-item-$currentIndex',
+                    enabled: enabled,
+                    onChanged: (next) {
+                      final updated = List<Object?>.from(list);
+                      updated[currentIndex] = next;
+                      onChanged(updated);
+                    },
+                  ),
+                ),
+                IconButton(
+                  key: ValueKey('$keyPrefix-remove-$currentIndex'),
+                  tooltip: L10n.t('删除', 'Remove'),
+                  icon: const Icon(Icons.remove_circle_outline, size: 18),
+                  onPressed: enabled
+                      ? () {
+                          _resetStructuredControllers(keyPrefix);
+                          final updated = List<Object?>.from(list)..removeAt(currentIndex);
+                          onChanged(updated);
+                        }
+                      : null,
+                ),
+              ],
+            ),
+          ));
+        }
+        rows.add(Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: TextButton.icon(
+            key: ValueKey('$keyPrefix-add'),
+            onPressed: enabled && list.length < 50
+                ? () {
+                    _resetStructuredControllers(keyPrefix);
+                    final updated = List<Object?>.from(list)
+                      ..add(_initialStructuredValue(item));
+                    onChanged(updated);
+                  }
+                : null,
+            icon: const Icon(Icons.add, size: 16),
+            label: Text(L10n.t('添加项', 'Add item')),
+          ),
+        ));
+        return Column(
+          key: ValueKey('$keyPrefix-array'),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: rows,
+        );
+      case HostSettingV2FieldKind.dict:
+        final map = value is Map
+            ? <String, Object?>{for (final e in value.entries) e.key.toString(): e.value}
+            : <String, Object?>{};
+        final item = template.item;
+        if (item == null) {
+          return Text(
+            L10n.t('此字典暂不支持在手机上修改', 'This map cannot be edited on the phone'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+          );
+        }
+        final entries = map.entries.toList();
+        final rows = <Widget>[];
+        for (var index = 0; index < entries.length; index += 1) {
+          final entry = entries[index];
+          final keyController =
+              _structuredController('$keyPrefix-k-$index', entry.key);
+          rows.add(Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SizedBox(
+                  width: 96,
+                  child: TextField(
+                    key: ValueKey('$keyPrefix-dict-key-$index'),
+                    controller: keyController,
+                    enabled: enabled,
+                    decoration: const InputDecoration(isDense: true),
+                    onChanged: (newKey) {
+                      final updated = <String, Object?>{};
+                      for (final pair in map.entries) {
+                        if (pair.key == entry.key) {
+                          updated[newKey] = pair.value;
+                        } else {
+                          updated[pair.key] = pair.value;
+                        }
+                      }
+                      onChanged(updated);
+                    },
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: _buildStructuredValueEditor(
+                    template: item,
+                    value: entry.value,
+                    keyPrefix: '$keyPrefix-dv-$index',
+                    enabled: enabled,
+                    onChanged: (next) {
+                      final updated = Map<String, Object?>.from(map);
+                      updated[entry.key] = next;
+                      onChanged(updated);
+                    },
+                  ),
+                ),
+                IconButton(
+                  key: ValueKey('$keyPrefix-remove-$index'),
+                  tooltip: L10n.t('删除', 'Remove'),
+                  icon: const Icon(Icons.remove_circle_outline, size: 18),
+                  onPressed: enabled
+                      ? () {
+                          _resetStructuredControllers(keyPrefix);
+                          final updated = Map<String, Object?>.from(map)..remove(entry.key);
+                          onChanged(updated);
+                        }
+                      : null,
+                ),
+              ],
+            ),
+          ));
+        }
+        rows.add(Padding(
+          padding: const EdgeInsets.only(top: 4),
+          child: TextButton.icon(
+            key: ValueKey('$keyPrefix-add'),
+            onPressed: enabled && entries.length < 50
+                ? () {
+                    _resetStructuredControllers(keyPrefix);
+                    var serial = entries.length + 1;
+                    while (map.containsKey('key$serial')) {
+                      serial += 1;
+                    }
+                    final updated = Map<String, Object?>.from(map)
+                      ..['key$serial'] = _initialStructuredValue(item);
+                    onChanged(updated);
+                  }
+                : null,
+            icon: const Icon(Icons.add, size: 16),
+            label: Text(L10n.t('添加键值', 'Add entry')),
+          ),
+        ));
+        return Column(
+          key: ValueKey('$keyPrefix-dict'),
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: rows,
+        );
+      case HostSettingV2FieldKind.boolean:
+        final checked = value == true;
+        return Row(
+          children: [
+            Switch(
+              key: ValueKey('$keyPrefix-switch'),
+              value: checked,
+              onChanged: enabled ? (next) => onChanged(next) : null,
+            ),
+            const SizedBox(width: 8),
+            Text(checked ? L10n.t('开启', 'On') : L10n.t('关闭', 'Off'),
+                style: const TextStyle(fontSize: 12)),
+          ],
+        );
+      case HostSettingV2FieldKind.enumValue:
+      case HostSettingV2FieldKind.union:
+        final selected = value;
+        final hasSelected = template.options.any((option) => option.value == selected);
+        return DropdownButton<Object?>(
+          key: ValueKey('$keyPrefix-enum'),
+          isExpanded: true,
+          value: hasSelected ? selected : null,
+          hint: Text(L10n.t('请选择', 'Select')),
+          items: [
+            for (final option in template.options)
+              DropdownMenuItem<Object?>(value: option.value, child: Text(option.label)),
+          ],
+          onChanged: enabled ? (next) => onChanged(next) : null,
+        );
+      default:
+        final numeric = template.kind == HostSettingV2FieldKind.integer ||
+            template.kind == HostSettingV2FieldKind.number;
+        final controller = _structuredController(keyPrefix, _rawTextOf(value));
+        return TextField(
+          key: ValueKey('$keyPrefix-input'),
+          controller: controller,
+          enabled: enabled,
+          keyboardType: numeric
+              ? TextInputType.numberWithOptions(
+                  decimal: template.kind == HostSettingV2FieldKind.number)
+              : TextInputType.text,
+          decoration: const InputDecoration(isDense: true),
+          onChanged: (text) {
+            if (template.kind == HostSettingV2FieldKind.integer) {
+              onChanged(int.tryParse(text.trim()) ?? text);
+            } else if (template.kind == HostSettingV2FieldKind.number) {
+              onChanged(num.tryParse(text.trim()) ?? text);
+            } else {
+              onChanged(text);
+            }
+          },
+        );
+    }
+  }
+
+  Widget _buildCollectionEditor(HostSettingV2Field field, bool enabled) {
+    final keyPrefix = 'host-settings-v2-structured-${field.fieldId}';
+    final value = _containerDraftValue(field);
+    final children = <Widget>[
+      _buildStructuredValueEditor(
+        template: field,
+        value: value,
+        keyPrefix: keyPrefix,
+        enabled: enabled,
+        onChanged: (next) => _setContainerDraft(field, next),
+      ),
+    ];
+    final errorCode = _fieldErrors[field.fieldId];
+    if (errorCode != null) {
+      children.add(Padding(
+        padding: const EdgeInsets.only(top: 4),
+        child: Text(
+          _fieldErrorText(errorCode),
+          key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
+          style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+        ),
+      ));
+    }
+    if (_drafts.containsKey(_pathKeyOf(field.path))) {
+      children.add(TextButton(
+        key: ValueKey('host-settings-v2-revert-${field.fieldId}'),
+        onPressed: enabled ? () => _clearContainerDraft(field) : null,
+        child: Text(L10n.t('撤销修改', 'Undo change')),
+      ));
+    }
+    return Column(
+      key: ValueKey('host-settings-v2-editor-${field.fieldId}'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: children,
+    );
+  }
+
   Widget? _buildEditor(HostSettingV2Field field, bool controlsEnabled) {
-    if (!field.isEditableScalar || !_caps.scalarWrite) return null;
+    if (!(field.isEditableScalar || field.isEditableUnion) ||
+        !_capabilityEnabledFor(field)) {
+      return null;
+    }
     final key = _pathKeyOf(field.path);
     final draft = _drafts[key];
     final errorCode = _fieldErrors[field.fieldId];
@@ -912,7 +1551,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           Text(current ? L10n.t('开启', 'On') : L10n.t('关闭', 'Off'), style: const TextStyle(fontSize: 12)),
         ],
       ));
-    } else if (field.kind == HostSettingV2FieldKind.enumValue) {
+    } else if (field.kind == HostSettingV2FieldKind.enumValue || field.kind == HostSettingV2FieldKind.union) {
       final options = field.options;
       final selected = draft != null && !draft.unset ? draft.value : field.value;
       final hasSelected = options.any((option) => option.value == selected);
@@ -989,7 +1628,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final ops = <_PreparedOp>[];
     for (final entry in _drafts.entries) {
       final field = fieldsByPath[entry.key];
-      if (field == null || !field.isEditableScalar || !_caps.scalarWrite) {
+      if (field == null ||
+          !(field.isEditableScalar || field.isEditableUnion || field.isEditableCollection) ||
+          !_capabilityEnabledFor(field)) {
         setState(() {
           _fieldErrors.clear();
           _writeError = 'draft-stale';
@@ -1003,6 +1644,23 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           continue;
         }
         ops.add(_PreparedOp(field: field, action: 'unset', unset: true));
+        continue;
+      }
+      if (field.isEditableCollection) {
+        final checked = _validateStructuredValue(field, draft.value);
+        if (checked.error != null) {
+          errors[field.fieldId] = checked.error!;
+        } else {
+          ops.add(_PreparedOp(field: field, action: 'set', value: checked.value));
+        }
+        continue;
+      }
+      if (field.isEditableUnion) {
+        if (!field.options.any((option) => option.value == draft.value)) {
+          errors[field.fieldId] = 'not-in-enum';
+        } else {
+          ops.add(_PreparedOp(field: field, action: 'set', value: draft.value));
+        }
         continue;
       }
       switch (field.kind) {
@@ -1386,11 +2044,14 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _fieldErrors.clear();
       _writeError = '';
       _outcomeUnknown = false;
-      if (_caps.scalarWrite) {
+      if (_caps.scalarWrite || _caps.structuredWrite) {
         _capabilityBlocked = false;
       } else {
         _capabilityBlocked = true;
-        _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+        final reason = _caps.scalarWriteReason.isNotEmpty
+            ? _caps.scalarWriteReason
+            : _caps.structuredWriteReason;
+        _writeError = reason.isNotEmpty ? reason : 'capability-unavailable';
       }
       _pruneDraftsFor(latest!);
     });
@@ -1421,7 +2082,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
-                      '${op.field.displayTitle}：${op.field.displayValue} → ${op.unset ? L10n.t('恢复继承', 'Restore inherited') : _displayScalar(op.value)}',
+                      '${op.field.displayTitle}：${op.field.isEditableCollection ? _displayStructuredValue(_initialStructuredValue(op.field)) : op.field.displayValue} → ${op.unset ? L10n.t('恢复继承', 'Restore inherited') : _displayStructuredValue(op.value)}',
                       style: const TextStyle(fontSize: 12.5),
                     ),
                   ),
@@ -1523,6 +2184,27 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       field.matchesFilter(_filter);
 
   Widget? _buildFieldTree(HostSettingV2Field field, String ns, String nsTitle) {
+    if (field.isEditableCollection && _caps.structuredWrite) {
+      if (!_leafMatches(field, ns, nsTitle)) return null;
+      final controlsEnabled = _controlsEnabledFor(field);
+      return _ContainerFieldCard(
+        key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+        field: field,
+        editor: _buildCollectionEditor(field, controlsEnabled),
+        draftChanged: _drafts.containsKey(_pathKeyOf(field.path)),
+        children: const [],
+      );
+    }
+    if (field.isEditableUnion && _caps.structuredWrite) {
+      if (!_leafMatches(field, ns, nsTitle)) return null;
+      final controlsEnabled = _controlsEnabledFor(field);
+      return _LeafFieldCard(
+        key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+        field: field,
+        editor: _buildEditor(field, controlsEnabled),
+        draftChanged: _drafts.containsKey(_pathKeyOf(field.path)),
+      );
+    }
     if (field.children.isNotEmpty) {
       final children = <Widget>[];
       for (final child in field.children) {
@@ -1551,7 +2233,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       );
     }
     if (!_leafMatches(field, ns, nsTitle)) return null;
-    final controlsEnabled = _controlsEnabled(_view!);
+    final controlsEnabled = _controlsEnabledFor(field);
     final draftKey = _pathKeyOf(field.path);
     return _LeafFieldCard(
       key: ValueKey('host-settings-v2-field-${field.fieldId}'),
@@ -1635,7 +2317,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final view = _view;
     if (view == null) return const SizedBox.shrink();
     final editableFields = _editableFields(view);
-    final editableMode = _caps.scalarWrite && editableFields.isNotEmpty;
+    final editableMode = _anyWriteEnabled && editableFields.isNotEmpty;
     final fields = <Widget>[];
     for (final field in view.fields) {
       final built = _buildFieldTree(field, view.ns, view.displayTitle);
@@ -1727,10 +2409,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             if (!view.complete) ...[
               _Banner(
                 key: const ValueKey('host-settings-v2-detail-partial'),
-                text: L10n.t(
-                  '部分字段未完整投影，仅显示可用字段；当前不可写。',
-                  'Some fields could not be fully projected; only available fields are shown and editing is disabled.',
-                ),
+                text: editableMode
+                    ? L10n.t(
+                        '部分字段未完整投影，仅安全字段可修改；不可用字段保持只读。',
+                        'Some fields could not be fully projected; only safe fields can be edited and unavailable fields stay read-only.',
+                      )
+                    : L10n.t(
+                        '部分字段未完整投影，仅显示可用字段；当前不可写。',
+                        'Some fields could not be fully projected; only available fields are shown and editing is disabled.',
+                      ),
                 icon: Icons.error_outline,
               ),
               const SizedBox(height: 10),
@@ -2227,8 +2914,16 @@ class _NamespaceTile extends StatelessWidget {
 
 class _ContainerFieldCard extends StatelessWidget {
   final HostSettingV2Field field;
+  final Widget? editor;
+  final bool draftChanged;
   final List<Widget> children;
-  const _ContainerFieldCard({super.key, required this.field, required this.children});
+  const _ContainerFieldCard({
+    super.key,
+    required this.field,
+    this.editor,
+    this.draftChanged = false,
+    required this.children,
+  });
   @override
   Widget build(BuildContext context) {
     final ink3 = DshColors.ink3(context);
@@ -2279,7 +2974,15 @@ class _ContainerFieldCard extends StatelessWidget {
                   spacing: 4,
                   runSpacing: 4,
                   children: [
-                    _Badge(label: field.readOnlyLabel),
+                    if (draftChanged) _Badge(label: L10n.t('待保存', 'Unsaved')),
+                    if (field.writable)
+                      _Badge(
+                        label: field.risk == 'sensitive'
+                            ? L10n.t('敏感 · 需强确认', 'Sensitive')
+                            : L10n.t('可修改', 'Editable'),
+                      )
+                    else
+                      _Badge(label: field.readOnlyLabel),
                     if (field.children.isNotEmpty)
                       _Badge(label: L10n.t('${field.children.length} 项', '${field.children.length} items')),
                   ],
@@ -2287,6 +2990,10 @@ class _ContainerFieldCard extends StatelessWidget {
               ),
             ],
           ),
+          if (editor != null) ...[
+            const SizedBox(height: 8),
+            editor!,
+          ],
           if (children.isNotEmpty) ...[
             const SizedBox(height: 8),
             Padding(
@@ -2301,7 +3008,7 @@ class _ContainerFieldCard extends StatelessWidget {
                 ],
               ),
             ),
-          ] else
+          ] else if (editor == null)
             Padding(
               padding: const EdgeInsets.only(top: 6),
               child: Text(

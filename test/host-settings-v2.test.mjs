@@ -81,15 +81,15 @@ const findField = (fields, path) => {
 
 // ── 1. 能力握手与解析器契约 ────────────────────────────────────────────────
 
-test("capabilities：动态读可用；写/秘密/凭据/审计能力在 T7 恒 false；limits/epoch/policyVersion 完整", () => {
+test("capabilities：动态读可用；写能力由门禁动态判定（默认不可用 scalarWrite/structuredWrite=false），secret/credential/audit=false；limits/epoch/policyVersion 完整", () => {
 	const seen = [];
 	const body = reader().capabilities(makeSettings([row()], seen));
 	assert.equal(body.ok, true);
 	assert.equal(body.contractVersion, HOST_SETTINGS_V2_CONTRACT_VERSION);
 	assert.equal(body.epoch, "epoch-1");
 	assert.equal(body.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
-	assert.equal(body.policyVersion, 4);
-	assert.equal(HOST_SETTINGS_V2_POLICY.version, 4);
+	assert.equal(body.policyVersion, 5);
+	assert.equal(HOST_SETTINGS_V2_POLICY.version, 5);
 	assert.equal(HOST_SETTINGS_V2_POLICY.dynamicDictDefault, "deny");
 	assert.equal(HOST_SETTINGS_V2_POLICY.unclassifiedKeyDefault, "deny");
 	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikey"));
@@ -219,6 +219,50 @@ test("namespaces counts（fieldCount/overrideCount/deltaCount）与 describe 同
 	assert.equal(fieldCount, 3);
 	assert.equal(overrideCount, 1);
 	assert.equal(deltaCount, 3);
+});
+
+test("容器来源聚合：user 缺失/非法时 object/array 均不猜 inherited（source unknown/hasUserOverride null），deltaCount/overrideCount 不虚增", () => {
+	const schema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { title: 1 } },
+		3: { type: "array", meta: {}, inner: 1 },
+		4: { type: "object", meta: {}, dict: { nested: 2, tags: 3 } },
+	}, 4);
+	const makeRow = (ns, userMode) => {
+		const base = row({
+			ns,
+			schema,
+			value: { nested: { title: "v" }, tags: [] },
+			base: { nested: { title: "b" }, tags: ["base-only"] },
+			user: {},
+			revision: 1,
+			autoGenerate: false,
+			applies: "live",
+		});
+		if (userMode === "missing") delete base.user;
+		else base.user = [];
+		return base;
+	};
+	for (const userMode of ["missing", "invalid"]) {
+		const ns = `third-party-source-${userMode}`;
+		const r = reader();
+		const settings = makeSettings([makeRow(ns, userMode)]);
+		const view = r.describe(settings, { ns }).body.view;
+		assert.equal(view.complete, false, `${userMode}: user 层缺失/非法应不完整`);
+		const nested = view.fields.find((f) => f.path.join(".") === "nested");
+		const tags = view.fields.find((f) => f.path.join(".") === "tags");
+		assert.equal(nested.source, "unknown", `${userMode}: object 不猜 inherited`);
+		assert.equal(nested.hasUserOverride, null, `${userMode}: 无效 user 层 hasUserOverride 为 null`);
+		assert.equal(tags.source, "unknown", `${userMode}: array 不猜 inherited`);
+		assert.equal(tags.hasUserOverride, null, `${userMode}: 无效 user 层 hasUserOverride 为 null`);
+		const title = nested.children.find((f) => f.path.join(".") === "nested.title");
+		assert.equal(title.source, "unknown");
+		assert.equal(title.hasUserOverride, null);
+		assert.deepEqual(tags.children, [], "空有效数组不展开成员");
+		const item = r.namespaces(settings).body.items.find((entry) => entry.ns === ns);
+		assert.equal(item.overrideCount, 0, `${userMode}: 无 user 证据不得计覆盖`);
+		assert.equal(item.deltaCount, 0, `${userMode}: 无效/缺失 user 层不得把父容器计入 delta`);
+	}
 });
 
 test("分类元数据：已知自定义页/专用手机页明确标注；未知 autoGenerate:false 不伪造；动态专用命名空间生效", () => {
