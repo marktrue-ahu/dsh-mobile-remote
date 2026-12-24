@@ -37,14 +37,25 @@ HostSettingV2Capabilities _caps({bool auditRead = true, bool anyWrite = false, b
   pluginVersion: '3.5.0',
 );
 
-HostSettingV2Namespace _ns(String ns) => HostSettingV2Namespace(
+HostSettingV2Namespace _ns(
+  String ns, {
+  bool? writable = false,
+  String pluginId = '',
+  String editor = 'dynamic',
+  String desktopUi = 'unknown',
+  String applies = 'reportedLive',
+  String readOnlyReason = '',
+}) => HostSettingV2Namespace(
   ns: ns,
   title: ns,
   revision: 1,
   autoGenerate: false,
-  applies: 'reportedLive',
-  editor: 'dynamic',
-  desktopUi: 'unknown',
+  applies: applies,
+  readOnlyReason: readOnlyReason,
+  editor: editor,
+  desktopUi: desktopUi,
+  pluginId: pluginId,
+  writable: writable,
   fieldCount: 1,
   overrideCount: 0,
   deltaCount: 0,
@@ -61,6 +72,7 @@ HostSettingV2AuditEntry _entry(
   int? revisionBefore = 1,
   int? revisionAfter = 2,
   String reasonCode = '',
+  String deviceAlias = '',
 }) => HostSettingV2AuditEntry(
   id: id,
   at: at,
@@ -71,6 +83,7 @@ HostSettingV2AuditEntry _entry(
   requestId: requestId,
   revisionBefore: revisionBefore,
   revisionAfter: revisionAfter,
+  deviceAlias: deviceAlias,
   reasonCode: reasonCode,
 );
 
@@ -222,7 +235,7 @@ void main() {
   testWidgets('T11 列表入口：auditRead=true 显示修改记录入口并可进入；auditRead=false 不显示', (tester) async {
     final fake = _FakeV2(
       caps: _caps(auditRead: true, anyWrite: true),
-      namespaces: [_ns('aten-notes')],
+      namespaces: [_ns('aten-notes', writable: true)],
       auditHandler: (limit, cursor) async => _page([_entry('a1')]),
     );
     await _pumpList(tester, fake);
@@ -457,4 +470,115 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+  testWidgets('T12 G2 列表徽标按实际 anyWrite/字段可写显示；行级可修改/只读/专用/电脑端与插件归属', (tester) async {
+    final fake = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: true),
+      namespaces: [
+        _ns('notes', writable: true, pluginId: '@sample/dsh-notes'),
+        _ns('readonly-ns'),
+        _ns('dedicated-ns', editor: 'dedicated', desktopUi: 'known', pluginId: '@sample/dsh-dedicated'),
+      ],
+    );
+    await _pumpList(tester, fake);
+    expect(find.text('可修改'), findsWidgets, reason: '有可写字段且 anyWrite true 时列表徽标/行徽标显示可修改');
+    final notes = find.byKey(const ValueKey('host-settings-v2-ns-notes'));
+    expect(find.descendant(of: notes, matching: find.text('可修改')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-plugin-notes')), findsOneWidget);
+    expect(find.textContaining('@sample/dsh-notes'), findsOneWidget);
+    final readonly = find.byKey(const ValueKey('host-settings-v2-ns-readonly-ns'));
+    expect(find.descendant(of: readonly, matching: find.text('只读')), findsOneWidget);
+    final dedicated = find.byKey(const ValueKey('host-settings-v2-ns-dedicated-ns'));
+    expect(find.descendant(of: dedicated, matching: find.text('由专用页面管理')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('电脑端操作')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('可修改')), findsNothing);
+
+    // anyWrite=false 即使目录项带 writable 也不显示可修改
+    final readOnly = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: false),
+      namespaces: [_ns('notes', writable: true, pluginId: '@sample/dsh-notes')],
+    );
+    await _pumpList(tester, readOnly);
+    expect(find.text('只读'), findsWidgets);
+    expect(find.text('可修改'), findsNothing);
+  });
+
+  testWidgets('T12 复核 G2 徽标回落/部分不可用/非 live/专用只读', (tester) async {
+    // 旧宿主/缺 writable 时回落 anyWrite（列表顶部 + 行级）
+    final legacy = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: true),
+      namespaces: [_ns('legacy-missing', writable: null)],
+    );
+    await _pumpList(tester, legacy);
+    final badge = find.byKey(const ValueKey('host-settings-v2-badge'));
+    expect(find.descendant(of: badge, matching: find.text('可修改')), findsOneWidget);
+    final legacyTile = find.byKey(const ValueKey('host-settings-v2-ns-legacy-missing'));
+    expect(find.descendant(of: legacyTile, matching: find.text('可修改')), findsOneWidget);
+
+    // 缺 writable 且 anyWrite=false → 只读
+    final legacyNoWrite = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: false),
+      namespaces: [_ns('legacy-missing', writable: null)],
+    );
+    await _pumpList(tester, legacyNoWrite);
+    expect(find.descendant(of: find.byKey(const ValueKey('host-settings-v2-badge')), matching: find.text('只读')), findsOneWidget);
+    expect(find.text('可修改'), findsNothing);
+
+    // 行级投影失败/非 live/专用/电脑端：只读与非 live 仅电脑端，顶部反映部分不可用
+    final mixed = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: true),
+      namespaces: [
+        _ns('broken', writable: false, readOnlyReason: 'projection-incomplete'),
+        _ns('nonlive', writable: true, applies: 'reloadPlugin'),
+        _ns('dedicated', writable: false, editor: 'dedicated', desktopUi: 'known'),
+        _ns('normal', writable: true, pluginId: '@sample/dsh-normal'),
+      ],
+    );
+    await _pumpList(tester, mixed);
+    expect(find.descendant(of: find.byKey(const ValueKey('host-settings-v2-badge')), matching: find.text('部分不可用')), findsOneWidget);
+    final broken = find.byKey(const ValueKey('host-settings-v2-ns-broken'));
+    expect(find.descendant(of: broken, matching: find.text('只读')), findsOneWidget);
+    expect(find.descendant(of: broken, matching: find.text('部分不可用')), findsOneWidget);
+    final nonlive = find.byKey(const ValueKey('host-settings-v2-ns-nonlive'));
+    expect(find.descendant(of: nonlive, matching: find.text('仅电脑端')), findsOneWidget);
+    expect(find.descendant(of: nonlive, matching: find.text('只读')), findsOneWidget);
+    expect(find.descendant(of: nonlive, matching: find.text('可修改')), findsNothing);
+    expect(find.descendant(of: nonlive, matching: find.textContaining('reloadPlugin')), findsNothing);
+    final dedicated = find.byKey(const ValueKey('host-settings-v2-ns-dedicated'));
+    expect(find.descendant(of: dedicated, matching: find.text('由专用页面管理')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('电脑端操作')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('只读')), findsOneWidget);
+    final normal = find.byKey(const ValueKey('host-settings-v2-ns-normal'));
+    expect(find.descendant(of: normal, matching: find.text('可修改')), findsOneWidget);
+    expect(find.descendant(of: normal, matching: find.textContaining('@sample/dsh-normal')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 复核审计设备标识：有可信别名显示别名，缺失诚实显示未提供且不泄值', (tester) async {
+    final fake = _FakeV2(
+      caps: _caps(auditRead: true, anyWrite: false),
+      namespaces: [_ns('aten-notes')],
+      auditHandler: (limit, cursor) async => _page([
+        _entry('with-alias', deviceAlias: 'profile-phone-3'),
+        _entry('no-alias'),
+      ]),
+    );
+    await _pumpList(tester, fake);
+    final entry = find.byKey(const ValueKey('host-settings-v2-audit-entry'));
+    await tester.scrollUntilVisible(entry, 200, scrollable: find.byType(Scrollable).first);
+    await tester.tap(entry);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    final cardWith = find.byKey(const ValueKey('host-settings-audit-item-with-alias'));
+    await tester.tap(cardWith);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('设备标识：profile-phone-3'), findsOneWidget);
+    final cardNo = find.byKey(const ValueKey('host-settings-audit-item-no-alias'));
+    await tester.tap(cardNo);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('移动端（电脑端未提供可信配对别名）'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-audit-device')), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
 }

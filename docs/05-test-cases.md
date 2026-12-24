@@ -558,3 +558,28 @@
 | 审计容量/DTO | 500 活跃 pending 后第 501 个 begin 抛 capacity 拒绝新写且存储仍 available；已有 pending 可 finish，释放后允许新写。DTO：非 UUID id 跳过、非安全整数 revision 省略、非可信静态路径/动态账号段折叠 `unknown`，`title`/`providers.*.displayName`/`*`/`unknown` 保留。 |
 | App 审计 | 未知 result 枚举解析并显示「未知」不整页失败；`auditRead=true, dynamicRead=false` 旧只读页仍显示修改记录入口并可进入；刷新挂起时过期加载更多响应被 generation 忽略；400 invalid-cursor 自动刷新替换。 |
 | 文档 | docs/03 §6.11/§6.13/§6.38 与总览表标注旧 defaults/llm-providers POST/probe/market indexes 已关闭 409 并指向 §6.38；auditRead 动态；docs/04 市场章节标注关闭；docs/02、05、07 同步。 |
+
+### 6.10 T12 验收收口（#250 / #231）
+
+| 项目 | 内容 |
+|---|---|
+| G1/G2 入口与徽标 | `issue106_host_settings_view_test` 入口副标题「查看或修改这台电脑的 DSH 设置」；`issue245_host_settings_v2_test` 列表/行级徽标按 anyWrite+可写性（可修改/只读/部分不可用/专用/电脑端）；`issue249_host_settings_audit_test` 新增 T12 G2 列表/行级/插件归属（宿主缺归属不伪造、anyWrite=false 不宣称可修改）；Node `host-settings-write` 新增 T12 列表投影断言（namespace writable/pluginId、describe pluginId、专用项不可写）；`host-settings-v2` reader 字段新增。 |
+| G3 保存条/放弃/离开 | `issue246_host_settings_write_test` 新增 T12 G3 320dp+2.0x+深色+220dp viewInsets：保存条不在 Scrollable 内、位于 SafeArea、底边≤键盘上方；`N 项未保存` + 放弃 + 保存；T12 G3/G5 放弃对话：保存条放弃/返回均确认，继续编辑保留草稿，放弃修改清空并恢复当前值；`_runPrepare` 等 T8/T9/T10 回归。 |
+| G4 diff 确认 | T12 G4 Widget：标题「确认修改 N 项设置」、目标电脑/DSH、生效说明「保存后立即生效（以电脑端为准）」、敏感必选文案「我已了解风险，仍要修改」、主按钮「确认修改敏感设置」/普通「确认保存」。 |
+| G5 409 冲突 | T12 G5 Widget：标题「电脑端设置已更新」、逐字段卡片「电脑端当前：old-title / 我的草稿：my-conflict-draft」、密钥清空提示、动作顺序重新加载→保留草稿→用我的草稿覆盖、无「显式覆盖」、重载放弃确认取消回弹层、确认清空草稿并加载新视图；既有 T8 409 keep/reload/overwrite 断言更新（reload 先确认、丢弃草稿；overwrite 保留普通草稿）；T10 secret 冲突回归。 |
+| G6 未知结果 | T12 G6 Widget：网络异常→自动 describe 重建基线（describeCalls≥2）、草稿与当前值一致时显示「当前值与你的草稿一致，但无法确认本次保存成功」、无已保存/未保存提示/放弃按钮、禁写、不自动重试；差异时保留普通草稿并显示未知；T10 密钥未知自动重读+清输入+无已生效提示（issue246 既有 T10 断言补充 describeCalls/无 write-notice）；既有未知结果手动刷新回归。 |
+| G8/G9/T11 口径 | G8：自由 dict 不可达/只读、无安全 variants union 只读、const union 枚举（T9 测试保持，不宣称 dict 可写）；G9：筛选「全部/已覆盖/有覆盖继承」来源口径（`issue106`/`issue246` 既有筛选测试保持）；T11 审计/专页只读/旧宿主降级测试保持（issue249/issue245/issue106/Host Node）。 |
+| 视觉/真机证据边界 | Widget 通过仅证明逻辑/布局无溢出与文案/弹层结构，不替代 S01–S21 真机截图、K01–K09 真机观察、真实 DSH 宿主/LAN/TLS/插件环境；#250 note 必须逐项列出未验证原因与风险，禁止把模拟/Widget 记为真机通过。本轮环境无真机/真实宿主/真实键盘/TalkBack/LAN 条件，未验证项均在 #250 记录。 |
+
+### 6.11 T12 代码复核修复测试补充（#250，ui-designer-3 + reviewer-20）
+
+| 复核项 | 新增/更新证据 |
+|---|---|
+| 风险码/applies 本地化 | issue246 新增 P1 测试：diff/敏感确认风险码中文映射、未知码通用文案、原始码不出现；非 live `reloadPlugin`/`restartHost`/`reconnect`/`unknown` 遍历只读提示/无编辑控件/无保存条/无内部码、仅电脑端+只读；issue245 模型测试映射函数；issue249 列表非 live 行「仅电脑端」+「只读」。 |
+| 409 无 view 先重读 | issue246 新增 Completer 延迟：重读完成前冲突弹层不存在；完成后「电脑端当前」为最新值而非旧值；重读失败显示 reload-failed、不弹冲突、不标旧值/保留草稿。既有 T8/T10/T12 G5 更新（重读次数、reload 复用预读、密钥重载无需重复确认、当前值取最新）。 |
+| 冲突密钥分支/覆盖禁用 | issue246 新增仅密钥冲突：`conflict-field-0` 显示当前已设置 vs 草稿替换密钥（输入已清空），覆盖按钮禁用并提示重输；重载不重复放弃确认、不重放密钥。 |
+| 竞态/刷新禁写/保存中返回 | issue246 新增自动重读 Completer：期间刷新按钮 onPressed=null，完成后恢复；手动刷新延迟期间新编辑使旧刷新响应被丢弃、草稿保留；保存中系统返回弹 SnackBar「保存尚未结束」，有草稿系统返回弹放弃确认，取消保留草稿。 |
+| pluginId 白名单/详情显示 | `host-settings-write.test.mjs` 新增非法包名遍历（file:/C:/../多斜杠/.. /冒号/大写）省略；App 模型白名单测试；issue246 详情显示插件归属、缺失不伪造。 |
+| 可访问性/响应式/PopScope | issue246 新增 422 错误 liveRegion 祖先、横幅文本 liveRegion、错误字段自动聚焦、字段 Semantics 含当前值/来源、弹层焦点进入；320dp+2.0x+深色冲突/密钥确认弹层与 1.5x 确认无溢出；`handlePopRoute` 系统返回放弃确认/保存中提示；确认过期文案测试。 |
+| G2 徽标回落/审计设备 | issue249 新增缺 writable 回落 anyWrite（顶部+行级）与 anyWrite=false 只读；行级投影失败/非 live/专用只读及顶部部分不可用；审计 deviceAlias 显示/缺失诚实占位；issue245 模型 nullable writable/deviceAlias 白名单。 |
+| 真机边界 | 仍无真机/真实宿主/真实键盘/TalkBack/系统字体环境；S01–S21 与 K01–K09 继续如实未验证，无落盘真机截图，不伪造通过。 |

@@ -12,6 +12,50 @@ import 'l10n.dart';
 
 enum HostSettingV2Source { user, inherited, schemaDefault, unknown }
 
+String? hostSettingV2SafePluginId(Object? raw) {
+  if (raw is! String) return null;
+  final text = raw.trim();
+  if (text.isEmpty || text.length > 200) return null;
+  // npm 包名白名单：可选 @scope/，仅允许小写字母/数字/._-，最多一个斜杠，禁止 ..、:、//、路径分隔符。
+  if (text.contains('..') || text.contains(':') || text.contains('\\')) return null;
+  final match = RegExp(r'^(?:@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0,127}$').firstMatch(text);
+  return match == null ? null : text;
+}
+
+String hostSettingV2AppliesLabel(String applies) => switch (applies) {
+  'reportedLive' || 'live' => L10n.t('保存后立即生效（以电脑端为准）', 'Takes effect immediately after saving (computer authoritative)'),
+  'reloadPlugin' => L10n.t('保存后需重新加载插件后生效；手机端暂不提供修改，请在电脑端操作', 'Takes effect after reloading the plugin; editing is read-only here, change it on the computer'),
+  'restartHost' => L10n.t('保存后需重启电脑端后生效；手机端暂不提供修改，请在电脑端操作', 'Takes effect after restarting the computer host; editing is read-only here, change it on the computer'),
+  'reconnect' => L10n.t('保存后需重新连接电脑端后生效；手机端暂不提供修改，请在电脑端操作', 'Takes effect after reconnecting to the computer; editing is read-only here, change it on the computer'),
+  _ => L10n.t('生效方式未知；手机端暂不提供修改，请在电脑端操作', 'Effect timing unknown; editing is read-only here, change it on the computer'),
+};
+
+bool hostSettingV2AppliesLive(String applies) => applies == 'reportedLive' || applies == 'live';
+
+String hostSettingV2RiskReasonLabel(String code) => switch (code) {
+  'thirdPartyUnclassified' => L10n.t('未知第三方设置，按敏感处理', 'Unclassified third-party setting; treated as sensitive'),
+  'packageUnverified' => L10n.t('插件来源/包未验证，按敏感处理', 'Plugin package could not be verified; treated as sensitive'),
+  'writeIdentityUnproven' => L10n.t('写入身份/归属未能验证，按敏感处理', 'Write identity/ownership could not be verified; treated as sensitive'),
+  'secret' => L10n.t('密钥/凭据字段只写不回显，请确认目标字段', 'Secret/credential field is write-only; confirm the target field'),
+  'credentialRef' => L10n.t('凭据引用仅按受管映射写入', 'Credential reference writes only through the managed mapping'),
+  'unsetOverride' => L10n.t('恢复继承/移除覆盖可能回落到继承或其他来源', 'Restoring inherited/removing the override may fall back to another source'),
+  'insecureTransport' => L10n.t('当前为局域网明文传输，可能被窃听', 'Plaintext LAN transport may be eavesdropped'),
+  'businessObject' => L10n.t('业务对象设置，按敏感处理', 'Business-object setting; treated as sensitive'),
+  'dynamicDictUnclassified' => L10n.t('动态字典未分类，按敏感处理', 'Unclassified dynamic dictionary; treated as sensitive'),
+  'hidden' => L10n.t('隐藏设置项，按敏感处理', 'Hidden setting; treated as sensitive'),
+  _ => L10n.t('存在未列明的敏感风险，已按敏感处理', 'Unlisted sensitive risk; treated as sensitive'),
+};
+
+String hostSettingV2RiskReasonLabels(List<String> reasons) {
+  final seen = <String>{};
+  final labels = <String>[];
+  for (final reason in reasons) {
+    final label = hostSettingV2RiskReasonLabel(reason);
+    if (seen.add(label)) labels.add(label);
+  }
+  return labels.join(' · ');
+}
+
 String hostSettingV2SourceLabel(HostSettingV2Source source) => switch (source) {
   HostSettingV2Source.user => L10n.t('用户覆盖', 'Overridden'),
   HostSettingV2Source.inherited => L10n.t('组合默认', 'Composed'),
@@ -638,6 +682,8 @@ class HostSettingV2Namespace {
   final String applies;
   final String editor;
   final String desktopUi;
+  final String pluginId;
+  final bool? writable;
   final String readOnlyReason;
   final int fieldCount;
   final int overrideCount;
@@ -651,6 +697,8 @@ class HostSettingV2Namespace {
     this.applies = 'unknown',
     this.editor = 'dynamic',
     this.desktopUi = 'unknown',
+    this.pluginId = '',
+    this.writable,
     this.readOnlyReason = '',
     this.fieldCount = 0,
     this.overrideCount = 0,
@@ -682,6 +730,8 @@ class HostSettingV2Namespace {
       applies: (json['applies'] as String?)?.trim() ?? 'unknown',
       editor: editor,
       desktopUi: desktopUi,
+      pluginId: hostSettingV2SafePluginId(json['pluginId'] ?? json['plugin']) ?? '',
+      writable: json['writable'] is bool ? json['writable'] as bool : null,
       readOnlyReason: (json['readOnlyReason'] as String?)?.trim() ?? '',
       fieldCount: (json['fieldCount'] as num?)?.toInt() ?? 0,
       overrideCount: (json['overrideCount'] as num?)?.toInt() ?? 0,
@@ -751,6 +801,7 @@ class HostSettingV2View {
   final String applies;
   final String editor;
   final String desktopUi;
+  final String pluginId;
   /// 投影完整性诊断，不是写授权；本切片不消费它开启任何写入口。
   final bool complete;
   final String readOnlyReason;
@@ -766,6 +817,7 @@ class HostSettingV2View {
     this.applies = 'unknown',
     this.editor = 'dynamic',
     this.desktopUi = 'unknown',
+    this.pluginId = '',
     this.complete = false,
     this.readOnlyReason = '',
     this.fields = const [],
@@ -811,6 +863,7 @@ class HostSettingV2View {
               ? 'desktop'
               : 'dynamic',
       desktopUi: (view['desktopUi'] as String?)?.trim() == 'known' ? 'known' : 'unknown',
+      pluginId: hostSettingV2SafePluginId(view['pluginId'] ?? view['plugin']) ?? '',
       complete: view['complete'] == true,
       readOnlyReason: (view['readOnlyReason'] as String?)?.trim() ?? '',
       fields: fields,
@@ -1128,6 +1181,7 @@ class HostSettingV2AuditEntry {
   final String requestId;
   final int? revisionBefore;
   final int? revisionAfter;
+  final String deviceAlias;
   final String reasonCode;
 
   const HostSettingV2AuditEntry({
@@ -1140,6 +1194,7 @@ class HostSettingV2AuditEntry {
     required this.requestId,
     this.revisionBefore,
     this.revisionAfter,
+    this.deviceAlias = '',
     this.reasonCode = '',
   });
 
@@ -1178,6 +1233,8 @@ class HostSettingV2AuditEntry {
     final after = revisionOf('revisionAfter');
     final rawReason = json['reasonCode'];
     final reason = rawReason is String && RegExp(r'^[a-z][a-z0-9-]{0,47}$').hasMatch(rawReason) ? rawReason : '';
+    final rawAlias = json['deviceAlias'];
+    final alias = rawAlias is String && RegExp(r'^[A-Za-z0-9_.-]{1,64}$').hasMatch(rawAlias) ? rawAlias : '';
     return HostSettingV2AuditEntry(
       id: id,
       at: at,
@@ -1188,6 +1245,7 @@ class HostSettingV2AuditEntry {
       requestId: requestId,
       revisionBefore: before,
       revisionAfter: after,
+      deviceAlias: alias,
       reasonCode: reason,
     );
   }
