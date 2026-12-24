@@ -478,7 +478,9 @@ test("secret / credential-ref：只给 configured，不含 value/default/inherit
 	assert.equal(key.role, "secret");
 	assert.equal(key.configured, true);
 	assert.equal(ref.role, "credential-ref");
-	assert.equal(ref.configured, false);
+	// 真实 DSH 0.3.0-rc.4 的 describe.secrets 侧车只为 role=secret 生成，不含 credential-ref；
+	// 直接 reader 投影无法同步调用 credentials.describe，configured 必须为 null，HTTP describe 路由再异步补全。
+	assert.equal(ref.configured, null);
 	for (const field of [key, ref]) {
 		for (const forbidden of ["value", "defaultValue", "inheritedValue", "source", "hasUserOverride", "length", "masked", "ref"]) {
 			assert.equal(Object.hasOwn(field, forbidden), false, `${field.path.join(".")} 不得含 ${forbidden}`);

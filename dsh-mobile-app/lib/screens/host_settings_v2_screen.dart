@@ -735,6 +735,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       controller.dispose();
     }
     _secretControllers.clear();
+    _secretDrafts.clear();
   }
 
   void _resetStructuredControllers(String prefix) {
@@ -802,6 +803,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   void _pruneDraftsFor(HostSettingV2View view) {
     final paths = _fieldByPath(view);
     _drafts.removeWhere((key, _) => !paths.containsKey(key));
+    _secretDrafts.removeWhere((key, _) => !paths.containsKey(key));
   }
 
   bool get _baseControlsEnabled =>
@@ -1695,7 +1697,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final draft = _secretDrafts[pathKey];
     final isCredential = field.isCredentialRef;
     final canSet = field.allowedOps.contains('set');
-    final canUnset = field.allowedOps.contains('unset') && field.configured == true;
+    // 清除入口按宿主 allowedOps/writable 能力显示，不以 configured==true 为唯一门禁（真实宿主状态可为 null 或来自回退来源）。
+    final canUnset = field.allowedOps.contains('unset');
     final errorCode = _fieldErrors[field.fieldId];
     return Column(
       key: ValueKey('host-settings-v2-secret-editor-${field.fieldId}'),
@@ -2193,7 +2196,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     if (view == null || _saving) return;
     if (!field.writable ||
         !field.allowedOps.contains('unset') ||
-        field.configured != true ||
         !_controlsEnabledFor(field)) {
       return;
     }

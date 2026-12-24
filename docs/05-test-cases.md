@@ -513,3 +513,15 @@
 | 路由/限流/体积/鉴权 | `/secret`、`/credential` 仅 POST（GET 405）、错误 token 401、非 JSON 415、非法 JSON 400、超 65536 413；每来源 5 次/分钟第 6 次 429 + `retry-after:60`；独立于通用 prepare/mutate 限流桶；预检/提交均显式 token/no-store |
 | App 密钥/凭据控件 | `dsh-mobile-app/test/issue246_host_settings_write_test.dart` 新增 T10：能力模型 `secretWrite/credentialWrite` optedIn/secureTransport 解析；LAN opt-in 横幅与确认弹层二次确认、密码框 obscureText/禁选择、留空/空白不写、预检不含值、强确认勾选后提交且不回显值/成功后输入清空；能力关闭不显示密码/清除控件；清除独立确认弹层说明回落、需强勾选、unset 提交；credential 清除后 `fallbackRemaining`/configured 仍 true 提示；接口拒绝字段错误、输入清空、无值泄漏；320dp+2.0x+深色 opt-in 横幅/控件无溢出 |
 | 回归/证据 | 定向 Node settings 4 文件（含 T10 4 用例）通过；定向 App settings 4 文件通过；T7/T8/T9 回归保持通过；六门 verify 全绿 + selftest 301/0 + actionlint |
+
+### 6.6 T10 复审修复（#248）
+
+| 项目 | 内容 |
+|---|---|
+| 真实宿主/状态 | credential-ref 真实 DSH 0.3.0-rc.4 形状（secrets 侧车不含 credential-ref）；HTTP describe 异步 enrichCredentialView 从 credentials.describe(ref) 回填 configured；set 后 configured=true、unset 后 describe configured=false；直接 reader 投影保持 null（T7 测试同步）；App configured=null 显示“未知”且按 allowedOps 仍显示清除入口 |
+| 身份/范围/base 回退 | credential 策略 entry 要求 source+packageName+entryId+allowedRefs；错误包名/缺 configEditor/缺 startedBundles/metadata-only 非 embedded insert → `credential-identity-unproven` 只读 + 403 零 credentials 写；允许范围外 ref → `credential-ref-out-of-scope` 403；base-only ref 不回退猜测 → `credential-ref-unresolved` 403 |
+| 共享引用完整证明 | 目标/其他 namespace 投影 complete=false（hidden）、非法/重复目录项、投影失败 → 403 `credential-shared-unconfirmed`；完整扫描后同 ref 计数≠1 → `credential-shared-ref`；零 credentials 写；既有共享 ref 双字段拒绝保持 |
+| secret 清除证明 | unset 需 `configured===true` + 用户层 own-property 覆盖证明（内部 userOverride）；继承-only（base 有 apiKey、user 空）→ 403 `override-unproven` 零 mutate/零审计；configured=null → `configured-unknown` |
+| 并发幂等/审计 | 两票据同 requestId 并发提交 secret 与 credential：锁内同步 claim 仅一方 200/一次写、另一方 409 request-reused；credential 写异常只记 1 条 unknown 审计；credential 已生效但审计终态锁失败 → 503 audit-unavailable + result:applied + refreshRequired:true，保留 pending、不伪报未执行；映射/凭据回读失败返回 refreshRequired |
+| 预检/限流/畸形 | 无 ticket 预检携带 value → 400 malformed 且响应/审计无值；预检与执行共用每来源 5/min+全局限制（第 6 次 429）；无 ticket 畸形/415/413/非法 JSON/无 ticket 字段错误不写审计；带 ticket/confirmation 解析畸形按 rejected；App 刷新/重载清空密钥输入与 `_secretDrafts`，刷新后点保存不发请求/不写旧值 |
+| 回归/证据 | Node settings 4 文件通过（T10 负例/并发热/审计测试新增）；App settings 4 文件通过（issue246 T10 8 用例）；T7/T8/T9 回归通过；六门 verify/selftest/actionlint 记录于 task-10 交付证据 |

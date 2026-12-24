@@ -1929,7 +1929,7 @@ void main() {
       hasValue: false,
       value: null,
       writable: true,
-      configured: true,
+      configured: null,
       allowedOps: const ['set', 'unset'],
     );
     final fake = _FakeWriteDataSource(_view(fields: [field]));
@@ -1961,6 +1961,8 @@ void main() {
       };
     };
     await _pump(tester, fake, caps: _caps(credentialWrite: true));
+    expect(find.text('未知'), findsOneWidget, reason: 'configured=null 显示未知状态');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-clear-f_search_ref')), findsOneWidget, reason: '清除入口按 allowedOps/可写状态显示，不以 configured==true 为唯一门禁');
     final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_search_ref'));
     await _reveal(tester, input);
     expect(tester.widget<TextField>(input).obscureText, isTrue);
@@ -2108,6 +2110,49 @@ void main() {
       find.byKey(const ValueKey('host-settings-v2-secret-clear-f_cred'), skipOffstage: false),
       findsOneWidget,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 刷新/重载清空密钥草稿：输入密钥后刷新，保存不发请求/不写旧值', (tester) async {
+    const stale = 'STALE-SECRET-AFTER-REFRESH';
+    final field = _field(
+      id: 'f_api',
+      path: const ['apiKey'],
+      title: 'API 密钥',
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [field]));
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, stale);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsOneWidget);
+    fake.capsHandler = () => _caps(secretWrite: true);
+    final refresh = find.byKey(const ValueKey('host-settings-v2-detail-refresh'));
+    await _reveal(tester, refresh);
+    await tester.tap(refresh);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    final afterInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, afterInput);
+    expect(tester.widget<TextField>(afterInput).controller!.text, isEmpty, reason: '刷新后旧密钥输入被清空');
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    if (save.evaluate().isNotEmpty) {
+      await _reveal(tester, save);
+      await tester.tap(save);
+      await tester.pump();
+    }
+    expect(fake.secretCalls, 0, reason: '刷新后不得再提交旧密钥草稿');
+    expect(fake.secretBodies, isEmpty);
+    expect(find.byWidgetPredicate((widget) => widget is Text && (widget.data ?? '').contains(stale)), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
