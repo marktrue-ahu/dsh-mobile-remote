@@ -2,7 +2,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHostSettingsAuditStore, settingsAuditPath } from "../lib/settings/host-settings-audit.js";
@@ -179,4 +180,110 @@ test("审计查询留存：超 90 天终态不展示；活跃旧 pending 内部�
 		const after = store.query({ limit: 50, authContext: "caller-A" });
 		assert.deepEqual(after, { ok: false, status: 503, error: "audit-unavailable" });
 	}, clock);
+});
+
+test("审计 500 pending 容量边界：第 501 个 begin 拒绝新写但已有 pending 仍可 finish；不关闭存储", async () => {
+	await withStore(async ({ store }) => {
+		const ids = [];
+		for (let i = 0; i < 500; i += 1) {
+			ids.push(store.begin({ ...entry({ requestId: rid(300 + (i % 100)) }), source: "mobile" }).id);
+		}
+		assert.equal(ids.length, 500);
+		assert.throws(() => store.begin({ ...entry({ requestId: rid(999) }), source: "mobile" }), /capacity/, "500 活跃 pending 满额必须拒绝新写");
+		assert.equal(store.status().available, true, "容量拒绝不得关闭审计/存储");
+		const finished = store.finish(ids[0], { result: "applied", revisionAfter: 1 });
+		assert.equal(finished.result, "applied", "已有 pending 仍可 finish");
+		const next = store.begin({ ...entry({ requestId: rid(998) }), source: "mobile" });
+		assert.ok(next.id, "释放一个 pending 名额后允许新写");
+		const raw = store.query({ limit: 100, authContext: "caller-A" });
+		assert.equal(raw.ok, true);
+		assert.equal(raw.items.length, 100);
+	});
+});
+
+test("审计 DTO 严格校验：非 UUID id 跳过、非安全整数 revision 省略、非可信静态路径/动态值折叠 unknown，可信静态/`*`/unknown 保留", async () => {
+	await withStore(async ({ store, profileDir, clock }) => {
+		const at = new Date(clock.t).toISOString();
+		const raw = {
+			version: 1,
+			records: [
+				{
+					id: "not-uuid",
+					at,
+					source: "mobile",
+					ns: "aten-notes",
+					fields: [{ pathTemplate: "title", action: "set" }],
+					result: "applied",
+					requestId: rid(700),
+				},
+				{
+					id: "123e4567-e89b-42d3-a456-426614174777",
+					at,
+					source: "mobile",
+					ns: "aten-notes",
+					fields: [
+						{ pathTemplate: "title", action: "set" },
+						{ pathTemplate: "providers.*.displayName", action: "set" },
+						{ pathTemplate: "*", action: "unset" },
+						{ pathTemplate: "unknown", action: "set" },
+						{ pathTemplate: "accounts.alice", action: "set" },
+						{ pathTemplate: "providers.deepseek.rawAccount", action: "unset" },
+					],
+					result: "applied",
+					requestId: rid(701),
+					revisionBefore: 9007199254740992,
+					revisionAfter: 4,
+				},
+			],
+			owners: {},
+		};
+		await writeFile(settingsAuditPath(profileDir), JSON.stringify(raw), { mode: 0o600 });
+		const res = store.query({ limit: 10, authContext: "caller-A" });
+		assert.equal(res.ok, true);
+		assert.equal(res.items.length, 1, "非 UUID id 记录不得输出");
+		const item = res.items[0];
+		assert.equal(item.id, "123e4567-e89b-42d3-a456-426614174777");
+		assert.equal(item.revisionBefore, undefined, "非安全整数 revision 不得输出");
+		assert.equal(item.revisionAfter, 4);
+		assert.deepEqual(item.fields.map((f) => f.pathTemplate), [
+			"title", "providers.*.displayName", "*", "unknown", "unknown", "unknown",
+		]);
+		assert.equal(JSON.stringify(res).includes("alice"), false);
+		assert.equal(JSON.stringify(res).includes("rawAccount"), false);
+	});
+});
+
+test("审计游标进程重启：独立 Node 进程生成游标，新进程（不同 kid/签名密钥）返回 410 cursor-expired", async () => {
+	const profileDir = await mkdtemp(join(tmpdir(), "dsh-mobile-audit-restart-"));
+	const moduleUrl = new URL("../lib/settings/host-settings-audit.js", import.meta.url).href;
+	const script = `
+	const { createHostSettingsAuditStore } = await import(process.env.AUDIT_MODULE_URL);
+	const store = createHostSettingsAuditStore({ profileDir: process.env.AUDIT_PROFILE_DIR });
+	let sid = process.env.AUDIT_MODE === "create";
+	if (sid) {
+		for (let i = 0; i < 3; i += 1) store.record({ ns: "aten-notes", fields: [{ pathTemplate: "title", action: "set" }], requestId: "123e4567-e89b-42d3-a456-42661417400" + i, source: "mobile", result: "applied" });
+		const q = store.query({ limit: 1, authContext: "caller-A" });
+		process.stdout.write(JSON.stringify({ cursor: q.nextCursor, kid: q.nextCursor.split(".")[0], count: q.items.length }));
+	} else {
+		const q = store.query({ limit: 1, cursor: process.env.AUDIT_CURSOR, authContext: "caller-A" });
+		process.stdout.write(JSON.stringify(q));
+	}
+	store.close();
+	`;
+	try {
+		const created = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+			env: { ...process.env, AUDIT_MODE: "create", AUDIT_MODULE_URL: moduleUrl, AUDIT_PROFILE_DIR: profileDir },
+			encoding: "utf8",
+		}));
+		assert.equal(created.count, 1);
+		assert.match(created.kid, /^[0-9a-f]{16}$/);
+		assert.match(created.cursor, /^[0-9a-f]{16}\./);
+		const resumed = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+			env: { ...process.env, AUDIT_MODE: "resume", AUDIT_MODULE_URL: moduleUrl, AUDIT_PROFILE_DIR: profileDir, AUDIT_CURSOR: created.cursor },
+			encoding: "utf8",
+		}));
+		assert.deepEqual(resumed, { ok: false, status: 410, error: "cursor-expired" }, "旧进程 kid/签名密钥必须按 410 过期处理，不得 400 或恢复旧快照");
+	} finally {
+		await rm(profileDir, { recursive: true, force: true }).catch(() => {});
+	}
 });

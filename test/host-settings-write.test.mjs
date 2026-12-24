@@ -1560,7 +1560,7 @@ test("策略身份与锁内复核：包/entry 身份变化必须重新 prepare�
 		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(765), ops: [{ op: "set", fieldId: title.fieldId, value: "dedicated-race" }] });
 		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 		assert.equal(prep.status, 200);
-		providers = [{ settingsNs: "aten-notes" }];
+		providers = [{ provider: "custom", settingsNs: "aten-notes" }];
 		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(res.status, 403, JSON.stringify(res.body));
 		assert.equal(res.body.error, "policy-denied");
@@ -1803,7 +1803,7 @@ test("P2-1 动态专用页目录 fail-closed：llm 缺失/抛错/非数组→503
 		const body = prepareBody({ epoch: caps.epoch, requestId: requestId(832), ops: [{ op: "set", fieldId: title.fieldId, value: "dedicated-race" }] });
 		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: title.fieldId }] } });
 		assert.equal(prep.status, 200);
-		providers = [{ settingsNs: "aten-notes" }];
+		providers = [{ provider: "custom", settingsNs: "aten-notes" }];
 		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(res.status, 403, JSON.stringify(res.body));
 		assert.equal(res.body.error, "policy-denied");
@@ -3889,7 +3889,9 @@ test("T11 审计查询路由：鉴权/方法/no-store/筛选/分页/非法参数
 test("T11 单一入口安全收口：旧专用写/探测路由 409；通用 prepare/mutate/secret/credential 拒绝静态+动态专页 ns；目录失败不模糊回退", async () => {
 	const provider = {
 		id: "deepseek-official",
+		provider: "deepseek-official",
 		name: "DeepSeek",
+		displayName: "DeepSeek",
 		settingsNs: "llm-deepseek",
 		settingsPath: ["providers", "deepseek"],
 	};
@@ -3967,5 +3969,143 @@ test("T11 单一入口安全收口：旧专用写/探测路由 409；通用 prep
 		const mut = await call("/host-settings/v2/mutate", { body: { ...prepareBody({ epoch: caps.epoch, ns: "aten-notes", expectedRevision: 1, ops: [{ op: "set", fieldId: "f_placeholder", value: "x" }] }), ticket: "placeholder-ticket", confirmation: "strong" } });
 		assert.equal(mut.status, 503, JSON.stringify(mut.body));
 		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("T11 目录严格校验与 llm-providers：GET 不返回 apiKeyRef；目录畸形/失败 fail-closed（503/只读）", async () => {
+	const refSentinel = "REF_SENTINEL_T11_APIKEY";
+	const profileSettings = {
+		describe: () => [
+			{ ns: "llm-custom", value: { providers: { deepseek: { baseURL: "https://api.deepseek.com", apiKeyEnv: refSentinel } } } },
+		],
+	};
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek" }]; },
+		async listConfigurableProviders() {
+			return [{ provider: "deepseek-official", displayName: "DeepSeek", settingsNs: "llm-custom", settingsPath: ["providers", "deepseek"] }];
+		},
+	};
+	const creds = fakeCredentials({ refs: { [refSentinel]: { configured: true, source: "file", writable: true } } });
+	await withHarness({ settings: profileSettings, llm, credentials: creds }, async ({ call }) => {
+		const res = await call("/llm-providers", { method: "GET" });
+		assert.equal(res.status, 200, res.raw);
+		const row = res.body.providers.find((item) => item.id === "deepseek-official");
+		assert.equal(row.keyConfigured, true);
+		assert.equal(row.keyWritable, true);
+		assert.equal(Object.hasOwn(row, "apiKeyRef"), false, "GET 不得返回引用名");
+		for (const item of res.body.providers) assert.equal(Object.hasOwn(item, "apiKeyRef"), false);
+		assert.equal(res.raw.includes(refSentinel), false, "响应不得含 ref 哨兵");
+		assert.equal(res.raw.includes("apiKeyRef"), false);
+		assert.ok(creds.describeCalls.some((ref) => String(ref).includes(refSentinel)), "宿主内部仍可用 ref 查询 configured/writable");
+	});
+	// 目录含畸形项：不得静默过滤成功；capabilities/describe/namespaces 只读，写通道 503 零副作用
+	const malformedLlm = {
+		async listProviders() { return []; },
+		async listConfigurableProviders() { return [{ provider: "custom", settingsNs: "llm-custom" }, { bad: true }]; },
+	};
+	await withHarness({ rows: [secretRow({ ns: "aten-notes" })], llm: malformedLlm }, async ({ call, settings }) => {
+		const providers = await call("/llm-providers", { method: "GET" });
+		assert.equal(providers.status, 503, JSON.stringify(providers.body));
+		assert.equal(providers.body.error, "llm-providers-unavailable");
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.scalarWrite, false);
+		assert.equal(caps.reasons.scalarWrite, "dedicated-directory-unavailable");
+		assert.equal(caps.features.structuredWrite, false);
+		assert.equal(caps.features.secretWrite, false);
+		assert.equal(caps.reasons.secretWrite, "dedicated-directory-unavailable");
+		assert.equal(caps.features.credentialWrite, false);
+		assert.equal(caps.features.auditRead, true, "目录畸形仍不依赖审计可读");
+		const desc = (await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" })).body.view;
+		assert.equal(desc.readOnlyReason, "dedicated-directory-unavailable");
+		assert.equal(desc.fields.every((field) => field.writable === false), true);
+		const nsList = (await call("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+		assert.equal(nsList.find((item) => item.ns === "aten-notes").readOnlyReason, "dedicated-directory-unavailable");
+		const prep = await call("/host-settings/v2/prepare", { body: prepareBody({ epoch: caps.epoch, ns: "aten-notes", expectedRevision: 1, ops: [{ op: "set", fieldId: "f_placeholder" }] }) });
+		assert.equal(prep.status, 503, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "capability-unavailable");
+		const sec = await call("/host-settings/v2/secret", { body: { epoch: caps.epoch, policyVersion: HOST_SETTINGS_V2_POLICY_VERSION, requestId: requestId(1850), ns: "aten-notes", expectedRevision: 1, channel: "secret", slot: { op: "set", fieldId: "f_placeholder" } } });
+		assert.equal(sec.status, 503, JSON.stringify(sec.body));
+		assert.equal(sec.body.error, "capability-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("T11 T10 凭据/密钥写锁内重解析动态专页目录：execute 锁内新增专页拒绝、目录失败 503，零 credentials/settings 写", async () => {
+	// credential：prepare 前目录空；execute 路由读一次空目录，锁内重解析出现目标 ns → 403 零写
+	let phase = "before";
+	let execDirCalls = 0;
+	const llm = {
+		async listConfigurableProviders() {
+			if (phase === "before") return [];
+			execDirCalls += 1;
+			return execDirCalls === 1 ? [] : [{ provider: "custom", settingsNs: "web-deepseek-api" }];
+		},
+	};
+	const creds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), llm, rows: [credentialRow()], credentials: creds }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1860), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		phase = "exec";
+		const res = await call("/host-settings/v2/credential", {
+			body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "LOCK-DEDICATED-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(creds.calls.filter((c) => c.op === "set").length, 0);
+		assert.ok(execDirCalls >= 2, "锁内必须再次解析目录，不沿用锁前集合/路由集合");
+	});
+	// credential：execute 锁内目录抛错 → 503 capability-unavailable 零写
+	let phaseFail = "before";
+	let failDirCalls = 0;
+	const llmFail = {
+		async listConfigurableProviders() {
+			if (phaseFail === "before") return [];
+			failDirCalls += 1;
+			if (failDirCalls === 1) return [];
+			throw new Error("directory-down-in-lock");
+		},
+	};
+	const credsFail = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), llm: llmFail, rows: [credentialRow()], credentials: credsFail }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1861), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 200);
+		phaseFail = "exec";
+		const res = await call("/host-settings/v2/credential", {
+			body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "LOCK-FAIL" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 503, JSON.stringify(res.body));
+		assert.equal(res.body.error, "capability-unavailable");
+		assert.equal(credsFail.calls.filter((c) => c.op === "set").length, 0);
+		assert.ok(failDirCalls >= 2);
+	});
+	// config secret：execute 锁内新增专页目录 → 403 零 settings.mutate
+	let phaseSecret = "before";
+	let secretDirCalls = 0;
+	const llmSecret = {
+		async listConfigurableProviders() {
+			if (phaseSecret === "before") return [];
+			secretDirCalls += 1;
+			return secretDirCalls === 1 ? [] : [{ provider: "custom", settingsNs: "third-party-secret" }];
+		},
+	};
+	const row = secretRow();
+	await withHarness({ ...secretHarnessOptions({ row }), llm: llmSecret }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		const body = t10Body({ epoch: caps.epoch, requestId: requestId(1862), slot: { op: "set", fieldId: apiKey.fieldId } });
+		const prep = await call("/host-settings/v2/secret", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		phaseSecret = "exec";
+		const res = await call("/host-settings/v2/secret", {
+			body: { ...body, slot: { op: "set", fieldId: apiKey.fieldId, value: "LOCK-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.ok(secretDirCalls >= 2, "secret 锁内必须重新解析动态目录");
 	});
 });

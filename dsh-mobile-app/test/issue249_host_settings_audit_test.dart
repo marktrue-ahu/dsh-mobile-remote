@@ -2,6 +2,7 @@
 import 'dart:async';
 
 import 'package:dsh_mobile_app/api.dart';
+import 'package:dsh_mobile_app/host_settings.dart';
 import 'package:dsh_mobile_app/host_settings_v2.dart';
 import 'package:dsh_mobile_app/l10n.dart';
 import 'package:dsh_mobile_app/screens/plugin_market_screen.dart';
@@ -21,12 +22,12 @@ Future<AppStore> _store() async {
   return store;
 }
 
-HostSettingV2Capabilities _caps({bool auditRead = true, bool anyWrite = false}) => HostSettingV2Capabilities(
+HostSettingV2Capabilities _caps({bool auditRead = true, bool anyWrite = false, bool dynamicRead = true}) => HostSettingV2Capabilities(
   valid: true,
   contractVersion: 2,
   epoch: 'epoch-1',
   policyVersion: 6,
-  dynamicRead: true,
+  dynamicRead: dynamicRead,
   scalarWrite: anyWrite,
   structuredWrite: anyWrite,
   secretWrite: false,
@@ -139,7 +140,11 @@ Future<void> _pumpAudit(
   );
 }
 
-Future<void> _pumpList(WidgetTester tester, _FakeV2 fake) async {
+Future<void> _pumpList(
+  WidgetTester tester,
+  _FakeV2 fake, {
+  Future<HostSettingsView> Function()? legacyLoader,
+}) async {
   await tester.binding.setSurfaceSize(const Size(390, 844));
   addTearDown(() => tester.binding.setSurfaceSize(null));
   final store = await _store();
@@ -149,7 +154,7 @@ Future<void> _pumpList(WidgetTester tester, _FakeV2 fake) async {
       theme: DshTheme.light(),
       home: MediaQuery(
         data: const MediaQueryData(size: Size(390, 844)),
-        child: HostSettingsV2Screen(store: store, dataSource: fake, auditSource: fake),
+        child: HostSettingsV2Screen(store: store, dataSource: fake, auditSource: fake, legacyLoader: legacyLoader),
       ),
     ),
   );
@@ -188,6 +193,20 @@ void main() {
     expect(hostSettingV2AuditResultLabel('unknown'), contains('结果未知'));
     expect(HostSettingV2AuditEntry.fromJson({'id': 'x', 'at': 'bad-time'}), isNull);
     expect(HostSettingV2AuditEntry.fromJson({'id': 'x', 'result': 'not-a-result'}), isNull);
+    final futureResult = HostSettingV2AuditEntry.fromJson({
+      'id': 'future-entry',
+      'at': '2026-12-24T08:00:00.000Z',
+      'source': 'mobile',
+      'ns': 'aten-notes',
+      'fields': [
+        {'pathTemplate': 'title', 'action': 'set'},
+      ],
+      'result': 'future-state',
+      'requestId': '123e4567-e89b-42d3-a456-426614174001',
+    });
+    expect(futureResult, isNotNull, reason: '未知 result 枚举不得整页 fail-closed');
+    expect(futureResult!.result, 'future-state');
+    expect(hostSettingV2AuditResultLabel(futureResult.result), '未知');
     expect(() => HostSettingV2AuditPage.fromJson({'ok': true, 'contractVersion': 2, 'items': [], 'nextCursor': null}), throwsFormatException);
     final page = HostSettingV2AuditPage.fromJson({
       'ok': true,
@@ -221,6 +240,32 @@ void main() {
     final noAudit = _FakeV2(caps: _caps(auditRead: false), namespaces: [_ns('aten-notes')]);
     await _pumpList(tester, noAudit);
     expect(find.byKey(const ValueKey('host-settings-v2-audit-entry')), findsNothing);
+  });
+
+  testWidgets('T11 auditRead=true 且 dynamicRead=false：旧只读页仍可达修改记录入口', (tester) async {
+    final fake = _FakeV2(
+      caps: _caps(auditRead: true, dynamicRead: false),
+      auditHandler: (limit, cursor) async => _page([_entry('legacy-entry')]),
+    );
+    await _pumpList(tester, fake, legacyLoader: () async => const HostSettingsView(
+      supported: true,
+      complete: true,
+      whitelistVersion: 1,
+      generatedAt: '2026-12-24T08:00:00.000Z',
+      dshVersion: '0.2.2',
+      pluginVersion: '3.5.0',
+      groups: [],
+      namespaces: [],
+    ));
+    final entry = find.byKey(const ValueKey('host-settings-v2-audit-entry'));
+    expect(entry, findsOneWidget, reason: '动态发现关闭但审计可读时入口仍需可达');
+    await tester.scrollUntilVisible(entry, 200, scrollable: find.byType(Scrollable).first);
+    await tester.tap(entry);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-audit-item-legacy-entry')), findsOneWidget);
+    expect(fake.auditCalls, 1);
   });
 
   testWidgets('T11 修改记录页：加载/空/503失败重试/刷新；说明含 500/90 且无值', (tester) async {
@@ -276,6 +321,7 @@ void main() {
           _entry('a2', result: 'pending'), // 重复 id 去重
           _entry('a3', result: 'unknown', requestId: '123e4567-e89b-42d3-a456-426614174003'),
           _entry('a4', result: 'failed', reasonCode: 'host-error'),
+          _entry('a5', result: 'future-state'),
         ]);
       }
       if (pageNo == 3) {
@@ -298,7 +344,9 @@ void main() {
     expect(find.byKey(const ValueKey('host-settings-audit-item-a2')), findsOneWidget);
     expect(find.byKey(const ValueKey('host-settings-audit-item-a3')), findsOneWidget);
     expect(find.byKey(const ValueKey('host-settings-audit-item-a4')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-audit-item-a5')), findsOneWidget);
     expect(find.textContaining('旧记录'), findsOneWidget);
+    expect(find.text('未知'), findsOneWidget, reason: '未知 result 枚举保守显示未知，不整页失败');
     expect(find.byKey(const ValueKey('host-settings-v2-audit-load-more')), findsNothing);
     // 展开详情显示来源/请求ID/结果码，不含值
     final a3 = find.byKey(const ValueKey('host-settings-audit-item-a3'));
@@ -336,6 +384,58 @@ void main() {
     expect(actions.saveIndexes, isNull);
     expect(actions.canWrite, isFalse);
     expect(actions.loadIndexes, isNotNull);
+  });
+
+  testWidgets('T11 修改记录请求序号/generation：刷新忽略过期加载更多响应；400 invalid-cursor 自动从头刷新', (tester) async {
+    // 1) 加载更多挂起期间刷新：旧响应不得覆盖新列表，也不得合并旧项
+    var calls = 0;
+    final slowMore = Completer<HostSettingV2AuditPage>();
+    final fake = _FakeV2(auditHandler: (limit, cursor) {
+      calls += 1;
+      if (calls == 1) return Future.value(_page([_entry('initial')], nextCursor: 'cursor-1'));
+      if (cursor != null) return slowMore.future;
+      return Future.value(_page([_entry('fresh-after-refresh')]));
+    });
+    await _pumpAudit(tester, fake);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final more = find.byKey(const ValueKey('host-settings-v2-audit-load-more'));
+    await tester.scrollUntilVisible(more, 200, scrollable: find.byType(Scrollable).first);
+    await tester.tap(more);
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-audit-refresh')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-audit-item-fresh-after-refresh')), findsOneWidget);
+    slowMore.complete(_page([_entry('stale-more')]));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-audit-item-stale-more')), findsNothing, reason: '过期加载更多响应必须被 generation 忽略');
+    expect(find.byKey(const ValueKey('host-settings-audit-item-fresh-after-refresh')), findsOneWidget);
+    // 2) 加载更多遇到 400 invalid-cursor：自动从首页刷新替换（不整页报错）
+    final invalidFake = _FakeV2(auditHandler: (limit, cursor) async {
+      calls += 1;
+      if (cursor != null) {
+        throw ApiException('invalid cursor', status: 400, code: 'invalid-cursor', body: const {'error': 'invalid-cursor'});
+      }
+      if (calls <= 2) return _page([_entry('old-page')], nextCursor: 'cursor-bad');
+      return _page([_entry('refreshed-after-400')]);
+    });
+    calls = 0;
+    await _pumpAudit(tester, invalidFake);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final more2 = find.byKey(const ValueKey('host-settings-v2-audit-load-more'));
+    await tester.scrollUntilVisible(more2, 200, scrollable: find.byType(Scrollable).first);
+    await tester.tap(more2);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-audit-item-refreshed-after-400')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-audit-item-old-page')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-audit-error')), findsNothing);
+    expect(invalidFake.auditCursors.last, isNull, reason: 'invalid-cursor 也必须从首页刷新');
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('T11 修改记录 320dp + 2.0x + 深色：长字段/结果说明不溢出', (tester) async {

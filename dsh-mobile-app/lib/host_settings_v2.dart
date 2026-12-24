@@ -1095,16 +1095,6 @@ class HostSettingV2AuditField {
   }
 }
 
-const Set<String> _auditResults = {
-  'pending',
-  'unknown',
-  'applied',
-  'conflict',
-  'validation-failed',
-  'rejected',
-  'failed',
-};
-
 String hostSettingV2AuditResultLabel(String result) => switch (result) {
   'pending' => L10n.t('待确认（处理中）', 'Pending (unconfirmed)'),
   'unknown' => L10n.t('结果未知，请刷新核对', 'Outcome unknown; refresh to verify'),
@@ -1175,7 +1165,8 @@ class HostSettingV2AuditEntry {
       if (field == null) return null;
       fields.add(field);
     }
-    if (result is! String || !_auditResults.contains(result)) return null;
+    // 未知结果枚举保守显示“未知”，不整页 fail-closed；缺失/非字符串才拒绝条目。
+    if (result is! String || result.isEmpty || result.length > 64) return null;
     if (requestId is! String || requestId.isEmpty || requestId.length > 64) return null;
     int? revisionOf(String key) {
       final raw = json[key];

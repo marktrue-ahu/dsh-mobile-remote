@@ -547,3 +547,14 @@
 | App 修改记录 | `dsh-mobile-app/test/issue249_host_settings_audit_test.dart`：模型六态+旧 failed 解析/标签、未知字段/额外值忽略、非法响应 fail-closed；列表 auditRead=true 显示入口并可进入、false 隐藏；加载/空/503 失败重试/刷新；分页去重、加载更多、410 cursor-expired 自动从头刷新替换、展开来源/请求 ID/结果码/unknown 提示、仅 applied 显示已应用；320dp+2.0x+深色无溢出；生产 `PluginMarketActions.fromApi` 不注入 saveIndexes |
 | App 现有回归 | `issue245_host_settings_v2_test.dart`：列表 anyWrite=true 显示可修改（旧固定只读断言更新），字段不可写详情仍只读无控件；`issue175_plugin_market_test.dart`：只读/新协议未启用时不显示管理索引/保存/添加/删除入口（旧写测试保留 fake actions 覆盖底层编辑器，生产接线关闭）；T8/T9/T10 设置测试回归 |
 | 回归/证据 | Node settings 4 文件 + audit query + endpoint registry + affected compat/market；App settings 4 文件 + audit + market；六门 verify、selftest、actionlint 记录于 task-11 交付证据。**未交付**：专用页新版 CAS 提交协议与 T12 真机验收 |
+
+### 6.9 T11 复审修复（#249）
+
+| 项目 | 内容 |
+|---|---|
+| 游标 kid/重启 | 游标带进程随机 kid 前缀 + HMAC；独立 Node 子进程生成游标、新进程查询返回 410 `cursor-expired`（不 400）；同进程实例重建/淘汰/5 分钟过期 410；错调用方/错筛选/当前 kid 坏签名 400。App 加载更多遇 410 或 400 `invalid-cursor` 自动从首页刷新替换。 |
+| llm-providers/目录 | GET `/llm-providers` 不返回 `apiKeyRef`（行与 raw 无引用名哨兵，保留 keyConfigured/keyWritable）；`listConfigurableProviders` 目录含畸形项/目录异常 fail-closed：GET `/llm-providers` 503、`/catalog` 503；capabilities 写能力 false + `reasons=dedicated-directory-unavailable`，namespaces/describe readOnlyReason=dedicated-directory-unavailable 且字段不可写，prepare/mutate/secret 503 零写；`normalizeDedicatedResult` 不再静默过滤非法项。 |
+| T10 锁内动态目录 | credential execute 路由读空目录、锁内重解析新增目标 namespace → 403 零 credentials 写；锁内目录抛错 → 503 capability-unavailable 零写；config secret 锁内新增专页 ns → 403 零 settings.mutate；断言 `listConfigurableProviders` 锁内被再次调用。 |
+| 审计容量/DTO | 500 活跃 pending 后第 501 个 begin 抛 capacity 拒绝新写且存储仍 available；已有 pending 可 finish，释放后允许新写。DTO：非 UUID id 跳过、非安全整数 revision 省略、非可信静态路径/动态账号段折叠 `unknown`，`title`/`providers.*.displayName`/`*`/`unknown` 保留。 |
+| App 审计 | 未知 result 枚举解析并显示「未知」不整页失败；`auditRead=true, dynamicRead=false` 旧只读页仍显示修改记录入口并可进入；刷新挂起时过期加载更多响应被 generation 忽略；400 invalid-cursor 自动刷新替换。 |
+| 文档 | docs/03 §6.11/§6.13/§6.38 与总览表标注旧 defaults/llm-providers POST/probe/market indexes 已关闭 409 并指向 §6.38；auditRead 动态；docs/04 市场章节标注关闭；docs/02、05、07 同步。 |

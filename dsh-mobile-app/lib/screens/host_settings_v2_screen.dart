@@ -270,6 +270,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
   bool _refreshing = false;
   bool _legacyMode = false;
   HostSettingV2Capabilities? _caps;
+  bool _auditRead = false;
   List<HostSettingV2Namespace> _items = const [];
   bool _partial = false;
   String _errorKind = '';
@@ -314,9 +315,11 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
       final caps = await _source.fetchCapabilities();
       if (!mounted) return;
       if (!caps.valid) {
+        _auditRead = false;
         _failLoad('invalid', initial: initial);
         return;
       }
+      _auditRead = caps.auditRead;
       if (!caps.dynamicRead) {
         await _enterLegacy(initial: initial);
         return;
@@ -325,6 +328,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
       if (!mounted) return;
       setState(() {
         _caps = caps;
+        _auditRead = caps.auditRead;
         _items = result.items;
         _partial = result.partialError != null;
         _loading = false;
@@ -335,6 +339,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
     } catch (error) {
       if (!mounted) return;
       if (error is ApiException && (error.status == 404 || error.status == 405)) {
+        _auditRead = false;
         await _enterLegacy(initial: initial);
         return;
       }
@@ -573,47 +578,9 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
               ),
               const SizedBox(height: 10),
             ],
-          if (_caps?.auditRead == true) ...[
+          if (_auditRead) ...[
             const SizedBox(height: 6),
-            Material(
-              color: DshColors.surface(context),
-              borderRadius: BorderRadius.circular(12),
-              child: InkWell(
-                key: const ValueKey('host-settings-v2-audit-entry'),
-                borderRadius: BorderRadius.circular(12),
-                onTap: _openAudit,
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(12),
-                    border: Border.all(color: DshColors.line(context)),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.history, size: 20, color: DshColors.ink2(context)),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text(
-                              L10n.t('修改记录', 'Change log'),
-                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              L10n.t('查看通过手机发起的修改（不含设置值或密钥）', 'View changes made from this phone (no values or secrets)'),
-                              style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
-                            ),
-                          ],
-                        ),
-                      ),
-                      Icon(Icons.chevron_right, size: 18, color: DshColors.ink3(context)),
-                    ],
-                  ),
-                ),
-              ),
-            ),
+            _buildAuditEntryTile(context),
           ],
           const SizedBox(height: 4),
           _FooterNote(
@@ -636,6 +603,48 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
                   ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _buildAuditEntryTile(BuildContext context) {
+    return Material(
+      color: DshColors.surface(context),
+      borderRadius: BorderRadius.circular(12),
+      child: InkWell(
+        key: const ValueKey('host-settings-v2-audit-entry'),
+        borderRadius: BorderRadius.circular(12),
+        onTap: _openAudit,
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: DshColors.line(context)),
+          ),
+          child: Row(
+            children: [
+              Icon(Icons.history, size: 20, color: DshColors.ink2(context)),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      L10n.t('修改记录', 'Change log'),
+                      style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      L10n.t('查看通过手机发起的修改（不含设置值或密钥）', 'View changes made from this phone (no values or secrets)'),
+                      style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                    ),
+                  ],
+                ),
+              ),
+              Icon(Icons.chevron_right, size: 18, color: DshColors.ink3(context)),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -674,6 +683,10 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
       if (_legacyStaleKind.isNotEmpty) ...[
         const SizedBox(height: 10),
         _Banner(text: _staleText(_legacyStaleKind), icon: Icons.cloud_off_outlined),
+      ],
+      if (_auditRead) ...[
+        const SizedBox(height: 10),
+        _buildAuditEntryTile(context),
       ],
     ];
     if (!legacy.supported) {

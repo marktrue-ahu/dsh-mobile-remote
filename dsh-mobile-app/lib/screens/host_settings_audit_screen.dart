@@ -90,6 +90,7 @@ class _HostSettingsAuditScreenState extends State<HostSettingsAuditScreen> {
   bool _loadingMore = false;
   bool _refreshing = false;
   String _errorKind = '';
+  int _generation = 0;
 
   @override
   void initState() {
@@ -100,13 +101,17 @@ class _HostSettingsAuditScreenState extends State<HostSettingsAuditScreen> {
   Future<void> _load({required bool refresh, bool initial = false, bool more = false}) async {
     if (!mounted) return;
     if (more && (_loadingMore || _nextCursor == null)) return;
+    final requestId = ++_generation;
     setState(() {
       if (more) {
         _loadingMore = true;
-      } else if (initial) {
-        _loading = true;
       } else {
-        _refreshing = true;
+        _loadingMore = false;
+        if (initial) {
+          _loading = true;
+        } else {
+          _refreshing = true;
+        }
       }
     });
     try {
@@ -114,7 +119,8 @@ class _HostSettingsAuditScreenState extends State<HostSettingsAuditScreen> {
         limit: 50,
         cursor: more ? _nextCursor : null,
       );
-      if (!mounted) return;
+      // 请求序号/generation：刷新或更新的请求已发起时忽略过期响应（含更早的加载更多）。
+      if (!mounted || requestId != _generation) return;
       setState(() {
         _maxRecords = page.maxRecords;
         _maxDays = page.maxDays;
@@ -136,12 +142,16 @@ class _HostSettingsAuditScreenState extends State<HostSettingsAuditScreen> {
         _errorKind = '';
       });
     } catch (error) {
-      if (!mounted) return;
-      final isExpiredCursor = more &&
+      if (!mounted || requestId != _generation) return;
+      final isStaleCursor = more &&
           error is ApiException &&
-          (error.status == 410 || error.code == 'cursor-expired');
-      if (isExpiredCursor) {
-        // 游标过期/淘汰/重启：从首页重新拉取替换（按 id 去重），不提示为写入失败。
+          (error.status == 410 ||
+              error.status == 400 ||
+              error.code == 'cursor-expired' ||
+              error.code == 'invalid-cursor');
+      if (isStaleCursor) {
+        // 游标过期/淘汰/重启/校验不通过（服务端 410 cursor-expired 或 400 invalid-cursor）：
+        // 从首页重新拉取替换，不提示为写入失败、不展示旧游标页。
         _loadingMore = false;
         await _load(refresh: true);
         return;
