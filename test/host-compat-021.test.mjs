@@ -375,13 +375,22 @@ test("0.2.1：RPC 调用带同一个 Peer，且与 $events 开流同源（结算
 	const h = createHarness({ generation: "0.2.1" });
 	try {
 		assert.ok(await h.until(() => h.seen.wire !== null));
-		const res = await call(h.route, { url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" } });
-		assert.equal(res.status, 200, `0.2.1 上 default 写入应成功，实际：${JSON.stringify(res.body)}`);
-		assert.equal(h.seen.invokeCalls.length, 1);
-		assert.equal(h.seen.invokeCalls[0].endpoint, "settings/update");
+		// 旧 /defaults 写入已按 #249 T11 关闭；使用 session-config（仅会话级模型切换，内部 session.selectModel invokeRpc）验证 Peer 传递。
+		const res = await call(h.route, {
+			url: "/m/api/session-config",
+			method: "POST",
+			body: { sessionId: "session-A", provider: "demo-provider", model: "demo-model" },
+		});
+		assert.equal(res.status, 200, `session-config 应成功，实际：${JSON.stringify(res.body)}`);
+		assert.ok(h.seen.invokeCalls.some((c) => c.endpoint === "session/selectModel"), "应通过 apiRpc 发起 session.selectModel");
 		assert.ok(h.seen.invokePeer, "invokeRpc 第 4 实参必须是活 Peer");
 		assert.equal(h.seen.invokePeer, h.seen.wire.peer, "开流与结算必须是同一个 Peer 实例（宿主按 client.peer 匹配）");
 		assert.equal(h.seen.createPeerCalls.length, 1, "跨调用复用同一 Peer，不累积");
+		// 旧 defaults 写入口关闭（不调用任何 settings RPC）
+		const closed = await call(h.route, { url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" } });
+		assert.equal(closed.status, 409);
+		assert.equal(closed.body.error, "dedicated-write-disabled");
+		assert.equal(h.seen.invokeCalls.some((c) => c.endpoint === "settings/update"), false);
 	} finally { h.clean(); }
 });
 
@@ -425,10 +434,19 @@ test("0.2.1：取不到 peer 来源时显式报 drift（不再把必失败报成
 		assert.equal(res.body.checks.hostGeneration.eventsPeer, "none");
 		const notes = res.body.notes ?? [];
 		assert.ok(notes.some((n) => String(n).includes("gateway.eventsPeer=drift")), "降级必须出现在 notes 里");
-		// 同一环境下的真实调用应当失败并给出稳定错误码，而不是静默 200
+		// 旧 /defaults 写入口已关闭；真实 apiRpc 仍必须因缺少 peer 失败并给出稳定错误，而不是静默成功。
 		const write = await call(h.route, { url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" } });
-		assert.equal(write.status, 400);
-		assert.equal(write.body.error, "gateway/internal");
+		assert.equal(write.status, 409);
+		assert.equal(write.body.error, "dedicated-write-disabled");
+		const rpcRes = await call(h.route, {
+			url: "/m/api/session-config",
+			method: "POST",
+			body: { sessionId: "session-A", provider: "demo-provider", model: "demo-model" },
+		});
+		assert.notEqual(rpcRes.status, 200, `无 peer 来源的 apiRpc 不得静默成功：${JSON.stringify(rpcRes.body)}`);
+		assert.ok(h.seen.invokeCalls.length >= 1);
+		assert.ok(h.seen.invokeCalls.some((c) => c.endpoint === "session/selectModel"));
+		assert.equal(h.seen.invokePeer, undefined);
 	} finally { h.clean(); }
 });
 
@@ -476,8 +494,13 @@ test("0.2.0：仍不传 peer（网关自带 operatorPeer 兜底），并如实�
 		assert.equal(res.status, 200);
 		assert.equal(res.body.checks.hostCapabilities["gateway.eventsPeer"], "ok");
 		assert.equal(res.body.checks.hostGeneration.eventsPeer, "operatorPeer");
-		const write = await call(h.route, { url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" } });
-		assert.equal(write.status, 200);
+		const cfgResp = await call(h.route, {
+			url: "/m/api/session-config",
+			method: "POST",
+			body: { sessionId: "session-A", provider: "demo-provider", model: "demo-model" },
+		});
+		assert.equal(cfgResp.status, 200);
+		assert.ok(h.seen.invokeCalls.some((c) => c.endpoint === "session/selectModel"));
 		assert.equal(h.seen.invokePeer, undefined, "0.2.0 的 invokeRpc 不需要 peer");
 	} finally { h.clean(); }
 });
@@ -507,7 +530,11 @@ test("0.2.1：缓存的 Peer 被外部 dispose（connection 服务重启）后�
 		assert.ok(first, "首次调用应已创建 Peer");
 		await first.dispose(); // 模拟 connection 作用域销毁：Peer 的 signal 被 abort
 		assert.equal(first.signal.aborted, true);
-		const res = await call(h.route, { url: "/m/api/defaults", method: "POST", body: { permissionPreset: "workspace-write" } });
+		const res = await call(h.route, {
+			url: "/m/api/session-config",
+			method: "POST",
+			body: { sessionId: "session-A", provider: "demo-provider", model: "demo-model" },
+		});
 		assert.equal(res.status, 200, "aborted 缓存必须被识别并重建，否则会永久 gateway/peer-disposed");
 		assert.equal(h.seen.createPeerCalls.length, 2);
 		assert.notEqual(h.seen.invokePeer, first);

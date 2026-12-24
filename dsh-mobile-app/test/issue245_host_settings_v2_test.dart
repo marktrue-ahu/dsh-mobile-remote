@@ -719,18 +719,16 @@ void main() {
       expect(tester.takeException(), isNull);
     });
 
-    testWidgets('宿主声明 anyWrite=true 时本切片仍固定只读，不显示可修改/写控件', (tester) async {
+    testWidgets('宿主声明 anyWrite=true 时列表显示可修改；不可写字段详情仍只读且无编辑控件', (tester) async {
       final fake = _FakeV2(
         caps: _caps(anyWrite: true),
         namespaces: [_ns('aten-notes', title: '第三方笔记')],
         views: {'aten-notes': _view('aten-notes', title: '第三方笔记', fields: [_field(value: 'v')])},
       );
       await _pump(tester, fake);
-      expect(find.text('可修改'), findsNothing);
-      expect(find.text('只读'), findsWidgets);
+      expect(find.text('可修改'), findsWidgets);
       await tester.tap(find.byKey(const ValueKey('host-settings-v2-ns-aten-notes')));
       await tester.pumpAndSettle();
-      expect(find.text('可修改'), findsNothing);
       expect(find.text('只读'), findsWidgets);
       expect(find.byType(Switch), findsNothing);
       expect(find.text('保存'), findsNothing);

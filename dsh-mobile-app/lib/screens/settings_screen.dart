@@ -3092,57 +3092,25 @@ class _SettingsScreenState extends State<SettingsScreen>
     );
   }
 
-  /// 修改默认 Agent 预设（作用于之后新建的会话）
+  /// 修改默认 Agent 预设（旧无 CAS 写入口已关闭；专用页新协议未交付前只读提示）。
   void _pickDefaultPreset(AppStore store) {
-    final cat = store.catalog;
-    if (cat == null) return;
-    final current = cat.defaults['agentPreset'] as String?;
-    final msgr = ScaffoldMessenger.of(context);
-    showChoiceSheet(
-      context,
-      title: L10n.t('默认 Agent 预设', 'Default agent preset'),
-      items: [
-        for (final p in cat.agentPresets)
-          (id: p.id, name: p.name, sub: p.description),
-      ],
-      selectedId: current,
-      footnote: L10n.t('作用于之后新建的会话', 'Applies to new sessions'),
-      onPick: (id) async {
-        try {
-          await api.updateDefaults(agentPreset: id);
-          await store.refreshAll();
-          showToastAt(msgr, L10n.t('已设置默认预设', 'Default preset set'));
-        } catch (e) {
-          showToastAt(msgr, '${L10n.t('设置失败：', 'Failed: ')}$e');
-        }
-      },
+    showToastAt(
+      ScaffoldMessenger.of(context),
+      L10n.t(
+        '默认预设旧写入入口已关闭：请在电脑端 DSH 设置中修改，或升级电脑端插件。',
+        'Legacy default preset write is disabled: change it in DSH settings on the computer or update the desktop plugin.',
+      ),
     );
   }
 
-  /// 修改默认权限预设（作用于之后新建的会话）
+  /// 修改默认权限预设（旧无 CAS 写入口已关闭；专用页新协议未交付前只读提示）。
   void _pickDefaultPerm(AppStore store) {
-    final cat = store.catalog;
-    if (cat == null) return;
-    final current = cat.defaults['permissionPreset'] as String?;
-    final msgr = ScaffoldMessenger.of(context);
-    showChoiceSheet(
-      context,
-      title: L10n.t('默认权限预设', 'Default permission preset'),
-      items: [
-        for (final p in cat.permissionPresets)
-          (id: p.id, name: p.name, sub: p.description),
-      ],
-      selectedId: current,
-      footnote: L10n.t('作用于之后新建的会话', 'Applies to new sessions'),
-      onPick: (id) async {
-        try {
-          await api.updateDefaults(permissionPreset: id);
-          await store.refreshAll();
-          showToastAt(msgr, L10n.t('已设置默认权限', 'Default permission set'));
-        } catch (e) {
-          showToastAt(msgr, '${L10n.t('设置失败：', 'Failed: ')}$e');
-        }
-      },
+    showToastAt(
+      ScaffoldMessenger.of(context),
+      L10n.t(
+        '默认权限旧写入入口已关闭：请在电脑端 DSH 设置中修改，或升级电脑端插件。',
+        'Legacy default permission write is disabled: change it in DSH settings on the computer or update the desktop plugin.',
+      ),
     );
   }
 

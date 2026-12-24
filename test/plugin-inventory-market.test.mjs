@@ -153,7 +153,8 @@ test("GET market/indexes：透传 listIndexes，writable 按运行时探测", as
     assert.equal(status, 200);
     assert.equal(body.ok, true);
     assert.equal(body.supported, true);
-    assert.equal(body.writable, true, '有 setIndexes + settings.update → 可写');
+    assert.equal(body.writable, false, '#249 T11：无可靠 CAS 的旧索引写入关闭，仅保留浏览');
+    assert.equal(body.reason, 'dedicated-write-disabled');
     assert.equal(body.indexes.length, 2);
     assert.equal(body.indexes[0].url, 'https://example.test/index.json');
     assert.equal(body.indexes[0].title, 'Official');
@@ -201,7 +202,7 @@ test("GET market/indexes：无 setIndexes → writable:false，但读仍可用",
     const { body } = await call(h.route, "/m/api/plugin-inventory/market/indexes");
     assert.equal(body.supported, true);
     assert.equal(body.writable, false);
-    assert.equal(body.reason, 'settings-write-unavailable');
+    assert.equal(body.reason, 'dedicated-write-disabled');
   } finally { h.clean(); }
 });
 
@@ -219,147 +220,42 @@ test("GET market/indexes：无 settings 服务 → writable:false（宿主 setIn
   } finally { h.clean(); }
 });
 
-// ── 2. 索引写（CRUD） ───────────────────────────────────────────
+// ── 2. 索引写已关闭（#249 T11：setIndexes 无可靠 CAS，先关闭写保留浏览） ──
 
-test("POST market/indexes：写入后 GET 反映新值（不乐观回显入参，回读宿主）", async () => {
-  const market = fakeMarket([]);
+test("POST market/indexes：旧写入关闭（409 dedicated-write-disabled），零 setIndexes/settings.update", async () => {
+  const market = fakeMarket([{ url: 'https://configured.test/index.json' }]);
   const h = createHarness({ pluginMarket: market });
   try {
-    const urls = ['https://a.test/index.json', 'https://b.test/sub/index.json'];
-    const write = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls } });
-    assert.equal(write.status, 200);
-    assert.equal(write.body.ok, true);
-    assert.deepEqual(market.state.setCalls, [urls], '原样交给宿主 setIndexes');
-    assert.deepEqual(write.body.indexes.map((row) => row.url), urls, '回读宿主实际值');
-
-    const read = await call(h.route, "/m/api/plugin-inventory/market/indexes");
-    assert.deepEqual(read.body.indexes.map((row) => row.url), urls, '保存后 GET 反映新值');
-  } finally { h.clean(); }
-});
-
-test("POST market/indexes：去重保序（规范化后比较）", async () => {
-  const market = fakeMarket([]);
-  const h = createHarness({ pluginMarket: market });
-  try {
-    const { status, body } = await call(h.route, "/m/api/plugin-inventory/market/indexes", {
-      method: "POST",
-      body: { urls: ['https://a.test/x', 'https://a.test/x', 'https://b.test/y', 'https://a.test/x'] },
-    });
-    assert.equal(status, 200);
-    assert.deepEqual(market.state.setCalls[0], ['https://a.test/x', 'https://b.test/y'], '去重且保序');
-    assert.equal(body.ok, true);
-  } finally { h.clean(); }
-});
-
-test("POST market/indexes：**不补尾斜杠**（与 registry 语义不同）", async () => {
-  const market = fakeMarket([]);
-  const h = createHarness({ pluginMarket: market });
-  try {
-    await call(h.route, "/m/api/plugin-inventory/market/indexes", {
-      method: "POST",
-      body: { urls: ['https://example.test/plugins/index.json'] },
-    });
-    assert.deepEqual(
-      market.state.setCalls[0],
-      ['https://example.test/plugins/index.json'],
-      '索引 URL 的路径必须原样保留，不能补斜杠',
-    );
-  } finally { h.clean(); }
-});
-
-test("POST market/indexes：非法 URL 被拒且分类准确，不回显原文", async () => {
-  const cases = [
-    ['file:///etc/passwd', 'unsupported-protocol'],
-    ['ftp://example.test/index.json', 'unsupported-protocol'],
-    ['https://user:pw@example.test/index.json', 'has-credentials'],
-    ['https://example.test/index.json#frag', 'has-fragment'],
-    ['https://example.test/index.json?token=abc', 'has-query'],
-    ['/relative/index.json', 'unparsable'],
-    ['not a url', 'whitespace'],
-    ['', 'empty'],
-    ['https://example.test/' + 'a'.repeat(2048), 'too-long'],
-    ['https://exa\u0000mple.test/', 'control-char'],
-  ];
-  for (const [bad, detail] of cases) {
-    const market = fakeMarket([]);
-    const h = createHarness({ pluginMarket: market });
-    try {
-      const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/market/indexes", {
-        method: "POST",
-        body: { urls: [bad] },
-      });
-      assert.equal(status, 400, `${detail}: ${JSON.stringify(bad)}`);
-      assert.equal(body.error, 'index-invalid', detail);
-      assert.equal(body.detail, detail, `${JSON.stringify(bad)} → ${detail}`);
-      assert.equal(body.index, 0, '指出第一个出错的序号');
-      assert.equal(market.state.setCalls.length, 0, `${detail}: 校验失败不得写`);
-      // 不回显原文（凭据/长串）。
-      if (bad.includes('pw')) assert.equal(raw.includes('pw'), false, '不回显凭据');
-      if (bad.length > 100) assert.equal(raw.includes(bad.slice(0, 40)), false, '不回显超长原文');
-    } finally { h.clean(); }
-  }
-});
-
-test("POST market/indexes：数量上限 8 条", async () => {
-  const market = fakeMarket([]);
-  const h = createHarness({ pluginMarket: market });
-  try {
-    const tooMany = Array.from({ length: 9 }, (_, i) => `https://i${i}.test/index.json`);
-    const { status, body } = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: tooMany } });
-    assert.equal(status, 400);
-    assert.equal(body.detail, 'too-many');
-    assert.equal(market.state.setCalls.length, 0);
-
-    const exactly8 = tooMany.slice(0, 8);
-    const ok = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: exactly8 } });
-    assert.equal(ok.status, 200, '8 条应通过');
-  } finally { h.clean(); }
-});
-
-test("POST market/indexes：body 形状不对 → 400 bad-request；不支持写 → 409", async () => {
-  const market = fakeMarket([]);
-  const h = createHarness({ pluginMarket: market });
-  try {
-    for (const body of [{}, { urls: 'x' }, { urls: null }, []]) {
-      const { status, body: res } = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body });
-      assert.equal(status, 400, JSON.stringify(body));
-      assert.equal(res.error, 'bad-request');
+    for (const body of [
+      { urls: ['https://a.test/index.json'] },
+      { urls: [] },
+      {},
+      { urls: 'x' },
+      { urls: ['file:///etc/passwd'] },
+    ]) {
+      const res = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body });
+      assert.equal(res.status, 409, JSON.stringify(body));
+      assert.equal(res.body.error, 'dedicated-write-disabled');
+      assert.equal(res.raw.includes('https://a.test/index.json'), false, '不回显请求 URL');
     }
-    assert.equal(market.state.setCalls.length, 0);
+    assert.deepEqual(market.state.setCalls, [], '旧 POST 不得调用 setIndexes');
   } finally { h.clean(); }
+});
 
+test("POST market/indexes：无 setIndexes 仍 409 dedicated-write-disabled；无 pluginMarket → 409 plugin-market-unavailable", async () => {
   const readOnly = { listIndexes: () => [], async search() {} };
   const h2 = createHarness({ pluginMarket: readOnly });
   try {
     const { status, body } = await call(h2.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: [] } });
     assert.equal(status, 409);
-    assert.equal(body.error, 'settings-write-unavailable');
+    assert.equal(body.error, 'dedicated-write-disabled');
   } finally { h2.clean(); }
-
   const h3 = createHarness({});
   try {
     const { status, body } = await call(h3.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: [] } });
     assert.equal(status, 409);
     assert.equal(body.error, 'plugin-market-unavailable');
   } finally { h3.clean(); }
-});
-
-test("POST market/indexes：宿主 setIndexes 抛 settings-unavailable → 409 settings-write-unavailable", async () => {
-  const market = {
-    listIndexes() { return []; },
-    async setIndexes() {
-      const error = new Error('no settings');
-      error.code = 'plugin-market/settings-unavailable';
-      throw error;
-    },
-    async search() {},
-  };
-  const h = createHarness({ pluginMarket: market });
-  try {
-    const { status, body } = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: [] } });
-    assert.equal(status, 409);
-    assert.equal(body.error, 'settings-write-unavailable');
-  } finally { h.clean(); }
 });
 
 test("market/indexes：PUT/DELETE 等其它方法 → 405", async () => {
@@ -468,21 +364,22 @@ test("SSRF 正例：**已配置**的 url 才会真正调用宿主 search", async
   } finally { h.clean(); }
 });
 
-test("SSRF 正例：写入新索引后，该 url 立即可用于 search（配置即授权）", async () => {
+test("SSRF：旧 POST 写入关闭后，未配置 url 仍不可用于 search（不能经旧写入扩权）", async () => {
   const market = fakeMarket([]);
   const h = createHarness({ pluginMarket: market });
   try {
     const url = 'https://new.test/index.json';
-    // 写入前：拒绝。
     const before = await call(h.route, `/m/api/plugin-inventory/market/search?url=${encodeURIComponent(url)}`);
     assert.equal(before.status, 400);
     assert.equal(before.body.error, 'unknown-index');
-
-    // 写入后：允许（用户显式把它加进配置，等于明确授权这个源）。
-    await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: [url] } });
+    const write = await call(h.route, "/m/api/plugin-inventory/market/indexes", { method: "POST", body: { urls: [url] } });
+    assert.equal(write.status, 409);
+    assert.equal(write.body.error, 'dedicated-write-disabled');
     const after = await call(h.route, `/m/api/plugin-inventory/market/search?url=${encodeURIComponent(url)}`);
-    assert.equal(after.status, 200);
-    assert.equal(market.state.searchCalls.length, 1);
+    assert.equal(after.status, 400);
+    assert.equal(after.body.error, 'unknown-index');
+    assert.equal(market.state.setCalls.length, 0);
+    assert.equal(market.state.searchCalls.length, 0);
   } finally { h.clean(); }
 });
 

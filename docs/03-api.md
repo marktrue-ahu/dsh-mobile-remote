@@ -2228,3 +2228,27 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 替换流程：输入新值 →「保存修改」→ 调 `/secret` 或 `/credential` 预检（不含值）→ 强确认弹层（不含值；勾选风险确认；若为 LAN opt-in 显示 `host-settings-v2-secret-insecure-warning` 二次确认）→ 携带 ticket/`confirmation:"strong"` 与值提交 → 显示已更新提示并清空；失败显示固定字段错误/错误码、清空输入，不回显值。
 - 清除流程：独立「清除密钥覆盖 / 移除受管凭据」→ 独立确认弹层（强确认勾选；明确 config secret 可能回落继承、credential 只移除受管 file 且可能仍由 env/回退配置，不承诺变为未设置）→ 预检+提交 unset；成功后提示对应回落语义；清除后状态以重新 describe/响应 configured 为准。若入口为 LAN 明文 opt-in，页面顶部显示强风险横幅并在确认弹层再次提示。
 - 320dp + 2.0x + 深色无溢出；失败/冲突/审计异常/未知结果沿用 T8/T9 的禁写与提示策略（未知结果立即清空秘密输入且不自动重试）。
+
+### 6.38 宿主设置审计查询与单一编辑入口收口（GitLab #249 / #231 Slice 5）
+
+**范围（T11）**：交付修改记录查询（宿主读取 API + App 修改记录页）与单一编辑入口安全收口：旧专用写/探测路径关闭并保留浏览，通用动态表单不重复开放专页命名空间。**未交付项**：专用页新版 CAS 提交协议（expectedRevision/票据/强确认/审计的 `mobileDedicated` 写入）尚未实现；模型提供商、权限/默认预设、插件市场索引当前在 App 与宿主均只读，写入口关闭并提示升级/电脑端操作。不实现 T12 真机最终验收。
+
+#### 6.38.1 审计查询 `GET /host-settings/v2/audit`
+
+- 端点登记：`GET/HEAD /host-settings/v2/audit`，显式 `x-mobile-token`（401）、同 v2 鉴权/跨站防护、`Cache-Control: no-store`、仅支持 GET/HEAD（其它 405）、查询独立限流（每来源 20 次/分钟 + 全局 200 次/分钟，429 + `retry-after:60`）；审计存储不可用/读锁失败/损坏/schema 不符 → 503 `{ok:false,contractVersion:2,error:"audit-unavailable"}`，**不伪装空列表**。
+- 能力位：`features.auditRead` 仅取决于审计存储当前可用（`hostSettingsAudit.status().available`），**不依赖设置可写能力或传输安全策略**；写能力关闭或 LAN 明文 secretWrite 关闭时审计仍可读。旧宿主/审计不可用时审计入口隐藏。
+- 查询参数（精确白名单，未知参数/重复参数 400 `bad-request`）：`limit` 严格十进制整数 1–100（默认 50，非法 400 `invalid-limit`）；`ns` 可选合法命名空间（400 `invalid-ns`）；`requestId` 可选 UUID（400 `invalid-request-id`）；`cursor` 不透明短期游标；`ns` 与 `requestId` 同时存在为精确 AND。
+- 游标与快照：首次查询在锁内按记录数组追加顺序倒序取过滤后 UUID 向量（最多 500 条，不缓存详情），进程内有界快照（最多 64 份、5 分钟）；游标 HMAC 签名，绑定调用方认证上下文、profile/实例（重启/实例重建旧游标 → 410 `cursor-expired`）、过滤条件（错筛选/错调用方/坏签名 → 400 `invalid-cursor`）与下一位置。后续查询锁内按向量读取最新记录（finish 原位更新、新增写不插队、同毫秒/时钟回拨不乱序、已清理/超龄记录跳过，耗尽 `nextCursor:null`）。快照淘汰/过期 → 410 `cursor-expired`，App 自动从首页刷新替换。
+- 留存/清理：沿用最近 500 条或 90 天（先到者）；启动、读写和每日定时清理（dispose 取消定时器并关闭存储）；活跃 pending 内部保留但不对外展示，超龄不展示；孤儿 pending 由既有 owner 恢复机制转 unknown 后按留存清理。无清空/撤销/重放接口。
+- 响应：`{ok:true,contractVersion:2,items,nextCursor:null|string,retention:{maxRecords:500,maxDays:90}}`；DTO **逐项重建白名单**，仅输出 `id,at,source("mobile"|"mobileDedicated"),ns,fields:[{pathTemplate,action("set"|"unset")}],result,requestId`，以及可选 `reasonCode`（固定稳定码枚举，未知省略）、`revisionBefore?`、`revisionAfter?`（非负安全整数）。**绝不输出**值、密钥、ref、摘要、长度、掩码、原始异常、IP、owner、票据或动态键；旧 `failed` 结果保留并单列显示。
+- result 枚举：`pending`（未确认/处理中）、`unknown`（结果未知，不重试；回读一致非成功）、`applied`（已应用，不保证重启后效果）、`conflict`（未覆盖）、`validation-failed`（校验未通过）、`rejected`（策略/前置拒绝）、`failed`（旧记录执行失败）；未知枚举保守显示未知，仅 `applied` 报已保存/成功。
+
+#### 6.38.2 单一编辑入口与旧写路径关闭
+
+- 专页命名空间集合：固定保留 `llm-deepseek/llm-pi-ai/permission/agent-presets/agent-preset-registry/plugin-market` + 运行时 `llm.listConfigurableProviders().settingsNs` 动态目录；目录失败/畸形/非数组不得当空集合，通用 prepare/mutate/secret/credential 503 `capability-unavailable`；namespaces/describe 标 `editor:"dedicated"`、`readOnlyReason:"dedicated-page"`、字段 `writable:false/allowedOps:[]`；通用通道锁内重查目录并拒绝专页 ns（403 `policy-denied`，零宿主写）。
+- 旧写/探测路由关闭（保留 GET 浏览；写 POST 返回 409 `dedicated-write-disabled`，零凭据/配置/审计副作用）：
+  - `POST /llm-providers` 与 `POST /llm-providers/probe`：关闭先写凭据再 `settings.mutate`（无 revision、吞 unset）的路径及 probe 密钥旁路；GET 仍按当前配置返回提供商浏览。
+  - `POST /defaults`：关闭 `settings.update` 直调（无 CAS/确认/审计），不再修改默认 Agent/权限预设。
+  - `POST /plugin-inventory/market/indexes`：`plugin-market` 的 `setIndexes` 无可靠 CAS；GET 恒返回 `writable:false,reason:"dedicated-write-disabled"` 并保留索引浏览/市场搜索；POST 关闭且不调用 `setIndexes/settings.update`。
+- App 收口：模型提供商页移除编辑/探测入口并显示旧写入关闭提示（仅浏览）；设置页默认 Agent/权限预设点击只显示电脑端/升级提示，不发 `updateDefaults`；插件市场生产 `PluginMarketActions.fromApi` 不再注入 `saveIndexes`，非可写/无新协议时不提供「管理索引」入口，搜索/安装浏览保留；通用命名空间列表/详情只对非专页显示写控件。
+- 后续专用页新协议必须：独立目标 ID 与 `expectedRevision`、票据/强确认、ns 锁与 CAS 证明、配置与凭据独立提交/结果/审计（source=`mobileDedicated`），失败不自动补偿；在此之前写入口保持关闭。

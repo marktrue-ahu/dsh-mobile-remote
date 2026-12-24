@@ -18,10 +18,18 @@ import '../host_settings_v2.dart';
 import '../l10n.dart';
 import '../store.dart';
 import '../theme.dart';
+import 'host_settings_audit_screen.dart';
 
-class _ApiV2DataSource implements HostSettingV2DataSource {
+class _ApiV2DataSource implements HostSettingV2DataSource, HostSettingV2AuditSource {
   final Api api;
   const _ApiV2DataSource(this.api);
+  @override
+  Future<HostSettingV2AuditPage> fetchAudit({
+    int limit = 50,
+    String? cursor,
+    String? ns,
+    String? requestId,
+  }) => api.hostSettingsV2Audit(limit: limit, cursor: cursor, ns: ns, requestId: requestId);
   @override
   Future<HostSettingV2Capabilities> fetchCapabilities() => api.hostSettingsV2Capabilities();
   @override
@@ -222,12 +230,14 @@ String _writeErrorText(String code) => switch (code) {
 class HostSettingsV2Screen extends StatefulWidget {
   final AppStore store;
   final HostSettingV2DataSource? dataSource;
+  final HostSettingV2AuditSource? auditSource;
   final Future<HostSettingsView> Function()? legacyLoader;
 
   const HostSettingsV2Screen({
     super.key,
     required this.store,
     this.dataSource,
+    this.auditSource,
     this.legacyLoader,
   });
 
@@ -238,6 +248,21 @@ class HostSettingsV2Screen extends StatefulWidget {
 class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
   late final HostSettingV2DataSource _source =
       widget.dataSource ?? _ApiV2DataSource(widget.store.api);
+  HostSettingV2AuditSource get _auditSource =>
+      widget.auditSource ??
+      (_source is HostSettingV2AuditSource
+          ? _source as HostSettingV2AuditSource
+          : ApiHostSettingV2AuditSource(widget.store.api));
+  void _openAudit() {
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => HostSettingsAuditScreen(
+          store: widget.store,
+          dataSource: _auditSource,
+        ),
+      ),
+    );
+  }
   final TextEditingController _searchController = TextEditingController();
   String _query = '';
   HostSettingV2Filter _filter = HostSettingV2Filter.all;
@@ -405,7 +430,9 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
   Widget build(BuildContext context) {
     final badge = _legacyMode
         ? L10n.t('只读', 'Read-only')
-        : (_partial ? L10n.t('部分不可用', 'Partially unavailable') : L10n.t('只读', 'Read-only'));
+        : (_partial
+            ? L10n.t('部分不可用', 'Partially unavailable')
+            : (_caps?.anyWrite == true ? L10n.t('可修改', 'Editable') : L10n.t('只读', 'Read-only')));
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
@@ -478,7 +505,7 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
             targetName: _targetComputerName(widget.store),
             dshVersion: _caps?.dshVersion ?? '',
             badges: [
-              L10n.t('只读', 'Read-only'),
+              _caps?.anyWrite == true ? L10n.t('可修改', 'Editable') : L10n.t('只读', 'Read-only'),
               if (_partial) L10n.t('部分不可用', 'Partially unavailable'),
             ],
           ),
@@ -546,6 +573,48 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
               ),
               const SizedBox(height: 10),
             ],
+          if (_caps?.auditRead == true) ...[
+            const SizedBox(height: 6),
+            Material(
+              color: DshColors.surface(context),
+              borderRadius: BorderRadius.circular(12),
+              child: InkWell(
+                key: const ValueKey('host-settings-v2-audit-entry'),
+                borderRadius: BorderRadius.circular(12),
+                onTap: _openAudit,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(12),
+                    border: Border.all(color: DshColors.line(context)),
+                  ),
+                  child: Row(
+                    children: [
+                      Icon(Icons.history, size: 20, color: DshColors.ink2(context)),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              L10n.t('修改记录', 'Change log'),
+                              style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              L10n.t('查看通过手机发起的修改（不含设置值或密钥）', 'View changes made from this phone (no values or secrets)'),
+                              style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Icon(Icons.chevron_right, size: 18, color: DshColors.ink3(context)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ],
           const SizedBox(height: 4),
           _FooterNote(
             text: L10n.t(
@@ -556,10 +625,15 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
           ),
           const SizedBox(height: 6),
           _FooterNote(
-            text: L10n.t(
-              '这些设置来自电脑端 DSH；当前仅支持只读查看，以电脑端为准。',
-              'These settings come from DSH on the computer; this screen is read-only and the computer is authoritative.',
-            ),
+            text: _caps?.anyWrite == true
+                ? L10n.t(
+                    '这些设置来自电脑端 DSH；修改仅在确认后写入并以电脑端回读为准。',
+                    'These settings come from DSH on the computer; changes are written only after confirmation and the computer is authoritative.',
+                  )
+                : L10n.t(
+                    '这些设置来自电脑端 DSH；当前为只读查看，以电脑端为准。',
+                    'These settings come from DSH on the computer; this screen is read-only and the computer is authoritative.',
+                  ),
           ),
         ],
       ),
