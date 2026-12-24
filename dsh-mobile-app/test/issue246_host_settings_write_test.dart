@@ -2818,8 +2818,128 @@ void main() {
       expect(find.byKey(const ValueKey('host-settings-v2-save')), findsNothing, reason: '非 live 不显示保存条');
       expect(find.text('仅电脑端'), findsWidgets);
       expect(find.text('只读'), findsWidgets);
+      expect(find.text('可修改'), findsNothing, reason: '非 live 字段卡不得显示可修改');
+      expect(find.text('敏感 · 需强确认'), findsNothing, reason: '非 live 字段卡不得显示敏感需强确认');
       expect(tester.takeException(), isNull);
     }
+  });
+
+  testWidgets('T12 复核 P2 自动重读中系统返回提示保存尚未结束并保留页面', (tester) async {
+    HostSettingV2Field secretField() => _field(
+          id: 'f_api',
+          path: const ['apiKey'],
+          title: 'API 密钥',
+          role: 'secret',
+          hasValue: false,
+          value: null,
+          writable: true,
+          configured: true,
+          allowedOps: const ['set', 'unset'],
+        );
+    final fake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    final reread = Completer<HostSettingV2View>();
+    var describeCalls = 0;
+    fake.describeHandler = (ns) {
+      describeCalls += 1;
+      if (describeCalls <= 1) return Future.value(fake.view);
+      return reread.future;
+    };
+    fake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      throw ApiException(
+        'outcome unknown',
+        status: 503,
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'outcome-unknown',
+          'requestId': body['requestId'],
+          'result': 'unknown',
+        },
+      );
+    };
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, 'AUTO-REREAD-SECRET');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-outcome-unknown')), findsOneWidget);
+    expect(describeCalls, greaterThanOrEqualTo(2));
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.textContaining('保存尚未结束，请等待结果后再返回'), findsOneWidget, reason: '自动重读期间系统返回不得绕过提示');
+    expect(find.byKey(const ValueKey('host-settings-v2-outcome-unknown')), findsOneWidget, reason: '页面应保留等待自动重读');
+    reread.complete(fake.view);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 复核 P2 密钥 409 预读期间保持 saving，页面不可重入', (tester) async {
+    HostSettingV2Field secretField() => _field(
+          id: 'f_api',
+          path: const ['apiKey'],
+          title: 'API 密钥',
+          role: 'secret',
+          hasValue: false,
+          value: null,
+          writable: true,
+          configured: true,
+          allowedOps: const ['set', 'unset'],
+        );
+    final fake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    final prefetch = Completer<HostSettingV2View>();
+    var describeCalls = 0;
+    fake.describeHandler = (ns) {
+      describeCalls += 1;
+      if (describeCalls <= 1) return Future.value(fake.view);
+      return prefetch.future;
+    };
+    fake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) {
+        throw ApiException(
+          'conflict',
+          status: 409,
+          body: {
+            'ok': false,
+            'contractVersion': 2,
+            'error': 'revision-conflict',
+            'requestId': body['requestId'],
+            'latestRevision': 4,
+          },
+        );
+      }
+      return _prepared(revision: 4);
+    };
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, 'SECRET-CONFLICT-DRAFT');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(describeCalls, greaterThanOrEqualTo(2), reason: '冲突无 view 时必须先重读');
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsNothing, reason: '重读期间不弹冲突');
+    await tester.binding.handlePopRoute();
+    await tester.pump();
+    expect(find.textContaining('保存尚未结束，请等待结果后再返回'), findsOneWidget, reason: '预读期间仍处于保存中，不得重入/返回');
+    final conflictView = _view(revision: 4, fields: [secretField()]);
+    prefetch.complete(conflictView);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('T12 复核 P2 409 无 view 先重读：延迟重读期间不弹冲突；失败显示 reload-failed 不标旧值', (tester) async {

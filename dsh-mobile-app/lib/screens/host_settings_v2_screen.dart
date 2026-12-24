@@ -1995,7 +1995,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       fallbackCode: error.code,
     );
     if (writeError.isConflict) {
-      setState(() => _saving = false);
       await _handleConflict(writeError, secretCleared: true);
       return;
     }
@@ -2065,7 +2064,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       return;
     }
     if (writeError.isConflict) {
-      setState(() => _saving = false);
       await _handleConflict(writeError, secretCleared: true);
       return;
     }
@@ -2478,7 +2476,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
 
   void _announce(String message) {
     if (!mounted || message.isEmpty) return;
-    SemanticsService.announce(message, Directionality.of(context));
+    SemanticsService.sendAnnouncement(View.of(context), message, Directionality.of(context));
   }
 
   void _focusFirstErrorField() {
@@ -2505,7 +2503,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       if (!mounted) return;
       final node = _fieldFocusNodes[fieldId];
       if (node != null && node.context != null) node.requestFocus();
-      if (code != null) SemanticsService.announce(_fieldErrorText(code), Directionality.of(context));
+      if (code != null) SemanticsService.sendAnnouncement(View.of(context), _fieldErrorText(code), Directionality.of(context));
     });
   }
 
@@ -2877,6 +2875,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       // 自动重读返回时仅在状态序号未变且仍为未知结果时应用；手动刷新/重基/清草稿/新编辑均递增序号。
       if (!mounted || gen != _baselineGeneration || !_outcomeUnknown) return;
       if (latest.ns != widget.namespace.ns) return;
+      if (_caps.epoch.isNotEmpty && latest.epoch != _caps.epoch) {
+        setState(() {
+          _writeError = 'reload-failed';
+          _outcomeUnknown = true;
+        });
+        return;
+      }
       final fields = _fieldByPath(latest);
       final retained = <String, _DraftEntry>{};
       var allMatched = snapshot.isNotEmpty;
@@ -3359,11 +3364,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   String _fieldSemanticsLabel(HostSettingV2Field field) {
     final secret = field.isSecret || field.isCredentialRef;
     final valueText = secret ? field.configuredLabel : field.displayValue;
+    final live = hostSettingV2AppliesLive(_view?.applies ?? 'unknown');
+    final canWriteSecret = secret && field.writable == true && live && _capabilityEnabledFor(field);
     final parts = <String>[
       field.displayTitle,
       '${L10n.t('当前值', 'Current value')}：$valueText',
       '${L10n.t('来源', 'Source')}：${hostSettingV2SourceLabel(field.source)}',
-      if (field.writable == false || !hostSettingV2AppliesLive(_view?.applies ?? 'unknown') || secret)
+      if (canWriteSecret)
+        L10n.t('可写但敏感，只写不回读', 'Writable but sensitive; write-only')
+      else if (field.writable == false || !live || secret)
         L10n.t('只读/按敏感处理', 'Read-only or treated as sensitive'),
     ];
     return parts.join('，');
@@ -3391,6 +3400,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         return _ContainerFieldCard(
           key: ValueKey('host-settings-v2-field-${field.fieldId}'),
           field: field,
+          live: false,
           children: children,
         );
       }
@@ -3403,6 +3413,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         return _ContainerFieldCard(
           key: ValueKey('host-settings-v2-field-${field.fieldId}'),
           field: field,
+          live: false,
           children: const [],
         );
       }
@@ -3410,6 +3421,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       return _LeafFieldCard(
         key: ValueKey('host-settings-v2-field-${field.fieldId}'),
         field: field,
+        live: false,
         editor: null,
         draftChanged: false,
       );
@@ -3498,7 +3510,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             ? L10n.t('可修改', 'Editable')
             : L10n.t('只读', 'Read-only');
     return PopScope(
-      canPop: _allowPop || (!_saving && !_hasUnsaved),
+      canPop: _allowPop || (!_saving && !_autoRereadInFlight && !_hasUnsaved),
       onPopInvokedWithResult: (didPop, _) {
         if (didPop || !mounted) return;
         unawaited(_requestLeave());
@@ -4312,12 +4324,14 @@ class _ContainerFieldCard extends StatelessWidget {
   final HostSettingV2Field field;
   final Widget? editor;
   final bool draftChanged;
+  final bool live;
   final List<Widget> children;
   const _ContainerFieldCard({
     super.key,
     required this.field,
     this.editor,
     this.draftChanged = false,
+    this.live = true,
     required this.children,
   });
   @override
@@ -4371,14 +4385,14 @@ class _ContainerFieldCard extends StatelessWidget {
                   runSpacing: 4,
                   children: [
                     if (draftChanged) _Badge(label: L10n.t('待保存', 'Unsaved')),
-                    if (field.writable)
+                    if (live && field.writable)
                       _Badge(
                         label: field.risk == 'sensitive'
                             ? L10n.t('敏感 · 需强确认', 'Sensitive')
                             : L10n.t('可修改', 'Editable'),
                       )
                     else
-                      _Badge(label: field.readOnlyLabel),
+                      _Badge(label: live ? field.readOnlyLabel : L10n.t('只读', 'Read-only')),
                     if (field.children.isNotEmpty)
                       _Badge(label: L10n.t('${field.children.length} 项', '${field.children.length} items')),
                   ],
@@ -4422,11 +4436,13 @@ class _LeafFieldCard extends StatelessWidget {
   final HostSettingV2Field field;
   final Widget? editor;
   final bool draftChanged;
+  final bool live;
   const _LeafFieldCard({
     super.key,
     required this.field,
     this.editor,
     this.draftChanged = false,
+    this.live = true,
   });
   @override
   Widget build(BuildContext context) {
@@ -4493,10 +4509,10 @@ class _LeafFieldCard extends StatelessWidget {
                   children: [
                     if (!isSecret && !isPlaceholder) _Badge(label: field.sourceLabel),
                     if (draftChanged) _Badge(label: L10n.t('待保存', 'Unsaved')),
-                    if (field.writable)
+                    if (live && field.writable)
                       _Badge(label: field.risk == 'sensitive' ? L10n.t('敏感 · 需强确认', 'Sensitive') : L10n.t('可修改', 'Editable'))
                     else
-                      _Badge(label: field.readOnlyLabel),
+                      _Badge(label: live ? field.readOnlyLabel : L10n.t('只读', 'Read-only')),
                   ],
                 ),
               ),
