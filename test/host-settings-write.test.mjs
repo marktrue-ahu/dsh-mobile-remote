@@ -2892,8 +2892,15 @@ const credentialTrustOptions = () => {
 const secretHarnessOptions = ({ row = secretRow(), ...extra } = {}) => ({
 	rows: [row],
 	configEditor: {
-		entries: () => [{ options: { id: row.ns, name: "@fixture/dsh-mobile-remote-secret" }, row }],
+		// 真实真实形状：entries() 只返回带 options 的 Loader Entry，不含 row；用户层来自 configuration().override。
+		entries: () => [{ options: { id: row.ns, name: "@fixture/dsh-mobile-remote-secret" } }],
 		load: () => ({}),
+		configuration: () => [{
+			entry: { options: { id: row.ns, name: "@fixture/dsh-mobile-remote-secret" } },
+			inherited: {},
+			override: row.user ?? {},
+			inserted: false,
+		}],
 	},
 	...extra,
 });
@@ -3288,16 +3295,20 @@ test("T10 负例：credential 身份漂移/映射缺失/ref 越界/base-only 不
 		assert.equal(prep.status, 403, JSON.stringify(prep.body));
 		assert.equal(driftCreds.calls.length, 0);
 	});
-	// 缺失身份/来源证明（无 configEditor/loaded patch）→ 不可写
-	await withHarness({ rows: [credentialRow()], credentials: fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } }) }, async ({ call }) => {
+	// 缺失身份/来源证明（无 configEditor/loaded patch）→ 不可写、configured 保持 null、不调用 credentials.describe
+	const missingIdentityCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ rows: [credentialRow()], credentials: missingIdentityCreds }, async ({ call }) => {
 		const { caps, view } = await capsAndView(call, "web-deepseek-api");
 		const search = fieldOf(view, "searchApiKeyEnv");
 		assert.equal(search.writable, false);
 		assert.equal(search.readOnlyReason, "credential-identity-unproven");
+		assert.equal(search.configured, null);
+		assert.equal(missingIdentityCreds.describeCalls.length, 0);
 		const prep = await call("/host-settings/v2/credential", { body: t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1102), slot: { op: "set", fieldId: search.fieldId } }) });
 		assert.equal(prep.status, 403);
 	});
-	// 映射声明存在但身份归属 patch 仅 metadata/非 embedded insert → 不可信
+	// 映射声明存在但身份归属 patch 仅 metadata/非 embedded insert → 不可信；configured=null 且 describe 零调用
+	const metadataCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
 	const metadataOnly = credentialTrustOptions();
 	metadataOnly.configEditor = {
 		entries: metadataOnly.configEditor.entries,
@@ -3306,10 +3317,13 @@ test("T10 负例：credential 身份漂移/映射缺失/ref 越界/base-only 不
 			index: { entry: () => ({ type: "patch", index: 0, key: "insert" }) },
 		}),
 	};
-	await withHarness({ ...metadataOnly, rows: [credentialRow()], credentials: fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } }) }, async ({ call }) => {
+	await withHarness({ ...metadataOnly, rows: [credentialRow()], credentials: metadataCreds }, async ({ call }) => {
 		const { view } = await capsAndView(call, "web-deepseek-api");
-		assert.equal(fieldOf(view, "searchApiKeyEnv").writable, false);
-		assert.equal(fieldOf(view, "searchApiKeyEnv").readOnlyReason, "credential-identity-unproven");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		assert.equal(search.writable, false);
+		assert.equal(search.readOnlyReason, "credential-identity-unproven");
+		assert.equal(search.configured, null);
+		assert.equal(metadataCreds.describeCalls.length, 0);
 	});
 	// 允许 ref 范围之外 → 只读 + 403
 	const scopeCreds = fakeCredentials({ refs: { EVIL_SCOPE_REF: { configured: true, source: "file", writable: true } } });
@@ -3490,7 +3504,7 @@ test("T10 并发幂等/审计语义：双票据同 requestId 仅一次写；cred
 	}
 });
 
-test("T10 真实脱敏 secret 形状：configEditor 原始 user 层 witness 可清除；无 witness 时禁用 unset 且不误报；继承-only 不误清除", async () => {
+test("T10 真实脱敏 secret 形状：configuration().override witness 可清除；无 witness/异常时禁用 unset 且不误报；继承-only 不误清除", async () => {
 	const ns = "third-party-secret";
 	const rawSecret = "RAW-USER-SECRET-SENTINEL";
 	const rawRow = {
@@ -3541,8 +3555,14 @@ test("T10 真实脱敏 secret 形状：configEditor 原始 user 层 witness 可�
 		},
 	};
 	const configEditor = {
-		entries: () => [{ options: { id: ns, name: "@fixture/dsh-mobile-remote-secret" }, row: rawRow }],
+		entries: () => [{ options: { id: ns, name: "@fixture/dsh-mobile-remote-secret" } }],
 		load: () => ({}),
+		configuration: () => [{
+			entry: { options: { id: ns, name: "@fixture/dsh-mobile-remote-secret" } },
+			inherited: {},
+			override: rawRow.user,
+			inserted: false,
+		}],
 	};
 	await withHarness({ rows: [], settings, configEditor }, async ({ call, profileDir }) => {
 		const { caps, view } = await capsAndView(call, ns);
@@ -3577,6 +3597,18 @@ test("T10 真实脱敏 secret 形状：configEditor 原始 user 层 witness 可�
 		const setPrep = await call("/host-settings/v2/secret", { body: setBody });
 		assert.equal(setPrep.status, 200, "set 不需要 user 覆盖证明");
 	});
+	// configuration() 缺失 / 抛错 → witness 不可证明：allowedOps 仅 set
+	for (const [label, configEditor] of [
+		["missing", { entries: () => [{ options: { id: "third-party-secret", name: "@fixture/secret" } }], load: () => ({}) }],
+		["throwing", { entries: () => [{ options: { id: "third-party-secret", name: "@fixture/secret" } }], load: () => ({}), configuration: () => { throw new Error("boom"); } }],
+	]) {
+		const row = secretRow();
+		await withHarness({ rows: [row], configEditor }, async ({ call }) => {
+			const { view } = await capsAndView(call, "third-party-secret");
+			const apiKey = fieldOf(view, "apiKey");
+			assert.deepEqual(apiKey.allowedOps, ["set"], `${label} configuration 不可证明 user witness`);
+		});
+	}
 });
 
 test("T10 契约/回读/映射交错：Config 类型校验与 LAN opt-in；带票据畸形审计；describe/配置回读失败 refreshRequired；锁内映射漂移交错拒绝", async () => {
@@ -3665,14 +3697,14 @@ test("T10 契约/回读/映射交错：Config 类型校验与 LAN opt-in；带�
 		assert.equal(res.body.configured, true);
 		assert.equal(res.body.refreshRequired, true);
 	});
-	// 锁内最终映射 ref 与取得锁时不一致（读取/锁间漂移）→ 409 拒绝、不写 credentials
-	const driftCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true }, DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } } });
-	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: driftCreds }, async ({ call, settings }) => {
+	// 锁内最终映射 ref 与取得锁时不一致（读取/锁间漂移）→ 409 schema-changed + credential-mapping-changed，不调用 set/unset（prepare 路径）
+	const driftPrepareCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true }, DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: driftPrepareCreds }, async ({ call, settings }) => {
 		const { caps, view } = await capsAndView(call, "web-deepseek-api");
 		const search = fieldOf(view, "searchApiKeyEnv");
-		const originalDescribe = driftCreds.describe.bind(driftCreds);
+		const originalDescribe = driftPrepareCreds.describe.bind(driftPrepareCreds);
 		let mutated = false;
-		driftCreds.describe = async (ref) => {
+		driftPrepareCreds.describe = async (ref) => {
 			const result = await originalDescribe(ref);
 			if (!mutated) {
 				mutated = true;
@@ -3684,6 +3716,44 @@ test("T10 契约/回读/映射交错：Config 类型校验与 LAN opt-in；带�
 		const prep = await call("/host-settings/v2/credential", { body });
 		assert.equal(prep.status, 409, JSON.stringify(prep.body));
 		assert.equal(prep.body.error, "schema-changed");
-		assert.equal(driftCreds.calls.filter((c) => c.op === "set").length, 0, "锁内映射漂移不得写入");
+		assert.ok(prep.body.fieldErrors.some((item) => item.code === "credential-mapping-changed"), JSON.stringify(prep.body));
+		assert.equal(driftPrepareCreds.calls.filter((c) => c.op === "set" || c.op === "unset").length, 0, "锁内映射漂移不得写入");
 	});
+	// execute + ticket 路径（set 与 unset）：prepare 成功后在 execute 锁内发生映射漂移 → 409 且既无 set 也无 unset
+	for (const op of ["set", "unset"]) {
+		const driftCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true }, DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } } });
+		await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: driftCreds }, async ({ call, settings }) => {
+			const { caps, view } = await capsAndView(call, "web-deepseek-api");
+			const search = fieldOf(view, "searchApiKeyEnv");
+			const body = t10Body({
+				epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential",
+				requestId: requestId(op === "set" ? 1315 : 1316),
+				slot: { op, fieldId: search.fieldId },
+			});
+			const prep = await call("/host-settings/v2/credential", { body });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const originalDescribe = driftCreds.describe.bind(driftCreds);
+			let mutated = false;
+			driftCreds.describe = async (ref) => {
+				const result = await originalDescribe(ref);
+				if (!mutated) {
+					mutated = true;
+					settings.rows[0].value.searchApiKeyEnv = "DEEPSEEK_API_KEY";
+				}
+				return result;
+			};
+			const res = await call("/host-settings/v2/credential", {
+				body: {
+					...body,
+					slot: { op, fieldId: search.fieldId, ...(op === "set" ? { value: "DRIFT-EXEC-SECRET" } : {}) },
+					ticket: prep.body.ticket,
+					confirmation: "strong",
+				},
+			});
+			assert.equal(res.status, 409, JSON.stringify(res.body));
+			assert.equal(res.body.error, "schema-changed");
+			assert.ok(res.body.fieldErrors.some((item) => item.code === "credential-mapping-changed"), JSON.stringify(res.body));
+			assert.equal(driftCreds.calls.filter((c) => c.op === "set" || c.op === "unset").length, 0, `${op} execute 锁内映射漂移不得写入`);
+		});
+	}
 });
