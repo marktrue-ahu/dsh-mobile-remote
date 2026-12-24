@@ -223,6 +223,7 @@ async function withHarness(options, fn) {
 		provided.set("llm", { async listConfigurableProviders() { return []; } });
 	}
 	if (options.configEditor !== undefined) provided.set("configEditor", options.configEditor);
+	if (options.credentials !== undefined) provided.set("credentials", options.credentials);
 	const ctx = {
 		webServer: { host: "127.0.0.1", port: 43130, register(spec) { routes.push(spec); return () => {}; } },
 		logger: { warn() {}, info() {}, debug() {} },
@@ -251,6 +252,8 @@ async function withHarness(options, fn) {
 	const route = routes.find((r) => r.path === "/m/api").handler;
 	const call = async (path, { method = "POST", headers = {}, body, rawBody } = {}) => {
 		const req = new FakeRequest(`/m/api${path}`, method, { "content-type": "application/json", ...headers });
+		if (options.remoteAddress !== undefined) req.socket.remoteAddress = options.remoteAddress;
+		if (options.tls === true) req.socket.encrypted = true;
 		const res = new FakeResponse();
 		const finished = new Promise((resolve) => res.once("finish", resolve));
 		route(req, res);
@@ -321,8 +324,8 @@ test("能力握手：CAS+writable+策略+审计齐备才开 scalarWrite；缺任
 		assert.equal(caps.features.dynamicRead, true);
 		assert.equal(caps.features.scalarWrite, true);
 		assert.equal(caps.features.structuredWrite, true, "T9：structuredWrite 与实际结构化写能力同步");
-		assert.equal(caps.features.secretWrite, false);
-		assert.equal(caps.features.credentialWrite, false);
+		assert.equal(caps.features.secretWrite, true, "T10：loopback 安全传输下 secretWrite 可用");
+		assert.equal(caps.features.credentialWrite, false, "无 credentials 服务时 credentialWrite 保持 false");
 		assert.equal(caps.features.auditRead, false);
 		assert.equal(view.complete, true);
 		const title = fieldOf(view, "title");
@@ -770,7 +773,8 @@ test("票据/确认/去重：过期/篡改/错误确认拒绝；同 requestId �
 		assert.equal(reuseTicket.status, 403);
 		assert.equal(reuseTicket.body.error, "confirmation-required");
 		// 过期票据（篡改 ticket 随机值）
-		const tampered = await call("/host-settings/v2/mutate", { body: { ...newReq, ticket: `x${prep3.body.ticket.slice(1)}`, confirmation: "strong" } });
+		const tamperHead = prep3.body.ticket.startsWith("x") ? "y" : "x";
+		const tampered = await call("/host-settings/v2/mutate", { body: { ...newReq, ticket: `${tamperHead}${prep3.body.ticket.slice(1)}`, confirmation: "strong" } });
 		assert.equal(tampered.status, 403);
 		assert.equal(tampered.body.error, "confirmation-required");
 	});
@@ -2784,5 +2788,432 @@ test("T9 二轮 B1/B4/源聚合：实际成员脱敏/非法枚举/嵌套不可�
 		assert.equal(tags.readable, true);
 		assert.equal(tags.readOnlyReason === "limit-exceeded", false);
 		assert.equal(tags.length, 1);
+	});
+});
+
+// ── T10 secret / credential-ref 只写替换与清除 ──────────────────────────────
+
+function fakeCredentials({ refs = {}, onSet = null } = {}) {
+	const store = new Map(Object.entries(refs).map(([key, value]) => [key, { ...value }]));
+	const calls = [];
+	const service = {
+		calls,
+		store,
+		onSet,
+		async describe(ref) {
+			const key = String(ref);
+			const record = store.get(key);
+			if (!record) return { configured: false, writable: true };
+			return {
+				configured: record.configured !== false,
+				...(record.source ? { source: record.source } : {}),
+				writable: record.writable !== false,
+				...(record.masked ? { masked: record.masked } : {}),
+			};
+		},
+		async set(ref, value) {
+			const key = String(ref);
+			calls.push({ op: "set", ref: key });
+			if (typeof value !== "string" || value.length === 0) throw new Error("empty");
+			store.set(key, { configured: true, source: "file", writable: true });
+			if (typeof service.onSet === "function") await service.onSet(key, value);
+		},
+		async unset(ref) {
+			const key = String(ref);
+			calls.push({ op: "unset", ref: key });
+			const record = store.get(key);
+			if (record && record.source === "file") store.delete(key);
+		},
+	};
+	return service;
+}
+
+const secretSchema = () => envelope({
+	1: { type: "string", meta: {} },
+	2: { type: "string", meta: { role: "secret" } },
+	3: { type: "object", meta: {}, dict: { model: 1, apiKey: 2 } },
+}, 3);
+
+const secretRow = ({ ns = "third-party-secret", apiKey = "OLD-SECRET-SENTINEL-1", secrets = [{ path: ["apiKey"], set: true }] } = {}) => ({
+	ns,
+	revision: 1,
+	autoGenerate: false,
+	applies: "live",
+	schema: secretSchema(),
+	value: { model: "m", apiKey },
+	base: {},
+	user: {},
+	secrets,
+});
+
+const credentialSchema = () => envelope({
+	1: { type: "string", meta: {} },
+	2: { type: "string", meta: { role: "credential-ref" } },
+	3: { type: "string", meta: { role: "credential-ref" } },
+	4: { type: "object", meta: {}, dict: { model: 1, searchApiKeyEnv: 2, fetchApiKeyEnv: 3 } },
+}, 4);
+
+const credentialRow = ({ ns = "web-deepseek-api", search = "SEARCH_REF_ALPHA", fetch = "FETCH_REF_BETA" } = {}) => ({
+	ns,
+	revision: 1,
+	autoGenerate: false,
+	applies: "live",
+	schema: credentialSchema(),
+	value: { model: "m", searchApiKeyEnv: search, fetchApiKeyEnv: fetch },
+	base: {},
+	user: {},
+	secrets: [{ path: ["searchApiKeyEnv"], set: true }, { path: ["fetchApiKeyEnv"], set: false }],
+});
+
+const t10Body = (overrides = {}) => ({
+	epoch: "PLACEHOLDER",
+	policyVersion: HOST_SETTINGS_V2_POLICY_VERSION,
+	requestId: requestId(1001),
+	ns: "third-party-secret",
+	expectedRevision: 1,
+	channel: "secret",
+	slot: { op: "set", fieldId: "PLACEHOLDER" },
+	...overrides,
+});
+
+test("T10 capabilities/transport：默认 loopback 安全通道开启 secretWrite；LAN 明文默认关闭需显式 opt-in，暴露 optedIn/secureTransport/reasons", async () => {
+	await withHarness({ rows: [secretRow()], remoteAddress: "192.168.50.20" }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, false, "LAN 明文默认关闭 secretWrite");
+		assert.equal(caps.features.credentialWrite, false);
+		assert.equal(caps.reasons.secretWrite, "insecure-transport");
+		assert.equal(caps.reasons.credentialWrite, "insecure-transport");
+		assert.deepEqual(caps.secretWrite, { enabled: false, optedIn: false, secureTransport: false, transport: "insecure" });
+		const view = (await call("/host-settings/v2/describe?ns=third-party-secret", { method: "GET" })).body.view;
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal(apiKey.writable, false);
+		assert.deepEqual(apiKey.allowedOps, []);
+	});
+	await withHarness({
+		rows: [secretRow()],
+		remoteAddress: "192.168.50.20",
+		runtime: { allowInsecureSecretWrites: true },
+	}, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, true, "显式 opt-in 后 LAN 明文开启 secretWrite");
+		assert.equal(caps.secretWrite.optedIn, true);
+		assert.equal(caps.secretWrite.secureTransport, false);
+		assert.equal(caps.secretWrite.transport, "insecure-opt-in");
+		assert.equal(caps.reasons.secretWrite, undefined);
+	});
+	await withHarness({ rows: [secretRow()] }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, true, "loopback 直接安全通道默认可用");
+		assert.deepEqual(caps.secretWrite, { enabled: true, optedIn: false, secureTransport: true, transport: "loopback" });
+	});
+	await withHarness({ rows: [secretRow()], tls: true }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, true);
+		assert.equal(caps.secretWrite.secureTransport, true);
+		assert.equal(caps.secretWrite.transport, "https");
+	});
+});
+
+test("T10 config secret：只写 set/unset（CAS mutate 用户层）、空串不代表清除、强确认/独立清除、哨兵不进响应/审计、重复 ID 拒绝、通用 mutate 拒绝", async () => {
+	const newSecret = "NEW-SECRET-SENTINEL-9f3a";
+	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		assert.equal(view.complete, true);
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal(apiKey.role, "secret");
+		assert.equal(apiKey.writable, true);
+		assert.deepEqual(apiKey.allowedOps, ["set", "unset"]);
+		assert.equal(apiKey.risk, "sensitive");
+		assert.equal(apiKey.requiresConfirmation, "strong");
+		assert.equal(JSON.stringify(view).includes("OLD-SECRET-SENTINEL-1"), false);
+		settings.afterMutate = (self, { ns, paths }) => {
+			const row = self.rows.find((item) => item.ns === ns);
+			if (!row || !paths.some((p) => p.join(".") === "apiKey")) return;
+			row.secrets = [{ path: ["apiKey"], set: row.user && Object.hasOwn(row.user, "apiKey") }];
+		};
+		// 通用 prepare/mutate 不得绕过独立秘密端点
+		const genericBody = prepareBody({ epoch: caps.epoch, ns: "third-party-secret", expectedRevision: 1, ops: [{ op: "set", fieldId: apiKey.fieldId }] });
+		const generic = await call("/host-settings/v2/prepare", { body: genericBody });
+		assert.equal(generic.status, 403, JSON.stringify(generic.body));
+		assert.equal(generic.body.error, "policy-denied");
+		// 预检 + 强确认替换
+		const prepareRequest = t10Body({ requestId: requestId(1004), epoch: caps.epoch, slot: { op: "set", fieldId: apiKey.fieldId } });
+		const prep = await call("/host-settings/v2/secret", { body: prepareRequest });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(prep.body.requiredConfirmation, "strong");
+		assert.equal(JSON.stringify(prep.body).includes(newSecret), false);
+		assert.equal(JSON.stringify(prep.body).includes("OLD-SECRET-SENTINEL-1"), false);
+		assert.equal((await auditRecords(profileDir)).length, 0, "prepare 不写审计");
+		const reviewAttempt = await call("/host-settings/v2/secret", {
+			body: { ...prepareRequest, slot: { op: "set", fieldId: apiKey.fieldId, value: newSecret }, ticket: prep.body.ticket, confirmation: "review" },
+		});
+		assert.equal(reviewAttempt.status, 403, JSON.stringify(reviewAttempt.body));
+		assert.equal(reviewAttempt.body.error, "confirmation-required");
+		// review 失败不消费票据，强确认仍可成功
+		const setRes = await call("/host-settings/v2/secret", {
+			body: { ...prepareRequest, slot: { op: "set", fieldId: apiKey.fieldId, value: newSecret }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(setRes.status, 200, JSON.stringify(setRes.body));
+		assert.equal(setRes.body.result, "applied");
+		assert.equal(setRes.body.fieldId, apiKey.fieldId);
+		assert.equal(setRes.body.configured, true);
+		assert.equal(setRes.body.effect, "replaced");
+		assert.equal(setRes.body.revision, 2);
+		assert.equal(setRes.raw.includes(newSecret), false, "响应不得回显新密钥");
+		assert.equal(setRes.raw.includes("OLD-SECRET-SENTINEL-1"), false, "响应不得回显旧密钥");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "set", path: ["apiKey"], value: newSecret }]);
+		// 同 requestId 重放直接拒绝（不保存秘密摘要）
+		const replay = await call("/host-settings/v2/secret", {
+			body: { ...prepareRequest, slot: { op: "set", fieldId: apiKey.fieldId, value: newSecret }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(replay.status, 409, JSON.stringify(replay.body));
+		assert.equal(replay.body.error, "request-reused");
+		assert.equal(settings.mutateCalls.length, 1);
+		const records = await auditRecords(profileDir);
+		const rawAudit = JSON.stringify(records);
+		for (const secret of [newSecret, "OLD-SECRET-SENTINEL-1"]) assert.equal(rawAudit.includes(secret), false);
+		assert.ok(records.some((record) => record.result === "applied" && record.ns === "third-party-secret"));
+		assert.equal(records.some((record) => Array.isArray(record.fields) && record.fields.some((field) => field.action === "set")), true, "审计仅记录动作/路径模板等元数据");
+	});
+	// 独立确认清除（unset），回落继承；配置状态回读
+	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		settings.afterMutate = (self, { ns, paths }) => {
+			const row = self.rows.find((item) => item.ns === ns);
+			if (!row || !paths.some((p) => p.join(".") === "apiKey")) return;
+			row.secrets = [{ path: ["apiKey"], set: row.user && Object.hasOwn(row.user, "apiKey") }];
+		};
+		const unsetReq = t10Body({ requestId: requestId(1005), epoch: caps.epoch, slot: { op: "unset", fieldId: apiKey.fieldId } });
+		const unsetPrep = await call("/host-settings/v2/secret", { body: unsetReq });
+		assert.equal(unsetPrep.status, 200, JSON.stringify(unsetPrep.body));
+		assert.ok(unsetPrep.body.riskReasons.includes("unsetOverride"));
+		const unsetRes = await call("/host-settings/v2/secret", {
+			body: { ...unsetReq, ticket: unsetPrep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(unsetRes.status, 200, JSON.stringify(unsetRes.body));
+		assert.equal(unsetRes.body.effect, "overrideRemoved");
+		assert.equal(unsetRes.body.configured, false);
+		assert.equal(unsetRes.raw.includes("OLD-SECRET-SENTINEL-1"), false);
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "unset", path: ["apiKey"] }]);
+		const records = await auditRecords(profileDir);
+		assert.ok(records.some((record) => record.result === "applied" && record.fields.some((field) => field.action === "unset")));
+		assert.equal(records.at(-1).result, "applied");
+	});
+	// 空串/空白不得代表清除或写入；无法确认是否已设置（secrets 缺失）→ 禁清
+	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		for (const [bad, id] of [["", 1002], ["   ", 1003]]) {
+			const body = t10Body({ requestId: requestId(id), epoch: caps.epoch, slot: { op: "set", fieldId: apiKey.fieldId } });
+			const prep = await call("/host-settings/v2/secret", { body });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const res = await call("/host-settings/v2/secret", {
+				body: { ...body, slot: { op: "set", fieldId: apiKey.fieldId, value: bad }, ticket: prep.body.ticket, confirmation: "strong" },
+			});
+			assert.equal(res.status, 422, JSON.stringify(res.body));
+			assert.equal(res.body.error, "validation");
+			assert.equal(res.raw.includes("OLD-SECRET-SENTINEL-1"), false);
+		}
+		assert.equal(settings.mutateCalls.length, 0);
+		const records = await auditRecords(profileDir);
+		assert.equal(records.filter((record) => record.result === "validation-failed").length, 2);
+		assert.equal(JSON.stringify(records).includes("OLD-SECRET-SENTINEL-1"), false);
+	});
+	await withHarness({ rows: [secretRow({ secrets: [] })] }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal(apiKey.configured, null);
+		const body = t10Body({ epoch: caps.epoch, requestId: requestId(1006), slot: { op: "unset", fieldId: apiKey.fieldId } });
+		const prep = await call("/host-settings/v2/secret", { body });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "policy-denied");
+	});
+});
+
+test("T10 credential-ref：显式可信映射、只写替换/清除、受管 file 才可删、env/未知来源/共享引用/任意 ref 拒绝、无 CAS 不改 revision", async () => {
+	const newKey = "CRED-NEW-SENTINEL-77aa";
+	const credentials = fakeCredentials({ refs: {
+		SEARCH_REF_ALPHA: { configured: true, source: "file", writable: true, masked: "****" },
+		FETCH_REF_BETA: { configured: true, source: "env", writable: true },
+	} });
+	await withHarness({ rows: [credentialRow()], credentials }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		assert.equal(caps.features.secretWrite, true);
+		assert.equal(caps.features.credentialWrite, true);
+		assert.equal(caps.credentialWrite.enabled, true);
+		assert.equal(caps.credentialWrite.transport, "loopback");
+		assert.equal(settings.mutateCalls.length, 0);
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const fetch = fieldOf(view, "fetchApiKeyEnv");
+		assert.equal(search.role, "credential-ref");
+		assert.equal(search.writable, true);
+		assert.deepEqual(search.allowedOps, ["set", "unset"]);
+		assert.equal(fetch.writable, true);
+		const rawView = JSON.stringify(view);
+		for (const leak of ["SEARCH_REF_ALPHA", "FETCH_REF_BETA", "****"]) assert.equal(rawView.includes(leak), false, `view 不泄漏 ref/掩码 ${leak}`);
+		// set：宿主内部按字段映射到固定 ref，客户端只传 fieldId/新密钥
+		const prepareRequest = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1011), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body: prepareRequest });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(JSON.stringify(prep.body).includes("SEARCH_REF_ALPHA"), false);
+		const setRes = await call("/host-settings/v2/credential", {
+			body: { ...prepareRequest, slot: { op: "set", fieldId: search.fieldId, value: newKey }, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(setRes.status, 200, JSON.stringify(setRes.body));
+		assert.equal(setRes.body.result, "applied");
+		assert.equal(setRes.body.configured, true);
+		assert.equal(setRes.body.effect, "replaced");
+		assert.equal(setRes.body.revision, 1, "credentials 无 CAS，不伪造配置 revision 递增");
+		assert.equal(setRes.raw.includes(newKey), false);
+		assert.equal(setRes.raw.includes("SEARCH_REF_ALPHA"), false);
+		assert.deepEqual(credentials.calls.at(-1), { op: "set", ref: "SEARCH_REF_ALPHA" });
+		assert.equal(settings.mutateCalls.length, 0, "credential 写不调用 settings.mutate");
+		// unset 受管 file 值
+		const unsetReq = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1012), slot: { op: "unset", fieldId: search.fieldId } });
+		const unsetPrep = await call("/host-settings/v2/credential", { body: unsetReq });
+		assert.equal(unsetPrep.status, 200, JSON.stringify(unsetPrep.body));
+		const unsetRes = await call("/host-settings/v2/credential", { body: { ...unsetReq, ticket: unsetPrep.body.ticket, confirmation: "strong" } });
+		assert.equal(unsetRes.status, 200, JSON.stringify(unsetRes.body));
+		assert.equal(unsetRes.body.effect, "managedRemoved");
+		assert.equal(unsetRes.body.configured, false);
+		assert.equal(unsetRes.raw.includes("SEARCH_REF_ALPHA"), false);
+		assert.deepEqual(credentials.calls.at(-1), { op: "unset", ref: "SEARCH_REF_ALPHA" });
+		// env 来源不可删（不是受管 file）
+		const envUnsetReq = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1013), slot: { op: "unset", fieldId: fetch.fieldId } });
+		const envUnset = await call("/host-settings/v2/credential", { body: envUnsetReq });
+		assert.equal(envUnset.status, 403, JSON.stringify(envUnset.body));
+		assert.equal(envUnset.body.error, "policy-denied");
+		assert.equal(JSON.stringify(envUnset.body).includes("FETCH_REF_BETA"), false);
+		const records = await auditRecords(profileDir);
+		const rawAudit = JSON.stringify(records);
+		for (const leak of ["SEARCH_REF_ALPHA", "FETCH_REF_BETA", newKey, "****"]) {
+			assert.equal(rawAudit.includes(leak), false, `审计不得含 ${leak}`);
+		}
+		assert.ok(records.some((record) => record.result === "applied" && record.ns === "web-deepseek-api"));
+	});
+	// env 来源 set 可覆盖并标记 overriddenAmbient，仍不回显密钥/ref
+	const envCreds = fakeCredentials({ refs: { SEARCH_REF_ALPHA: { configured: true, source: "file", writable: true }, FETCH_REF_BETA: { configured: true, source: "env", writable: true } } });
+	await withHarness({ rows: [credentialRow()], credentials: envCreds }, async ({ call, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const fetch = fieldOf(view, "fetchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1014), slot: { op: "set", fieldId: fetch.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const res = await call("/host-settings/v2/credential", { body: { ...body, slot: { op: "set", fieldId: fetch.fieldId, value: "ENV-OVERRIDE-NEW" }, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.overriddenAmbient, true, "覆盖 ambient 来源需明确说明");
+		assert.equal(res.raw.includes("ENV-OVERRIDE-NEW"), false);
+		assert.equal(res.raw.includes("FETCH_REF_BETA"), false);
+		const rawAudit = JSON.stringify(await auditRecords(profileDir));
+		assert.equal(rawAudit.includes("ENV-OVERRIDE-NEW"), false);
+		assert.equal(rawAudit.includes("FETCH_REF_BETA"), false);
+	});
+	// 共享引用拒绝
+	const sharedCreds = fakeCredentials({ refs: { SHARED_REF: { configured: true, source: "file", writable: true } } });
+	await withHarness({ rows: [credentialRow({ search: "SHARED_REF", fetch: "SHARED_REF" })], credentials: sharedCreds }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1020), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "policy-denied");
+		assert.equal(sharedCreds.calls.length, 0);
+	});
+	// 未知来源拒绝
+	const unknownCreds = fakeCredentials({ refs: { SEARCH_REF_ALPHA: { configured: true, source: "vault", writable: true } } });
+	await withHarness({ rows: [credentialRow()], credentials: unknownCreds }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1021), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+		assert.equal(unknownCreds.calls.length, 0);
+	});
+	// credentials 服务缺失：能力关闭、端点 503
+	await withHarness({ rows: [credentialRow()] }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.credentialWrite, false);
+		assert.equal(caps.reasons.credentialWrite, "credentials-unavailable");
+		assert.equal(caps.credentialWrite.enabled, false);
+		const { view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		assert.equal(search.writable, false);
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1022), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 503, JSON.stringify(prep.body));
+	});
+	// 未登记映射（第三方自定义 credential-ref）只读，不能成为任意 env 写入口
+	const unmappedRow = () => {
+		const row = credentialRow();
+		row.ns = "third-party-unmapped";
+		return row;
+	};
+	await withHarness({ rows: [unmappedRow()], credentials: fakeCredentials({ refs: { SEARCH_REF_ALPHA: { configured: true, source: "file", writable: true } } }) }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "third-party-unmapped");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		assert.equal(search.writable, false);
+		assert.equal(search.readOnlyReason, "credential-policy-denied");
+		const body = t10Body({ epoch: caps.epoch, ns: "third-party-unmapped", channel: "credential", requestId: requestId(1023), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+	});
+	// 映射变化：不对新目标补写，只提示核对
+	const rotateCreds = fakeCredentials({
+		refs: { SEARCH_REF_ALPHA: { configured: true, source: "file", writable: true } },
+	});
+	let rotateRow;
+	await withHarness({ rows: [credentialRow()], credentials: rotateCreds }, async ({ call, settings }) => {
+		rotateRow = settings.rows[0];
+		rotateCreds.calls.length = 0;
+		rotateCreds.onSet = () => { rotateRow.value.searchApiKeyEnv = "ROTATED_REF"; };
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1024), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		const res = await call("/host-settings/v2/credential", { body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "ROTATE-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.mappingChanged, true);
+		assert.equal(res.body.refreshRequired, true);
+		assert.equal(rotateCreds.calls.length, 1, "映射变化后不得再向新目标补写");
+		assert.equal(rotateCreds.calls[0].ref, "SEARCH_REF_ALPHA");
+		assert.equal(res.raw.includes("ROTATE-SECRET"), false);
+	});
+});
+
+test("T10 路由/限流/体积/鉴权：独立端点 POST-only、显式 token、严格 JSON 体积限制与秘密写入单独限流", async () => {
+	await withHarness({ rows: [secretRow()] }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal((await call("/host-settings/v2/secret", { method: "GET" })).status, 405);
+		assert.equal((await call("/host-settings/v2/credential", { method: "GET" })).status, 405);
+		const noAuth = await call("/host-settings/v2/secret", { body: t10Body({ epoch: caps.epoch, slot: { op: "set", fieldId: apiKey.fieldId } }), headers: { "x-mobile-token": "bad" } });
+		assert.equal(noAuth.status, 401);
+		const wrongType = await call("/host-settings/v2/secret", { rawBody: "{}", headers: { "content-type": "text/plain" } });
+		assert.equal(wrongType.status, 415);
+		const badJson = await call("/host-settings/v2/secret", { rawBody: "{" });
+		assert.equal(badJson.status, 400);
+		const tooLarge = await call("/host-settings/v2/secret", { rawBody: JSON.stringify({ ...t10Body({ epoch: caps.epoch, slot: { op: "set", fieldId: apiKey.fieldId } }), padding: "x".repeat(70000) }) });
+		assert.equal(tooLarge.status, 413);
+		// 任意 ref 参数不得被 credential 端点接收
+		const extraRef = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1010), slot: { op: "set", fieldId: "f_placeholder" } });
+		const malformed = await call("/host-settings/v2/credential", { body: { ...extraRef, slot: { ...extraRef.slot, ref: "SEARCH_REF_ALPHA" } } });
+		assert.equal(malformed.status, 400, JSON.stringify(malformed.body));
+		assert.equal(malformed.raw.includes("SEARCH_REF_ALPHA"), false);
+	});
+	// 每来源 5 次/分钟：第 6 次 429
+	await withHarness({ rows: [secretRow()] }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		const statuses = [];
+		for (let index = 0; index < 6; index += 1) {
+			const res = await call("/host-settings/v2/secret", {
+				body: t10Body({ epoch: caps.epoch, requestId: requestId(1030 + index), slot: { op: "set", fieldId: apiKey.fieldId } }),
+			});
+			statuses.push(res.status);
+		}
+		assert.deepEqual(statuses.slice(0, 5), [200, 200, 200, 200, 200]);
+		assert.equal(statuses[5], 429);
 	});
 });

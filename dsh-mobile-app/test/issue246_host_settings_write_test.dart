@@ -23,9 +23,16 @@ Future<AppStore> _store() async {
 HostSettingV2Capabilities _caps({
   bool scalarWrite = true,
   bool? structuredWrite,
+  bool secretWrite = false,
+  bool credentialWrite = false,
+  bool secretOptedIn = false,
+  bool secretSecureTransport = true,
+  String secretTransport = 'loopback',
   String epoch = 'epoch-1',
-  int policyVersion = 5,
+  int policyVersion = 6,
   String scalarWriteReason = '',
+  String? secretWriteReason,
+  String? credentialWriteReason,
 }) =>
     HostSettingV2Capabilities(
       valid: true,
@@ -35,7 +42,21 @@ HostSettingV2Capabilities _caps({
       dynamicRead: true,
       scalarWrite: scalarWrite,
       structuredWrite: structuredWrite ?? scalarWrite,
-      reasons: scalarWriteReason.isEmpty ? const {} : {'scalarWrite': scalarWriteReason},
+      secretWrite: secretWrite,
+      credentialWrite: credentialWrite,
+      secretWriteOptedIn: secretOptedIn,
+      secretWriteSecureTransport: secretSecureTransport,
+      secretWriteTransport: secretTransport,
+      credentialWriteOptedIn: secretOptedIn,
+      credentialWriteSecureTransport: secretSecureTransport,
+      credentialWriteTransport: secretTransport,
+      reasons: {
+        if (scalarWriteReason.isNotEmpty) 'scalarWrite': scalarWriteReason,
+        if (secretWriteReason != null && secretWriteReason.isNotEmpty)
+          'secretWrite': secretWriteReason,
+        if (credentialWriteReason != null && credentialWriteReason.isNotEmpty)
+          'credentialWrite': credentialWriteReason,
+      },
     );
 
 HostSettingV2Field _field({
@@ -67,6 +88,7 @@ HostSettingV2Field _field({
   HostSettingV2Field? item,
   int? length,
   bool present = true,
+  bool? configured,
 }) =>
     HostSettingV2Field(
       fieldId: id,
@@ -97,6 +119,7 @@ HostSettingV2Field _field({
       item: item,
       length: length,
       present: present,
+      configured: configured,
     );
 
 List<HostSettingV2Field> _editableFields({
@@ -163,7 +186,7 @@ HostSettingV2View _view({
   String editor = 'dynamic',
   String desktopUi = 'unknown',
   String epoch = 'epoch-1',
-  int policyVersion = 5,
+  int policyVersion = 6,
 }) =>
     HostSettingV2View(
       epoch: epoch,
@@ -231,12 +254,18 @@ class _FakeWriteDataSource implements HostSettingV2DataSource {
   Future<HostSettingV2View> Function(String ns)? describeHandler;
   Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? prepareHandler;
   Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? mutateHandler;
+  Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? secretHandler;
+  Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? credentialHandler;
   int describeCalls = 0;
   int capsCalls = 0;
   int prepareCalls = 0;
   int mutateCalls = 0;
+  int secretCalls = 0;
+  int credentialCalls = 0;
   final List<Map<String, dynamic>> prepareBodies = [];
   final List<Map<String, dynamic>> mutateBodies = [];
+  final List<Map<String, dynamic>> secretBodies = [];
+  final List<Map<String, dynamic>> credentialBodies = [];
 
   _FakeWriteDataSource(this.view);
 
@@ -279,6 +308,41 @@ class _FakeWriteDataSource implements HostSettingV2DataSource {
       'result': 'applied',
       'refreshRequired': true,
     };
+  }
+
+  Map<String, dynamic> _secretDefault(Map<String, dynamic> body, bool credential) {
+    final expected = (body['expectedRevision'] as num).toInt();
+    if (!body.containsKey('ticket')) {
+      return _prepared(revision: expected);
+    }
+    final slot = body['slot'] as Map;
+    final op = slot['op'] as String;
+    return {
+      'ok': true,
+      'contractVersion': 2,
+      'requestId': body['requestId'],
+      'result': 'applied',
+      'fieldId': slot['fieldId'],
+      'revision': expected,
+      'configured': op == 'unset' ? false : true,
+      'effect': op == 'unset'
+          ? (credential ? 'managedRemoved' : 'overrideRemoved')
+          : 'replaced',
+    };
+  }
+
+  Future<Map<String, dynamic>> secret(Map<String, dynamic> body) async {
+    secretCalls += 1;
+    secretBodies.add(body);
+    if (secretHandler != null) return secretHandler!(body);
+    return _secretDefault(body, false);
+  }
+
+  Future<Map<String, dynamic>> credential(Map<String, dynamic> body) async {
+    credentialCalls += 1;
+    credentialBodies.add(body);
+    if (credentialHandler != null) return credentialHandler!(body);
+    return _secretDefault(body, true);
   }
 }
 
@@ -526,7 +590,7 @@ void main() {
         'latestRevision': 4,
         'view': {
           'epoch': 'epoch-1',
-          'policyVersion': 5,
+          'policyVersion': 6,
           'ns': 'aten-notes',
           'title': '第三方笔记',
           'revision': 4,
@@ -673,7 +737,7 @@ void main() {
     expect(prepBody['expectedRevision'], 3);
     expect(prepBody['channel'], 'mutate');
     expect(prepBody['epoch'], 'epoch-1');
-    expect(prepBody['policyVersion'], 5);
+    expect(prepBody['policyVersion'], 6);
     expect(prepBody['requestId'], isA<String>());
     expect(prepBody.containsKey('ticket'), isFalse);
     for (final op in prepBody['ops'] as List) {
@@ -1673,6 +1737,377 @@ void main() {
     expect(find.textContaining('当前不可写'), findsNothing);
     expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsOneWidget);
     expect(find.byKey(const ValueKey('host-settings-v2-save')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  test('T10 模型：capabilities secretWrite/credentialWrite optedIn/secureTransport 解析', () {
+    final caps = HostSettingV2Capabilities.fromJson({
+      'ok': true,
+      'contractVersion': 2,
+      'epoch': 'e1',
+      'policyVersion': 6,
+      'features': {
+        'dynamicRead': true,
+        'scalarWrite': true,
+        'structuredWrite': true,
+        'secretWrite': true,
+        'credentialWrite': false,
+        'auditRead': false,
+      },
+      'reasons': {'credentialWrite': 'credentials-unavailable'},
+      'secretWrite': {'optedIn': true, 'secureTransport': false, 'transport': 'insecure-opt-in'},
+      'credentialWrite': {'optedIn': false, 'secureTransport': false, 'transport': 'insecure'},
+      'limits': {'maxOps': 64, 'maxBodyBytes': 65536, 'maxDepth': 12},
+      'host': {'dshVersion': '0.3.0', 'pluginVersion': '3.5.0'},
+    });
+    expect(caps.secretWrite, isTrue);
+    expect(caps.credentialWrite, isFalse);
+    expect(caps.secretWriteOptedIn, isTrue);
+    expect(caps.secretWriteSecureTransport, isFalse);
+    expect(caps.secretWriteTransport, 'insecure-opt-in');
+    expect(caps.credentialWriteReason, 'credentials-unavailable');
+    expect(caps.insecureSecretOptIn, isTrue);
+  });
+
+  testWidgets('T10 App config secret：LAN 明文 opt-in 强提示、密码输入每次为空、留空不写、确认后只写替换且不回显', (tester) async {
+    const sentinel = 'SECRET-APP-SENTINEL-5566';
+    final field = _field(
+      id: 'f_api',
+      path: const ['apiKey'],
+      title: 'API 密钥',
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [field]));
+    await _pump(
+      tester,
+      fake,
+      caps: _caps(
+        scalarWrite: false,
+        structuredWrite: false,
+        secretWrite: true,
+        secretOptedIn: true,
+        secretSecureTransport: false,
+        secretTransport: 'insecure-opt-in',
+      ),
+    );
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-optin-banner')), findsOneWidget);
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    expect(tester.widget<TextField>(input).obscureText, isTrue);
+    expect(tester.widget<TextField>(input).enableInteractiveSelection, isFalse);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-save')));
+    await tester.pump();
+    expect(fake.secretCalls, 0, reason: '留空不可写');
+    await tester.enterText(input, sentinel);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsOneWidget);
+    expect(find.byWidgetPredicate((widget) => widget is Text && (widget.data ?? '').contains(sentinel)), findsNothing, reason: '输入值不以明文出现在页面文本');
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.secretCalls, 1);
+    final prepareBody = fake.secretBodies.single;
+    expect(prepareBody['channel'], 'secret');
+    expect((prepareBody['slot'] as Map)['op'], 'set');
+    expect((prepareBody['slot'] as Map).containsKey('value'), isFalse, reason: 'preflight 不含密钥值');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-confirm-dialog')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-insecure-warning')), findsOneWidget);
+    final confirmButton = find.byKey(const ValueKey('host-settings-v2-confirm-save'));
+    expect(tester.widget<FilledButton>(confirmButton).onPressed, isNull, reason: '强确认前不可提交');
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(confirmButton);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.secretCalls, 2);
+    final executeBody = fake.secretBodies.last;
+    expect((executeBody['slot'] as Map)['value'], sentinel);
+    expect(executeBody['confirmation'], 'strong');
+    expect(executeBody['ticket'], isNotEmpty);
+    expect(fake.mutateCalls, 0, reason: 'secret 独立端点不混入通用 mutate');
+    expect(fake.secretBodies.any((body) => body.toString().contains(sentinel) && !body.containsKey('ticket')), isFalse);
+    expect(find.textContaining('密钥已更新'), findsOneWidget);
+    final afterInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, afterInput);
+    expect(tester.widget<TextField>(afterInput).controller!.text, isEmpty, reason: '成功后输入立即清空');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 空白校验与能力关闭：纯空白本地拦截不发请求；secretWrite/credentialWrite=false 不显示密码/清除控件', (tester) async {
+    final secret = _field(
+      id: 'f_api',
+      path: const ['apiKey'],
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final credential = _field(
+      id: 'f_cred',
+      path: const ['apiKeyEnv'],
+      role: 'credential-ref',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final disabledFake = _FakeWriteDataSource(_view(fields: [secret, credential]));
+    await _pump(tester, disabledFake, caps: _caps(secretWrite: false, credentialWrite: false));
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-input-f_api')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-input-f_cred')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-clear-f_api')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-save')), findsNothing);
+    final enabledFake = _FakeWriteDataSource(_view(fields: [secret]));
+    await _pump(tester, enabledFake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, '   ');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    expect(enabledFake.secretCalls, 0, reason: '纯空白不得发请求');
+    expect(find.byKey(const ValueKey('host-settings-v2-field-error-f_api')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 清除独立确认：需勾选强确认并说明可能回落；确认后只发 unset 且清空输入', (tester) async {
+    final field = _field(
+      id: 'f_api',
+      path: const ['apiKey'],
+      title: 'API 密钥',
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [field]));
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final clear = find.byKey(const ValueKey('host-settings-v2-secret-clear-f_api'));
+    await _reveal(tester, clear);
+    await tester.tap(clear);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-clear-dialog')), findsOneWidget);
+    expect(find.textContaining('回落'), findsWidgets);
+    final confirm = find.byKey(const ValueKey('host-settings-v2-confirm-save'));
+    expect(tester.widget<FilledButton>(confirm).onPressed, isNull);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(confirm);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.secretCalls, 2, reason: 'clear 预检+提交');
+    expect((fake.secretBodies.first['slot'] as Map)['op'], 'unset');
+    expect((fake.secretBodies.last['slot'] as Map)['op'], 'unset');
+    expect(fake.secretBodies.last['confirmation'], 'strong');
+    expect(find.textContaining('可能回落'), findsOneWidget);
+    expect(fake.mutateCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App credential-ref：只写替换/清除独立确认、清除后仍可能已配置提示、不显示 ref/值', (tester) async {
+    const sentinel = 'CRED-APP-SENTINEL-9988';
+    final field = _field(
+      id: 'f_search_ref',
+      path: const ['searchApiKeyEnv'],
+      title: '搜索 API 凭据',
+      role: 'credential-ref',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [field]));
+    fake.credentialHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      final slot = body['slot'] as Map;
+      if (slot['op'] == 'unset') {
+        return {
+          'ok': true,
+          'contractVersion': 2,
+          'requestId': body['requestId'],
+          'result': 'applied',
+          'fieldId': slot['fieldId'],
+          'revision': 3,
+          'configured': true,
+          'effect': 'managedRemoved',
+          'fallbackRemaining': true,
+        };
+      }
+      return {
+        'ok': true,
+        'contractVersion': 2,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'fieldId': slot['fieldId'],
+        'revision': 3,
+        'configured': true,
+        'effect': 'replaced',
+      };
+    };
+    await _pump(tester, fake, caps: _caps(credentialWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_search_ref'));
+    await _reveal(tester, input);
+    expect(tester.widget<TextField>(input).obscureText, isTrue);
+    await tester.enterText(input, sentinel);
+    await tester.pump();
+    expect(find.byWidgetPredicate((widget) => widget is Text && (widget.data ?? '').contains(sentinel)), findsNothing);
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.credentialCalls, 1);
+    expect(fake.credentialBodies.single['channel'], 'credential');
+    expect((fake.credentialBodies.single['slot'] as Map).containsKey('value'), isFalse);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.credentialCalls, 2);
+    expect((fake.credentialBodies.last['slot'] as Map)['value'], sentinel);
+    expect(find.textContaining('凭据已更新'), findsOneWidget);
+    expect(fake.secretCalls, 0);
+    // 清除：独立确认 + 结果可能仍 configured=true
+    final clear = find.byKey(const ValueKey('host-settings-v2-secret-clear-f_search_ref'));
+    await _reveal(tester, clear);
+    await tester.tap(clear);
+    await tester.pump();
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-clear-dialog')), findsOneWidget);
+    expect(find.textContaining('环境变量或其他回退来源不会被删除'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.credentialCalls, 4);
+    expect((fake.credentialBodies.last['slot'] as Map)['op'], 'unset');
+    expect(find.textContaining('可能仍由环境变量或其他回退来源提供'), findsOneWidget);
+    expect(find.byWidgetPredicate((widget) => widget is Text && (widget.data ?? '').contains(sentinel)), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 密钥接口拒绝/错误：字段错误显示、输入清空、不回显密钥', (tester) async {
+    const sentinel = 'SECRET-FAIL-SENTINEL-1122';
+    final field = _field(
+      id: 'f_api',
+      path: const ['apiKey'],
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [field]));
+    var calls = 0;
+    fake.secretHandler = (body) async {
+      calls += 1;
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      throw ApiException(
+        'rejected',
+        status: 403,
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'policy-denied',
+          'requestId': body['requestId'],
+          'fieldErrors': [
+            {'fieldId': 'f_api', 'code': 'credential-not-managed'},
+          ],
+        },
+      );
+    };
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, sentinel);
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(calls, 2);
+    expect(find.byKey(const ValueKey('host-settings-v2-field-error-f_api')), findsOneWidget);
+    expect(find.byWidgetPredicate((widget) => widget is Text && (widget.data ?? '').contains(sentinel)), findsNothing);
+    final afterInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, afterInput);
+    expect(tester.widget<TextField>(afterInput).controller!.text, isEmpty);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 320dp + 2.0x + 深色：opt-in 风险横幅与密钥/凭据控件不溢出', (tester) async {
+    final fields = [
+      _field(
+        id: 'f_api',
+        path: const ['apiKey'],
+        title: 'API 密钥',
+        role: 'secret',
+        hasValue: false,
+        value: null,
+        writable: true,
+        configured: true,
+        allowedOps: const ['set', 'unset'],
+      ),
+      _field(
+        id: 'f_cred',
+        path: const ['searchApiKeyEnv'],
+        title: '搜索 API 凭据',
+        role: 'credential-ref',
+        hasValue: false,
+        value: null,
+        writable: true,
+        configured: true,
+        allowedOps: const ['set', 'unset'],
+      ),
+    ];
+    final fake = _FakeWriteDataSource(_view(fields: fields));
+    await _pump(
+      tester,
+      fake,
+      caps: _caps(
+        secretWrite: true,
+        credentialWrite: true,
+        secretOptedIn: true,
+        secretSecureTransport: false,
+        secretTransport: 'insecure-opt-in',
+      ),
+      size: const Size(320, 760),
+      textScaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+    );
+    await tester.drag(find.byType(ListView), const Offset(0, -1400));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'), skipOffstage: false),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('host-settings-v2-secret-clear-f_cred'), skipOffstage: false),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 

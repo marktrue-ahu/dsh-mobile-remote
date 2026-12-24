@@ -512,6 +512,12 @@ class HostSettingV2Capabilities {
   final bool structuredWrite;
   final bool secretWrite;
   final bool credentialWrite;
+  final bool secretWriteOptedIn;
+  final bool secretWriteSecureTransport;
+  final String secretWriteTransport;
+  final bool credentialWriteOptedIn;
+  final bool credentialWriteSecureTransport;
+  final String credentialWriteTransport;
   final bool auditRead;
   final Map<String, String> reasons;
   final int maxOps;
@@ -530,6 +536,12 @@ class HostSettingV2Capabilities {
     this.structuredWrite = false,
     this.secretWrite = false,
     this.credentialWrite = false,
+    this.secretWriteOptedIn = false,
+    this.secretWriteSecureTransport = false,
+    this.secretWriteTransport = '',
+    this.credentialWriteOptedIn = false,
+    this.credentialWriteSecureTransport = false,
+    this.credentialWriteTransport = '',
     this.auditRead = false,
     this.reasons = const {},
     this.maxOps = 64,
@@ -545,6 +557,12 @@ class HostSettingV2Capabilities {
   String get dynamicReadReason => reasons['dynamicRead'] ?? '';
   String get scalarWriteReason => reasons['scalarWrite'] ?? '';
   String get structuredWriteReason => reasons['structuredWrite'] ?? scalarWriteReason;
+  String get secretWriteReason => reasons['secretWrite'] ?? '';
+  String get credentialWriteReason => reasons['credentialWrite'] ?? '';
+  bool get insecureSecretOptIn =>
+      (secretWrite || credentialWrite) &&
+      (secretWriteOptedIn || credentialWriteOptedIn) &&
+      !(secretWriteSecureTransport && credentialWriteSecureTransport);
 
   factory HostSettingV2Capabilities.fromJson(Object? json) {
     if (json is! Map) return const HostSettingV2Capabilities();
@@ -568,6 +586,18 @@ class HostSettingV2Capabilities {
     }
     final limits = json['limits'];
     final host = json['host'];
+    Map<Object?, Object?> mapOf(Object? value) =>
+        value is Map ? value : const <Object?, Object?>{};
+    final secretMeta = mapOf(json['secretWrite']);
+    final credentialMeta = mapOf(json['credentialWrite']);
+    bool metaFlag(Map<Object?, Object?> map, String key, bool fallback) {
+      final value = map[key];
+      return value is bool ? value : fallback;
+    }
+    String metaText(Map<Object?, Object?> map, String key) {
+      final value = map[key];
+      return value is String ? value : '';
+    }
     int limitOf(String key, int fallback) {
       if (limits is! Map) return fallback;
       final value = limits[key];
@@ -583,6 +613,12 @@ class HostSettingV2Capabilities {
       structuredWrite: feature('structuredWrite'),
       secretWrite: feature('secretWrite'),
       credentialWrite: feature('credentialWrite'),
+      secretWriteOptedIn: metaFlag(secretMeta, 'optedIn', false),
+      secretWriteSecureTransport: metaFlag(secretMeta, 'secureTransport', false),
+      secretWriteTransport: metaText(secretMeta, 'transport'),
+      credentialWriteOptedIn: metaFlag(credentialMeta, 'optedIn', false),
+      credentialWriteSecureTransport: metaFlag(credentialMeta, 'secureTransport', false),
+      credentialWriteTransport: metaText(credentialMeta, 'transport'),
       auditRead: feature('auditRead'),
       reasons: reasons,
       maxOps: limitOf('maxOps', 64),
@@ -796,6 +832,69 @@ abstract class HostSettingV2DataSource {
   /// #246 T8：提交（带票据与确认；单 namespace 原子标量写）。
   Future<Map<String, dynamic>> mutate(Map<String, dynamic> body) async {
     throw UnimplementedError('mutate');
+  }
+
+}
+
+class HostSettingV2SecretResult {
+  final String requestId;
+  final String result;
+  final int? revision;
+  final String fieldId;
+  final bool? configured;
+  final String effect;
+  final bool refreshRequired;
+  final bool mappingChanged;
+  final bool overriddenAmbient;
+  final bool fallbackRemaining;
+  const HostSettingV2SecretResult({
+    required this.requestId,
+    required this.result,
+    this.revision,
+    required this.fieldId,
+    this.configured,
+    required this.effect,
+    this.refreshRequired = false,
+    this.mappingChanged = false,
+    this.overriddenAmbient = false,
+    this.fallbackRemaining = false,
+  });
+
+  factory HostSettingV2SecretResult.fromJson(Object? json) {
+    if (json is! Map || json['ok'] != true) {
+      throw const FormatException('invalid-secret-response');
+    }
+    if ((json['contractVersion'] as num?)?.toInt() != 2) {
+      throw const FormatException('unsupported-contract-version');
+    }
+    final requestId = (json['requestId'] as String?)?.trim() ?? '';
+    final result = (json['result'] as String?)?.trim() ?? '';
+    final fieldId = (json['fieldId'] as String?)?.trim() ?? '';
+    final effect = (json['effect'] as String?)?.trim() ?? '';
+    if (requestId.isEmpty || result != 'applied' || fieldId.isEmpty) {
+      throw const FormatException('invalid-secret-response');
+    }
+    if (effect != 'replaced' &&
+        effect != 'overrideRemoved' &&
+        effect != 'managedRemoved') {
+      throw const FormatException('invalid-secret-response');
+    }
+    final rawRevision = json['revision'];
+    final revision = rawRevision is num && rawRevision >= 0 ? rawRevision.toInt() : null;
+    final rawConfigured = json['configured'];
+    final configured = rawConfigured is bool ? rawConfigured : null;
+    return HostSettingV2SecretResult(
+      requestId: requestId,
+      result: result,
+      revision: revision,
+      fieldId: fieldId,
+      configured: configured,
+      effect: effect,
+      refreshRequired: json['refreshRequired'] == true,
+      mappingChanged: json['mappingChanged'] == true,
+      overriddenAmbient: json['overriddenAmbient'] == true,
+      fallbackRemaining: json['fallbackRemaining'] == true,
+    );
   }
 }
 
