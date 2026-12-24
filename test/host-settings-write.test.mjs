@@ -2732,7 +2732,7 @@ test("T9 二轮 B1/B4/源聚合：实际成员脱敏/非法枚举/嵌套不可�
 		assert.equal(obj.hasUserOverride, true);
 		assert.equal(fieldOf(view, "nested.title").source, "user");
 	});
-	// 4) 隐藏/密钥/业务对象父容器写拒绝（含额外键容器）
+	// 4) 含隐藏字段/密钥字段/业务对象子树的父容器整体写拒绝（nested children: hidden note / secret value / business accounts）
 	const blockedSchema = envelope({
 		1: { type: "string", meta: {} },
 		2: { type: "string", meta: { hidden: true } },

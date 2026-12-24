@@ -342,6 +342,8 @@ HostSettingV2Field _tagsField({
   Map<String, Object?> constraints = const {},
   List<HostSettingV2Field>? children,
   int? length,
+  HostSettingV2Source source = HostSettingV2Source.unknown,
+  bool? hasUserOverride = false,
 }) =>
     _field(
       id: 'f_tags',
@@ -352,7 +354,8 @@ HostSettingV2Field _tagsField({
       writable: writable,
       allowedOps: writable ? const ['set'] : const [],
       constraints: constraints,
-      hasUserOverride: false,
+      source: source,
+      hasUserOverride: hasUserOverride,
       length: length,
       item: _field(
         id: 'f_tags_item',
@@ -1494,10 +1497,14 @@ void main() {
   });
 
   testWidgets('T9 App 筛选/嵌套搜索：容器按子字段聚合命中“已覆盖/有覆盖继承”，嵌套路径搜索命中容器', (tester) async {
-    final tags = _tagsField(children: [
-      _field(id: 'f_tag0', path: const ['tags', '0'], value: 'a', writable: true),
-      _field(id: 'f_tag1', path: const ['tags', '1'], value: 'b', writable: true),
-    ]);
+    final tags = _tagsField(
+      source: HostSettingV2Source.unknown,
+      hasUserOverride: false,
+      children: [
+        _field(id: 'f_tag0', path: const ['tags', '0'], value: 'a', writable: true),
+        _field(id: 'f_tag1', path: const ['tags', '1'], value: 'b', writable: true),
+      ],
+    );
     final title = _field(
       id: 'f_title',
       path: const ['title'],
