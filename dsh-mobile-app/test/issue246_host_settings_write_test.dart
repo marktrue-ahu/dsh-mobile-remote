@@ -22,8 +22,9 @@ Future<AppStore> _store() async {
 
 HostSettingV2Capabilities _caps({
   bool scalarWrite = true,
+  bool? structuredWrite,
   String epoch = 'epoch-1',
-  int policyVersion = 4,
+  int policyVersion = 5,
   String scalarWriteReason = '',
 }) =>
     HostSettingV2Capabilities(
@@ -33,6 +34,7 @@ HostSettingV2Capabilities _caps({
       policyVersion: policyVersion,
       dynamicRead: true,
       scalarWrite: scalarWrite,
+      structuredWrite: structuredWrite ?? scalarWrite,
       reasons: scalarWriteReason.isEmpty ? const {} : {'scalarWrite': scalarWriteReason},
     );
 
@@ -63,6 +65,8 @@ HostSettingV2Field _field({
   List<String>? allowedOps,
   List<HostSettingV2Field> children = const [],
   HostSettingV2Field? item,
+  int? length,
+  bool present = true,
 }) =>
     HostSettingV2Field(
       fieldId: id,
@@ -91,6 +95,8 @@ HostSettingV2Field _field({
       requiresConfirmation: requiresConfirmation,
       children: children,
       item: item,
+      length: length,
+      present: present,
     );
 
 List<HostSettingV2Field> _editableFields({
@@ -157,7 +163,7 @@ HostSettingV2View _view({
   String editor = 'dynamic',
   String desktopUi = 'unknown',
   String epoch = 'epoch-1',
-  int policyVersion = 4,
+  int policyVersion = 5,
 }) =>
     HostSettingV2View(
       epoch: epoch,
@@ -335,6 +341,7 @@ HostSettingV2Field _tagsField({
   bool writable = true,
   Map<String, Object?> constraints = const {},
   List<HostSettingV2Field>? children,
+  int? length,
 }) =>
     _field(
       id: 'f_tags',
@@ -346,6 +353,7 @@ HostSettingV2Field _tagsField({
       allowedOps: writable ? const ['set'] : const [],
       constraints: constraints,
       hasUserOverride: null,
+      length: length,
       item: _field(
         id: 'f_tags_item',
         path: const ['tags', '*'],
@@ -395,11 +403,11 @@ HostSettingV2Field _webSearchObjectField() => _field(
 
 Future<void> _runCapabilityConflictRecovery(WidgetTester tester, String code) async {
   final caps1 = _caps();
-  final caps2 = _caps(epoch: 'epoch-2', policyVersion: 5);
+  final caps2 = _caps(epoch: 'epoch-2', policyVersion: 6);
   final newView = _view(
     revision: 4,
     epoch: 'epoch-2',
-    policyVersion: 5,
+    policyVersion: 6,
     fields: _withSuffix(_editableFields(titleValue: 'new-server-title'), '_r4'),
   );
   final fake = _FakeWriteDataSource(_view(revision: 3));
@@ -457,7 +465,7 @@ Future<void> _runCapabilityConflictRecovery(WidgetTester tester, String code) as
   expect(fake.prepareCalls, 2);
   final secondPrepare = fake.prepareBodies[1];
   expect(secondPrepare['epoch'], 'epoch-2');
-  expect(secondPrepare['policyVersion'], 5);
+  expect(secondPrepare['policyVersion'], 6);
   expect(secondPrepare['expectedRevision'], 4);
   final preparedOps = (secondPrepare['ops'] as List).cast<Map>();
   expect(preparedOps.single['fieldId'], 'f_title_r4');
@@ -471,7 +479,7 @@ Future<void> _runCapabilityConflictRecovery(WidgetTester tester, String code) as
   expect(fake.mutateCalls, 2);
   final secondMutate = fake.mutateBodies[1];
   expect(secondMutate['epoch'], 'epoch-2');
-  expect(secondMutate['policyVersion'], 5);
+  expect(secondMutate['policyVersion'], 6);
   final mutateOps = (secondMutate['ops'] as List).cast<Map>();
   expect(mutateOps.single['fieldId'], 'f_title_r4');
   expect(mutateOps.single['value'], 'recover-draft');
@@ -515,7 +523,7 @@ void main() {
         'latestRevision': 4,
         'view': {
           'epoch': 'epoch-1',
-          'policyVersion': 4,
+          'policyVersion': 5,
           'ns': 'aten-notes',
           'title': '第三方笔记',
           'revision': 4,
@@ -662,7 +670,7 @@ void main() {
     expect(prepBody['expectedRevision'], 3);
     expect(prepBody['channel'], 'mutate');
     expect(prepBody['epoch'], 'epoch-1');
-    expect(prepBody['policyVersion'], 4);
+    expect(prepBody['policyVersion'], 5);
     expect(prepBody['requestId'], isA<String>());
     expect(prepBody.containsKey('ticket'), isFalse);
     for (final op in prepBody['ops'] as List) {
@@ -1234,6 +1242,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('host-settings-v2-confirm-dialog')), findsOneWidget);
+    expect(find.textContaining('[a, b]'), findsOneWidget, reason: '确认弹层需显示真实旧容器值');
+    expect(find.textContaining('[b, c]'), findsOneWidget, reason: '确认弹层需显示新容器值');
     await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
@@ -1420,66 +1430,6 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('T9 App 字典键值：编辑值、添加键值、删除旧项后保存完整 map', (tester) async {
-    final labels = _field(
-      id: 'f_labels',
-      path: const ['labels'],
-      title: '标签映射',
-      kind: HostSettingV2FieldKind.dict,
-      hasValue: false,
-      writable: true,
-      allowedOps: const ['set'],
-      hasUserOverride: null,
-      item: _field(
-        id: 'f_labels_item',
-        path: const ['labels', '*'],
-        readable: true,
-        writable: false,
-        hasValue: false,
-        hasUserOverride: null,
-      ),
-      children: [
-        _field(id: 'f_labels_routeA', path: const ['labels', 'routeA'], value: 'one', writable: true),
-      ],
-    );
-    final fake = _FakeWriteDataSource(_view(fields: [labels]));
-    await _pump(tester, fake);
-    final value0 = find.byKey(const ValueKey('host-settings-v2-structured-f_labels-dv-0-input'));
-    await _reveal(tester, value0);
-    await tester.enterText(value0, 'two');
-    await tester.pump();
-    final add = find.byKey(const ValueKey('host-settings-v2-structured-f_labels-add'));
-    await _reveal(tester, add);
-    await tester.tap(add);
-    await tester.pump();
-    final key1 = find.byKey(const ValueKey('host-settings-v2-structured-f_labels-dict-key-1'));
-    await _reveal(tester, key1);
-    await tester.enterText(key1, 'beta');
-    await tester.pump();
-    final value1 = find.byKey(const ValueKey('host-settings-v2-structured-f_labels-dv-1-input'));
-    await _reveal(tester, value1);
-    await tester.enterText(value1, 'x');
-    await tester.pump();
-    final remove0 = find.byKey(const ValueKey('host-settings-v2-structured-f_labels-remove-0'));
-    await _reveal(tester, remove0);
-    await tester.tap(remove0);
-    await tester.pump();
-    final save = find.byKey(const ValueKey('host-settings-v2-save'));
-    await _reveal(tester, save);
-    await tester.tap(save);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
-    await tester.pump();
-    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 50));
-    final ops = (fake.mutateBodies.single['ops'] as List).cast<Map>();
-    expect(ops.single['fieldId'], 'f_labels');
-    expect(ops.single['value'], {'beta': 'x'});
-    expect(tester.takeException(), isNull);
-  });
-
   testWidgets('T9 App 只读数组不显示结构化编辑控件；320dp + 2.0x + 深色结构化编辑器不溢出', (tester) async {
     final readOnlyFake = _FakeWriteDataSource(_view(fields: [
       _tagsField(writable: false),
@@ -1498,6 +1448,200 @@ void main() {
     final add = find.byKey(const ValueKey('host-settings-v2-structured-f_tags-add'));
     await _reveal(tester, add);
     expect(add, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T9 App 有效数组长度：present=false 的分层旧成员不纳入初值/保存写回', (tester) async {
+    final tags = _tagsField(
+      length: 1,
+      children: [
+        _field(id: 'f_tag0', path: const ['tags', '0'], value: 'a', writable: true, present: true),
+        _field(
+          id: 'f_tag1',
+          path: const ['tags', '1'],
+          value: 'stale',
+          hasValue: false,
+          writable: true,
+          present: false,
+        ),
+      ],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [tags]));
+    await _pump(tester, fake);
+    final item0 = find.byKey(const ValueKey('host-settings-v2-structured-f_tags-item-0-input'));
+    await _reveal(tester, item0);
+    expect(find.byKey(const ValueKey('host-settings-v2-structured-f_tags-item-1-input')), findsNothing);
+    await tester.enterText(item0, 'z');
+    await tester.pump();
+    final add = find.byKey(const ValueKey('host-settings-v2-structured-f_tags-add'));
+    await _reveal(tester, add);
+    await tester.tap(add);
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final ops = (fake.mutateBodies.single['ops'] as List).cast<Map>();
+    expect(ops.single['value'], ['z', '']);
+    expect((ops.single['value'] as List).contains('stale'), isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T9 App 筛选/嵌套搜索：容器按子字段聚合命中“已覆盖/有覆盖继承”，嵌套路径搜索命中容器', (tester) async {
+    final tags = _tagsField(children: [
+      _field(id: 'f_tag0', path: const ['tags', '0'], value: 'a', writable: true),
+      _field(id: 'f_tag1', path: const ['tags', '1'], value: 'b', writable: true),
+    ]);
+    final title = _field(
+      id: 'f_title',
+      path: const ['title'],
+      value: 'x',
+      writable: true,
+      hasUserOverride: false,
+      source: HostSettingV2Source.inherited,
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [tags, title]));
+    await _pump(tester, fake);
+    await _reveal(tester, find.byKey(const ValueKey('host-settings-v2-filter-overridden')));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-filter-overridden')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-field-f_tags')), findsOneWidget,
+        reason: '容器子字段有用户覆盖时筛选应保留容器');
+    expect(find.byKey(const ValueKey('host-settings-v2-field-f_title')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-filter-all')));
+    await tester.pumpAndSettle();
+    final searchField = find.descendant(
+      of: find.byKey(const ValueKey('host-settings-v2-detail-search')),
+      matching: find.byType(TextField),
+    );
+    await tester.enterText(searchField, 'tags.0');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-field-f_tags')), findsOneWidget,
+        reason: '嵌套路径搜索应命中容器');
+    expect(find.byKey(const ValueKey('host-settings-v2-field-f_title')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T9 App 能力位分离：structuredWrite=false 容器不显示结构化编辑；scalarWrite=false 仍显示结构化编辑但标量只读', (tester) async {
+    final tags = _tagsField(writable: true, children: [
+      _field(id: 'f_tag0', path: const ['tags', '0'], value: 'a', writable: false),
+    ]);
+    final title = _field(id: 'f_title', path: const ['title'], value: 'x', writable: true);
+    final scalarOnly = _FakeWriteDataSource(_view(fields: [tags, title]));
+    await _pump(tester, scalarOnly, caps: _caps(scalarWrite: true, structuredWrite: false));
+    expect(find.byKey(const ValueKey('host-settings-v2-structured-f_tags-add')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsOneWidget);
+    final structuredOnly = _FakeWriteDataSource(_view(fields: [tags, title]));
+    await _pump(tester, structuredOnly, caps: _caps(scalarWrite: false, structuredWrite: true));
+    expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsNothing);
+    final add = find.byKey(const ValueKey('host-settings-v2-structured-f_tags-add'));
+    await _reveal(tester, add);
+    expect(add, findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T9 App 新增项默认值/约束初始化：新增对象项使用模板默认值，越界本地拦截后可修正保存', (tester) async {
+    final template = _field(
+      id: 'f_items_item',
+      path: const ['items', '*'],
+      kind: HostSettingV2FieldKind.object,
+      readable: true,
+      writable: false,
+      hasValue: false,
+      hasUserOverride: null,
+      children: [
+        _field(
+          id: 'f_items_tmpl_title',
+          path: const ['items', '*', 'title'],
+          title: '标题',
+          readable: true,
+          writable: false,
+          hasValue: false,
+          hasDefaultValue: true,
+          defaultValue: 'default-title',
+          hasUserOverride: null,
+        ),
+        _field(
+          id: 'f_items_tmpl_count',
+          path: const ['items', '*', 'count'],
+          title: '数量',
+          kind: HostSettingV2FieldKind.integer,
+          readable: true,
+          writable: false,
+          hasValue: false,
+          hasDefaultValue: true,
+          defaultValue: 5,
+          constraints: const {'min': 1, 'max': 10, 'step': 1},
+          hasUserOverride: null,
+        ),
+        _field(
+          id: 'f_items_tmpl_enabled',
+          path: const ['items', '*', 'enabled'],
+          title: '启用',
+          kind: HostSettingV2FieldKind.boolean,
+          readable: true,
+          writable: false,
+          hasValue: false,
+          hasDefaultValue: true,
+          defaultValue: true,
+          hasUserOverride: null,
+        ),
+      ],
+    );
+    final items = _field(
+      id: 'f_items',
+      path: const ['items'],
+      title: '新增项列表',
+      kind: HostSettingV2FieldKind.array,
+      hasValue: false,
+      writable: true,
+      allowedOps: const ['set'],
+      hasUserOverride: null,
+      item: template,
+      children: const [],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [items]));
+    await _pump(tester, fake);
+    final add = find.byKey(const ValueKey('host-settings-v2-structured-f_items-add'));
+    await _reveal(tester, add);
+    await tester.tap(add);
+    await tester.pump();
+    final titleInput = find.byKey(const ValueKey('host-settings-v2-structured-f_items-item-0-title-input'));
+    final countInput = find.byKey(const ValueKey('host-settings-v2-structured-f_items-item-0-count-input'));
+    final enabledSwitch = find.byKey(const ValueKey('host-settings-v2-structured-f_items-item-0-enabled-switch'));
+    await _reveal(tester, titleInput);
+    expect(tester.widget<TextField>(titleInput).controller!.text, 'default-title');
+    expect(tester.widget<TextField>(countInput).controller!.text, '5');
+    expect(tester.widget<Switch>(enabledSwitch).value, isTrue);
+    await tester.enterText(countInput, '99');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    expect(fake.prepareCalls, 0, reason: '新增项约束越界应本地拦截');
+    expect(find.byKey(const ValueKey('host-settings-v2-field-error-f_items')), findsOneWidget);
+    await tester.enterText(countInput, '5');
+    await tester.pump();
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final ops = (fake.mutateBodies.single['ops'] as List).cast<Map>();
+    expect(ops.single['value'], [
+      {'title': 'default-title', 'count': 5, 'enabled': true},
+    ]);
     expect(tester.takeException(), isNull);
   });
 

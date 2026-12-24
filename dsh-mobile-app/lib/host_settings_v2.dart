@@ -104,6 +104,9 @@ class HostSettingV2Field {
   final bool hasInheritedValue;
   final HostSettingV2Source source;
   final bool? hasUserOverride;
+  /// 数组/字典有效值层长度；成员 `present` 表示该展示成员是否存在于有效值。
+  final int? length;
+  final bool present;
   final String applies;
   final String risk;
   final List<String> riskReasons;
@@ -135,6 +138,8 @@ class HostSettingV2Field {
     this.hasInheritedValue = false,
     this.source = HostSettingV2Source.unknown,
     this.hasUserOverride,
+    this.length,
+    this.present = true,
     this.applies = 'unknown',
     this.risk = 'sensitive',
     this.riskReasons = const [],
@@ -256,22 +261,39 @@ class HostSettingV2Field {
   bool matchesQuery(String query, {required String ns, String namespaceTitle = ''}) {
     if (query.isEmpty) return true;
     final needle = query.toLowerCase();
-    return displayTitle.toLowerCase().contains(needle) ||
+    if (displayTitle.toLowerCase().contains(needle) ||
         title.toLowerCase().contains(needle) ||
         pathLabel.toLowerCase().contains(needle) ||
         ns.toLowerCase().contains(needle) ||
-        namespaceTitle.toLowerCase().contains(needle);
+        namespaceTitle.toLowerCase().contains(needle)) {
+      return true;
+    }
+    for (final child in children) {
+      if (child.matchesQuery(query, ns: ns, namespaceTitle: namespaceTitle)) {
+        return true;
+      }
+    }
+    return false;
   }
 
-  bool matchesFilter(HostSettingV2Filter filter) => switch (filter) {
-    HostSettingV2Filter.all => true,
-    HostSettingV2Filter.overridden =>
-      hasUserOverride == true || source == HostSettingV2Source.user,
-    HostSettingV2Filter.delta =>
+  bool get _selfMatchesFilterOverridden =>
+      hasUserOverride == true || source == HostSettingV2Source.user;
+  bool get _selfMatchesFilterDelta =>
       hasUserOverride == true ||
-          source == HostSettingV2Source.user ||
-          source == HostSettingV2Source.inherited,
-  };
+      source == HostSettingV2Source.user ||
+      source == HostSettingV2Source.inherited;
+
+  bool matchesFilter(HostSettingV2Filter filter) {
+    if (filter == HostSettingV2Filter.all) return true;
+    final self = filter == HostSettingV2Filter.overridden
+        ? _selfMatchesFilterOverridden
+        : _selfMatchesFilterDelta;
+    if (self) return true;
+    for (final child in children) {
+      if (child.matchesFilter(filter)) return true;
+    }
+    return false;
+  }
 
   /// 解析一条字段；形状不合法返回 null（调用方丢弃，不猜）。
   static HostSettingV2Field? fromJson(Object? json) {
@@ -426,6 +448,10 @@ class HostSettingV2Field {
         !mustClear && json['hasUserOverride'] is bool
             ? json['hasUserOverride'] as bool
             : null;
+    final length = !mustClear && json['length'] is int && (json['length'] as int) >= 0
+        ? json['length'] as int
+        : null;
+    final present = json['present'] is bool ? json['present'] as bool : true;
 
     var children = const <HostSettingV2Field>[];
     if (!mustClear && json['children'] is List) {
@@ -462,6 +488,8 @@ class HostSettingV2Field {
       hasInheritedValue: hasInheritedValue,
       source: source,
       hasUserOverride: hasUserOverride,
+      length: length,
+      present: present,
       applies: applies,
       risk: risk,
       riskReasons: riskReasons,
@@ -516,6 +544,7 @@ class HostSettingV2Capabilities {
 
   String get dynamicReadReason => reasons['dynamicRead'] ?? '';
   String get scalarWriteReason => reasons['scalarWrite'] ?? '';
+  String get structuredWriteReason => reasons['structuredWrite'] ?? scalarWriteReason;
 
   factory HostSettingV2Capabilities.fromJson(Object? json) {
     if (json is! Map) return const HostSettingV2Capabilities();

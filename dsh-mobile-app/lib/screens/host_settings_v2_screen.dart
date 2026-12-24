@@ -158,6 +158,19 @@ String _displayScalar(Object? value) {
   return '$value';
 }
 
+String _displayStructuredValue(Object? value) {
+  if (value is List) {
+    return '[${value.map(_displayStructuredValue).join(', ')}]';
+  }
+  if (value is Map) {
+    final parts = value.entries
+        .map((entry) => '${entry.key}: ${_displayStructuredValue(entry.value)}')
+        .toList();
+    return '{${parts.join(', ')}}';
+  }
+  return _displayScalar(value);
+}
+
 String _fieldErrorText(String code) => switch (code) {
   'invalid-type' => L10n.t('格式或类型不正确', 'Invalid type or format'),
   'out-of-range' => L10n.t('超出允许范围', 'Out of allowed range'),
@@ -169,6 +182,7 @@ String _fieldErrorText(String code) => switch (code) {
   'unknown-field' => L10n.t('字段已变化，请刷新', 'Field changed; refresh'),
   'not-writable' => L10n.t('该字段不可写', 'Field is not writable'),
   'policy-denied' => L10n.t('策略拒绝写入', 'Rejected by policy'),
+  'too-many-fields' => L10n.t('修改后将产生过多字段', 'Change would create too many fields'),
   'validation' => L10n.t('校验失败，请修正', 'Validation failed'),
   _ => L10n.t('写入失败：$code', 'Write failed: $code'),
 };
@@ -727,12 +741,19 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     }
   }
 
+  bool get _anyWriteEnabled => _caps.scalarWrite || _caps.structuredWrite;
+
+  bool _capabilityEnabledFor(HostSettingV2Field field) =>
+      (field.isEditableCollection || field.isEditableUnion)
+          ? _caps.structuredWrite
+          : _caps.scalarWrite;
+
   List<HostSettingV2Field> _editableFields(HostSettingV2View view) => [
         for (final field in _walkFields(view.fields))
           if ((field.isEditableScalar ||
                   field.isEditableCollection ||
                   field.isEditableUnion) &&
-              _caps.scalarWrite)
+              _capabilityEnabledFor(field))
             field,
       ];
 
@@ -751,15 +772,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     _drafts.removeWhere((key, _) => !paths.containsKey(key));
   }
 
-  bool _controlsEnabled(HostSettingV2View view) =>
-      _caps.scalarWrite &&
+  bool get _baseControlsEnabled =>
       _staleKind.isEmpty &&
       !_outcomeUnknown &&
       !_capabilityBlocked &&
       !_saving;
 
+  bool _controlsEnabledFor(HostSettingV2Field field) =>
+      _baseControlsEnabled && _capabilityEnabledFor(field);
+
   bool _canSave(HostSettingV2View view) =>
-      _controlsEnabled(view) &&
+      _baseControlsEnabled &&
       view.revision != null &&
       _drafts.isNotEmpty &&
       _editableFields(view).isNotEmpty;
@@ -826,12 +849,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _caps = caps;
       setState(() {
         // 只有主动重新握手才允许解除 capability/audit blocked；describe 刷新本身不清除。
-        if (_caps.scalarWrite) {
+        final writeReason = _caps.scalarWriteReason.isNotEmpty
+            ? _caps.scalarWriteReason
+            : _caps.structuredWriteReason;
+        if (_caps.scalarWrite || _caps.structuredWrite) {
           _capabilityBlocked = false;
           if (_writeError == 'capability-unavailable' || _writeError == 'audit-unavailable') _writeError = '';
         } else {
           _capabilityBlocked = true;
-          _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+          _writeError = writeReason.isNotEmpty ? writeReason : 'capability-unavailable';
         }
       });
       final view = await widget.dataSource.fetchDescribe(widget.namespace.ns);
@@ -957,6 +983,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       case HostSettingV2FieldKind.array:
         final indexed = <MapEntry<int, HostSettingV2Field>>[];
         for (final child in field.children) {
+          if (!child.present) continue;
           final index = int.tryParse(child.path.isEmpty ? '' : child.path.last);
           if (index != null) indexed.add(MapEntry(index, child));
         }
@@ -1498,7 +1525,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Widget? _buildEditor(HostSettingV2Field field, bool controlsEnabled) {
-    if (!(field.isEditableScalar || field.isEditableUnion) || !_caps.scalarWrite) return null;
+    if (!(field.isEditableScalar || field.isEditableUnion) ||
+        !_capabilityEnabledFor(field)) {
+      return null;
+    }
     final key = _pathKeyOf(field.path);
     final draft = _drafts[key];
     final errorCode = _fieldErrors[field.fieldId];
@@ -1600,7 +1630,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       final field = fieldsByPath[entry.key];
       if (field == null ||
           !(field.isEditableScalar || field.isEditableUnion || field.isEditableCollection) ||
-          !_caps.scalarWrite) {
+          !_capabilityEnabledFor(field)) {
         setState(() {
           _fieldErrors.clear();
           _writeError = 'draft-stale';
@@ -2014,11 +2044,14 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _fieldErrors.clear();
       _writeError = '';
       _outcomeUnknown = false;
-      if (_caps.scalarWrite) {
+      if (_caps.scalarWrite || _caps.structuredWrite) {
         _capabilityBlocked = false;
       } else {
         _capabilityBlocked = true;
-        _writeError = _caps.scalarWriteReason.isNotEmpty ? _caps.scalarWriteReason : 'capability-unavailable';
+        final reason = _caps.scalarWriteReason.isNotEmpty
+            ? _caps.scalarWriteReason
+            : _caps.structuredWriteReason;
+        _writeError = reason.isNotEmpty ? reason : 'capability-unavailable';
       }
       _pruneDraftsFor(latest!);
     });
@@ -2049,7 +2082,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   Padding(
                     padding: const EdgeInsets.only(bottom: 4),
                     child: Text(
-                      '${op.field.displayTitle}：${op.field.displayValue} → ${op.unset ? L10n.t('恢复继承', 'Restore inherited') : _displayScalar(op.value)}',
+                      '${op.field.displayTitle}：${op.field.isEditableCollection ? _displayStructuredValue(_initialStructuredValue(op.field)) : op.field.displayValue} → ${op.unset ? L10n.t('恢复继承', 'Restore inherited') : _displayStructuredValue(op.value)}',
                       style: const TextStyle(fontSize: 12.5),
                     ),
                   ),
@@ -2151,9 +2184,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       field.matchesFilter(_filter);
 
   Widget? _buildFieldTree(HostSettingV2Field field, String ns, String nsTitle) {
-    if (field.isEditableCollection) {
+    if (field.isEditableCollection && _caps.structuredWrite) {
       if (!_leafMatches(field, ns, nsTitle)) return null;
-      final controlsEnabled = _controlsEnabled(_view!);
+      final controlsEnabled = _controlsEnabledFor(field);
       return _ContainerFieldCard(
         key: ValueKey('host-settings-v2-field-${field.fieldId}'),
         field: field,
@@ -2162,9 +2195,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         children: const [],
       );
     }
-    if (field.isEditableUnion) {
+    if (field.isEditableUnion && _caps.structuredWrite) {
       if (!_leafMatches(field, ns, nsTitle)) return null;
-      final controlsEnabled = _controlsEnabled(_view!);
+      final controlsEnabled = _controlsEnabledFor(field);
       return _LeafFieldCard(
         key: ValueKey('host-settings-v2-field-${field.fieldId}'),
         field: field,
@@ -2200,7 +2233,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       );
     }
     if (!_leafMatches(field, ns, nsTitle)) return null;
-    final controlsEnabled = _controlsEnabled(_view!);
+    final controlsEnabled = _controlsEnabledFor(field);
     final draftKey = _pathKeyOf(field.path);
     return _LeafFieldCard(
       key: ValueKey('host-settings-v2-field-${field.fieldId}'),
@@ -2284,7 +2317,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final view = _view;
     if (view == null) return const SizedBox.shrink();
     final editableFields = _editableFields(view);
-    final editableMode = _caps.scalarWrite && editableFields.isNotEmpty;
+    final editableMode = _anyWriteEnabled && editableFields.isNotEmpty;
     final fields = <Widget>[];
     for (final field in view.fields) {
       final built = _buildFieldTree(field, view.ns, view.displayTitle);

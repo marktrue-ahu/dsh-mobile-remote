@@ -88,8 +88,8 @@ test("capabilities：动态读可用；写/秘密/凭据/审计能力在 T7 恒 
 	assert.equal(body.contractVersion, HOST_SETTINGS_V2_CONTRACT_VERSION);
 	assert.equal(body.epoch, "epoch-1");
 	assert.equal(body.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
-	assert.equal(body.policyVersion, 4);
-	assert.equal(HOST_SETTINGS_V2_POLICY.version, 4);
+	assert.equal(body.policyVersion, 5);
+	assert.equal(HOST_SETTINGS_V2_POLICY.version, 5);
 	assert.equal(HOST_SETTINGS_V2_POLICY.dynamicDictDefault, "deny");
 	assert.equal(HOST_SETTINGS_V2_POLICY.unclassifiedKeyDefault, "deny");
 	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikey"));

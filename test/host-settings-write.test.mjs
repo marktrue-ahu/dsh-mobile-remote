@@ -320,7 +320,7 @@ test("能力握手：CAS+writable+策略+审计齐备才开 scalarWrite；缺任
 		assert.equal(caps.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
 		assert.equal(caps.features.dynamicRead, true);
 		assert.equal(caps.features.scalarWrite, true);
-		assert.equal(caps.features.structuredWrite, false);
+		assert.equal(caps.features.structuredWrite, true, "T9：structuredWrite 与实际结构化写能力同步");
 		assert.equal(caps.features.secretWrite, false);
 		assert.equal(caps.features.credentialWrite, false);
 		assert.equal(caps.features.auditRead, false);
@@ -525,11 +525,18 @@ test("mutate：unset 恢复继承；嵌套 object 下标量叶可写；非标量
 		const { caps, view } = await capsAndView(call, "secret-plugin");
 		assert.equal(view.complete, false, "含 hidden/business/secret 的命名空间不完整");
 		const model = fieldOf(view, "model");
-		assert.equal(model.writable, false, "不完整 namespace 禁写");
+		assert.equal(model.writable, true, "T9：安全字段不因同 namespace 无关 hidden/secret/business 字段连坐");
+		assert.deepEqual(model.allowedOps, ["set", "unset"]);
 		const body = prepareBody({ epoch: caps.epoch, ns: "secret-plugin", expectedRevision: 1, ops: [{ op: "set", fieldId: model.fieldId }] });
 		const prep = await call("/host-settings/v2/prepare", { body });
-		assert.equal(prep.status, 403);
-		assert.equal(settings.mutateCalls.length, 0);
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const mutRes = await call("/host-settings/v2/mutate", {
+			body: { ...body, ops: [{ op: "set", fieldId: model.fieldId, value: "m-new" }], ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(mutRes.status, 200, JSON.stringify(mutRes.body));
+		assert.equal(fieldOf(mutRes.body.view, "model").value, "m-new");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "set", path: ["model"], value: "m-new" }]);
 	});
 });
 
@@ -993,7 +1000,7 @@ test("路由传输/限流/鉴权：POST only、显式 token、Cookie-only 401、
 		// 写频率桶：prepare 每来源 20/min（其余路径上不消耗 prepare 桶）
 		let last;
 		for (let i = 0; i < 21; i += 1) {
-			last = await call("/host-settings/v2/prepare", { body: { epoch: "not-current", policyVersion: 4, requestId: requestId(100 + i), ns: "aten-notes", expectedRevision: 7, channel: "mutate", ops: [{ op: "set", fieldId: "f_000000000000000000000000" }] } });
+			last = await call("/host-settings/v2/prepare", { body: { epoch: "not-current", policyVersion: HOST_SETTINGS_V2_POLICY_VERSION, requestId: requestId(100 + i), ns: "aten-notes", expectedRevision: 7, channel: "mutate", ops: [{ op: "set", fieldId: "f_000000000000000000000000" }] } });
 		}
 		assert.equal(last.status, 429);
 		assert.equal(last.body.error, "rate-limited");
@@ -2305,5 +2312,284 @@ test("T9 子树安全fail-closed：hidden/secret/额外键/模板不安全时父
 		assert.equal(prep.body.error, "policy-denied");
 		assert.equal(settings.mutateCalls.length, 0);
 		assert.equal((await auditRecords(profileDir)).length, 0, "prepare 拒绝不写审计");
+	});
+});
+
+test("T9 P1 真实复杂字段：namespace 含 blocked/secret siblings（complete=false）时 WorkBuddy webSearch / Better Sidebar explorerExclude 仍可结构化保存", async () => {
+	const schema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "boolean", meta: {} },
+		3: { type: "number", meta: { min: 0, max: 1000, step: 1 } },
+		4: { type: "object", meta: { title: "Web 搜索" }, dict: { maxContentChars: 3, enabled: 2 } },
+		5: { type: "array", meta: { title: "浏览排除" }, inner: 1 },
+		6: { type: "string", meta: { role: "secret" } },
+		7: { type: "string", meta: { hidden: true } },
+		8: { type: "array", meta: {}, inner: 10 },
+		9: { type: "dict", meta: {}, inner: 1 },
+		10: { type: "object", meta: {}, dict: { title: 1 } },
+		11: { type: "object", meta: {}, dict: {
+			webSearch: 4, explorerExclude: 5, apiKey: 6, hiddenField: 7, accounts: 8, env: 9, model: 1,
+		} },
+	}, 11);
+	const realShapeRow = () => ({
+		ns: "third-party-real-complex",
+		revision: 3,
+		autoGenerate: false,
+		applies: "live",
+		schema,
+		value: {
+			webSearch: { maxContentChars: 300, enabled: true },
+			explorerExclude: ["node_modules", ".git"],
+			apiKey: "SECRET-LEAK",
+			hiddenField: "HIDDEN-LEAK",
+			accounts: [{ title: "ACCOUNT-LEAK" }],
+			env: { PRIVATE_VAR: "ENV-LEAK" },
+			model: "m1",
+		},
+		base: { webSearch: { maxContentChars: 100, enabled: false }, explorerExclude: [], model: "base" },
+		user: {},
+		secrets: [{ path: ["apiKey"], set: true }],
+	});
+	await withHarness({ rows: [realShapeRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-real-complex");
+		assert.equal(view.complete, false, "namespace 含 blocked/secret 字段仍为不完整诊断");
+		const webSearch = fieldOf(view, "webSearch");
+		const explorerExclude = fieldOf(view, "explorerExclude");
+		assert.equal(webSearch.writable, true, "安全子树 complex 字段不因无关 blocked siblings 被连带封死");
+		assert.equal(explorerExclude.writable, true, "Better Sidebar explorerExclude 风格数组可写");
+		assert.deepEqual(webSearch.allowedOps, ["set"]);
+		assert.deepEqual(explorerExclude.allowedOps, ["set"]);
+		const raw = JSON.stringify(view);
+		for (const leak of ["SECRET-LEAK", "HIDDEN-LEAK", "ACCOUNT-LEAK", "ENV-LEAK", "PRIVATE_VAR"]) {
+			assert.equal(raw.includes(leak), false, `不得泄漏 ${leak}`);
+		}
+		const reqBody = prepareBody({
+			epoch: caps.epoch,
+			ns: "third-party-real-complex",
+			expectedRevision: 3,
+			requestId: requestId(870),
+			ops: [
+				{ op: "set", fieldId: webSearch.fieldId, value: { maxContentChars: 500, enabled: false } },
+				{ op: "set", fieldId: explorerExclude.fieldId, value: ["dist", "node_modules"] },
+			],
+		});
+		const prep = await call("/host-settings/v2/prepare", {
+			body: { ...reqBody, ops: reqBody.ops.map(({ value, ...rest }) => rest) },
+		});
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const res = await call("/host-settings/v2/mutate", {
+			body: { ...reqBody, ticket: prep.body.ticket, confirmation: "strong" },
+		});
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(fieldOf(res.body.view, "webSearch.maxContentChars").value, 500);
+		assert.equal(fieldOf(res.body.view, "webSearch.enabled").value, false);
+		assert.deepEqual(fieldOf(res.body.view, "explorerExclude").children.map((child) => child.value), ["dist", "node_modules"]);
+		assert.equal(fieldOf(res.body.view, "model").value, "m1");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.deepEqual(settings.mutateCalls[0].ops, [
+			{ op: "set", path: ["webSearch"], value: { maxContentChars: 500, enabled: false } },
+			{ op: "set", path: ["explorerExclude"], value: ["dist", "node_modules"] },
+		]);
+		const records = await auditRecords(profileDir);
+		assert.equal(records.at(-1).result, "applied");
+		assert.equal(JSON.stringify(records).includes("node_modules"), false, "审计不得包含数组值");
+	});
+});
+
+test("T9 B1/B2/B3/B4：数组内成员不可独立写/含秘密兄弟拒绝；嵌套模板约束保留；有效数组长度与成员存在位；写前投影/模板预算 422 零写", async () => {
+	// 1) 数组内成员独立 set/unset 拒绝（含秘密兄弟数组成员）
+	const memberSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "string", meta: {} },
+		3: { type: "string", meta: { role: "secret" } },
+		4: { type: "object", meta: {}, dict: { title: 1, secretValue: 3 } },
+		5: { type: "array", meta: {}, inner: 4 },
+		6: { type: "array", meta: {}, inner: 1 },
+		7: { type: "object", meta: {}, dict: { entries: 5, tags: 6 } },
+	}, 7);
+	const memberRow = () => ({
+		ns: "third-party-array-members",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: memberSchema,
+		value: { entries: [{ title: "one", secretValue: "ARRAY-SECRET-LEAK" }], tags: ["a"] },
+		base: {},
+		user: {},
+		secrets: [{ path: ["entries", "0", "secretValue"], set: true }],
+	});
+	await withHarness({ rows: [memberRow()] }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-array-members");
+		const entryTitle = fieldOf(view, "entries.0.title");
+		const tagItem = fieldOf(view, "tags.0");
+		assert.ok(entryTitle && tagItem);
+		assert.equal(entryTitle.writable, false, "数组内对象成员不可独立写");
+		assert.equal(tagItem.writable, false, "数组内标量成员不可独立写");
+		assert.deepEqual(entryTitle.allowedOps, []);
+		assert.equal(fieldOf(view, "entries").writable, false, "含 secret 成员的数组不可整体写");
+		assert.equal(fieldOf(view, "tags").writable, true, "安全数组整体可写");
+		for (const [field, op] of [[tagItem, "set"], [entryTitle, "unset"]]) {
+			const body = prepareBody({
+				epoch: caps.epoch,
+				ns: "third-party-array-members",
+				expectedRevision: 1,
+				requestId: requestId(880 + (op === "set" ? 0 : 1)),
+				ops: [{ op, fieldId: field.fieldId, ...(op === "set" ? { value: "hack" } : {}) }],
+			});
+			const prepBody = { ...body, ops: body.ops.map(({ value, ...rest }) => rest) };
+			const prep = await call("/host-settings/v2/prepare", { body: prepBody });
+			assert.equal(prep.status, 403, `${op} ${JSON.stringify(prep.body)}`);
+			assert.equal(prep.body.error, "policy-denied");
+		}
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 2) 嵌套数组/对象模板保留 min/max 约束并递归校验
+	const nestedConstraintSchema = envelope({
+		1: { type: "string", meta: { max: 3 } },
+		2: { type: "array", meta: { min: 1, max: 2 }, inner: 1 },
+		3: { type: "array", meta: {}, inner: 2 },
+		4: { type: "object", meta: {}, dict: { title: 1 } },
+		5: { type: "array", meta: {}, inner: 4 },
+		6: { type: "object", meta: {}, dict: { nested: 3, items: 5 } },
+	}, 6);
+	const constraintRow = () => ({
+		ns: "third-party-nested-constraints",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: nestedConstraintSchema,
+		value: { nested: [["a"]], items: [{ title: "ok" }] },
+		base: {},
+		user: {},
+		secrets: [],
+	});
+	await withHarness({ rows: [constraintRow()] }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-nested-constraints");
+		assert.deepEqual(fieldOf(view, "nested").item.constraints, { minItems: 1, maxItems: 2 });
+		assert.equal(fieldOf(view, "nested").item.item.constraints.maxLength, 3);
+		const setVal = async (pathText, value, id) => {
+			const field = fieldOf(view, pathText);
+			const body = prepareBody({
+				epoch: caps.epoch, ns: "third-party-nested-constraints", expectedRevision: 1,
+				requestId: requestId(id), ops: [{ op: "set", fieldId: field.fieldId, value }],
+			});
+			const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: field.fieldId }] } });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			return call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		};
+		for (const [value, code, id] of [
+			[[[]], "too-short", 890],
+			[[["a", "b", "c"]], "too-long", 891],
+			[[["abcd"]], "too-long", 892],
+		]) {
+			const res = await setVal("nested", value, id);
+			assert.equal(res.status, 422, JSON.stringify(res.body));
+			assert.ok(res.body.fieldErrors.some((error) => error.code === code), JSON.stringify(res.body));
+		}
+		const badObj = await setVal("items", [{ title: "abcd" }], 893);
+		assert.equal(badObj.status, 422, JSON.stringify(badObj.body));
+		assert.ok(badObj.body.fieldErrors.some((error) => error.code === "too-long"));
+		assert.equal(settings.mutateCalls.length, 0, "嵌套约束失败整批零写");
+		const ok = await setVal("nested", [["a", "b"], ["c"]], 894);
+		assert.equal(ok.status, 200, JSON.stringify(ok.body));
+		assert.equal(settings.mutateCalls.length, 1);
+	});
+	// 3) 有效数组长度/成员存在位：只投影 value 有效层，不掺入 base/user 更长层的已删除项
+	const layerSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "array", meta: {}, inner: 1 },
+		3: { type: "object", meta: {}, dict: { tags: 2 } },
+	}, 3);
+	const layerRow = () => ({
+		ns: "third-party-array-layers",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: layerSchema,
+		value: { tags: ["a"] },
+		base: { tags: ["base-x", "base-y", "base-z"] },
+		user: { tags: ["a"] },
+		secrets: [],
+	});
+	await withHarness({ rows: [layerRow()] }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-array-layers");
+		const tags = fieldOf(view, "tags");
+		assert.equal(tags.length, 1, "有效长度取 value 层");
+		assert.equal(tags.children.length, 1);
+		assert.equal(tags.children[0].value, "a");
+		assert.equal(tags.children[0].present, true);
+		assert.equal(JSON.stringify(view).includes("base-y"), false);
+		assert.equal(tags.hasUserOverride, true);
+		assert.equal(tags.source, "user");
+		const body = prepareBody({
+			epoch: caps.epoch, ns: "third-party-array-layers", expectedRevision: 1,
+			requestId: requestId(900), ops: [{ op: "set", fieldId: tags.fieldId, value: ["a", "b"] }],
+		});
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: tags.fieldId }] } });
+		const res = await call("/host-settings/v2/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		const after = fieldOf(res.body.view, "tags");
+		assert.equal(after.length, 2);
+		assert.deepEqual(after.children.map((child) => child.value), ["a", "b"]);
+		assert.equal(JSON.stringify(res.body).includes("base-z"), false, "超出有效长度的已删除继承项不得出现在视图");
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "set", path: ["tags"], value: ["a", "b"] }]);
+	});
+	// 4) 写前投影/模板预算：50 项四字段对象超过 namespace 200 字段预算 → 422 零写；39 项边界可写且 describe 不报 too-many-fields
+	const budgetSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { title: 1, label: 1, value: 1, text: 1 } },
+		3: { type: "array", meta: {}, inner: 2 },
+		4: { type: "object", meta: {}, dict: { entries: 3, title: 1 } },
+	}, 4);
+	const budgetRow = () => ({
+		ns: "third-party-budget",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: budgetSchema,
+		value: { entries: [], title: "t" },
+		base: {},
+		user: {},
+		secrets: [],
+	});
+	const makeItems = (count) => Array.from({ length: count }, (_, index) => ({
+		title: `t${index}`, label: "l", value: "v", text: "x",
+	}));
+	await withHarness({ rows: [budgetRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-budget");
+		const entries = fieldOf(view, "entries");
+		const reqBody = prepareBody({
+			epoch: caps.epoch, ns: "third-party-budget", expectedRevision: 1,
+			requestId: requestId(910), ops: [{ op: "set", fieldId: entries.fieldId, value: makeItems(50) }],
+		});
+		const prep = await call("/host-settings/v2/prepare", { body: { ...reqBody, ops: [{ op: "set", fieldId: entries.fieldId }] } });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const tooMany = await call("/host-settings/v2/mutate", { body: { ...reqBody, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(tooMany.status, 422, JSON.stringify(tooMany.body));
+		assert.ok(tooMany.body.fieldErrors.some((error) => error.code === "too-many-fields"), JSON.stringify(tooMany.body));
+		assert.equal(settings.mutateCalls.length, 0, "预算超限写前拒绝");
+		const auditAfterReject = await auditRecords(profileDir);
+		assert.equal(auditAfterReject.at(-1).result, "validation-failed");
+		const stillReadable = await call("/host-settings/v2/describe?ns=third-party-budget", { method: "GET" });
+		assert.equal(stillReadable.status, 200, "预算拒绝不得污染配置导致 too-many-fields");
+		// 40 项四字段对象同样超 200 节点预算
+		const fortyBody = prepareBody({
+			epoch: caps.epoch, ns: "third-party-budget", expectedRevision: 1,
+			requestId: requestId(911), ops: [{ op: "set", fieldId: entries.fieldId, value: makeItems(40) }],
+		});
+		const prep40 = await call("/host-settings/v2/prepare", { body: { ...fortyBody, ops: [{ op: "set", fieldId: entries.fieldId }] } });
+		const tooMany40 = await call("/host-settings/v2/mutate", { body: { ...fortyBody, ticket: prep40.body.ticket, confirmation: "strong" } });
+		assert.equal(tooMany40.status, 422, JSON.stringify(tooMany40.body));
+		// 39 项四字段对象 = 197 节点 ≤200：可保存且 describe 正常
+		const okBody = prepareBody({
+			epoch: caps.epoch, ns: "third-party-budget", expectedRevision: 1,
+			requestId: requestId(912), ops: [{ op: "set", fieldId: entries.fieldId, value: makeItems(39) }],
+		});
+		const prep39 = await call("/host-settings/v2/prepare", { body: { ...okBody, ops: [{ op: "set", fieldId: entries.fieldId }] } });
+		const ok = await call("/host-settings/v2/mutate", { body: { ...okBody, ticket: prep39.body.ticket, confirmation: "strong" } });
+		assert.equal(ok.status, 200, JSON.stringify(ok.body));
+		assert.equal(fieldOf(ok.body.view, "entries").children.length, 39);
+		const after = await call("/host-settings/v2/describe?ns=third-party-budget", { method: "GET" });
+		assert.equal(after.status, 200);
 	});
 });
