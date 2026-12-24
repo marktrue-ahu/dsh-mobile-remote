@@ -3162,6 +3162,48 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('T12 复核 P2 自动重读 epoch 变化：丢弃新视图并显示重新加载失败，不标已自动重读', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    fake.mutateHandler = (body) async => throw ApiException('network dropped', status: null);
+    final reread = Completer<HostSettingV2View>();
+    var describeCalls = 0;
+    fake.describeHandler = (ns) {
+      describeCalls += 1;
+      if (describeCalls <= 1) return Future.value(_view());
+      return reread.future;
+    };
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'epoch-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    reread.complete(_view(
+      epoch: 'epoch-2',
+      revision: 4,
+      fields: _editableFields(titleValue: 'server-epoch2-value'),
+    ));
+    await tester.pumpAndSettle();
+    final banner = tester.widget<Text>(find.descendant(
+      of: find.byKey(const ValueKey('host-settings-v2-outcome-unknown')),
+      matching: find.byType(Text),
+    ).first).data!;
+    expect(banner, contains('自动重新读取电脑端设置失败'), reason: 'epoch 变化必须显示重新加载失败');
+    expect(banner, isNot(contains('已自动重新读取电脑端设置')), reason: '不得谎称已自动重读');
+    expect(find.text('server-epoch2-value'), findsNothing, reason: '不同 epoch 视图不得应用');
+    expect(find.text('epoch-draft'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('T12 复核 P2/P3 保存中返回提示“保存尚未结束”；系统返回有草稿弹放弃确认', (tester) async {
     final fake = _FakeWriteDataSource(_view());
     final prepareCompleter = Completer<Map<String, dynamic>>();

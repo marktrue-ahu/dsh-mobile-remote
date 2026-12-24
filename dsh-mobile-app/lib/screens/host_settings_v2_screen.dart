@@ -3604,12 +3604,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       if (_outcomeUnknown)
         _Banner(
           key: const ValueKey('host-settings-v2-outcome-unknown'),
-          text: _outcomeUnknownConsistent
+          text: _writeError == 'reload-failed'
               ? L10n.t(
-                  '保存结果未知：已自动重新读取电脑端设置。当前值与你的草稿一致，但无法确认本次保存成功；请确认当前值。',
-                  'Save outcome unknown: settings were re-read. Current values match your draft, but the save is not confirmed; verify the current values.',
+                  '保存结果未知：自动重新读取电脑端设置失败（连接或实例已变化）。当前值可能已过期，请手动刷新核对；不会自动重试。',
+                  'Save outcome unknown: automatic reload failed (connection or instance changed). Current values may be stale; refresh to verify. No automatic retry.',
                 )
-              : _writeErrorText('outcome-unknown'),
+              : _outcomeUnknownConsistent
+                  ? L10n.t(
+                      '保存结果未知：已自动重新读取电脑端设置。当前值与你的草稿一致，但无法确认本次保存成功；请确认当前值。',
+                      'Save outcome unknown: settings were re-read. Current values match your draft, but the save is not confirmed; verify the current values.',
+                    )
+                  : _writeErrorText('outcome-unknown'),
           icon: Icons.help_outline,
         )
       else if (_capabilityBlocked)
