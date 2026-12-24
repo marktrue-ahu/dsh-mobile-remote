@@ -353,6 +353,7 @@ Future<void> _pump(
   Size size = const Size(390, 844),
   TextScaler textScaler = TextScaler.noScaling,
   ThemeData? theme,
+  EdgeInsets viewInsets = EdgeInsets.zero,
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -361,7 +362,7 @@ Future<void> _pump(
     key: UniqueKey(),
     theme: theme ?? DshTheme.light(),
     builder: (context, child) => MediaQuery(
-      data: MediaQuery.of(context).copyWith(textScaler: textScaler),
+      data: MediaQuery.of(context).copyWith(textScaler: textScaler, viewInsets: viewInsets),
       child: child!,
     ),
     home: HostSettingsV2DetailScreen(
@@ -909,7 +910,7 @@ void main() {
     expect(find.byKey(const ValueKey('host-settings-v2-write-error')), findsOneWidget);
     expect(find.byKey(const ValueKey('host-settings-v2-write-bar')), findsOneWidget);
     // 草稿保留（草稿数仍为 1），不会自动重试
-    expect(find.textContaining('待保存 1 项'), findsOneWidget);
+    expect(find.textContaining('1 项未保存'), findsOneWidget);
     expect(fake.mutateCalls, 1);
     expect(tester.takeException(), isNull);
   });
@@ -1018,9 +1019,14 @@ void main() {
     expect(fake.describeCalls, 1);
     await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
     await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-discard-dialog')), findsOneWidget, reason: '重新加载前须确认放弃草稿');
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-confirm')));
+    await tester.pumpAndSettle();
     expect(fake.describeCalls, 2, reason: '重新加载必须拉取最新 describe');
     expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsNothing);
-    expect(find.text('my-draft'), findsOneWidget, reason: '重新加载后草稿仍保留');
+    expect(find.text('my-draft'), findsNothing, reason: '重新加载后丢弃普通草稿');
+    expect(find.byKey(const ValueKey('host-settings-v2-save')), findsOneWidget);
+    expect(find.textContaining('1 项未保存'), findsNothing);
     expect(tester.takeException(), isNull);
   });
 
@@ -1193,7 +1199,7 @@ void main() {
     expect(find.textContaining('修改已生效，但审计写入异常'), findsOneWidget);
     expect(find.byKey(const ValueKey('host-settings-v2-write-closed')), findsOneWidget);
     expect(find.text('applied-title'), findsWidgets);
-    expect(find.textContaining('待保存 1 项'), findsNothing, reason: '已生效后不得保留待保存草稿');
+    expect(find.textContaining('1 项未保存'), findsNothing, reason: '已生效后不得保留未保存草稿');
     await _reveal(tester, save);
     expect(tester.widget<FilledButton>(save).onPressed, isNull);
     expect(fake.mutateCalls, 1);
@@ -2246,6 +2252,8 @@ void main() {
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 50));
     expect(find.byKey(const ValueKey('host-settings-v2-outcome-unknown')), findsOneWidget);
+    expect(unknownFake.describeCalls, greaterThanOrEqualTo(2), reason: '密钥未知结果也必须自动重读并重建基线');
+    expect(find.byKey(const ValueKey('host-settings-v2-write-notice')), findsNothing);
     expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
     expect(
       find.byWidgetPredicate((widget) => widget is EditableText && widget.controller.text.isNotEmpty),
@@ -2416,6 +2424,290 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('host-settings-v2-save')));
     await tester.pump();
     expect(epochFake.secretCalls, 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 G3 保存条固定在安全区底部并随键盘上移；不位于滚动列表内', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    await _pump(
+      tester,
+      fake,
+      size: const Size(320, 640),
+      textScaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      viewInsets: const EdgeInsets.only(bottom: 220),
+    );
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'keyboard-draft');
+    await tester.pump();
+    final bar = find.byKey(const ValueKey('host-settings-v2-write-bar'));
+    expect(bar, findsOneWidget);
+    expect(find.ancestor(of: bar, matching: find.byType(Scrollable)), findsNothing, reason: '保存条固定在列表滚动区之外');
+    expect(find.ancestor(of: bar, matching: find.byType(SafeArea)), findsWidgets, reason: '保存条处于安全区');
+    final rect = tester.getRect(bar);
+    expect(rect.bottom <= 640 - 220 + 2, isTrue, reason: '键盘 220dp 弹起时保存条必须位于键盘上方：${rect.bottom}');
+    expect(find.text('1 项未保存'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-discard')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 G4 diff 确认：目标电脑/DSH/生效说明/标题与敏感按钮文案对齐', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'confirm-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-confirm-dialog')), findsOneWidget);
+    expect(find.text('确认修改 1 项设置'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-confirm-target')), findsOneWidget);
+    expect(find.textContaining('目标电脑'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-confirm-effect')), findsOneWidget);
+    expect(find.textContaining('保存后立即生效'), findsOneWidget);
+    expect(find.text('我已了解风险，仍要修改'), findsOneWidget);
+    expect(find.text('确认修改敏感设置'), findsOneWidget);
+    expect(find.text('确认保存'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.mutateCalls, 1);
+    expect(find.byKey(const ValueKey('host-settings-v2-write-notice')), findsOneWidget);
+  });
+
+  testWidgets('T12 G5 409 弹层：逐字段电脑端当前 vs 我的草稿、密钥已清空提示、动作顺序与重载放弃确认', (tester) async {
+    final titleField = _field(
+      id: 'f_title',
+      path: const ['title'],
+      title: '标题',
+      value: 'old-title',
+      constraints: const {'minLength': 1, 'maxLength': 40},
+      hasUserOverride: true,
+    );
+    final secretField = _field(
+      id: 'f_secret',
+      path: const ['apiKey'],
+      title: 'API 密钥',
+      role: 'secret',
+      value: null,
+      hasValue: false,
+      writable: true,
+      hasUserOverride: null,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [titleField, secretField]));
+    var conflictView = _view(
+      revision: 4,
+      fields: [
+        _field(
+          id: 'f_title_r4',
+          path: const ['title'],
+          title: '标题',
+          value: 'server-title-latest',
+          constraints: const {'minLength': 1, 'maxLength': 40},
+          hasUserOverride: true,
+        ),
+        _field(
+          id: 'f_secret_r4',
+          path: const ['apiKey'],
+          title: 'API 密钥',
+          role: 'secret',
+          value: null,
+          hasValue: false,
+          writable: true,
+          hasUserOverride: null,
+          configured: true,
+          allowedOps: const ['set', 'unset'],
+        ),
+      ],
+    );
+    fake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      fake.view = conflictView;
+      throw ApiException(
+        'revision-conflict',
+        status: 409,
+        code: 'revision-conflict',
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'revision-conflict',
+          'requestId': body['requestId'],
+          'latestRevision': 4,
+        },
+      );
+    };
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final titleInput = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, titleInput);
+    await tester.enterText(titleInput, 'my-conflict-draft');
+    await tester.pump();
+    final secretInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_secret'));
+    await _reveal(tester, secretInput);
+    await tester.enterText(secretInput, 'CONFLICT-SECRET-X');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget);
+    expect(find.text('电脑端设置已更新'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-field-0')), findsOneWidget);
+    expect(find.textContaining('电脑端当前：old-title'), findsOneWidget);
+    expect(find.textContaining('我的草稿：my-conflict-draft'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-secret-cleared')), findsOneWidget);
+    expect(find.textContaining('密钥输入已清空，需要重新输入'), findsOneWidget);
+    expect(find.text('重新加载'), findsOneWidget);
+    expect(find.text('保留草稿'), findsOneWidget);
+    expect(find.text('用我的草稿覆盖'), findsOneWidget);
+    expect(find.text('显式覆盖'), findsNothing);
+    // 动作顺序：重新加载 → 保留草稿 → 用我的草稿覆盖
+    final reloadX = tester.getTopLeft(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
+    final keepX = tester.getTopLeft(find.byKey(const ValueKey('host-settings-v2-conflict-keep')));
+    final overwriteX = tester.getTopLeft(find.byKey(const ValueKey('host-settings-v2-conflict-overwrite')));
+    expect(reloadX.dy <= keepX.dy || reloadX.dx < keepX.dx, isTrue);
+    expect(keepX.dy <= overwriteX.dy || keepX.dx < overwriteX.dx, isTrue);
+    // 重新加载需放弃确认；取消回到冲突弹层
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-discard-dialog')), findsOneWidget);
+    expect(find.textContaining('放弃未保存的修改并加载最新值'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget, reason: '取消放弃后回到冲突弹层');
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-discard-dialog')), findsNothing);
+    final afterTitle = find.byKey(const ValueKey('host-settings-v2-edit-f_title_r4'));
+    await _reveal(tester, afterTitle);
+    expect(tester.widget<TextField>(afterTitle).controller!.text, 'server-title-latest');
+    expect(find.textContaining('1 项未保存'), findsNothing, reason: '重新加载丢弃全部草稿');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 G6 未知结果自动重读：草稿与当前值一致时提示无法确认成功、不显示已保存、清草稿', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    fake.mutateHandler = (body) async => throw ApiException('network dropped', status: null);
+    var describeCalls = 0;
+    fake.describeHandler = (ns) async {
+      describeCalls += 1;
+      if (describeCalls == 1) return _view();
+      return _view(
+        revision: 4,
+        fields: _editableFields(titleValue: 'unknown-same-draft'),
+      );
+    };
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'unknown-same-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.mutateCalls, 1, reason: '未知结果不得自动重试');
+    expect(fake.describeCalls, greaterThanOrEqualTo(2), reason: '未知结果必须自动重读当前值');
+    expect(find.byKey(const ValueKey('host-settings-v2-outcome-unknown')), findsOneWidget);
+    expect(find.textContaining('当前值与你的草稿一致，但无法确认本次保存成功'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-write-notice')), findsNothing, reason: '未知结果绝不显示已保存');
+    expect(find.text('已保存'), findsNothing);
+    expect(find.textContaining('项未保存'), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-discard')), findsNothing);
+    expect(tester.widget<FilledButton>(find.byKey(const ValueKey('host-settings-v2-save'))).onPressed, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 G6 未知结果当前值与草稿不同：保留差异草稿、不自动重试；密钥未知清输入并自动重读', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    fake.mutateHandler = (body) async => throw ApiException('network dropped', status: null);
+    fake.describeHandler = (ns) async => _view(
+      revision: 4,
+      fields: _editableFields(titleValue: 'server-other-value'),
+    );
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'unknown-different-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.mutateCalls, 1);
+    expect(fake.describeCalls, greaterThanOrEqualTo(2));
+    expect(find.textContaining('写入结果未知'), findsOneWidget);
+    expect(find.textContaining('当前值与你的草稿一致'), findsNothing);
+    expect(find.textContaining('1 项未保存'), findsOneWidget, reason: '当前值仍与用户期望不同的普通草稿保留');
+    await _reveal(tester, find.byKey(const ValueKey('host-settings-v2-edit-f_title')));
+    expect(find.text('unknown-different-draft'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T12 G3/G5 放弃草稿：保存条放弃与返回均需确认；取消继续编辑、确认清空草稿', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'discard-me');
+    await tester.pump();
+    expect(find.byKey(const ValueKey('host-settings-v2-write-bar')), findsOneWidget);
+    expect(find.text('1 项未保存'), findsOneWidget);
+    // 保存条放弃 → 取消保留
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-discard-dialog')), findsOneWidget);
+    expect(find.text('继续编辑'), findsOneWidget);
+    expect(find.text('放弃修改'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.text('discard-me'), findsOneWidget);
+    // 返回也需确认；取消仍留在详情并保留草稿
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-detail-back')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('host-settings-v2-discard-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.text('discard-me'), findsOneWidget);
+    // 保存条放弃 → 确认清空草稿并恢复当前值
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-discard-confirm')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('项未保存'), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-discard')), findsNothing);
+    final after = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, after);
+    expect(tester.widget<TextField>(after).controller!.text, 'old-title');
     expect(tester.takeException(), isNull);
   });
 

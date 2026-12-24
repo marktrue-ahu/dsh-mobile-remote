@@ -558,3 +558,15 @@
 | 审计容量/DTO | 500 活跃 pending 后第 501 个 begin 抛 capacity 拒绝新写且存储仍 available；已有 pending 可 finish，释放后允许新写。DTO：非 UUID id 跳过、非安全整数 revision 省略、非可信静态路径/动态账号段折叠 `unknown`，`title`/`providers.*.displayName`/`*`/`unknown` 保留。 |
 | App 审计 | 未知 result 枚举解析并显示「未知」不整页失败；`auditRead=true, dynamicRead=false` 旧只读页仍显示修改记录入口并可进入；刷新挂起时过期加载更多响应被 generation 忽略；400 invalid-cursor 自动刷新替换。 |
 | 文档 | docs/03 §6.11/§6.13/§6.38 与总览表标注旧 defaults/llm-providers POST/probe/market indexes 已关闭 409 并指向 §6.38；auditRead 动态；docs/04 市场章节标注关闭；docs/02、05、07 同步。 |
+
+### 6.10 T12 验收收口（#250 / #231）
+
+| 项目 | 内容 |
+|---|---|
+| G1/G2 入口与徽标 | `issue106_host_settings_view_test` 入口副标题「查看或修改这台电脑的 DSH 设置」；`issue245_host_settings_v2_test` 列表/行级徽标按 anyWrite+可写性（可修改/只读/部分不可用/专用/电脑端）；`issue249_host_settings_audit_test` 新增 T12 G2 列表/行级/插件归属（宿主缺归属不伪造、anyWrite=false 不宣称可修改）；Node `host-settings-write` 新增 T12 列表投影断言（namespace writable/pluginId、describe pluginId、专用项不可写）；`host-settings-v2` reader 字段新增。 |
+| G3 保存条/放弃/离开 | `issue246_host_settings_write_test` 新增 T12 G3 320dp+2.0x+深色+220dp viewInsets：保存条不在 Scrollable 内、位于 SafeArea、底边≤键盘上方；`N 项未保存` + 放弃 + 保存；T12 G3/G5 放弃对话：保存条放弃/返回均确认，继续编辑保留草稿，放弃修改清空并恢复当前值；`_runPrepare` 等 T8/T9/T10 回归。 |
+| G4 diff 确认 | T12 G4 Widget：标题「确认修改 N 项设置」、目标电脑/DSH、生效说明「保存后立即生效（以电脑端为准）」、敏感必选文案「我已了解风险，仍要修改」、主按钮「确认修改敏感设置」/普通「确认保存」。 |
+| G5 409 冲突 | T12 G5 Widget：标题「电脑端设置已更新」、逐字段卡片「电脑端当前：old-title / 我的草稿：my-conflict-draft」、密钥清空提示、动作顺序重新加载→保留草稿→用我的草稿覆盖、无「显式覆盖」、重载放弃确认取消回弹层、确认清空草稿并加载新视图；既有 T8 409 keep/reload/overwrite 断言更新（reload 先确认、丢弃草稿；overwrite 保留普通草稿）；T10 secret 冲突回归。 |
+| G6 未知结果 | T12 G6 Widget：网络异常→自动 describe 重建基线（describeCalls≥2）、草稿与当前值一致时显示「当前值与你的草稿一致，但无法确认本次保存成功」、无已保存/未保存提示/放弃按钮、禁写、不自动重试；差异时保留普通草稿并显示未知；T10 密钥未知自动重读+清输入+无已生效提示（issue246 既有 T10 断言补充 describeCalls/无 write-notice）；既有未知结果手动刷新回归。 |
+| G8/G9/T11 口径 | G8：自由 dict 不可达/只读、无安全 variants union 只读、const union 枚举（T9 测试保持，不宣称 dict 可写）；G9：筛选「全部/已覆盖/有覆盖继承」来源口径（`issue106`/`issue246` 既有筛选测试保持）；T11 审计/专页只读/旧宿主降级测试保持（issue249/issue245/issue106/Host Node）。 |
+| 视觉/真机证据边界 | Widget 通过仅证明逻辑/布局无溢出与文案/弹层结构，不替代 S01–S21 真机截图、K01–K09 真机观察、真实 DSH 宿主/LAN/TLS/插件环境；#250 note 必须逐项列出未验证原因与风险，禁止把模拟/Widget 记为真机通过。本轮环境无真机/真实宿主/真实键盘/TalkBack/LAN 条件，未验证项均在 #250 记录。 |

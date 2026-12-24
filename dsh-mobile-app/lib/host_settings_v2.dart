@@ -638,6 +638,8 @@ class HostSettingV2Namespace {
   final String applies;
   final String editor;
   final String desktopUi;
+  final String pluginId;
+  final bool writable;
   final String readOnlyReason;
   final int fieldCount;
   final int overrideCount;
@@ -651,6 +653,8 @@ class HostSettingV2Namespace {
     this.applies = 'unknown',
     this.editor = 'dynamic',
     this.desktopUi = 'unknown',
+    this.pluginId = '',
+    this.writable = false,
     this.readOnlyReason = '',
     this.fieldCount = 0,
     this.overrideCount = 0,
@@ -682,6 +686,8 @@ class HostSettingV2Namespace {
       applies: (json['applies'] as String?)?.trim() ?? 'unknown',
       editor: editor,
       desktopUi: desktopUi,
+      pluginId: ((json['pluginId'] ?? json['plugin']) as String?)?.trim() ?? '',
+      writable: json['writable'] == true,
       readOnlyReason: (json['readOnlyReason'] as String?)?.trim() ?? '',
       fieldCount: (json['fieldCount'] as num?)?.toInt() ?? 0,
       overrideCount: (json['overrideCount'] as num?)?.toInt() ?? 0,
@@ -751,6 +757,7 @@ class HostSettingV2View {
   final String applies;
   final String editor;
   final String desktopUi;
+  final String pluginId;
   /// 投影完整性诊断，不是写授权；本切片不消费它开启任何写入口。
   final bool complete;
   final String readOnlyReason;
@@ -766,6 +773,7 @@ class HostSettingV2View {
     this.applies = 'unknown',
     this.editor = 'dynamic',
     this.desktopUi = 'unknown',
+    this.pluginId = '',
     this.complete = false,
     this.readOnlyReason = '',
     this.fields = const [],
@@ -811,6 +819,7 @@ class HostSettingV2View {
               ? 'desktop'
               : 'dynamic',
       desktopUi: (view['desktopUi'] as String?)?.trim() == 'known' ? 'known' : 'unknown',
+      pluginId: ((view['pluginId'] ?? view['plugin']) as String?)?.trim() ?? '',
       complete: view['complete'] == true,
       readOnlyReason: (view['readOnlyReason'] as String?)?.trim() ?? '',
       fields: fields,

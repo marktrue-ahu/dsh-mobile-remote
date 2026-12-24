@@ -37,14 +37,22 @@ HostSettingV2Capabilities _caps({bool auditRead = true, bool anyWrite = false, b
   pluginVersion: '3.5.0',
 );
 
-HostSettingV2Namespace _ns(String ns) => HostSettingV2Namespace(
+HostSettingV2Namespace _ns(
+  String ns, {
+  bool writable = false,
+  String pluginId = '',
+  String editor = 'dynamic',
+  String desktopUi = 'unknown',
+}) => HostSettingV2Namespace(
   ns: ns,
   title: ns,
   revision: 1,
   autoGenerate: false,
   applies: 'reportedLive',
-  editor: 'dynamic',
-  desktopUi: 'unknown',
+  editor: editor,
+  desktopUi: desktopUi,
+  pluginId: pluginId,
+  writable: writable,
   fieldCount: 1,
   overrideCount: 0,
   deltaCount: 0,
@@ -222,7 +230,7 @@ void main() {
   testWidgets('T11 列表入口：auditRead=true 显示修改记录入口并可进入；auditRead=false 不显示', (tester) async {
     final fake = _FakeV2(
       caps: _caps(auditRead: true, anyWrite: true),
-      namespaces: [_ns('aten-notes')],
+      namespaces: [_ns('aten-notes', writable: true)],
       auditHandler: (limit, cursor) async => _page([_entry('a1')]),
     );
     await _pumpList(tester, fake);
@@ -457,4 +465,36 @@ void main() {
     await tester.pump();
     expect(tester.takeException(), isNull);
   });
+  testWidgets('T12 G2 列表徽标按实际 anyWrite/字段可写显示；行级可修改/只读/专用/电脑端与插件归属', (tester) async {
+    final fake = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: true),
+      namespaces: [
+        _ns('notes', writable: true, pluginId: '@sample/dsh-notes'),
+        _ns('readonly-ns'),
+        _ns('dedicated-ns', editor: 'dedicated', desktopUi: 'known', pluginId: '@sample/dsh-dedicated'),
+      ],
+    );
+    await _pumpList(tester, fake);
+    expect(find.text('可修改'), findsWidgets, reason: '有可写字段且 anyWrite true 时列表徽标/行徽标显示可修改');
+    final notes = find.byKey(const ValueKey('host-settings-v2-ns-notes'));
+    expect(find.descendant(of: notes, matching: find.text('可修改')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-plugin-notes')), findsOneWidget);
+    expect(find.textContaining('@sample/dsh-notes'), findsOneWidget);
+    final readonly = find.byKey(const ValueKey('host-settings-v2-ns-readonly-ns'));
+    expect(find.descendant(of: readonly, matching: find.text('只读')), findsOneWidget);
+    final dedicated = find.byKey(const ValueKey('host-settings-v2-ns-dedicated-ns'));
+    expect(find.descendant(of: dedicated, matching: find.text('由专用页面管理')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('电脑端操作')), findsOneWidget);
+    expect(find.descendant(of: dedicated, matching: find.text('可修改')), findsNothing);
+
+    // anyWrite=false 即使目录项带 writable 也不显示可修改
+    final readOnly = _FakeV2(
+      caps: _caps(auditRead: false, anyWrite: false),
+      namespaces: [_ns('notes', writable: true, pluginId: '@sample/dsh-notes')],
+    );
+    await _pumpList(tester, readOnly);
+    expect(find.text('只读'), findsWidgets);
+    expect(find.text('可修改'), findsNothing);
+  });
+
 }

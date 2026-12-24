@@ -4109,3 +4109,35 @@ test("T11 T10 凭据/密钥写锁内重解析动态专页目录：execute 锁内
 		assert.ok(secretDirCalls >= 2, "secret 锁内必须重新解析动态目录");
 	});
 });
+
+test("T12 列表投影：namespace writable/pluginId 与 describe pluginId（宿主能提供时显示，缺失安全省略）", async () => {
+	await withHarness({
+		rows: [thirdPartyRow()],
+		configEditor: {
+			entries: () => [{ options: { id: "aten-notes", name: "@fixture/dsh-aten-notes" } }],
+			load: () => ({}),
+		},
+	}, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "aten-notes");
+		assert.equal(caps.features.scalarWrite, true);
+		const list = (await call("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+		const item = list.find((entry) => entry.ns === "aten-notes");
+		assert.equal(item.writable, true, "有可写字段的目录项标记 writable");
+		assert.equal(item.pluginId, "@fixture/dsh-aten-notes", "宿主 configEditor 唯一 entry 提供插件归属");
+		assert.equal(view.pluginId, "@fixture/dsh-aten-notes");
+		// 专用页目录项不可写；即便条目带插件的 configEditor 归属也不得误标可修改
+		const dedicated = await withHarness({ rows: [secretRow({ ns: "plugin-market" })], configEditor: { entries: () => [{ options: { id: "plugin-market", name: "@fixture/dsh-market" } }], load: () => ({}) } }, async ({ call: c2 }) => {
+			const items = (await c2("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+			return items.find((entry) => entry.ns === "plugin-market");
+		});
+		assert.equal(dedicated.writable, false);
+		assert.equal(dedicated.pluginId, "@fixture/dsh-market");
+	});
+	// 缺 configEditor 归属：不伪造 pluginId
+	await withHarness({ rows: [thirdPartyRow()] }, async ({ call }) => {
+		const items = (await call("/host-settings/v2/namespaces", { method: "GET" })).body.items;
+		const item = items.find((entry) => entry.ns === "aten-notes");
+		assert.equal(Object.hasOwn(item, "pluginId"), false);
+		assert.equal(item.writable, true);
+	});
+});

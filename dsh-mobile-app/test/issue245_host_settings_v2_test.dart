@@ -54,6 +54,8 @@ HostSettingV2Namespace _ns(
   String title = '',
   String editor = 'dynamic',
   String desktopUi = 'unknown',
+  String pluginId = '',
+  bool writable = false,
   bool autoGenerate = false,
   int fieldCount = 2,
   int overrideCount = 0,
@@ -67,6 +69,8 @@ HostSettingV2Namespace _ns(
   applies: 'reportedLive',
   editor: editor,
   desktopUi: desktopUi,
+  pluginId: pluginId,
+  writable: writable,
   readOnlyReason: readOnlyReason,
   fieldCount: fieldCount,
   overrideCount: overrideCount,
@@ -722,7 +726,7 @@ void main() {
     testWidgets('宿主声明 anyWrite=true 时列表显示可修改；不可写字段详情仍只读且无编辑控件', (tester) async {
       final fake = _FakeV2(
         caps: _caps(anyWrite: true),
-        namespaces: [_ns('aten-notes', title: '第三方笔记')],
+        namespaces: [_ns('aten-notes', title: '第三方笔记', writable: true, pluginId: '@sample/notes')],
         views: {'aten-notes': _view('aten-notes', title: '第三方笔记', fields: [_field(value: 'v')])},
       );
       await _pump(tester, fake);
