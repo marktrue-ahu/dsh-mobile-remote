@@ -88,8 +88,8 @@ test("capabilities：动态读可用；写能力由门禁动态判定（默认�
 	assert.equal(body.contractVersion, HOST_SETTINGS_V2_CONTRACT_VERSION);
 	assert.equal(body.epoch, "epoch-1");
 	assert.equal(body.policyVersion, HOST_SETTINGS_V2_POLICY_VERSION);
-	assert.equal(body.policyVersion, 5);
-	assert.equal(HOST_SETTINGS_V2_POLICY.version, 5);
+	assert.equal(body.policyVersion, 6);
+	assert.equal(HOST_SETTINGS_V2_POLICY.version, 6);
 	assert.equal(HOST_SETTINGS_V2_POLICY.dynamicDictDefault, "deny");
 	assert.equal(HOST_SETTINGS_V2_POLICY.unclassifiedKeyDefault, "deny");
 	assert.ok(HOST_SETTINGS_V2_POLICY.sensitiveCanonicalKeys.includes("apikey"));
@@ -478,7 +478,9 @@ test("secret / credential-ref：只给 configured，不含 value/default/inherit
 	assert.equal(key.role, "secret");
 	assert.equal(key.configured, true);
 	assert.equal(ref.role, "credential-ref");
-	assert.equal(ref.configured, false);
+	// 真实 DSH 0.3.0-rc.4 的 describe.secrets 侧车只为 role=secret 生成，不含 credential-ref；
+	// 直接 reader 投影无法同步调用 credentials.describe，configured 必须为 null，HTTP describe 路由再异步补全。
+	assert.equal(ref.configured, null);
 	for (const field of [key, ref]) {
 		for (const forbidden of ["value", "defaultValue", "inheritedValue", "source", "hasUserOverride", "length", "masked", "ref"]) {
 			assert.equal(Object.hasOwn(field, forbidden), false, `${field.path.join(".")} 不得含 ${forbidden}`);

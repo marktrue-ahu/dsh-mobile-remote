@@ -33,6 +33,8 @@ class _ApiV2DataSource implements HostSettingV2DataSource {
   Future<Map<String, dynamic>> prepare(Map<String, dynamic> body) => api.hostSettingsV2Prepare(body);
   @override
   Future<Map<String, dynamic>> mutate(Map<String, dynamic> body) => api.hostSettingsV2Mutate(body);
+  Future<Map<String, dynamic>> secret(Map<String, dynamic> body) => api.hostSettingsV2Secret(body);
+  Future<Map<String, dynamic>> credential(Map<String, dynamic> body) => api.hostSettingsV2Credential(body);
 }
 
 String _targetComputerName(AppStore store) {
@@ -182,6 +184,18 @@ String _fieldErrorText(String code) => switch (code) {
   'unknown-field' => L10n.t('字段已变化，请刷新', 'Field changed; refresh'),
   'not-writable' => L10n.t('该字段不可写', 'Field is not writable'),
   'policy-denied' => L10n.t('策略拒绝写入', 'Rejected by policy'),
+  'insecure-transport' => L10n.t('当前传输未加密，密钥/凭据写入未开启', 'Insecure transport; secret/credential writes are disabled'),
+  'credentials-unavailable' => L10n.t('电脑端凭据服务不可用', 'Credential service is unavailable'),
+  'configured-unknown' => L10n.t('无法确认是否已设置，已禁止清除', 'Configured state unknown; removal is blocked'),
+  'credential-not-managed' => L10n.t('非受管来源，不能通过手机清除', 'Not a managed source; cannot be removed from phone'),
+  'credential-source-unknown' => L10n.t('凭据来源未知，已拒绝操作', 'Credential source unknown; operation refused'),
+  'credential-shared-ref' => L10n.t('该凭据引用被多处共享，无法确认影响，已拒绝', 'Credential reference is shared; operation refused'),
+  'credential-shared-unconfirmed' => L10n.t('无法确认凭据是否共享，已拒绝', 'Cannot confirm whether credential is shared; operation refused'),
+  'secret-write-disabled' => L10n.t('密钥写入未开启', 'Secret writes are disabled'),
+  'credential-write-disabled' => L10n.t('凭据写入未开启', 'Credential writes are disabled'),
+  'credential-policy-denied' => L10n.t('该凭据槽位未获可信策略批准', 'Credential slot is not approved by trusted policy'),
+  'credential-ref-unresolved' => L10n.t('无法解析当前凭据引用', 'Current credential reference cannot be resolved'),
+  'credential-not-writable' => L10n.t('凭据服务不可写', 'Credential service is not writable'),
   'too-many-fields' => L10n.t('修改后将产生过多字段', 'Change would create too many fields'),
   'validation' => L10n.t('校验失败，请修正', 'Validation failed'),
   _ => L10n.t('写入失败：$code', 'Write failed: $code'),
@@ -677,6 +691,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   final Map<String, _DraftEntry> _drafts = {};
   final Map<String, TextEditingController> _controllers = {};
   final Map<String, TextEditingController> _structuredControllers = {};
+  final Map<String, TextEditingController> _secretControllers = {};
+  final Map<String, _DraftEntry> _secretDrafts = {};
   final Map<String, String> _fieldErrors = {};
   String _query = '';
   HostSettingV2Filter _filter = HostSettingV2Filter.all;
@@ -715,6 +731,11 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       controller.dispose();
     }
     _structuredControllers.clear();
+    for (final controller in _secretControllers.values) {
+      controller.dispose();
+    }
+    _secretControllers.clear();
+    _secretDrafts.clear();
   }
 
   void _resetStructuredControllers(String prefix) {
@@ -741,19 +762,31 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     }
   }
 
-  bool get _anyWriteEnabled => _caps.scalarWrite || _caps.structuredWrite;
+  bool get _anyWriteEnabled =>
+      _caps.scalarWrite ||
+      _caps.structuredWrite ||
+      _caps.secretWrite ||
+      _caps.credentialWrite;
 
   bool _capabilityEnabledFor(HostSettingV2Field field) =>
-      (field.isEditableCollection || field.isEditableUnion)
-          ? _caps.structuredWrite
-          : _caps.scalarWrite;
+      field.isSecret
+          ? _caps.secretWrite
+          : field.isCredentialRef
+              ? _caps.credentialWrite
+              : (field.isEditableCollection || field.isEditableUnion)
+                  ? _caps.structuredWrite
+                  : _caps.scalarWrite;
 
   List<HostSettingV2Field> _editableFields(HostSettingV2View view) => [
         for (final field in _walkFields(view.fields))
-          if ((field.isEditableScalar ||
-                  field.isEditableCollection ||
-                  field.isEditableUnion) &&
-              _capabilityEnabledFor(field))
+          if (((field.isSecret || field.isCredentialRef) &&
+                  field.writable &&
+                  field.allowedOps.any((op) => op == 'set' || op == 'unset') &&
+                  _capabilityEnabledFor(field)) ||
+              ((field.isEditableScalar ||
+                      field.isEditableCollection ||
+                      field.isEditableUnion) &&
+                  _capabilityEnabledFor(field)))
             field,
       ];
 
@@ -770,6 +803,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   void _pruneDraftsFor(HostSettingV2View view) {
     final paths = _fieldByPath(view);
     _drafts.removeWhere((key, _) => !paths.containsKey(key));
+    _secretDrafts.removeWhere((key, _) => !paths.containsKey(key));
   }
 
   bool get _baseControlsEnabled =>
@@ -784,7 +818,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   bool _canSave(HostSettingV2View view) =>
       _baseControlsEnabled &&
       view.revision != null &&
-      _drafts.isNotEmpty &&
+      (_drafts.isNotEmpty || _secretDrafts.isNotEmpty) &&
       _editableFields(view).isNotEmpty;
 
   Future<void> _load({bool initial = false}) async {
@@ -851,8 +885,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         // 只有主动重新握手才允许解除 capability/audit blocked；describe 刷新本身不清除。
         final writeReason = _caps.scalarWriteReason.isNotEmpty
             ? _caps.scalarWriteReason
-            : _caps.structuredWriteReason;
-        if (_caps.scalarWrite || _caps.structuredWrite) {
+            : _caps.structuredWriteReason.isNotEmpty
+                ? _caps.structuredWriteReason
+                : _caps.secretWriteReason.isNotEmpty
+                    ? _caps.secretWriteReason
+                    : _caps.credentialWriteReason;
+        if (_anyWriteEnabled) {
           _capabilityBlocked = false;
           if (_writeError == 'capability-unavailable' || _writeError == 'audit-unavailable') _writeError = '';
         } else {
@@ -1622,6 +1660,645 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     return value is num && value.isFinite ? value : null;
   }
 
+  TextEditingController _secretController(HostSettingV2Field field) {
+    final key = _pathKeyOf(field.path);
+    final existing = _secretControllers[key];
+    if (existing != null) return existing;
+    final controller = TextEditingController();
+    _secretControllers[key] = controller;
+    return controller;
+  }
+
+  void _onSecretChanged(HostSettingV2Field field, String text) {
+    final key = _pathKeyOf(field.path);
+    if (text.isNotEmpty && _secretDrafts.keys.any((other) => other != key)) {
+      // 一次仅允许编辑一个密钥/凭据槽位；其它槽位禁用并提示，避免静默丢失第二条草稿。
+      return;
+    }
+    setState(() {
+      if (text.isEmpty) {
+        _secretDrafts.remove(key);
+      } else {
+        _secretDrafts[key] = _DraftEntry(path: List<String>.from(field.path), text: text);
+      }
+      _fieldErrors.remove(field.fieldId);
+      _writeError = '';
+      _writeNotice = '';
+    });
+  }
+
+  void _clearSecretInputs() {
+    for (final controller in _secretControllers.values) {
+      controller.clear();
+    }
+    _secretDrafts.clear();
+  }
+
+  Widget _buildSecretEditor(HostSettingV2Field field) {
+    final controller = _secretController(field);
+    final pathKey = _pathKeyOf(field.path);
+    final draft = _secretDrafts[pathKey];
+    final isCredential = field.isCredentialRef;
+    final canSet = field.allowedOps.contains('set');
+    // 清除入口按宿主 allowedOps/writable 能力显示，不以 configured==true 为唯一门禁（真实宿主状态可为 null 或来自回退来源）。
+    final canUnset = field.allowedOps.contains('unset');
+    final errorCode = _fieldErrors[field.fieldId];
+    final anotherSlotEditing =
+        _secretDrafts.keys.any((other) => other != pathKey);
+    final controlsEnabled = _controlsEnabledFor(field) && !anotherSlotEditing;
+    return Column(
+      key: ValueKey('host-settings-v2-secret-editor-${field.fieldId}'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (canSet) ...[
+          TextField(
+            key: ValueKey('host-settings-v2-secret-input-${field.fieldId}'),
+            controller: controller,
+            enabled: controlsEnabled,
+            obscureText: true,
+            enableSuggestions: false,
+            autocorrect: false,
+            enableInteractiveSelection: false,
+            keyboardType: TextInputType.visiblePassword,
+            onChanged: (text) => _onSecretChanged(field, text),
+            decoration: InputDecoration(
+              isDense: true,
+              labelText: isCredential
+                  ? L10n.t('输入新凭据（每次留空，留空不写入）', 'Enter new credential (blank each time; blank is not saved)')
+                  : L10n.t('输入新密钥（每次留空，留空不写入）', 'Enter new secret (blank each time; blank is not saved)'),
+              border: const OutlineInputBorder(),
+            ),
+          ),
+          const SizedBox(height: 4),
+        ],
+        if (draft != null)
+          Text(
+            isCredential
+                ? L10n.t('待保存：替换凭据（值不显示、不落盘）', 'Unsaved: replace credential (value hidden, not persisted)')
+                : L10n.t('待保存：替换密钥（值不显示、不落盘）', 'Unsaved: replace secret (value hidden, not persisted)'),
+            key: ValueKey('host-settings-v2-secret-draft-${field.fieldId}'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+          ),
+        if (canUnset)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton(
+              key: ValueKey('host-settings-v2-secret-clear-${field.fieldId}'),
+              onPressed: controlsEnabled ? () => unawaited(_clearSecret(field)) : null,
+              child: Text(isCredential ? L10n.t('移除受管凭据', 'Remove managed credential') : L10n.t('清除密钥覆盖', 'Remove secret override')),
+            ),
+          ),
+        if (anotherSlotEditing)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              L10n.t(
+                '一次只能编辑一个密钥/凭据槽位；请先保存或清空当前输入。',
+                'Only one secret/credential slot can be edited at a time; save or clear the current input first.',
+              ),
+              key: ValueKey('host-settings-v2-secret-single-slot-${field.fieldId}'),
+              style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+            ),
+          ),
+        if (errorCode != null)
+          Text(
+            _fieldErrorText(errorCode),
+            key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+          ),
+      ],
+    );
+  }
+
+  Future<Map<String, dynamic>> _postSecret(
+    HostSettingV2Field field,
+    Map<String, dynamic> body,
+  ) async {
+    // T10 方法不加入 HostSettingV2DataSource 抽象契约，避免破坏既有只读/标量 fake；
+    // 支持 fake 直接提供 secret/credential 方法（生产 _ApiV2DataSource 同样实现）。
+    final dynamic source = widget.dataSource;
+    try {
+      final result = field.isCredentialRef
+          ? await source.credential(body)
+          : await source.secret(body);
+      if (result is Map) return Map<String, dynamic>.from(result);
+      throw const FormatException('invalid-secret-response');
+    } on NoSuchMethodError {
+      throw UnimplementedError('secret');
+    }
+  }
+
+  Future<void> _handleSecretPrepareFailure(
+    HostSettingV2Field field,
+    ApiException error,
+  ) async {
+    if (!mounted) return;
+    final structured = error.body is Map &&
+        error.body!['contractVersion'] == 2 &&
+        error.body!['ok'] == false &&
+        error.body!['error'] is String;
+    if (error.status == null || (!structured && error.status! >= 500)) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        if (error.status == null) {
+          _staleKind = 'offline';
+          _writeError = 'offline';
+        } else {
+          _writeError = 'capability-unavailable';
+        }
+      });
+      return;
+    }
+    final writeError = HostSettingV2WriteError.fromBody(
+      status: error.status,
+      body: error.body,
+      fallbackCode: error.code,
+    );
+    if (writeError.isConflict) {
+      _clearSecretInputs();
+      setState(() => _saving = false);
+      await _handleConflict(writeError);
+      return;
+    }
+    _clearSecretInputs();
+    setState(() {
+      _saving = false;
+      _writeError = writeError.code.isEmpty ? 'unknown-error' : writeError.code;
+      if (writeError.code == 'audit-unavailable' || writeError.code == 'capability-unavailable') {
+        _capabilityBlocked = true;
+      }
+      _fieldErrors.clear();
+      for (final item in writeError.fieldErrors) {
+        _fieldErrors[item.fieldId] = item.code;
+      }
+    });
+  }
+
+  Future<void> _handleSecretApiError(
+    HostSettingV2Field field,
+    ApiException error,
+  ) async {
+    if (!mounted) return;
+    final structured = error.body is Map &&
+        error.body!['contractVersion'] == 2 &&
+        error.body!['ok'] == false &&
+        error.body!['error'] is String;
+    if (error.status == null || (!structured && error.status! >= 500)) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _outcomeUnknown = true;
+        _writeError = 'outcome-unknown';
+      });
+      return;
+    }
+    final writeError = HostSettingV2WriteError.fromBody(
+      status: error.status,
+      body: error.body,
+      fallbackCode: error.code,
+    );
+    if (writeError.isUnknown) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _outcomeUnknown = true;
+        _writeError = 'outcome-unknown';
+      });
+      return;
+    }
+    if (writeError.isAppliedButAuditFailed) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _capabilityBlocked = true;
+        _outcomeUnknown = false;
+        _fieldErrors.clear();
+        _writeError = '';
+        _writeNotice = L10n.t(
+          '密钥/凭据修改已生效，但审计写入异常；后续写入已关闭，请刷新核对。',
+          'The secret/credential change was applied, but audit persistence failed; further writes are disabled. Refresh to verify.',
+        );
+      });
+      try {
+        final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
+        if (mounted && latest.ns == widget.namespace.ns) {
+          setState(() {
+            _view = latest;
+            _pruneDraftsFor(latest);
+          });
+        }
+      } catch (_) {
+        // 回读失败保留已生效提示并维持写入关闭。
+      }
+      return;
+    }
+    if (writeError.isConflict) {
+      _clearSecretInputs();
+      setState(() => _saving = false);
+      await _handleConflict(writeError);
+      return;
+    }
+    _clearSecretInputs();
+    setState(() {
+      _saving = false;
+      _fieldErrors.clear();
+      for (final item in writeError.fieldErrors) {
+        _fieldErrors[item.fieldId] = item.code;
+      }
+      if (writeError.code == 'audit-unavailable' || writeError.code == 'capability-unavailable') {
+        _capabilityBlocked = true;
+        _writeError = error.status == 503 && writeError.result == 'applied'
+            ? 'audit-unavailable'
+            : writeError.code;
+      } else {
+        _writeError = writeError.code.isEmpty ? 'unknown-error' : writeError.code;
+      }
+    });
+  }
+
+  Future<void> _handleSecretSuccess(
+    HostSettingV2Field field,
+    HostSettingV2SecretResult result, {
+    required bool clear,
+  }) async {
+    if (!mounted) return;
+    _clearSecretInputs();
+    String notice;
+    if (field.isCredentialRef) {
+      if (clear || result.effect == 'managedRemoved') {
+        notice = result.configured == true || result.fallbackRemaining
+            ? L10n.t(
+                '已移除受管凭据；可能仍由环境变量或其他回退来源提供，请核对配置状态。',
+                'Managed credential removed; an environment variable or other fallback may still provide it. Check status.',
+              )
+            : L10n.t('已移除受管凭据；当前未配置其他来源。', 'Managed credential removed; no other source is configured.');
+      } else if (result.mappingChanged) {
+        notice = L10n.t(
+          '凭据已更新，但配置中的引用映射已变化；请刷新核对，不会向新目标补写。',
+          'Credential updated, but the configured reference mapping changed. Refresh to verify; no write was sent to the new target.',
+        );
+      } else if (result.overriddenAmbient) {
+        notice = L10n.t(
+          '凭据已更新（写入受管存储，已覆盖环境变量来源）。',
+          'Credential updated in the managed store, overriding the ambient environment source.',
+        );
+      } else {
+        notice = L10n.t('凭据已更新。', 'Credential updated.');
+      }
+    } else if (clear || result.effect == 'overrideRemoved') {
+      notice = L10n.t(
+        '已清除密钥覆盖；可能回落到继承值或其他来源。',
+        'Secret override removed; the inherited value or another source may apply now.',
+      );
+    } else {
+      notice = L10n.t('密钥已更新。', 'Secret updated.');
+    }
+    setState(() {
+      _saving = false;
+      _fieldErrors.clear();
+      _writeError = '';
+      _staleKind = '';
+      _outcomeUnknown = false;
+      _writeNotice = notice;
+    });
+    try {
+      final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
+      if (!mounted || latest.ns != widget.namespace.ns) return;
+      setState(() {
+        _view = latest;
+        _pruneDraftsFor(latest);
+      });
+    } catch (_) {
+      // 回读失败保留旧视图与成功提示；下次刷新核对。
+    }
+  }
+
+  Future<bool?> _showSecretConfirmDialog(
+    HostSettingV2Field field,
+    HostSettingV2Prepared prepared,
+  ) {
+    var strongChecked = false;
+    final isCredential = field.isCredentialRef;
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          key: const ValueKey('host-settings-v2-secret-confirm-dialog'),
+          title: Text(isCredential
+              ? L10n.t('确认更新凭据', 'Confirm credential update')
+              : L10n.t('确认更新密钥', 'Confirm secret update')),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(field.displayTitle, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 4),
+                Text(field.pathLabel, style: TextStyle(fontSize: 11, color: DshColors.ink3(context), fontFamily: 'monospace')),
+                const SizedBox(height: 8),
+                Text(
+                  isCredential
+                      ? L10n.t('将向宿主受管凭据存储写入新值；不回显、不保存摘要，清除需单独确认。', 'A new value will be written to the managed credential store; it is never echoed or digested, and removal requires a separate confirmation.')
+                      : L10n.t('将替换配置中的用户层密钥覆盖；不回显值、不保存摘要，清除需单独确认。', 'The user-layer secret override will be replaced; the value is never echoed or digested, and removal requires a separate confirmation.'),
+                  style: const TextStyle(fontSize: 12.5),
+                ),
+                if (_caps.insecureSecretOptIn) ...[
+                  const SizedBox(height: 8),
+                  Container(
+                    key: const ValueKey('host-settings-v2-secret-insecure-warning'),
+                    padding: const EdgeInsets.all(8),
+                    decoration: BoxDecoration(
+                      color: DshColors.warn(context).withValues(alpha: 0.16),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      L10n.t(
+                        '二次确认：当前通过未加密 LAN HTTP 传输密钥，可能被网络窃听。仅在已显式开启且信任的网络中使用。',
+                        'Second confirmation: secrets are sent over unencrypted LAN HTTP and may be intercepted. Use only on a trusted network with explicit opt-in.',
+                      ),
+                      style: TextStyle(fontSize: 11.5, color: DshColors.ink(context), height: 1.35),
+                    ),
+                  ),
+                ],
+                if (prepared.riskReasons.isNotEmpty) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    L10n.t('风险提示：${prepared.riskReasons.join(' · ')}', 'Risk: ${prepared.riskReasons.join(' · ')}'),
+                    style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                  ),
+                ],
+                if (prepared.requiresStrong) ...[
+                  CheckboxListTile(
+                    key: const ValueKey('host-settings-v2-strong-confirm'),
+                    value: strongChecked,
+                    contentPadding: EdgeInsets.zero,
+                    dense: true,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    title: Text(
+                      L10n.t('我了解风险并确认本次密钥/凭据操作', 'I understand the risk and confirm this secret/credential operation'),
+                      style: const TextStyle(fontSize: 12.5),
+                    ),
+                    onChanged: (value) => setDialogState(() => strongChecked = value == true),
+                  ),
+                ],
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('host-settings-v2-confirm-cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(L10n.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              key: const ValueKey('host-settings-v2-confirm-save'),
+              onPressed: prepared.requiresStrong && !strongChecked
+                  ? null
+                  : () => Navigator.of(dialogContext).pop(true),
+              child: Text(isCredential ? L10n.t('确认更新凭据', 'Update credential') : L10n.t('确认更新密钥', 'Update secret')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<bool?> _showSecretClearDialog(HostSettingV2Field field) {
+    var strongChecked = false;
+    final isCredential = field.isCredentialRef;
+    return showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          key: const ValueKey('host-settings-v2-secret-clear-dialog'),
+          title: Text(isCredential
+              ? L10n.t('确认移除受管凭据？', 'Remove managed credential?')
+              : L10n.t('确认清除密钥覆盖？', 'Remove secret override?')),
+          content: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(field.displayTitle, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                const SizedBox(height: 8),
+                Text(
+                  isCredential
+                      ? L10n.t(
+                          '只移除受管存储中的凭据；环境变量或其他回退来源不会被删除，清除后仍可能显示已配置。此为独立确认，不会与普通设置修改合并提交。',
+                          'Only the managed-store credential is removed; environment or fallback sources are not deleted and it may remain configured. This is a separate confirmation and is not combined with normal setting changes.',
+                        )
+                      : L10n.t(
+                          '将移除用户层密钥覆盖；之后可能回落到继承值或其他来源，不承诺变为“未设置”。此为独立确认，不会与普通设置修改合并提交。',
+                          'The user-layer secret override is removed; an inherited value or other source may apply, so it may not become "not set". This is a separate confirmation and is not combined with normal setting changes.',
+                        ),
+                  style: const TextStyle(fontSize: 12.5, height: 1.35),
+                ),
+                if (_caps.insecureSecretOptIn) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    L10n.t(
+                      '当前通过未加密 LAN HTTP 传输密钥/凭据操作（已显式 opt-in），请确认处于可信网络。',
+                      'This secret/credential operation uses unencrypted LAN HTTP (explicit opt-in); confirm you are on a trusted network.',
+                    ),
+                    key: const ValueKey('host-settings-v2-secret-insecure-warning'),
+                    style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+                  ),
+                ],
+                CheckboxListTile(
+                  key: const ValueKey('host-settings-v2-strong-confirm'),
+                  value: strongChecked,
+                  contentPadding: EdgeInsets.zero,
+                  dense: true,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text(
+                    isCredential
+                        ? L10n.t('我确认移除受管凭据，并了解可能回落到其他来源', 'I confirm removing the managed credential and understand fallback sources may remain')
+                        : L10n.t('我确认清除密钥覆盖，并了解可能回落到继承值', 'I confirm removing the secret override and understand the inherited value may apply'),
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  onChanged: (value) => setDialogState(() => strongChecked = value == true),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              key: const ValueKey('host-settings-v2-confirm-cancel'),
+              onPressed: () => Navigator.of(dialogContext).pop(false),
+              child: Text(L10n.t('取消', 'Cancel')),
+            ),
+            FilledButton(
+              key: const ValueKey('host-settings-v2-confirm-save'),
+              onPressed: strongChecked ? () => Navigator.of(dialogContext).pop(true) : null,
+              child: Text(isCredential ? L10n.t('确认移除凭据', 'Remove credential') : L10n.t('确认清除密钥', 'Remove secret')),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _saveSecretDraft() async {
+    final view = _view;
+    if (view == null || _secretDrafts.isEmpty) return;
+    final entry = _secretDrafts.entries.first;
+    final field = _fieldByPath(view)[entry.key];
+    if (field == null ||
+        !(field.isSecret || field.isCredentialRef) ||
+        !_capabilityEnabledFor(field) ||
+        !field.writable ||
+        !field.allowedOps.contains('set')) {
+      _clearSecretInputs();
+      setState(() {
+        _writeError = 'draft-stale';
+        _fieldErrors.clear();
+      });
+      return;
+    }
+    final value = entry.value.text;
+    if (value.isEmpty || value.trim().isEmpty || value.length > 4096 || value.contains('\u0000')) {
+      setState(() {
+        _writeError = 'validation';
+        _fieldErrors[field.fieldId] = 'invalid-value';
+      });
+      return;
+    }
+    final requestId = genRequestId();
+    final channel = field.isCredentialRef ? 'credential' : 'secret';
+    final prepareBody = <String, dynamic>{
+      'epoch': _caps.epoch,
+      'policyVersion': _caps.policyVersion,
+      'requestId': requestId,
+      'ns': view.ns,
+      'expectedRevision': view.revision,
+      'channel': channel,
+      'slot': <String, dynamic>{'op': 'set', 'fieldId': field.fieldId},
+    };
+    setState(() {
+      _saving = true;
+      _writeError = '';
+      _writeNotice = '';
+      _fieldErrors.clear();
+    });
+    HostSettingV2Prepared prepared;
+    try {
+      final response = await _postSecret(field, prepareBody);
+      prepared = HostSettingV2Prepared.fromJson(response);
+    } on ApiException catch (error) {
+      await _handleSecretPrepareFailure(field, error);
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _staleKind = 'offline';
+        _writeError = 'offline';
+      });
+      return;
+    }
+    if (!mounted) return;
+    setState(() => _saving = false);
+    final confirmed = await _showSecretConfirmDialog(field, prepared);
+    if (!mounted || confirmed != true) return;
+    setState(() => _saving = true);
+    final executeBody = <String, dynamic>{
+      ...prepareBody,
+      'slot': <String, dynamic>{'op': 'set', 'fieldId': field.fieldId, 'value': value},
+      'ticket': prepared.ticket,
+      'confirmation': prepared.requiresStrong ? 'strong' : 'review',
+    };
+    try {
+      final response = await _postSecret(field, executeBody);
+      final result = HostSettingV2SecretResult.fromJson(response);
+      if (!mounted) return;
+      await _handleSecretSuccess(field, result, clear: false);
+    } on ApiException catch (error) {
+      await _handleSecretApiError(field, error);
+    } catch (_) {
+      if (!mounted) return;
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _outcomeUnknown = true;
+        _writeError = 'outcome-unknown';
+      });
+    }
+  }
+
+  Future<void> _clearSecret(HostSettingV2Field field) async {
+    final view = _view;
+    if (view == null || _saving) return;
+    final clearKey = _pathKeyOf(field.path);
+    if (_secretDrafts.keys.any((other) => other != clearKey)) return;
+    if (!field.writable ||
+        !field.allowedOps.contains('unset') ||
+        !_controlsEnabledFor(field)) {
+      return;
+    }
+    final confirmed = await _showSecretClearDialog(field);
+    if (!mounted || confirmed != true) return;
+    final requestId = genRequestId();
+    final channel = field.isCredentialRef ? 'credential' : 'secret';
+    final prepareBody = <String, dynamic>{
+      'epoch': _caps.epoch,
+      'policyVersion': _caps.policyVersion,
+      'requestId': requestId,
+      'ns': view.ns,
+      'expectedRevision': view.revision,
+      'channel': channel,
+      'slot': <String, dynamic>{'op': 'unset', 'fieldId': field.fieldId},
+    };
+    setState(() {
+      _saving = true;
+      _writeError = '';
+      _writeNotice = '';
+      _fieldErrors.clear();
+    });
+    HostSettingV2Prepared prepared;
+    try {
+      final response = await _postSecret(field, prepareBody);
+      prepared = HostSettingV2Prepared.fromJson(response);
+    } on ApiException catch (error) {
+      await _handleSecretPrepareFailure(field, error);
+      return;
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _saving = false;
+        _staleKind = 'offline';
+        _writeError = 'offline';
+      });
+      return;
+    }
+    if (!mounted) return;
+    final executeBody = <String, dynamic>{
+      ...prepareBody,
+      'ticket': prepared.ticket,
+      // 独立清除确认已勾选强风险；服务端仍要求 strong。
+      'confirmation': 'strong',
+    };
+    try {
+      final response = await _postSecret(field, executeBody);
+      final result = HostSettingV2SecretResult.fromJson(response);
+      if (!mounted) return;
+      await _handleSecretSuccess(field, result, clear: true);
+    } on ApiException catch (error) {
+      await _handleSecretApiError(field, error);
+    } catch (_) {
+      if (!mounted) return;
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _outcomeUnknown = true;
+        _writeError = 'outcome-unknown';
+      });
+    }
+  }
+
   List<_PreparedOp>? _collectDraftOps(HostSettingV2View view) {
     final fieldsByPath = _fieldByPath(view);
     final errors = <String, String>{};
@@ -1748,6 +2425,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     if (!mounted || _saving) return;
     final view = _view;
     if (view == null || !_canSave(view)) return;
+    if (_secretDrafts.isNotEmpty) {
+      await _saveSecretDraft();
+      return;
+    }
     final ops = _collectDraftOps(view);
     if (ops == null || ops.isEmpty) return;
     await _runPrepareAndConfirm(view, ops, genRequestId());
@@ -2044,13 +2725,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _fieldErrors.clear();
       _writeError = '';
       _outcomeUnknown = false;
-      if (_caps.scalarWrite || _caps.structuredWrite) {
+      if (_anyWriteEnabled) {
         _capabilityBlocked = false;
       } else {
         _capabilityBlocked = true;
         final reason = _caps.scalarWriteReason.isNotEmpty
             ? _caps.scalarWriteReason
-            : _caps.structuredWriteReason;
+            : _caps.structuredWriteReason.isNotEmpty
+                ? _caps.structuredWriteReason
+                : _caps.secretWriteReason.isNotEmpty
+                    ? _caps.secretWriteReason
+                    : _caps.credentialWriteReason;
         _writeError = reason.isNotEmpty ? reason : 'capability-unavailable';
       }
       _pruneDraftsFor(latest!);
@@ -2203,6 +2888,19 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         field: field,
         editor: _buildEditor(field, controlsEnabled),
         draftChanged: _drafts.containsKey(_pathKeyOf(field.path)),
+      );
+    }
+    if (field.isSecret || field.isCredentialRef) {
+      if (!_leafMatches(field, ns, nsTitle)) return null;
+      final controlsEnabled = _controlsEnabledFor(field);
+      final editor = controlsEnabled && field.writable && _capabilityEnabledFor(field)
+          ? _buildSecretEditor(field)
+          : null;
+      return _LeafFieldCard(
+        key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+        field: field,
+        editor: editor,
+        draftChanged: _secretDrafts.containsKey(_pathKeyOf(field.path)),
       );
     }
     if (field.children.isNotEmpty) {
@@ -2406,6 +3104,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   : L10n.t('此命名空间没有可显示的设置项', 'This namespace has no settings to show'),
             )
           else ...[
+            if (_caps.insecureSecretOptIn) ...[
+              _Banner(
+                key: const ValueKey('host-settings-v2-secret-optin-banner'),
+                text: L10n.t(
+                  '高风险：当前通过未加密 LAN HTTP 启用密钥/凭据写入（已显式 opt-in）。密钥可能被网络窃听，请仅在可信网络使用；确认弹层会再次提示。',
+                  'High risk: secret/credential writes are enabled over unencrypted LAN HTTP (explicit opt-in). Secrets may be intercepted; use only on a trusted network. The confirmation dialog warns again.',
+                ),
+                icon: Icons.warning_amber_rounded,
+              ),
+              const SizedBox(height: 10),
+            ],
             if (!view.complete) ...[
               _Banner(
                 key: const ValueKey('host-settings-v2-detail-partial'),
@@ -2486,7 +3195,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Widget _buildSaveBar(HostSettingV2View view) {
-    final draftCount = _drafts.length;
+    final draftCount = _drafts.length + _secretDrafts.length;
     final canSave = _canSave(view);
     final ink2 = DshColors.ink2(context);
     return Container(
@@ -3131,9 +3840,17 @@ class _LeafFieldCard extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              L10n.t('仅显示配置状态，不显示值或长度', 'Only configuration status is shown; no value or length'),
+              field.isCredentialRef
+                  ? L10n.t('仅显示配置状态；值与引用名不回显', 'Only configuration status is shown; value and ref are never shown')
+                  : L10n.t('仅显示配置状态，不显示值或长度', 'Only configuration status is shown; no value or length'),
               style: TextStyle(fontSize: 11, color: ink3),
             ),
+            if (editor != null) ...[
+              const SizedBox(height: 8),
+              Divider(height: 1, color: DshColors.line(context)),
+              const SizedBox(height: 8),
+              editor!,
+            ],
           ] else ...[
             Text(
               valueText,

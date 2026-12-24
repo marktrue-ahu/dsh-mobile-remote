@@ -1998,6 +1998,24 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     );
   }
 
+  /// #248 T10：config secret 单槽只写预检/提交（独立端点；不混入普通 mutate）。
+  Future<Map<String, dynamic>> hostSettingsV2Secret(Map<String, dynamic> body) {
+    return postJson(
+      '/api/host-settings/v2/secret',
+      body,
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
+  /// #248 T10：credential-ref 单槽只写预检/提交（仅受信任映射；不回传 ref）。
+  Future<Map<String, dynamic>> hostSettingsV2Credential(Map<String, dynamic> body) {
+    return postJson(
+      '/api/host-settings/v2/credential',
+      body,
+      timeout: const Duration(seconds: 15),
+    );
+  }
+
   /// #146：从宿主配置渠道安装一个 bundle（spec 由宿主清单决定，App 只传 name）。
   ///
   /// #153：`registry` 只改变解析该 spec 的源，**不能**安装任意包。
