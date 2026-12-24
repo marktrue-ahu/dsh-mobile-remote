@@ -2912,7 +2912,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         ));
       }
     } catch (_) {
-      // 回读失败保留未知横幅；用户手动刷新核对（不自动重试写入）。
+      // 回读失败：保留未知结果但不得谎称已自动重读；用户手动刷新核对（不自动重试写入）。
+      if (mounted && gen == _baselineGeneration && _outcomeUnknown) {
+        setState(() {
+          _writeError = 'reload-failed';
+          _outcomeUnknown = true;
+        });
+      }
     } finally {
       if (mounted && _autoRereadGen == gen) {
         setState(() => _autoRereadGen = null);

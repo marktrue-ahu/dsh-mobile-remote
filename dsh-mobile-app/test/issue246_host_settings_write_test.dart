@@ -3204,6 +3204,42 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('T12 复核 P2 自动重读请求失败：显示重新加载失败，不谎称已重读，禁写且不重试', (tester) async {
+    final fake = _FakeWriteDataSource(_view());
+    fake.mutateHandler = (body) async => throw ApiException('network dropped', status: null);
+    var describeCalls = 0;
+    fake.describeHandler = (ns) async {
+      describeCalls += 1;
+      if (describeCalls <= 1) return _view();
+      throw ApiException('network dropped', status: null);
+    };
+    await _pump(tester, fake);
+    final editor = find.byKey(const ValueKey('host-settings-v2-edit-f_title'));
+    await _reveal(tester, editor);
+    await tester.enterText(editor, 'reread-failed-draft');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    final banner = tester.widget<Text>(find.descendant(
+      of: find.byKey(const ValueKey('host-settings-v2-outcome-unknown')),
+      matching: find.byType(Text),
+    ).first).data!;
+    expect(banner, contains('自动重新读取电脑端设置失败'));
+    expect(banner, isNot(contains('已自动重新读取电脑端设置')));
+    expect(find.text('reread-failed-draft'), findsOneWidget, reason: '回读失败保留草稿');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull, reason: '未知结果后禁止重复保存');
+    expect(fake.mutateCalls, 1, reason: '不得自动重试写入');
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('T12 复核 P2/P3 保存中返回提示“保存尚未结束”；系统返回有草稿弹放弃确认', (tester) async {
     final fake = _FakeWriteDataSource(_view());
     final prepareCompleter = Completer<Map<String, dynamic>>();
