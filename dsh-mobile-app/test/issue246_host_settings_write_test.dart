@@ -352,7 +352,7 @@ HostSettingV2Field _tagsField({
       writable: writable,
       allowedOps: writable ? const ['set'] : const [],
       constraints: constraints,
-      hasUserOverride: null,
+      hasUserOverride: false,
       length: length,
       item: _field(
         id: 'f_tags_item',
@@ -1642,6 +1642,30 @@ void main() {
     expect(ops.single['value'], [
       {'title': 'default-title', 'count': 5, 'enabled': true},
     ]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T9 App complete=false 但存在安全可写字段：提示仅安全字段可修改，不禁写/不显示当前不可写', (tester) async {
+    final fake = _FakeWriteDataSource(_view(
+      complete: false,
+      fields: [
+        _field(id: 'f_title', path: const ['title'], value: 'x', writable: true),
+        _field(
+          id: 'f_secret',
+          path: const ['secret'],
+          value: 'hidden',
+          writable: false,
+          readable: false,
+          role: 'secret',
+        ),
+      ],
+    ));
+    await _pump(tester, fake);
+    expect(find.byKey(const ValueKey('host-settings-v2-detail-partial')), findsOneWidget);
+    expect(find.textContaining('仅安全字段可修改'), findsOneWidget);
+    expect(find.textContaining('当前不可写'), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-edit-f_title')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-save')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 

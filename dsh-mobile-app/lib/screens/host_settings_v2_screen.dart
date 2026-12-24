@@ -2409,10 +2409,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             if (!view.complete) ...[
               _Banner(
                 key: const ValueKey('host-settings-v2-detail-partial'),
-                text: L10n.t(
-                  '部分字段未完整投影，仅显示可用字段；当前不可写。',
-                  'Some fields could not be fully projected; only available fields are shown and editing is disabled.',
-                ),
+                text: editableMode
+                    ? L10n.t(
+                        '部分字段未完整投影，仅安全字段可修改；不可用字段保持只读。',
+                        'Some fields could not be fully projected; only safe fields can be edited and unavailable fields stay read-only.',
+                      )
+                    : L10n.t(
+                        '部分字段未完整投影，仅显示可用字段；当前不可写。',
+                        'Some fields could not be fully projected; only available fields are shown and editing is disabled.',
+                      ),
                 icon: Icons.error_outline,
               ),
               const SizedBox(height: 10),

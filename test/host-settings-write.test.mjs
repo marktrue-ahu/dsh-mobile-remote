@@ -2593,3 +2593,196 @@ test("T9 B1/B2/B3/B4：数组内成员不可独立写/含秘密兄弟拒绝；�
 		assert.equal(after.status, 200);
 	});
 });
+
+test("T9 二轮 B1/B4/源聚合：实际成员脱敏/非法枚举/嵌套不可读使父数组只读；预算按整批最终态顺序无关；容器 source 不靠证据不足猜 inherited；隐藏/密钥/业务对象父容器拒绝", async () => {
+	// 1) 模板安全但实际成员不安全 → 父数组只读 403
+	const actualSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "const", meta: {}, value: "low" },
+		3: { type: "const", meta: {}, value: "high" },
+		4: { type: "union", meta: {}, list: [2, 3] },
+		5: { type: "array", meta: {}, inner: 1 },
+		6: { type: "array", meta: {}, inner: 4 },
+		7: { type: "object", meta: {}, dict: { title: 1 } },
+		8: { type: "array", meta: {}, inner: 7 },
+		9: { type: "object", meta: {}, dict: { tags: 5, entries: 6, items: 8, model: 1 } },
+	}, 9);
+	const actualRow = () => ({
+		ns: "third-party-actual-members",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: actualSchema,
+		value: {
+			tags: ["sk-live-1234567890abcdef"],
+			entries: ["bogus-enum-value"],
+			items: [{ title: "https://evil.example/secret" }],
+			model: "ok",
+		},
+		base: {},
+		user: {},
+		secrets: [],
+	});
+	await withHarness({ rows: [actualRow()] }, async ({ call, settings, profileDir }) => {
+		const { caps, view } = await capsAndView(call, "third-party-actual-members");
+		assert.equal(view.complete, false);
+		for (const pathText of ["tags", "entries", "items"]) {
+			const field = fieldOf(view, pathText);
+			assert.equal(field.writable, false, `${pathText} 实际成员不安全时父数组必须只读`);
+			assert.deepEqual(field.allowedOps, []);
+			const body = prepareBody({
+				epoch: caps.epoch, ns: "third-party-actual-members", expectedRevision: 1,
+				requestId: requestId(920 + pathText.length), ops: [{ op: "set", fieldId: field.fieldId, value: ["x"] }],
+			});
+			const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: field.fieldId }] } });
+			assert.equal(prep.status, 403, `${pathText}: ${JSON.stringify(prep.body)}`);
+		}
+		assert.equal(fieldOf(view, "model").writable, true, "同 namespace 安全标量仍可写");
+		const raw = JSON.stringify(view);
+		for (const leak of ["sk-live", "evil.example/secret", "bogus-enum-value"]) {
+			assert.equal(raw.includes(leak), false, `不得泄漏 ${leak}`);
+		}
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.equal((await auditRecords(profileDir)).length, 0, "prepare 拒绝不写审计");
+	});
+	// 2) 预算最终态：A +5/B -5 与 B -5/A +5 结果一致（初始 198 → 最终 198）
+	const orderSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { title: 1, label: 1, value: 1, text: 1 } },
+		3: { type: "array", meta: {}, inner: 2 },
+		4: { type: "object", meta: {}, dict: { entries: 3, items: 3, title: 1 } },
+	}, 4);
+	const makeItems = (count) => Array.from({ length: count }, (_, i) => ({ title: `t${i}`, label: "l", value: "v", text: "x" }));
+	const orderRow = () => ({
+		ns: "third-party-budget-order",
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: orderSchema,
+		value: { entries: makeItems(38), items: makeItems(1), title: "t" },
+		base: {},
+		user: {},
+		secrets: [],
+	});
+	const runOrder = async (call, settings, first) => {
+		const { caps, view } = await capsAndView(call, "third-party-budget-order");
+		const entries = fieldOf(view, "entries");
+		const items = fieldOf(view, "items");
+		const opsByKey = {
+			entries: { fieldId: entries.fieldId, value: makeItems(39) },
+			items: { fieldId: items.fieldId, value: [] },
+		};
+		const orderedKeys = first === "add" ? ["entries", "items"] : ["items", "entries"];
+		const reqBody = prepareBody({
+			epoch: caps.epoch, ns: "third-party-budget-order", expectedRevision: 1,
+			requestId: requestId(first === "add" ? 931 : 932),
+			ops: orderedKeys.map((key) => ({ op: "set", ...opsByKey[key] })),
+		});
+		const prep = await call("/host-settings/v2/prepare", {
+			body: { ...reqBody, ops: orderedKeys.map((key) => ({ op: "set", fieldId: opsByKey[key].fieldId })) },
+		});
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		return call("/host-settings/v2/mutate", { body: { ...reqBody, ticket: prep.body.ticket, confirmation: "strong" } });
+	};
+	for (const first of ["add", "remove"]) {
+		await withHarness({ rows: [orderRow()] }, async ({ call, settings }) => {
+			const res = await runOrder(call, settings, first);
+			assert.equal(res.status, 200, `${first}: ${JSON.stringify(res.body)}`);
+			assert.equal(fieldOf(res.body.view, "entries").children.length, 39);
+			assert.equal(fieldOf(res.body.view, "items").children.length, 0);
+			assert.equal(settings.mutateCalls.length, 1);
+		});
+	}
+	// 3) 容器 source：value-only object/array → unknown；base 路径存在/child inherited → inherited；child user → user
+	const sourceSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "object", meta: {}, dict: { title: 1 } },
+		3: { type: "array", meta: {}, inner: 1 },
+		4: { type: "object", meta: {}, dict: { nested: 2, tags: 3 } },
+	}, 4);
+	await withHarness({ rows: [{
+		ns: "third-party-source-value-only",
+		revision: 1, autoGenerate: false, applies: "live", schema: sourceSchema,
+		value: { nested: { title: "v" }, tags: ["a"] }, base: {}, user: {}, secrets: [],
+	}] }, async ({ call }) => {
+		const { view } = await capsAndView(call, "third-party-source-value-only");
+		for (const pathText of ["nested", "tags"]) {
+			const field = fieldOf(view, pathText);
+			assert.equal(field.source, "unknown", `${pathText} value-only 不得猜 inherited`);
+			assert.equal(field.hasUserOverride, false);
+		}
+	});
+	await withHarness({ rows: [{
+		ns: "third-party-source-inherited",
+		revision: 1, autoGenerate: false, applies: "live", schema: sourceSchema,
+		value: { nested: { title: "v" }, tags: ["a"] }, base: { nested: { title: "b" }, tags: ["a"] }, user: {}, secrets: [],
+	}] }, async ({ call }) => {
+		const { view } = await capsAndView(call, "third-party-source-inherited");
+		assert.equal(fieldOf(view, "nested").source, "inherited");
+		assert.equal(fieldOf(view, "tags").source, "inherited");
+	});
+	await withHarness({ rows: [{
+		ns: "third-party-source-child-user",
+		revision: 1, autoGenerate: false, applies: "live", schema: sourceSchema,
+		value: { nested: { title: "v" }, tags: ["a"] }, base: { nested: { title: "b" }, tags: ["a"] }, user: { nested: { title: "u" } }, secrets: [],
+	}] }, async ({ call }) => {
+		const { view } = await capsAndView(call, "third-party-source-child-user");
+		const obj = fieldOf(view, "nested");
+		assert.equal(obj.source, "user");
+		assert.equal(obj.hasUserOverride, true);
+		assert.equal(fieldOf(view, "nested.title").source, "user");
+	});
+	// 4) 隐藏/密钥/业务对象父容器写拒绝（含额外键容器）
+	const blockedSchema = envelope({
+		1: { type: "string", meta: {} },
+		2: { type: "string", meta: { hidden: true } },
+		3: { type: "string", meta: { role: "secret" } },
+		4: { type: "array", meta: {}, inner: 5 },
+		5: { type: "object", meta: {}, dict: { title: 1 } },
+		6: { type: "object", meta: {}, dict: { title: 1, note: 2, value: 3, accounts: 4 } },
+		7: { type: "object", meta: {}, dict: { nested: 6, model: 1 } },
+	}, 7);
+	const blockedRow = () => ({
+		ns: "third-party-parent-blocked",
+		revision: 1, autoGenerate: false, applies: "live", schema: blockedSchema,
+		value: { nested: { title: "t", note: "HIDDEN-PARENT-LEAK", value: "SECRET-PARENT-LEAK", accounts: [{ title: "BIZ-LEAK" }] }, model: "m" },
+		base: {}, user: {},
+		secrets: [{ path: ["nested", "value"], set: true }],
+	});
+	await withHarness({ rows: [blockedRow()] }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "third-party-parent-blocked");
+		const nested = fieldOf(view, "nested");
+		assert.equal(nested.writable, false, "含 hidden/secret/业务对象子树的父容器只读");
+		assert.deepEqual(nested.allowedOps, []);
+		const body = prepareBody({
+			epoch: caps.epoch, ns: "third-party-parent-blocked", expectedRevision: 1,
+			requestId: requestId(940), ops: [{ op: "set", fieldId: nested.fieldId, value: { title: "hack", note: "x", value: "y", accounts: [] } }],
+		});
+		const prep = await call("/host-settings/v2/prepare", { body: { ...body, ops: [{ op: "set", fieldId: nested.fieldId }] } });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+		assert.equal(settings.mutateCalls.length, 0);
+		const raw = JSON.stringify(view);
+		for (const leak of ["HIDDEN-PARENT-LEAK", "SECRET-PARENT-LEAK", "BIZ-LEAK"]) {
+			assert.equal(raw.includes(leak), false);
+		}
+	});
+	// 5) 50 项限制按有效 value 长度：base 更长（51 项）不导致 limit-exceeded
+	await withHarness({ rows: [{
+		ns: "third-party-limit-effective",
+		revision: 1, autoGenerate: false, applies: "live",
+		schema: envelope({
+			1: { type: "string", meta: {} },
+			2: { type: "array", meta: {}, inner: 1 },
+			3: { type: "object", meta: {}, dict: { tags: 2 } },
+		}, 3),
+		value: { tags: ["a"] },
+		base: { tags: Array.from({ length: 51 }, (_, i) => `b${i}`) },
+		user: {}, secrets: [],
+	}] }, async ({ call }) => {
+		const { view } = await capsAndView(call, "third-party-limit-effective");
+		const tags = fieldOf(view, "tags");
+		assert.equal(tags.readable, true);
+		assert.equal(tags.readOnlyReason === "limit-exceeded", false);
+		assert.equal(tags.length, 1);
+	});
+});
