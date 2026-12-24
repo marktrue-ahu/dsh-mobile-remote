@@ -12,7 +12,8 @@
 #   tools/worktree/worktree.sh verify-baseline <issue>  # 临时检出登记基线，同环境复跑门禁留证
 #   tools/worktree/worktree.sh deliver                  # 当前树：必须有对应 SHA 的验证/批准例外证据
 #   tools/worktree/worktree.sh integrate <issue> <PR>   # 按 target 核验 PR；develop 快进集成线，upstream-main 更新 main 镜像
-#   tools/worktree/worktree.sh cleanup <issue> <PR>     # 核验 develop PR/head/merge SHA 后清理
+#                                                       # upstream-main 的 PR base 可为 main，或上游 develop（merge 须已进入 main）
+#   tools/worktree/worktree.sh cleanup <issue> <PR>     # 核验 PR base/head/merge SHA 后清理
 #   tools/worktree/worktree.sh authorize <issue> <动作> <批准理由> # 记录人工批准意向并绑定当前 SHA
 #   tools/worktree/worktree.sh authorize-exception <issue> <sha> <门禁> <基线报告> <批准理由>
 #   tools/worktree/worktree.sh status [issue|--all]     # 查看任务登记与授权
@@ -23,7 +24,7 @@
 #   DSH_WT_UPSTREAM_GITHUB_REPO  upstream-main PR 目标仓库（默认 201222-L/dsh-mobile-remote）
 #   DSH_WT_ROOT          新工作树存放目录（默认 <主目录父级>/dsh-mobile-remote-worktrees）
 #   DSH_WT_STATE         运行状态目录（默认 ~/.local/state/dsh-mobile-remote-workflow）
-#   DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁（仅供 tools/worktree/worktree-selftest.sh 使用）
+#   DSH_WT_ALLOW_SYNTHETIC=1  允许合成门禁与合成 PR 注入（仅供 tools/worktree/worktree-selftest.sh 使用）
 set -uo pipefail
 
 REAL_HOME="${HOME}"
@@ -1447,8 +1448,10 @@ cmd_integrate() {
     report_validate "$report" "$gate_mode" "$issue" || die "集成报告结构不完整，拒绝标记 integrated"
     report_gate_query "$report" "$gate_mode" all-pass "$issue" || die "集成报告未包含全部必需门禁通过结果，拒绝标记 integrated"
   else
-    # upstream-main：PR merge 是上游 CI/review 的集成凭证；仅更新本地 main 镜像，
-    # 不把上游 main 自动合入 develop（该同步由独立的「上游同步」流程决定）。
+    # upstream-main：PR merge 是上游 CI/review 的集成凭证；PR base 可为 main 或
+    # 上游 develop（后者要求 merge commit 已随 release 进入 github/main，由上方
+    # merge-base --is-ancestor 校验强制）。仅更新本地 main 镜像，不把上游 main
+    # 自动合入 develop（该同步由独立的「上游同步」流程决定）。
     info "上游 PR #$pr 已合入 main；仅 fast-forward 本地 main 镜像"
     gitq branch -f main "$remote_sha" || die "本地 main 镜像无法 fast-forward（可能仍被工作树签出）"
     info "GitLab origin/main 镜像推送需单独取得 push 授权；develop 保持不变"
@@ -1470,45 +1473,56 @@ cmd_integrate() {
 
 PR_MERGE_SHA=""
 github_pr_is_merged() { # <PR number> <delivered SHA> <branch> <develop|upstream-main>
-  local pr="$1" expected_sha="$2" branch="$3" target="${4:-develop}" base_ref repo head_repo payload merge_sha
+  # 上游贡献 PR 允许两种合法 base：直接以 main 合并，或改基到上游 develop 合并后
+  # 随 release 进入 main（merge commit 是否为当前 github/main 祖先仍由调用方强制）。
+  local pr="$1" expected_sha="$2" branch="$3" target="${4:-develop}" base_refs repo head_repo payload merge_sha
   local fork_repo="${DSH_WT_GITHUB_REPO:-marktrue-ahu/dsh-mobile-remote}"
   PR_MERGE_SHA=""
   case "$target" in
-    develop) base_ref=develop; repo="$fork_repo"; head_repo="$fork_repo" ;;
-    upstream-main) base_ref=main; repo="${DSH_WT_UPSTREAM_GITHUB_REPO:-201222-L/dsh-mobile-remote}"; head_repo="$fork_repo" ;;
+    develop) base_refs=develop; repo="$fork_repo"; head_repo="$fork_repo" ;;
+    upstream-main) base_refs="main develop"; repo="${DSH_WT_UPSTREAM_GITHUB_REPO:-201222-L/dsh-mobile-remote}"; head_repo="$fork_repo" ;;
     *) warn "未知 PR 目标：$target"; return 1 ;;
   esac
   [[ "$pr" =~ ^[1-9][0-9]{0,8}$ ]] || { warn "PR 编号必须是正整数"; return 1; }
   if [ "${DSH_WT_ALLOW_SYNTHETIC:-0}" = "1" ] && [ -n "${DSH_WT_TEST_MERGED_PR:-}" ]; then
-    local test_pr test_sha test_branch test_base test_merge
+    local test_pr test_sha test_branch test_base test_merge base_ok=0
     IFS=: read -r test_pr test_sha test_branch test_base test_merge <<< "$DSH_WT_TEST_MERGED_PR"
+    case " $base_refs " in *" $test_base "*) base_ok=1 ;; esac
     if [ "$test_pr" = "$pr" ] && [ "$test_sha" = "$expected_sha" ] && \
-       [ "$test_branch" = "$branch" ] && [ "$test_base" = "$base_ref" ] && \
+       [ "$test_branch" = "$branch" ] && [ "$base_ok" = "1" ] && \
        [[ "$test_merge" =~ ^[0-9a-f]{40}$ ]]; then
       PR_MERGE_SHA="$test_merge"
-      warn "selftest 合成 PR #$pr 已合入 $target"
+      warn "selftest 合成 PR #$pr 已合入 $target（base=$test_base）"
       return 0
     fi
-    warn "selftest 合成 PR 的 target/base/head SHA/分支/merge SHA 不匹配"; return 1
+    warn "selftest 合成 PR 的 target/base/head SHA/分支/merge SHA 不匹配（允许 base：$base_refs）"; return 1
   fi
   [[ "$repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { warn "PR 仓库格式无效：$repo"; return 1; }
   [[ "$head_repo" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { warn "PR head 仓库格式无效：$head_repo"; return 1; }
-  command -v curl >/dev/null 2>&1 || { warn "需要 curl 才能核验 GitHub PR 合并状态"; return 1; }
-  payload="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 20 \
-    -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/pulls/$pr")" || {
-      warn "无法读取 $repo PR #$pr；拒绝继续"; return 1;
-    }
+  if [ -n "${DSH_WT_TEST_PR_JSON:-}" ]; then
+    # 合成 GitHub PR payload：仅合成自测上下文可用；走与真实 payload 完全相同的
+    # base/head/SHA/merged 校验（不为测试放宽 base 检查）。
+    synthetic_gate_allowed || { warn "拒绝在非合成自测上下文使用 DSH_WT_TEST_PR_JSON"; return 1; }
+    payload="$DSH_WT_TEST_PR_JSON"
+  else
+    command -v curl >/dev/null 2>&1 || { warn "需要 curl 才能核验 GitHub PR 合并状态"; return 1; }
+    payload="$(curl --fail --silent --show-error --connect-timeout 5 --max-time 20 \
+      -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$repo/pulls/$pr")" || {
+        warn "无法读取 $repo PR #$pr；拒绝继续"; return 1;
+      }
+  fi
   merge_sha="$(printf '%s' "$payload" | python3 -c 'import json,re,sys
-p=json.load(sys.stdin); expected,branch,base_ref,base_repo,head_repo=sys.argv[1:6]
+p=json.load(sys.stdin); expected,branch,base_refs,base_repo,head_repo=sys.argv[1:6]
+allowed=base_refs.split()
 base=p.get("base",{}); head=p.get("head",{})
 valid=(p.get("merged_at") is not None and p.get("state")=="closed" and
-       base.get("ref")==base_ref and base.get("repo",{}).get("full_name")==base_repo and
+       base.get("ref") in allowed and base.get("repo",{}).get("full_name")==base_repo and
        head.get("repo",{}).get("full_name")==head_repo and
        head.get("ref")==branch and head.get("sha")==expected)
 sha=p.get("merge_commit_sha")
 if not valid or not isinstance(sha,str) or not re.fullmatch(r"[0-9a-f]{40}",sha):
- print(f"PR 未合入 {base_repo}:{base_ref}，或 head 仓库/分支/SHA 与交付记录不匹配",file=sys.stderr); raise SystemExit(1)
-print(sha)' "$expected_sha" "$branch" "$base_ref" "$repo" "$head_repo")" || return 1
+ print("PR 未合入 %s:%s，或 head 仓库/分支/SHA 与交付记录不匹配" % (base_repo, "/".join(allowed)),file=sys.stderr); raise SystemExit(1)
+print(sha)' "$expected_sha" "$branch" "$base_refs" "$repo" "$head_repo")" || return 1
   PR_MERGE_SHA="$merge_sha"
 }
 
@@ -1996,6 +2010,10 @@ usage() {
   tools/worktree/worktree.sh authorize-exception <issue> <提交> <失败门禁> <基线报告> <批准理由>
                                              # 基线报告同门禁实测后，记录指定 SHA 的例外
   tools/worktree/worktree.sh status [issue|--all]     # 查看任务登记与授权
+
+upstream-main 任务的 PR base 允许上游 main 或上游 develop：维护者可能把 PR 改基到
+develop 合并，随后经 release 进入 main。无论 PR base 是哪种，merge commit 必须已是
+github/main 的祖先；merge commit、head 仓库/分支/SHA 与交付记录仍严格校验。
 
 授权动作：push force-push rebase refresh-baseline integrate cleanup branch-delete release deploy restart takeover
 
