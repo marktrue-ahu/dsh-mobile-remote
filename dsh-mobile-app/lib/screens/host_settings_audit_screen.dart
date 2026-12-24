@@ -448,6 +448,11 @@ class _AuditCard extends StatelessWidget {
                   style: TextStyle(fontSize: 11.5, color: ink2, height: 1.45),
                 ),
                 Text(
+                  '${L10n.t('设备标识：', 'Device: ')}${item.deviceAlias.isNotEmpty ? item.deviceAlias : L10n.t('移动端（电脑端未提供可信配对别名）', 'Mobile (no trusted pairing alias provided)')}',
+                  key: const ValueKey('host-settings-v2-audit-device'),
+                  style: TextStyle(fontSize: 11.5, color: ink2, height: 1.45),
+                ),
+                Text(
                   '${L10n.t('请求 ID：', 'Request ID: ')}${item.requestId}',
                   style: TextStyle(fontSize: 11.5, color: ink2, height: 1.45),
                 ),

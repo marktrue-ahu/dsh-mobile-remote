@@ -862,4 +862,75 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+  test('T12 复核模型：pluginId npm 白名单/缺 writable 保持 null/风险与 applies 本地化/设备别名校验', () {
+    for (final bad in [
+      'file:/etc/passwd',
+      r'C:\evil\pkg',
+      '../evil',
+      '@scope/a/b',
+      '@scope//x',
+      'pkg..name',
+      'pkg:tag',
+      'UPPER/pkg',
+      'pkg\\evil',
+    ]) {
+      expect(hostSettingV2SafePluginId(bad), isNull, reason: '拒绝危险插件名 $bad');
+    }
+    expect(hostSettingV2SafePluginId('@sample/dsh-notes'), '@sample/dsh-notes');
+    expect(hostSettingV2SafePluginId('dsh-plugin_123'), 'dsh-plugin_123');
+    final unsafeNs = HostSettingV2Namespace.fromJson({'ns': 'x', 'pluginId': 'file:/etc/passwd'});
+    expect(unsafeNs!.pluginId, '');
+    final safeNs = HostSettingV2Namespace.fromJson({'ns': 'x', 'pluginId': '@sample/dsh-notes'});
+    expect(safeNs!.pluginId, '@sample/dsh-notes');
+    final missingWritable = HostSettingV2Namespace.fromJson({'ns': 'y'});
+    expect(missingWritable!.writable, isNull, reason: '缺 writable 保持 null 以便 UI 回落 anyWrite');
+    final unsafeView = HostSettingV2View.fromJson({
+      'ok': true,
+      'contractVersion': 2,
+      'view': {'ns': 'y', 'epoch': 'e1', 'pluginId': '@scope/../evil', 'fields': []},
+    });
+    expect(unsafeView.pluginId, '');
+    for (final applies in ['reloadPlugin', 'restartHost', 'reconnect', 'unknown']) {
+      expect(hostSettingV2AppliesLive(applies), isFalse);
+      final label = hostSettingV2AppliesLabel(applies);
+      expect(label.contains(applies), isFalse, reason: '不直出内部 applies 码 $applies');
+      expect(label, contains('手机端暂不提供修改'));
+    }
+    expect(hostSettingV2AppliesLive('reportedLive'), isTrue);
+    expect(hostSettingV2AppliesLabel('reportedLive'), contains('保存后立即生效'));
+    for (final code in ['thirdPartyUnclassified', 'packageUnverified', 'writeIdentityUnproven', 'secret', 'credentialRef', 'unsetOverride', 'insecureTransport']) {
+      final label = hostSettingV2RiskReasonLabel(code);
+      expect(label, isNot(code));
+      expect(label.contains(code), isFalse);
+    }
+    expect(hostSettingV2RiskReasonLabel('unknownInternalRisk'), isNot(contains('unknownInternalRisk')));
+    expect(hostSettingV2RiskReasonLabel('thirdPartyUnclassified'), '未知第三方设置，按敏感处理');
+    final aliasOk = HostSettingV2AuditEntry.fromJson({
+      'id': '123e4567-e89b-42d3-a456-426614174001',
+      'at': '2026-12-24T08:00:00.000Z',
+      'source': 'mobile',
+      'ns': 'aten-notes',
+      'fields': [
+        {'pathTemplate': 'title', 'action': 'set'},
+      ],
+      'result': 'applied',
+      'requestId': '123e4567-e89b-42d3-a456-426614174002',
+      'deviceAlias': 'phone-3',
+    });
+    expect(aliasOk?.deviceAlias, 'phone-3');
+    final aliasBad = HostSettingV2AuditEntry.fromJson({
+      'id': '123e4567-e89b-42d3-a456-426614174001',
+      'at': '2026-12-24T08:00:00.000Z',
+      'source': 'mobile',
+      'ns': 'aten-notes',
+      'fields': [
+        {'pathTemplate': 'title', 'action': 'set'},
+      ],
+      'result': 'applied',
+      'requestId': '123e4567-e89b-42d3-a456-426614174002',
+      'deviceAlias': '../bad alias',
+    });
+    expect(aliasBad?.deviceAlias, '');
+  });
+
 }

@@ -11,6 +11,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/semantics.dart';
 
 import '../api.dart';
 import '../host_settings.dart';
@@ -228,11 +229,13 @@ String _writeErrorText(String code) => switch (code) {
   'outcome-unknown' => L10n.t('写入结果未知：已自动重新读取电脑端设置，请确认当前值；不会自动重试。', 'Write outcome is unknown: settings were re-read; check current values. No automatic retry.'),
   'audit-unavailable' => L10n.t('电脑端审计不可用，写入已关闭。', 'Computer audit is unavailable; writing is disabled.'),
   'capability-unavailable' => L10n.t('电脑端当前不支持写入，写入已关闭。', 'The computer does not support writing right now; writing is disabled.'),
-  'confirmation-required' => L10n.t('确认已失效或需要强化确认，请重新保存。', 'Confirmation expired or requires strong confirmation; save again.'),
+  'confirmation-required' => L10n.t('确认已过期，请重新确认。', 'Confirmation expired; please confirm again.'),
+  'secret-reenter' => L10n.t('密钥输入已清空，请重新输入后再保存覆盖。', 'Secret input was cleared; enter it again before overwriting.'),
   'validation' => L10n.t('校验失败，未写入任何设置；请修正标出的字段。', 'Validation failed; nothing was written. Fix the marked fields.'),
   'policy-denied' => L10n.t('策略拒绝写入，未修改任何设置。', 'Write rejected by policy; nothing changed.'),
   'request-reused' => L10n.t('请求标识冲突，请重新保存。', 'Request ID conflict; save again.'),
   'rate-limited' => L10n.t('操作过于频繁，请稍后重试。', 'Too many requests; try again later.'),
+  'applies-unsupported' => L10n.t('该设置需要重新加载插件/重启电脑端/重新连接后生效，手机端仅只读；请在电脑端修改。', 'This setting takes effect only after reloading the plugin, restarting the computer, or reconnecting; edit it on the computer.'),
   'auth-required' => L10n.t('访问口令未通过验证，请重新扫码连接。', 'Authentication failed; reconnect from the QR code.'),
   _ => L10n.t('写入失败（$code），草稿已保留。', 'Write failed ($code); draft kept.'),
 };
@@ -283,8 +286,11 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
   HostSettingV2Capabilities? _caps;
   bool _auditRead = false;
   List<HostSettingV2Namespace> _items = const [];
-  bool get _hasWritableItem => _caps?.anyWrite == true && _items.any((item) => item.writable);
-  String get _listCapabilityLabel => _partial
+  bool get _hasWritableItem =>
+      _caps?.anyWrite == true &&
+      _items.any((item) => item.writable != false && hostSettingV2AppliesLive(item.applies));
+  bool get _hasErrorItem => _items.any((item) => item.hasError);
+  String get _listCapabilityLabel => (_partial || _hasErrorItem)
       ? L10n.t('部分不可用', 'Partially unavailable')
       : (_hasWritableItem ? L10n.t('可修改', 'Editable') : L10n.t('只读', 'Read-only'));
   bool _partial = false;
@@ -806,7 +812,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   bool _outcomeUnknownConsistent = false;
   bool _capabilityBlocked = false;
   bool _allowPop = false;
+  int _baselineGeneration = 0;
+  int _refreshGeneration = 0;
+  int? _autoRereadGen;
+  final Map<String, FocusNode> _fieldFocusNodes = {};
+  final Map<String, GlobalKey> _fieldAnchorKeys = {};
   late HostSettingV2Capabilities _caps;
+  bool get _autoRereadInFlight => _autoRereadGen != null;
 
   @override
   void initState() {
@@ -836,7 +848,18 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     }
     _secretControllers.clear();
     _secretDrafts.clear();
+    for (final node in _fieldFocusNodes.values) {
+      node.dispose();
+    }
+    _fieldFocusNodes.clear();
+    _fieldAnchorKeys.clear();
   }
+
+  FocusNode _focusNodeFor(String fieldId) =>
+      _fieldFocusNodes.putIfAbsent(fieldId, () => FocusNode(debugLabel: 'field-$fieldId'));
+
+  GlobalKey _anchorKeyFor(String fieldId) =>
+      _fieldAnchorKeys.putIfAbsent(fieldId, () => GlobalKey(debugLabel: 'anchor-$fieldId'));
 
   void _resetStructuredControllers(String prefix) {
     final keys = _structuredControllers.keys
@@ -891,7 +914,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   : _caps.scalarWrite;
 
   List<HostSettingV2Field> _editableFields(HostSettingV2View view) => [
-        for (final field in _walkEditableFields(view.fields))
+        if (hostSettingV2AppliesLive(view.applies))
+          for (final field in _walkEditableFields(view.fields))
           if (((field.isSecret || field.isCredentialRef) &&
                   field.writable &&
                   field.allowedOps.any((op) => op == 'set' || op == 'unset') &&
@@ -923,19 +947,23 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _staleKind.isEmpty &&
       !_outcomeUnknown &&
       !_capabilityBlocked &&
-      !_saving;
+      !_saving &&
+      !_autoRereadInFlight;
 
   bool _controlsEnabledFor(HostSettingV2Field field) =>
       _baseControlsEnabled && _capabilityEnabledFor(field);
 
   bool _canSave(HostSettingV2View view) =>
       _baseControlsEnabled &&
+      hostSettingV2AppliesLive(view.applies) &&
       view.revision != null &&
       (_drafts.isNotEmpty || _secretDrafts.isNotEmpty) &&
       _editableFields(view).isNotEmpty;
 
   Future<void> _load({bool initial = false}) async {
-    if (!mounted) return;
+    if (!mounted || _saving || _autoRereadInFlight) return;
+    final gen = ++_baselineGeneration;
+    _refreshGeneration = gen;
     setState(() {
       _loading = initial || _view == null;
       _refreshing = !_loading;
@@ -946,7 +974,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     });
     try {
       final view = await widget.dataSource.fetchDescribe(widget.namespace.ns);
-      if (!mounted) return;
+      if (!mounted || gen != _baselineGeneration) {
+        if (mounted && _refreshGeneration == gen) setState(() => _refreshing = false);
+        return;
+      }
       if (view.ns != widget.namespace.ns) {
         throw const FormatException('describe-namespace-mismatch');
       }
@@ -963,10 +994,14 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _fieldErrors.clear();
         _writeError = _capabilityBlocked ? _writeError : '';
         _outcomeUnknown = false;
+        _outcomeUnknownConsistent = false;
         _pruneDraftsFor(view);
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || gen != _baselineGeneration) {
+        if (mounted && _refreshGeneration == gen) setState(() => _refreshing = false);
+        return;
+      }
       final kind = _classifyDetailError(error);
       setState(() {
         _loading = false;
@@ -981,7 +1016,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Future<void> _refreshAll() async {
-    if (!mounted) return;
+    if (!mounted || _saving || _autoRereadInFlight) return;
+    final gen = ++_baselineGeneration;
+    _refreshGeneration = gen;
     setState(() {
       _loading = _view == null;
       _refreshing = _view != null;
@@ -992,7 +1029,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     });
     try {
       final caps = await widget.dataSource.fetchCapabilities();
-      if (!mounted) return;
+      if (!mounted || gen != _baselineGeneration) {
+        if (mounted && _refreshGeneration == gen) setState(() => _refreshing = false);
+        return;
+      }
       _caps = caps;
       setState(() {
         // 只有主动重新握手才允许解除 capability/audit blocked；describe 刷新本身不清除。
@@ -1012,7 +1052,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         }
       });
       final view = await widget.dataSource.fetchDescribe(widget.namespace.ns);
-      if (!mounted) return;
+      if (!mounted || gen != _baselineGeneration) {
+        if (mounted && _refreshGeneration == gen) setState(() => _refreshing = false);
+        return;
+      }
       if (view.ns != widget.namespace.ns) {
         throw const FormatException('describe-namespace-mismatch');
       }
@@ -1033,7 +1076,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _pruneDraftsFor(view);
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || gen != _baselineGeneration) {
+        if (mounted && _refreshGeneration == gen) setState(() => _refreshing = false);
+        return;
+      }
       final kind = _classifyDetailError(error);
       setState(() {
         _loading = false;
@@ -1080,6 +1126,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _onTextChanged(HostSettingV2Field field, String text) {
+    _baselineGeneration += 1;
     if (text == _rawTextOf(field.value)) {
       _updateDraft(field, null);
     } else {
@@ -1088,6 +1135,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _onBoolChanged(HostSettingV2Field field, bool value) {
+    _baselineGeneration += 1;
     if (field.value is bool && field.value == value) {
       _updateDraft(field, null);
     } else {
@@ -1096,6 +1144,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _onEnumChanged(HostSettingV2Field field, Object? value) {
+    _baselineGeneration += 1;
     if (field.value == value) {
       _updateDraft(field, null);
     } else {
@@ -1104,6 +1153,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _clearDraft(HostSettingV2Field field) {
+    _baselineGeneration += 1;
     final controller = _controllers[_pathKeyOf(field.path)];
     if (controller != null && field.kind != HostSettingV2FieldKind.boolean && field.kind != HostSettingV2FieldKind.enumValue) {
       controller.text = _rawTextOf(field.value);
@@ -1112,6 +1162,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _markUnset(HostSettingV2Field field) {
+    _baselineGeneration += 1;
     final key = _pathKeyOf(field.path);
     setState(() {
       _drafts[key] = _DraftEntry(path: List<String>.from(field.path), unset: true);
@@ -1188,6 +1239,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _setContainerDraft(HostSettingV2Field field, Object? value) {
+    _baselineGeneration += 1;
     final key = _pathKeyOf(field.path);
     final initial = _initialStructuredValue(field);
     setState(() {
@@ -1203,6 +1255,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _clearContainerDraft(HostSettingV2Field field) {
+    _baselineGeneration += 1;
     _resetStructuredControllers('host-settings-v2-structured-${field.fieldId}');
     setState(() {
       _drafts.remove(_pathKeyOf(field.path));
@@ -1655,10 +1708,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     if (errorCode != null) {
       children.add(Padding(
         padding: const EdgeInsets.only(top: 4),
-        child: Text(
-          _fieldErrorText(errorCode),
-          key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
-          style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            _fieldErrorText(errorCode),
+            key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+          ),
         ),
       ));
     }
@@ -1723,6 +1779,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       children.add(TextField(
         key: ValueKey('host-settings-v2-edit-${field.fieldId}'),
         controller: _controllerFor(field),
+        focusNode: _focusNodeFor(field.fieldId),
         enabled: controlsEnabled,
         keyboardType: numeric ? TextInputType.number : TextInputType.text,
         decoration: const InputDecoration(isDense: true),
@@ -1732,10 +1789,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     if (errorCode != null) {
       children.add(Padding(
         padding: const EdgeInsets.only(top: 4),
-        child: Text(
-          _fieldErrorText(errorCode),
-          key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
-          style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+        child: Semantics(
+          liveRegion: true,
+          child: Text(
+            _fieldErrorText(errorCode),
+            key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
+            style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+          ),
         ),
       ));
     }
@@ -1784,6 +1844,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   void _onSecretChanged(HostSettingV2Field field, String text) {
+    _baselineGeneration += 1;
     final key = _pathKeyOf(field.path);
     if (text.isNotEmpty && _secretDrafts.keys.any((other) => other != key)) {
       // 一次仅允许编辑一个密钥/凭据槽位；其它槽位禁用并提示，避免静默丢失第二条草稿。
@@ -1828,6 +1889,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           TextField(
             key: ValueKey('host-settings-v2-secret-input-${field.fieldId}'),
             controller: controller,
+            focusNode: _focusNodeFor(field.fieldId),
             enabled: controlsEnabled,
             obscureText: true,
             enableSuggestions: false,
@@ -1875,10 +1937,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             ),
           ),
         if (errorCode != null)
-          Text(
-            _fieldErrorText(errorCode),
-            key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
-            style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              _fieldErrorText(errorCode),
+              key: ValueKey('host-settings-v2-field-error-${field.fieldId}'),
+              style: TextStyle(fontSize: 11.5, color: DshColors.danger(context)),
+            ),
           ),
       ],
     );
@@ -1930,7 +1995,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       fallbackCode: error.code,
     );
     if (writeError.isConflict) {
-      _clearSecretInputs();
       setState(() => _saving = false);
       await _handleConflict(writeError, secretCleared: true);
       return;
@@ -1947,6 +2011,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _fieldErrors[item.fieldId] = item.code;
       }
     });
+    _focusFirstErrorField();
   }
 
   Future<void> _handleSecretApiError(
@@ -1985,6 +2050,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           'The secret/credential change was applied, but audit persistence failed; further writes are disabled. Refresh to verify.',
         );
       });
+      _announce(_writeNotice);
       try {
         final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
         if (mounted && latest.ns == widget.namespace.ns) {
@@ -1999,7 +2065,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       return;
     }
     if (writeError.isConflict) {
-      _clearSecretInputs();
       setState(() => _saving = false);
       await _handleConflict(writeError, secretCleared: true);
       return;
@@ -2020,6 +2085,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _writeError = writeError.code.isEmpty ? 'unknown-error' : writeError.code;
       }
     });
+    _focusFirstErrorField();
+    _announce(_writeErrorText(_writeError));
   }
 
   Future<void> _handleSecretSuccess(
@@ -2068,6 +2135,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _outcomeUnknownConsistent = false;
       _writeNotice = notice;
     });
+    _announce(notice);
     try {
       final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
       if (!mounted || latest.ns != widget.namespace.ns) return;
@@ -2092,9 +2160,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           key: const ValueKey('host-settings-v2-secret-confirm-dialog'),
-          title: Text(isCredential
-              ? L10n.t('确认更新凭据', 'Confirm credential update')
-              : L10n.t('确认更新密钥', 'Confirm secret update')),
+          title: Semantics(
+            liveRegion: true,
+            child: Text(isCredential
+                ? L10n.t('确认更新凭据', 'Confirm credential update')
+                : L10n.t('确认更新密钥', 'Confirm secret update')),
+          ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2128,10 +2199,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                     ),
                   ),
                 ],
+                const SizedBox(height: 4),
+                Text(
+                  '${L10n.t('生效说明：', 'Effect: ')}${hostSettingV2AppliesLabel(_view?.applies ?? 'unknown')}',
+                  key: const ValueKey('host-settings-v2-secret-confirm-effect'),
+                  style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                ),
                 if (prepared.riskReasons.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
-                    L10n.t('风险提示：${prepared.riskReasons.join(' · ')}', 'Risk: ${prepared.riskReasons.join(' · ')}'),
+                    '${L10n.t('风险提示：', 'Risk: ')}${hostSettingV2RiskReasonLabels(prepared.riskReasons)}',
+                    key: const ValueKey('host-settings-v2-secret-confirm-risk'),
                     style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
                   ),
                 ],
@@ -2155,6 +2233,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           actions: [
             TextButton(
               key: const ValueKey('host-settings-v2-confirm-cancel'),
+              autofocus: true,
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(L10n.t('取消', 'Cancel')),
             ),
@@ -2233,6 +2312,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           actions: [
             TextButton(
               key: const ValueKey('host-settings-v2-confirm-cancel'),
+              autofocus: true,
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(L10n.t('取消', 'Cancel')),
             ),
@@ -2270,6 +2350,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _writeError = 'validation';
         _fieldErrors[field.fieldId] = 'invalid-value';
       });
+      _focusFirstErrorField();
       return;
     }
     final requestId = genRequestId();
@@ -2395,6 +2476,39 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     }
   }
 
+  void _announce(String message) {
+    if (!mounted || message.isEmpty) return;
+    SemanticsService.announce(message, Directionality.of(context));
+  }
+
+  void _focusFirstErrorField() {
+    final view = _view;
+    if (view == null || _fieldErrors.isEmpty) return;
+    HostSettingV2Field? first;
+    String? code;
+    for (final field in _walkFields(view.fields)) {
+      final found = _fieldErrors[field.fieldId];
+      if (found != null) {
+        first = field;
+        code = found;
+        break;
+      }
+    }
+    if (first == null) return;
+    final fieldId = first.fieldId;
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      if (!mounted) return;
+      final anchorContext = _fieldAnchorKeys[fieldId]?.currentContext;
+      if (anchorContext != null) {
+        await Scrollable.ensureVisible(anchorContext, alignment: 0.2, duration: const Duration(milliseconds: 120));
+      }
+      if (!mounted) return;
+      final node = _fieldFocusNodes[fieldId];
+      if (node != null && node.context != null) node.requestFocus();
+      if (code != null) SemanticsService.announce(_fieldErrorText(code), Directionality.of(context));
+    });
+  }
+
   List<_PreparedOp>? _collectDraftOps(HostSettingV2View view) {
     final fieldsByPath = _fieldByPath(view);
     final errors = <String, String>{};
@@ -2512,6 +2626,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           ..addAll(errors);
         _writeError = 'validation';
       });
+      _focusFirstErrorField();
       return null;
     }
     return ops;
@@ -2537,6 +2652,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   ) async {
     final revision = view.revision;
     if (revision == null) return;
+    if (!hostSettingV2AppliesLive(view.applies)) {
+      setState(() {
+        _saving = false;
+        _writeError = 'applies-unsupported';
+      });
+      return;
+    }
     final prepareBody = <String, dynamic>{
       'epoch': _caps.epoch,
       'policyVersion': _caps.policyVersion,
@@ -2648,6 +2770,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _fieldErrors[item.fieldId] = item.code;
       }
     });
+    _focusFirstErrorField();
+    _announce(_writeErrorText(_writeError));
   }
 
   Future<void> _handleMutateError(HostSettingV2WriteError writeError) async {
@@ -2663,6 +2787,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           'Change was applied, but audit persistence failed; further writes are disabled. Refresh to verify.',
         );
       });
+      _announce(_writeNotice);
       await _load();
       if (!mounted) return;
       setState(() {
@@ -2703,6 +2828,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _writeError = writeError.code.isEmpty ? 'unknown-error' : writeError.code;
       }
     });
+    _focusFirstErrorField();
+    _announce(_writeErrorText(_writeError));
   }
 
   bool _draftMatchesField(HostSettingV2Field field, _DraftEntry draft) {
@@ -2732,6 +2859,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   /// 用户期望不同的普通字段为未保存草稿；一致项只表示现状相符，绝不显示“已保存”。
   Future<void> _handleUnknownOutcome({bool secretFlow = false}) async {
     if (!mounted) return;
+    final gen = ++_baselineGeneration;
+    _autoRereadGen = gen;
     final hadSecret = secretFlow || _secretDrafts.isNotEmpty;
     final snapshot = Map<String, _DraftEntry>.from(_drafts);
     _clearSecretInputs();
@@ -2742,9 +2871,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       _writeError = 'outcome-unknown';
       _writeNotice = '';
     });
+    _announce(_writeErrorText('outcome-unknown'));
     try {
       final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
-      if (!mounted || latest.ns != widget.namespace.ns) return;
+      // 自动重读返回时仅在状态序号未变且仍为未知结果时应用；手动刷新/重基/清草稿/新编辑均递增序号。
+      if (!mounted || gen != _baselineGeneration || !_outcomeUnknown) return;
+      if (latest.ns != widget.namespace.ns) return;
       final fields = _fieldByPath(latest);
       final retained = <String, _DraftEntry>{};
       var allMatched = snapshot.isNotEmpty;
@@ -2768,12 +2900,23 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         _outcomeUnknownConsistent = allMatched && retained.isEmpty && !hadSecret;
         _pruneDraftsFor(latest);
       });
+      if (_outcomeUnknownConsistent) {
+        _announce(L10n.t(
+          '当前值与你的草稿一致，但无法确认本次保存成功；请确认当前值。',
+          'Current values match your draft, but the save is not confirmed; verify the current values.',
+        ));
+      }
     } catch (_) {
       // 回读失败保留未知横幅；用户手动刷新核对（不自动重试写入）。
+    } finally {
+      if (mounted && _autoRereadGen == gen) {
+        setState(() => _autoRereadGen = null);
+      }
     }
   }
 
   void _clearDraftState() {
+    _baselineGeneration += 1;
     _disposeControllers();
     _drafts.clear();
     _fieldErrors.clear();
@@ -2795,6 +2938,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           _outcomeUnknownConsistent = false;
           _writeNotice = notice;
         });
+        _announce(notice);
         return;
       }
     }
@@ -2808,11 +2952,35 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     await _load();
     if (!mounted) return;
     setState(() => _writeNotice = notice);
+    _announce(notice);
   }
 
-  List<_ConflictFieldEntry> _conflictEntries(HostSettingV2WriteError writeError) {
-    final sourceView = writeError.latestView ?? _view;
-    final fields = sourceView != null ? _fieldByPath(sourceView) : <String, HostSettingV2Field>{};
+  Future<HostSettingV2View?> _resolveConflictView(HostSettingV2WriteError writeError) async {
+    if (writeError.latestView != null) return writeError.latestView;
+    try {
+      final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
+      if (!mounted) return null;
+      if (latest.ns != widget.namespace.ns) {
+        setState(() {
+          _saving = false;
+          _writeError = 'reload-failed';
+        });
+        return null;
+      }
+      return latest;
+    } catch (error) {
+      if (!mounted) return null;
+      setState(() {
+        _saving = false;
+        _writeError = 'reload-failed';
+        if (_classifyDetailError(error) == 'offline') _staleKind = 'offline';
+      });
+      return null;
+    }
+  }
+
+  List<_ConflictFieldEntry> _conflictEntries(HostSettingV2WriteError writeError, HostSettingV2View latestView) {
+    final fields = _fieldByPath(latestView);
     final entries = <_ConflictFieldEntry>[];
     for (final entry in _drafts.entries) {
       final draft = entry.value;
@@ -2844,19 +3012,36 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
 
   Future<void> _handleConflict(HostSettingV2WriteError writeError, {bool secretCleared = false}) async {
     if (!mounted) return;
-    final entries = _conflictEntries(writeError);
+    // G5：无 latestView 时先立即重读电脑端当前值；读取失败显示 reload-failed，绝不把旧视图标作“电脑端当前”。
+    final prefetched = await _resolveConflictView(writeError);
+    if (!mounted || prefetched == null) return;
+    final resolvedError = writeError.latestView != null
+        ? writeError
+        : HostSettingV2WriteError(
+            status: writeError.status,
+            code: writeError.code,
+            requestId: writeError.requestId,
+            fieldErrors: writeError.fieldErrors,
+            latestRevision: prefetched.revision ?? writeError.latestRevision,
+            latestView: prefetched,
+            result: writeError.result,
+            refreshRequired: writeError.refreshRequired,
+          );
+    final entries = _conflictEntries(resolvedError, prefetched);
     final hadSecret = secretCleared || _secretDrafts.isNotEmpty;
+    // 统一由 _handleConflict 内部清密钥/凭据输入；调用方不得提前清空，保证密钥草稿分支可达。
     if (_secretDrafts.isNotEmpty) _clearSecretInputs();
+    final canOverwrite = _drafts.isNotEmpty;
     setState(() {
       _saving = false;
       _writeError = '';
     });
     while (mounted) {
       final action = await _showConflictDialog(
-        writeError,
+        resolvedError,
         entries,
         secretCleared: hadSecret,
-        draftCount: entries.length,
+        canOverwrite: canOverwrite,
       );
       if (!mounted) return;
       if (action == null || action == _ConflictAction.keep) {
@@ -2864,8 +3049,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         return;
       }
       if (action == _ConflictAction.reload) {
-        if (entries.isNotEmpty) {
-          final confirmed = await _confirmDiscard(reload: true, count: entries.length);
+        // 仅当仍有普通草稿需要丢弃时确认；密钥/凭据输入已在冲突弹层前统一清空，不再重复要求确认。
+        if (_drafts.isNotEmpty) {
+          final confirmed = await _confirmDiscard(reload: true, count: _drafts.length + _secretDrafts.length);
           if (!mounted) return;
           if (!confirmed) continue;
         }
@@ -2876,29 +3062,30 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           _outcomeUnknown = false;
           _outcomeUnknownConsistent = false;
         });
-        await _rebaseKeepingDrafts(writeError, discardDrafts: true);
+        await _rebaseKeepingDrafts(resolvedError, discardDrafts: true, prefetchedView: prefetched);
         return;
       }
-      // 用我的草稿覆盖：被清空的密钥必须重新输入；只提交仍在草稿中的普通字段。
+      // 用我的草稿覆盖：被清空的密钥必须重新输入；仅密钥草稿时覆盖不可用并提示。
       if (_drafts.isEmpty) {
-        setState(() => _writeError = '');
+        setState(() => _writeError = 'secret-reenter');
         return;
       }
-      final reloaded = await _rebaseKeepingDrafts(writeError);
+      final reloaded = await _rebaseKeepingDrafts(resolvedError, prefetchedView: prefetched);
       if (!mounted || !reloaded) return;
       await _saveDraft();
       return;
     }
   }
 
-  Future<bool> _rebaseKeepingDrafts(HostSettingV2WriteError writeError, {bool discardDrafts = false}) async {
+  Future<bool> _rebaseKeepingDrafts(HostSettingV2WriteError writeError, {bool discardDrafts = false, HostSettingV2View? prefetchedView}) async {
+    final gen = ++_baselineGeneration;
     final needsRehandshake = writeError.code == 'epoch-changed' ||
         writeError.code == 'schema-changed';
-    HostSettingV2View? latest = writeError.latestView;
+    HostSettingV2View? latest = prefetchedView ?? writeError.latestView;
     if (needsRehandshake) {
       try {
         final caps = await widget.dataSource.fetchCapabilities();
-        if (!mounted) return false;
+        if (!mounted || gen != _baselineGeneration) return false;
         _caps = caps;
         latest = null;
       } catch (error) {
@@ -2914,7 +3101,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       try {
         latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
       } catch (error) {
-        if (!mounted) return false;
+        if (!mounted || gen != _baselineGeneration) return false;
         setState(() {
           _writeError = 'reload-failed';
           if (_classifyDetailError(error) == 'offline') _staleKind = 'offline';
@@ -2922,7 +3109,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         return false;
       }
     }
-    if (!mounted) return false;
+    if (!mounted || gen != _baselineGeneration) return false;
     if (latest.ns != widget.namespace.ns) {
       setState(() => _writeError = 'reload-failed');
       return false;
@@ -2973,7 +3160,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       builder: (dialogContext) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
           key: const ValueKey('host-settings-v2-confirm-dialog'),
-          title: Text(L10n.t('确认修改 ${ops.length} 项设置', 'Confirm ${ops.length} changes')),
+          title: Semantics(
+            liveRegion: true,
+            child: Text(L10n.t('确认修改 ${ops.length} 项设置', 'Confirm ${ops.length} changes')),
+          ),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -2997,16 +3187,15 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   ),
                 const SizedBox(height: 4),
                 Text(
-                  view.applies == 'reportedLive' || view.applies == 'live'
-                      ? L10n.t('生效说明：保存后立即生效（以电脑端为准）', 'Effect: takes effect immediately after saving (computer authoritative)')
-                      : L10n.t('生效说明：${view.applies}（以电脑端为准）', 'Effect: ${view.applies} (computer authoritative)'),
+                  '${L10n.t('生效说明：', 'Effect: ')}${hostSettingV2AppliesLabel(view.applies)}',
                   key: const ValueKey('host-settings-v2-confirm-effect'),
                   style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
                 ),
                 if (prepared.riskReasons.isNotEmpty) ...[
                   const SizedBox(height: 6),
                   Text(
-                    L10n.t('风险提示：${prepared.riskReasons.join(' · ')}', 'Risk: ${prepared.riskReasons.join(' · ')}'),
+                    '${L10n.t('风险提示：', 'Risk: ')}${hostSettingV2RiskReasonLabels(prepared.riskReasons)}',
+                    key: const ValueKey('host-settings-v2-confirm-risk'),
                     style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
                   ),
                 ],
@@ -3045,6 +3234,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           actions: [
             TextButton(
               key: const ValueKey('host-settings-v2-confirm-cancel'),
+              autofocus: true,
               onPressed: () => Navigator.of(dialogContext).pop(false),
               child: Text(L10n.t('取消', 'Cancel')),
             ),
@@ -3065,14 +3255,17 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     HostSettingV2WriteError writeError,
     List<_ConflictFieldEntry> entries, {
     required bool secretCleared,
-    required int draftCount,
+    required bool canOverwrite,
   }) {
     return showDialog<_ConflictAction>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => AlertDialog(
         key: const ValueKey('host-settings-v2-conflict-dialog'),
-        title: Text(L10n.t('电脑端设置已更新', 'Settings changed on the computer')),
+        title: Semantics(
+          liveRegion: true,
+          child: Text(L10n.t('电脑端设置已更新', 'Settings changed on the computer')),
+        ),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -3097,11 +3290,14 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
                   ),
                 ),
               ],
-              if (entries.isEmpty)
+              if (!canOverwrite)
                 Padding(
                   padding: const EdgeInsets.only(top: 8),
                   child: Text(
-                    L10n.t('没有可覆盖的普通字段草稿。', 'No ordinary field drafts to overwrite.'),
+                    secretCleared
+                        ? L10n.t('密钥输入已清空，需要重新输入后才能覆盖。', 'Secret input was cleared; enter it again before overwriting.')
+                        : L10n.t('没有可覆盖的普通字段草稿。', 'No ordinary field drafts to overwrite.'),
+                    key: const ValueKey('host-settings-v2-conflict-overwrite-hint'),
                     style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
                   ),
                 ),
@@ -3142,12 +3338,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
           ),
           TextButton(
             key: const ValueKey('host-settings-v2-conflict-keep'),
+            autofocus: true,
             onPressed: () => Navigator.of(dialogContext).pop(_ConflictAction.keep),
             child: Text(L10n.t('保留草稿', 'Keep draft')),
           ),
           FilledButton(
             key: const ValueKey('host-settings-v2-conflict-overwrite'),
-            onPressed: () => Navigator.of(dialogContext).pop(_ConflictAction.overwrite),
+            onPressed: canOverwrite ? () => Navigator.of(dialogContext).pop(_ConflictAction.overwrite) : null,
             child: Text(L10n.t('用我的草稿覆盖', 'Overwrite with my draft')),
           ),
         ],
@@ -3159,7 +3356,64 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       field.matchesQuery(_query, ns: ns, namespaceTitle: nsTitle) &&
       field.matchesFilter(_filter);
 
+  String _fieldSemanticsLabel(HostSettingV2Field field) {
+    final secret = field.isSecret || field.isCredentialRef;
+    final valueText = secret ? field.configuredLabel : field.displayValue;
+    final parts = <String>[
+      field.displayTitle,
+      '${L10n.t('当前值', 'Current value')}：$valueText',
+      '${L10n.t('来源', 'Source')}：${hostSettingV2SourceLabel(field.source)}',
+      if (field.writable == false || !hostSettingV2AppliesLive(_view?.applies ?? 'unknown') || secret)
+        L10n.t('只读/按敏感处理', 'Read-only or treated as sensitive'),
+    ];
+    return parts.join('，');
+  }
+
   Widget? _buildFieldTree(HostSettingV2Field field, String ns, String nsTitle) {
+    final built = _buildFieldTreeBody(field, ns, nsTitle);
+    if (built == null) return null;
+    return Semantics(
+      container: true,
+      label: _fieldSemanticsLabel(field),
+      child: KeyedSubtree(key: _anchorKeyFor(field.fieldId), child: built),
+    );
+  }
+
+  Widget? _buildFieldTreeBody(HostSettingV2Field field, String ns, String nsTitle) {
+    if (!hostSettingV2AppliesLive(_view?.applies ?? 'unknown')) {
+      if (field.children.isNotEmpty) {
+        final children = <Widget>[];
+        for (final child in field.children) {
+          final built = _buildFieldTree(child, ns, nsTitle);
+          if (built != null) children.add(built);
+        }
+        if (children.isEmpty) return null;
+        return _ContainerFieldCard(
+          key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+          field: field,
+          children: children,
+        );
+      }
+      if (field.readable &&
+          (field.kind == HostSettingV2FieldKind.object ||
+              field.kind == HostSettingV2FieldKind.dict ||
+              field.kind == HostSettingV2FieldKind.array ||
+              field.kind == HostSettingV2FieldKind.union)) {
+        if (!field.matchesQuery(_query, ns: ns, namespaceTitle: nsTitle)) return null;
+        return _ContainerFieldCard(
+          key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+          field: field,
+          children: const [],
+        );
+      }
+      if (!_leafMatches(field, ns, nsTitle)) return null;
+      return _LeafFieldCard(
+        key: ValueKey('host-settings-v2-field-${field.fieldId}'),
+        field: field,
+        editor: null,
+        draftChanged: false,
+      );
+    }
     if (field.isEditableCollection && _caps.structuredWrite) {
       if (!_leafMatches(field, ns, nsTitle)) return null;
       final controlsEnabled = _controlsEnabledFor(field);
@@ -3247,7 +3501,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       canPop: _allowPop || (!_saving && !_hasUnsaved),
       onPopInvokedWithResult: (didPop, _) {
         if (didPop || !mounted) return;
-        if (_saving) return;
         unawaited(_requestLeave());
       },
       child: Scaffold(
@@ -3284,7 +3537,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
               key: const ValueKey('host-settings-v2-detail-refresh'),
               tooltip: L10n.t('刷新', 'Refresh'),
               icon: const Icon(Icons.refresh),
-              onPressed: () => unawaited(_refreshAll()),
+              onPressed: (_saving || _autoRereadInFlight) ? null : () => unawaited(_refreshAll()),
             ),
         ],
       ),
@@ -3324,6 +3577,12 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     final banners = <Widget>[
       if (_staleKind.isNotEmpty)
         _Banner(text: _staleText(_staleKind), icon: Icons.cloud_off_outlined),
+      if (!hostSettingV2AppliesLive(view.applies))
+        _Banner(
+          key: const ValueKey('host-settings-v2-applies-readonly'),
+          text: hostSettingV2AppliesLabel(view.applies),
+          icon: Icons.desktop_windows_outlined,
+        ),
       if (_writeNotice.isNotEmpty)
         _Banner(
           key: const ValueKey('host-settings-v2-write-notice'),
@@ -3368,6 +3627,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
             badges: [
               if (view.isDedicated) L10n.t('由专用页面管理', 'Managed by a dedicated page'),
               if (view.isDesktopKnown) L10n.t('电脑端操作', 'On computer'),
+              if (!hostSettingV2AppliesLive(view.applies)) L10n.t('仅电脑端', 'On computer only'),
               if (editableMode) L10n.t('可修改', 'Editable') else L10n.t('只读', 'Read-only'),
               if (!view.complete) L10n.t('部分不可用', 'Partially unavailable'),
             ],
@@ -3517,10 +3777,13 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       barrierDismissible: false,
       builder: (dialogContext) => AlertDialog(
         key: const ValueKey('host-settings-v2-discard-dialog'),
-        title: Text(
-          reload
-              ? L10n.t('放弃未保存的修改并加载最新值？', 'Discard unsaved changes and load the latest?')
-              : L10n.t('放弃未保存的修改？', 'Discard unsaved changes?'),
+        title: Semantics(
+          liveRegion: true,
+          child: Text(
+            reload
+                ? L10n.t('放弃未保存的修改并加载最新值？', 'Discard unsaved changes and load the latest?')
+                : L10n.t('放弃未保存的修改？', 'Discard unsaved changes?'),
+          ),
         ),
         content: Text(
           n > 0
@@ -3534,6 +3797,7 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
         actions: [
           TextButton(
             key: const ValueKey('host-settings-v2-discard-cancel'),
+            autofocus: true,
             onPressed: () => Navigator.of(dialogContext).pop(false),
             child: Text(L10n.t('继续编辑', 'Keep editing')),
           ),
@@ -3560,8 +3824,22 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     });
   }
 
+  void _showSaveBusyNotice() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        key: const ValueKey('host-settings-v2-save-busy-notice'),
+        content: Text(L10n.t('保存尚未结束，请等待结果后再返回。', 'The save is still in progress; wait for the result before leaving.')),
+      ),
+    );
+  }
+
   Future<void> _requestLeave() async {
-    if (!mounted || _saving) return;
+    if (!mounted) return;
+    if (_saving || _autoRereadInFlight) {
+      _showSaveBusyNotice();
+      return;
+    }
     if (!_hasUnsaved) {
       Navigator.of(context).pop();
       return;
@@ -3716,27 +3994,30 @@ class _Banner extends StatelessWidget {
   const _Banner({super.key, required this.text, required this.icon, this.onRetry});
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: DshColors.surface(context),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: DshColors.line(context)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, size: 16, color: DshColors.ink2(context)),
-          const SizedBox(width: 8),
-          Expanded(
-            child: Text(text, style: TextStyle(fontSize: 12, color: DshColors.ink2(context), height: 1.4)),
-          ),
-          if (onRetry != null)
-            TextButton(
-              onPressed: onRetry,
-              child: Text(L10n.t('重试', 'Retry')),
+    return Semantics(
+      liveRegion: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: DshColors.surface(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: DshColors.line(context)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 16, color: DshColors.ink2(context)),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(text, style: TextStyle(fontSize: 12, color: DshColors.ink2(context), height: 1.4)),
             ),
-        ],
+            if (onRetry != null)
+              TextButton(
+                onPressed: onRetry,
+                child: Text(L10n.t('重试', 'Retry')),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -3949,15 +4230,18 @@ class _NamespaceTile extends StatelessWidget {
   Widget build(BuildContext context) {
     final ink2 = DshColors.ink2(context);
     final ink3 = DshColors.ink3(context);
+    final live = hostSettingV2AppliesLive(namespace.applies);
+    final effectiveWritable =
+        !namespace.isDedicated && !namespace.isDesktopKnown && live && canWrite && (namespace.writable ?? true);
     final badges = <String>[
       if (namespace.isDedicated) L10n.t('由专用页面管理', 'Dedicated page'),
       if (namespace.isDesktopKnown) L10n.t('电脑端操作', 'On computer'),
-      if (!namespace.isDedicated && !namespace.isDesktopKnown)
-        namespace.hasError
-            ? L10n.t('部分不可用', 'Unavailable')
-            : namespace.writable && canWrite
-                ? L10n.t('可修改', 'Editable')
-                : L10n.t('只读', 'Read-only'),
+      if (!live) L10n.t('仅电脑端', 'On computer only'),
+      if (effectiveWritable)
+        L10n.t('可修改', 'Editable')
+      else
+        L10n.t('只读', 'Read-only'),
+      if (namespace.hasError) L10n.t('部分不可用', 'Unavailable'),
     ];
     final counts = [
       L10n.t('${namespace.fieldCount} 项', '${namespace.fieldCount} items'),

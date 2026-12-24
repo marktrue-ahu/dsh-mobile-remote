@@ -4141,3 +4141,33 @@ test("T12 列表投影：namespace writable/pluginId 与 describe pluginId（宿
 		assert.equal(item.writable, true);
 	});
 });
+
+test("T12 复核 pluginId 收紧为 npm 包名白名单：file/C:/../多斜杠/冒号/.. 等一律省略", async () => {
+	for (const bad of ["file:/etc/passwd", "C:\\evil", "../evil", "@scope/a/b", "@scope//x", "pkg..name", "pkg:tag", "UPPER/pkg"]) {
+		await withHarness({
+			rows: [thirdPartyRow()],
+			configEditor: {
+				entries: () => [{ options: { id: "aten-notes", name: bad } }],
+				load: () => ({}),
+			},
+		}, async ({ call }) => {
+			const list = await call("/host-settings/v2/namespaces", { method: "GET" });
+			const item = list.body.items.find((entry) => entry.ns === "aten-notes");
+			assert.equal(Object.hasOwn(item, "pluginId"), false, `非法插件名必须省略: ${bad}`);
+			const desc = await call("/host-settings/v2/describe?ns=aten-notes", { method: "GET" });
+			assert.equal(desc.status, 200);
+			assert.equal(Object.hasOwn(desc.body.view, "pluginId"), false, `describe 非法插件名必须省略: ${bad}`);
+		});
+	}
+	await withHarness({
+		rows: [thirdPartyRow()],
+		configEditor: {
+			entries: () => [{ options: { id: "aten-notes", name: "@sample/dsh-notes" } }],
+			load: () => ({}),
+		},
+	}, async ({ call }) => {
+		const list = await call("/host-settings/v2/namespaces", { method: "GET" });
+		const item = list.body.items.find((entry) => entry.ns === "aten-notes");
+		assert.equal(item.pluginId, "@sample/dsh-notes");
+	});
+});

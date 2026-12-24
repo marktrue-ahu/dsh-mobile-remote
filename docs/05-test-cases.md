@@ -570,3 +570,16 @@
 | G6 未知结果 | T12 G6 Widget：网络异常→自动 describe 重建基线（describeCalls≥2）、草稿与当前值一致时显示「当前值与你的草稿一致，但无法确认本次保存成功」、无已保存/未保存提示/放弃按钮、禁写、不自动重试；差异时保留普通草稿并显示未知；T10 密钥未知自动重读+清输入+无已生效提示（issue246 既有 T10 断言补充 describeCalls/无 write-notice）；既有未知结果手动刷新回归。 |
 | G8/G9/T11 口径 | G8：自由 dict 不可达/只读、无安全 variants union 只读、const union 枚举（T9 测试保持，不宣称 dict 可写）；G9：筛选「全部/已覆盖/有覆盖继承」来源口径（`issue106`/`issue246` 既有筛选测试保持）；T11 审计/专页只读/旧宿主降级测试保持（issue249/issue245/issue106/Host Node）。 |
 | 视觉/真机证据边界 | Widget 通过仅证明逻辑/布局无溢出与文案/弹层结构，不替代 S01–S21 真机截图、K01–K09 真机观察、真实 DSH 宿主/LAN/TLS/插件环境；#250 note 必须逐项列出未验证原因与风险，禁止把模拟/Widget 记为真机通过。本轮环境无真机/真实宿主/真实键盘/TalkBack/LAN 条件，未验证项均在 #250 记录。 |
+
+### 6.11 T12 代码复核修复测试补充（#250，ui-designer-3 + reviewer-20）
+
+| 复核项 | 新增/更新证据 |
+|---|---|
+| 风险码/applies 本地化 | issue246 新增 P1 测试：diff/敏感确认风险码中文映射、未知码通用文案、原始码不出现；非 live `reloadPlugin`/`restartHost`/`reconnect`/`unknown` 遍历只读提示/无编辑控件/无保存条/无内部码、仅电脑端+只读；issue245 模型测试映射函数；issue249 列表非 live 行「仅电脑端」+「只读」。 |
+| 409 无 view 先重读 | issue246 新增 Completer 延迟：重读完成前冲突弹层不存在；完成后「电脑端当前」为最新值而非旧值；重读失败显示 reload-failed、不弹冲突、不标旧值/保留草稿。既有 T8/T10/T12 G5 更新（重读次数、reload 复用预读、密钥重载无需重复确认、当前值取最新）。 |
+| 冲突密钥分支/覆盖禁用 | issue246 新增仅密钥冲突：`conflict-field-0` 显示当前已设置 vs 草稿替换密钥（输入已清空），覆盖按钮禁用并提示重输；重载不重复放弃确认、不重放密钥。 |
+| 竞态/刷新禁写/保存中返回 | issue246 新增自动重读 Completer：期间刷新按钮 onPressed=null，完成后恢复；手动刷新延迟期间新编辑使旧刷新响应被丢弃、草稿保留；保存中系统返回弹 SnackBar「保存尚未结束」，有草稿系统返回弹放弃确认，取消保留草稿。 |
+| pluginId 白名单/详情显示 | `host-settings-write.test.mjs` 新增非法包名遍历（file:/C:/../多斜杠/.. /冒号/大写）省略；App 模型白名单测试；issue246 详情显示插件归属、缺失不伪造。 |
+| 可访问性/响应式/PopScope | issue246 新增 422 错误 liveRegion 祖先、横幅文本 liveRegion、错误字段自动聚焦、字段 Semantics 含当前值/来源、弹层焦点进入；320dp+2.0x+深色冲突/密钥确认弹层与 1.5x 确认无溢出；`handlePopRoute` 系统返回放弃确认/保存中提示；确认过期文案测试。 |
+| G2 徽标回落/审计设备 | issue249 新增缺 writable 回落 anyWrite（顶部+行级）与 anyWrite=false 只读；行级投影失败/非 live/专用只读及顶部部分不可用；审计 deviceAlias 显示/缺失诚实占位；issue245 模型 nullable writable/deviceAlias 白名单。 |
+| 真机边界 | 仍无真机/真实宿主/真实键盘/TalkBack/系统字体环境；S01–S21 与 K01–K09 继续如实未验证，无落盘真机截图，不伪造通过。 |
