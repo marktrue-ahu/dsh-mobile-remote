@@ -525,3 +525,14 @@
 | 并发幂等/审计 | 两票据同 requestId 并发提交 secret 与 credential：锁内同步 claim 仅一方 200/一次写、另一方 409 request-reused；credential 写异常只记 1 条 unknown 审计；credential 已生效但审计终态锁失败 → 503 audit-unavailable + result:applied + refreshRequired:true，保留 pending、不伪报未执行；映射/凭据回读失败返回 refreshRequired |
 | 预检/限流/畸形 | 无 ticket 预检携带 value → 400 malformed 且响应/审计无值；预检与执行共用每来源 5/min+全局限制（第 6 次 429）；无 ticket 畸形/415/413/非法 JSON/无 ticket 字段错误不写审计；带 ticket/confirmation 解析畸形按 rejected；App 刷新/重载清空密钥输入与 `_secretDrafts`，刷新后点保存不发请求/不写旧值 |
 | 回归/证据 | Node settings 4 文件通过（T10 负例/并发热/审计测试新增）；App settings 4 文件通过（issue246 T10 8 用例）；T7/T8/T9 回归通过；六门 verify/selftest/actionlint 记录于 task-10 交付证据 |
+
+### 6.7 T10 第二轮复审修复（#248）
+
+| 项目 | 内容 |
+|---|---|
+| 真实脱敏 secret witness | 真实 DSH 0.3.0-rc.4 形状：describe 的 value/base/user 均无 apiKey，仅 secrets 侧车 set:true；configEditor 原始 row.user 有 apiKey → witness 证明 allowedOps set/unset、unset 成功、响应/审计无 secret；无原始 row witness → allowedOps 仅 set、unset 403 override-unproven、set 仍可用；继承-only 仍禁清；App 不显示清除。 |
+| credential 状态身份/回填 | `enrichCredentialView` 复用 credentialIdentityOk + allowedRefs；身份漂移/缺 configEditor/metadata-only 时 configured:null 且 credentials.describe 调用数为 0；真实形状 secrets 空仍由 credentials.describe 提供 configured，set 后 true、unset 后 describe false。 |
+| Config/传输 | `Config` 正式声明 `allowInsecureSecretWrites: z.boolean().default(false)`；Config 解析实例默认 false；LAN 明文默认拒绝；解析 true 显式开启；非布尔 `"yes"` 被 Config schema 抛错拒绝；LAN opt-in 风险横幅/确认仍通过。 |
+| App 503 终态/单槽位/冲突 | audit-unavailable+applied → 清输入、提示已生效、刷新 describe、关闭写；outcome-unknown（结构化 503）→ outcomeUnknown banner、禁止重复提交；多密钥槽位：输入第一槽后第二槽禁用+提示，保存成功后解锁；revision-conflict 重载/epoch-changed 重新握手后密钥草稿清空、不重放旧值；刷新清空测试保持。 |
+| 回读/映射交错/畸形审计 | credential describe 抛错 → 200 applied + configured:null + refreshRequired；describe 缺 configured → applied + configured:null + refreshRequired；配置映射回读失败 → applied + refreshRequired；锁内最终 ref 与锁 key 不一致 → 409 schema-changed credential-mapping-changed 零 credentials set；带 ticket/confirmation 解析后畸形 → rejected 审计（无 ticket 畸形不写审计）；文档错误码统一 policy-denied + fieldErrors 细分。 |
+| 证据 | Node settings 4 文件通过（新增真实脱敏 witness、Config schema、回读失败、锁映射漂移交错、带票据畸形审计、身份漂移 describe 零调用）；App settings 4 文件通过（issue246 T10 11 用例）；T7/T8/T9 回归通过；六门 verify/selftest/actionlint 见 task-10 交付证据。 |

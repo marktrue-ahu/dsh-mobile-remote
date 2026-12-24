@@ -2156,4 +2156,267 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('T10 App 503 终态：audit-unavailable+applied 清输入/提示已生效/刷新/关闭写；outcome-unknown 禁重复提交', (tester) async {
+    HostSettingV2Field secretField() => _field(
+          id: 'f_api',
+          path: const ['apiKey'],
+          title: 'API 密钥',
+          role: 'secret',
+          hasValue: false,
+          value: null,
+          writable: true,
+          configured: true,
+          allowedOps: const ['set', 'unset'],
+        );
+    // 1) 审计终态落盘失败（已生效）
+    final auditFake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    auditFake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      throw ApiException(
+        'audit failed',
+        status: 503,
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'audit-unavailable',
+          'requestId': body['requestId'],
+          'result': 'applied',
+          'refreshRequired': true,
+        },
+      );
+    };
+    await _pump(tester, auditFake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, 'AUDIT-TERMINAL-SECRET');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.textContaining('已生效'), findsOneWidget, reason: '审计终态失败须提示已生效');
+    expect(find.textContaining('后续写入已关闭'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    expect(
+      find.byWidgetPredicate((widget) => widget is EditableText && widget.controller.text.isNotEmpty),
+      findsNothing,
+      reason: '审计终态失败后不保留任何密钥输入',
+    );
+    expect(find.textContaining('AUDIT-TERMINAL-SECRET'), findsNothing);
+    expect(auditFake.describeCalls, greaterThanOrEqualTo(2), reason: '已生效后应刷新视图');
+    expect(tester.widget<FilledButton>(save).onPressed, isNull, reason: '审计异常后关闭后续写');
+    await tester.tap(save);
+    await tester.pump();
+    expect(auditFake.secretCalls, 2, reason: '关闭写后不得重复提交');
+    // 2) outcome-unknown（结构化 503）
+    final unknownFake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    unknownFake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      throw ApiException(
+        'outcome unknown',
+        status: 503,
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'outcome-unknown',
+          'requestId': body['requestId'],
+          'result': 'unknown',
+        },
+      );
+    };
+    await _pump(tester, unknownFake, caps: _caps(secretWrite: true));
+    final input2 = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input2);
+    await tester.enterText(input2, 'UNKNOWN-SECRET');
+    await tester.pump();
+    final save2 = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save2);
+    await tester.tap(save2);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-outcome-unknown')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    expect(
+      find.byWidgetPredicate((widget) => widget is EditableText && widget.controller.text.isNotEmpty),
+      findsNothing,
+      reason: 'outcome-unknown 后清空密钥输入',
+    );
+    expect(find.textContaining('UNKNOWN-SECRET'), findsNothing);
+    expect(tester.widget<FilledButton>(save2).onPressed, isNull, reason: 'outcome-unknown 后禁止重复提交');
+    await tester.tap(save2);
+    await tester.pump();
+    expect(unknownFake.secretCalls, 2);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 多密钥槽位：一次仅允许编辑一个槽位，其它禁用并提示；保存成功后解锁', (tester) async {
+    final first = _field(
+      id: 'f_api1',
+      path: const ['apiKey'],
+      title: 'API 密钥',
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final second = _field(
+      id: 'f_api2',
+      path: const ['backupKey'],
+      title: '备用密钥',
+      role: 'secret',
+      hasValue: false,
+      value: null,
+      writable: true,
+      configured: true,
+      allowedOps: const ['set', 'unset'],
+    );
+    final fake = _FakeWriteDataSource(_view(fields: [first, second]));
+    await _pump(tester, fake, caps: _caps(secretWrite: true));
+    final input1 = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api1'));
+    final input2 = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api2'));
+    await _reveal(tester, input1);
+    await tester.enterText(input1, 'FIRST-SLOT-SECRET');
+    await tester.pump();
+    await _reveal(tester, input2);
+    expect(tester.widget<TextField>(input2).enabled, isFalse, reason: '其它密钥槽位应禁用');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-single-slot-f_api2')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api2')), findsNothing);
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(fake.secretBodies.where((body) => body.containsKey('ticket')).length, 1);
+    expect((fake.secretBodies.last['slot'] as Map)['value'], 'FIRST-SLOT-SECRET');
+    await _reveal(tester, input2);
+    expect(tester.widget<TextField>(input2).enabled, isTrue, reason: '保存成功后其它槽位恢复可编辑');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-single-slot-f_api2')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('T10 App 冲突重载/重握手清空密钥草稿：不得重放旧密钥', (tester) async {
+    HostSettingV2Field secretField() => _field(
+          id: 'f_api',
+          path: const ['apiKey'],
+          title: 'API 密钥',
+          role: 'secret',
+          hasValue: false,
+          value: null,
+          writable: true,
+          configured: true,
+          allowedOps: const ['set', 'unset'],
+        );
+    // revision-conflict → 重新加载
+    final conflictFake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    conflictFake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      conflictFake.view = _view(revision: 4, fields: [secretField()]);
+      throw ApiException(
+        'revision-conflict',
+        status: 409,
+        code: 'revision-conflict',
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'revision-conflict',
+          'requestId': body['requestId'],
+          'latestRevision': 4,
+        },
+      );
+    };
+    await _pump(tester, conflictFake, caps: _caps(secretWrite: true));
+    final input = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, input);
+    await tester.enterText(input, 'CONFLICT-SECRET');
+    await tester.pump();
+    final save = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, save);
+    await tester.tap(save);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget);
+    final conflictInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, conflictInput);
+    expect(tester.widget<TextField>(conflictInput).controller!.text, isEmpty, reason: '冲突弹层出现前已清空密钥输入');
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    final reloadedInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, reloadedInput);
+    expect(tester.widget<TextField>(reloadedInput).controller!.text, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-save')));
+    await tester.pump();
+    expect(conflictFake.secretCalls, 2, reason: '冲突重载后不得自动重放旧密钥');
+    // epoch-changed → 重新握手后重基
+    final epochFake = _FakeWriteDataSource(_view(fields: [secretField()]));
+    epochFake.capsHandler = () => _caps(epoch: 'epoch-2', secretWrite: true);
+    epochFake.secretHandler = (body) async {
+      if (!body.containsKey('ticket')) return _prepared(revision: 3);
+      epochFake.view = _view(epoch: 'epoch-2', revision: 4, fields: [secretField()]);
+      throw ApiException(
+        'epoch-changed',
+        status: 409,
+        code: 'epoch-changed',
+        body: {
+          'ok': false,
+          'contractVersion': 2,
+          'error': 'epoch-changed',
+          'requestId': body['requestId'],
+        },
+      );
+    };
+    await _pump(tester, epochFake, caps: _caps(secretWrite: true));
+    final eInput = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, eInput);
+    await tester.enterText(eInput, 'EPOCH-SECRET');
+    await tester.pump();
+    final eSave = find.byKey(const ValueKey('host-settings-v2-save'));
+    await _reveal(tester, eSave);
+    await tester.tap(eSave);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-strong-confirm')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-confirm-save')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(find.byKey(const ValueKey('host-settings-v2-conflict-dialog')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-conflict-reload')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 50));
+    expect(epochFake.capsCalls, greaterThanOrEqualTo(1), reason: 'epoch-changed 必须重新握手 capabilities');
+    expect(find.byKey(const ValueKey('host-settings-v2-secret-draft-f_api')), findsNothing);
+    final eAfter = find.byKey(const ValueKey('host-settings-v2-secret-input-f_api'));
+    await _reveal(tester, eAfter);
+    expect(tester.widget<TextField>(eAfter).controller!.text, isEmpty);
+    await tester.tap(find.byKey(const ValueKey('host-settings-v2-save')));
+    await tester.pump();
+    expect(epochFake.secretCalls, 2);
+    expect(tester.takeException(), isNull);
+  });
+
 }

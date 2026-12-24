@@ -1671,6 +1671,10 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
 
   void _onSecretChanged(HostSettingV2Field field, String text) {
     final key = _pathKeyOf(field.path);
+    if (text.isNotEmpty && _secretDrafts.keys.any((other) => other != key)) {
+      // 一次仅允许编辑一个密钥/凭据槽位；其它槽位禁用并提示，避免静默丢失第二条草稿。
+      return;
+    }
     setState(() {
       if (text.isEmpty) {
         _secretDrafts.remove(key);
@@ -1691,7 +1695,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   }
 
   Widget _buildSecretEditor(HostSettingV2Field field) {
-    final controlsEnabled = _controlsEnabledFor(field);
     final controller = _secretController(field);
     final pathKey = _pathKeyOf(field.path);
     final draft = _secretDrafts[pathKey];
@@ -1700,6 +1703,9 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
     // 清除入口按宿主 allowedOps/writable 能力显示，不以 configured==true 为唯一门禁（真实宿主状态可为 null 或来自回退来源）。
     final canUnset = field.allowedOps.contains('unset');
     final errorCode = _fieldErrors[field.fieldId];
+    final anotherSlotEditing =
+        _secretDrafts.keys.any((other) => other != pathKey);
+    final controlsEnabled = _controlsEnabledFor(field) && !anotherSlotEditing;
     return Column(
       key: ValueKey('host-settings-v2-secret-editor-${field.fieldId}'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1740,6 +1746,18 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
               key: ValueKey('host-settings-v2-secret-clear-${field.fieldId}'),
               onPressed: controlsEnabled ? () => unawaited(_clearSecret(field)) : null,
               child: Text(isCredential ? L10n.t('移除受管凭据', 'Remove managed credential') : L10n.t('清除密钥覆盖', 'Remove secret override')),
+            ),
+          ),
+        if (anotherSlotEditing)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              L10n.t(
+                '一次只能编辑一个密钥/凭据槽位；请先保存或清空当前输入。',
+                'Only one secret/credential slot can be edited at a time; save or clear the current input first.',
+              ),
+              key: ValueKey('host-settings-v2-secret-single-slot-${field.fieldId}'),
+              style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
             ),
           ),
         if (errorCode != null)
@@ -1797,21 +1815,6 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       body: error.body,
       fallbackCode: error.code,
     );
-    if (writeError.isAppliedButAuditFailed) {
-      _clearSecretInputs();
-      setState(() {
-        _saving = false;
-        _capabilityBlocked = true;
-        _outcomeUnknown = false;
-        _fieldErrors.clear();
-        _writeError = '';
-        _writeNotice = L10n.t(
-          '密钥/凭据修改已生效，但审计写入异常；后续写入已关闭，请刷新核对。',
-          'The secret/credential change was applied, but audit persistence failed; further writes are disabled. Refresh to verify.',
-        );
-      });
-      return;
-    }
     if (writeError.isConflict) {
       _clearSecretInputs();
       setState(() => _saving = false);
@@ -1855,6 +1858,41 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
       body: error.body,
       fallbackCode: error.code,
     );
+    if (writeError.isUnknown) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _outcomeUnknown = true;
+        _writeError = 'outcome-unknown';
+      });
+      return;
+    }
+    if (writeError.isAppliedButAuditFailed) {
+      _clearSecretInputs();
+      setState(() {
+        _saving = false;
+        _capabilityBlocked = true;
+        _outcomeUnknown = false;
+        _fieldErrors.clear();
+        _writeError = '';
+        _writeNotice = L10n.t(
+          '密钥/凭据修改已生效，但审计写入异常；后续写入已关闭，请刷新核对。',
+          'The secret/credential change was applied, but audit persistence failed; further writes are disabled. Refresh to verify.',
+        );
+      });
+      try {
+        final latest = await widget.dataSource.fetchDescribe(widget.namespace.ns);
+        if (mounted && latest.ns == widget.namespace.ns) {
+          setState(() {
+            _view = latest;
+            _pruneDraftsFor(latest);
+          });
+        }
+      } catch (_) {
+        // 回读失败保留已生效提示并维持写入关闭。
+      }
+      return;
+    }
     if (writeError.isConflict) {
       _clearSecretInputs();
       setState(() => _saving = false);
@@ -2194,6 +2232,8 @@ class _HostSettingsV2DetailScreenState extends State<HostSettingsV2DetailScreen>
   Future<void> _clearSecret(HostSettingV2Field field) async {
     final view = _view;
     if (view == null || _saving) return;
+    final clearKey = _pathKeyOf(field.path);
+    if (_secretDrafts.keys.any((other) => other != clearKey)) return;
     if (!field.writable ||
         !field.allowedOps.contains('unset') ||
         !_controlsEnabledFor(field)) {

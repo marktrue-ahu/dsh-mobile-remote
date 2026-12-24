@@ -243,7 +243,7 @@ async function withHarness(options, fn) {
 		// 或由宿主在核验已安装契约后显式注入。attestation:false 用于验证未 attestation 的只读/指纹路径。
 		runtime.settingsWriteAttestation = "dsh-settings-cas-v1";
 	}
-	apply(ctx, CONFIG, runtime);
+	apply(ctx, options.config ?? CONFIG, runtime);
 	const dispose = () => {
 		for (const disposer of effectDisposers.splice(0).reverse()) {
 			try { disposer(); } catch { /* ignore */ }
@@ -2796,12 +2796,15 @@ test("T9 二轮 B1/B4/源聚合：实际成员脱敏/非法枚举/嵌套不可�
 function fakeCredentials({ refs = {}, onSet = null } = {}) {
 	const store = new Map(Object.entries(refs).map(([key, value]) => [key, { ...value }]));
 	const calls = [];
+	const describeCalls = [];
 	const service = {
 		calls,
+		describeCalls,
 		store,
 		onSet,
 		async describe(ref) {
 			const key = String(ref);
+			describeCalls.push(key);
 			const record = store.get(key);
 			if (!record) return { configured: false, writable: true };
 			return {
@@ -2886,6 +2889,15 @@ const credentialTrustOptions = () => {
 	};
 };
 
+const secretHarnessOptions = ({ row = secretRow(), ...extra } = {}) => ({
+	rows: [row],
+	configEditor: {
+		entries: () => [{ options: { id: row.ns, name: "@fixture/dsh-mobile-remote-secret" }, row }],
+		load: () => ({}),
+	},
+	...extra,
+});
+
 const t10Body = (overrides = {}) => ({
 	epoch: "PLACEHOLDER",
 	policyVersion: HOST_SETTINGS_V2_POLICY_VERSION,
@@ -2898,7 +2910,7 @@ const t10Body = (overrides = {}) => ({
 });
 
 test("T10 capabilities/transport：默认 loopback 安全通道开启 secretWrite；LAN 明文默认关闭需显式 opt-in，暴露 optedIn/secureTransport/reasons", async () => {
-	await withHarness({ rows: [secretRow()], remoteAddress: "192.168.50.20" }, async ({ call }) => {
+	await withHarness(secretHarnessOptions({ remoteAddress: "192.168.50.20" }), async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.secretWrite, false, "LAN 明文默认关闭 secretWrite");
 		assert.equal(caps.features.credentialWrite, false);
@@ -2910,11 +2922,10 @@ test("T10 capabilities/transport：默认 loopback 安全通道开启 secretWrit
 		assert.equal(apiKey.writable, false);
 		assert.deepEqual(apiKey.allowedOps, []);
 	});
-	await withHarness({
-		rows: [secretRow()],
+	await withHarness(secretHarnessOptions({
 		remoteAddress: "192.168.50.20",
 		runtime: { allowInsecureSecretWrites: true },
-	}, async ({ call }) => {
+	}), async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.secretWrite, true, "显式 opt-in 后 LAN 明文开启 secretWrite");
 		assert.equal(caps.secretWrite.optedIn, true);
@@ -2922,12 +2933,12 @@ test("T10 capabilities/transport：默认 loopback 安全通道开启 secretWrit
 		assert.equal(caps.secretWrite.transport, "insecure-opt-in");
 		assert.equal(caps.reasons.secretWrite, undefined);
 	});
-	await withHarness({ rows: [secretRow()] }, async ({ call }) => {
+	await withHarness(secretHarnessOptions(), async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.secretWrite, true, "loopback 直接安全通道默认可用");
 		assert.deepEqual(caps.secretWrite, { enabled: true, optedIn: false, secureTransport: true, transport: "loopback" });
 	});
-	await withHarness({ rows: [secretRow()], tls: true }, async ({ call }) => {
+	await withHarness(secretHarnessOptions({ tls: true }), async ({ call }) => {
 		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
 		assert.equal(caps.features.secretWrite, true);
 		assert.equal(caps.secretWrite.secureTransport, true);
@@ -2937,7 +2948,7 @@ test("T10 capabilities/transport：默认 loopback 安全通道开启 secretWrit
 
 test("T10 config secret：只写 set/unset（CAS mutate 用户层）、空串不代表清除、强确认/独立清除、哨兵不进响应/审计、重复 ID 拒绝、通用 mutate 拒绝", async () => {
 	const newSecret = "NEW-SECRET-SENTINEL-9f3a";
-	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+	await withHarness(secretHarnessOptions(), async ({ call, settings, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		assert.equal(view.complete, true);
 		const apiKey = fieldOf(view, "apiKey");
@@ -2998,7 +3009,7 @@ test("T10 config secret：只写 set/unset（CAS mutate 用户层）、空串不
 		assert.equal(records.some((record) => Array.isArray(record.fields) && record.fields.some((field) => field.action === "set")), true, "审计仅记录动作/路径模板等元数据");
 	});
 	// 独立确认清除（unset），回落继承；配置状态回读
-	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+	await withHarness(secretHarnessOptions(), async ({ call, settings, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		settings.afterMutate = (self, { ns, paths }) => {
@@ -3023,7 +3034,7 @@ test("T10 config secret：只写 set/unset（CAS mutate 用户层）、空串不
 		assert.equal(records.at(-1).result, "applied");
 	});
 	// 空串/空白不得代表清除或写入；无法确认是否已设置（secrets 缺失）→ 禁清
-	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+	await withHarness(secretHarnessOptions(), async ({ call, settings, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		for (const [bad, id] of [["", 1002], ["   ", 1003]]) {
@@ -3042,7 +3053,7 @@ test("T10 config secret：只写 set/unset（CAS mutate 用户层）、空串不
 		assert.equal(records.filter((record) => record.result === "validation-failed").length, 2);
 		assert.equal(JSON.stringify(records).includes("OLD-SECRET-SENTINEL-1"), false);
 	});
-	await withHarness({ rows: [secretRow({ secrets: [] })] }, async ({ call }) => {
+	await withHarness(secretHarnessOptions({ row: secretRow({ secrets: [] }) }), async ({ call }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		assert.equal(apiKey.configured, null);
@@ -3209,7 +3220,7 @@ test("T10 credential-ref：显式可信映射、只写替换/清除、受管 fil
 });
 
 test("T10 路由/限流/体积/鉴权：独立端点 POST-only、显式 token、严格 JSON 体积限制与秘密写入单独限流", async () => {
-	await withHarness({ rows: [secretRow()] }, async ({ call, profileDir }) => {
+	await withHarness(secretHarnessOptions(), async ({ call, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		assert.equal((await call("/host-settings/v2/secret", { method: "GET" })).status, 405);
@@ -3242,7 +3253,7 @@ test("T10 路由/限流/体积/鉴权：独立端点 POST-only、显式 token、
 		assert.deepEqual(await auditRecords(profileDir), [], "无 ticket/畸形预检不写审计");
 	});
 	// 每来源 5 次/分钟：第 6 次 429
-	await withHarness({ rows: [secretRow()] }, async ({ call }) => {
+	await withHarness(secretHarnessOptions(), async ({ call }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		const statuses = [];
@@ -3270,6 +3281,8 @@ test("T10 负例：credential 身份漂移/映射缺失/ref 越界/base-only 不
 		const search = fieldOf(view, "searchApiKeyEnv");
 		assert.equal(search.writable, false);
 		assert.equal(search.readOnlyReason, "credential-identity-unproven");
+		assert.equal(search.configured, null, "身份漂移时 configured 保持 null");
+		assert.equal(driftCreds.describeCalls.length, 0, "身份漂移不得调用 credentials.describe");
 		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1101), slot: { op: "set", fieldId: search.fieldId } });
 		const prep = await call("/host-settings/v2/credential", { body });
 		assert.equal(prep.status, 403, JSON.stringify(prep.body));
@@ -3324,12 +3337,12 @@ test("T10 负例：credential 身份漂移/映射缺失/ref 越界/base-only 不
 		assert.equal(baseCreds.calls.length, 0);
 	});
 	// 继承-only secret：configured=true 但用户层无覆盖 → 禁止 unset
-	await withHarness({ rows: [(() => {
+	await withHarness(secretHarnessOptions({ row: (() => {
 		const row = secretRow({ secrets: [{ path: ["apiKey"], set: true }], user: {} });
 		row.base = { apiKey: "BASE-SECRET-LEAK" };
 		row.value = { model: "m", apiKey: "BASE-SECRET-LEAK" };
 		return row;
-	})()] }, async ({ call, settings, profileDir }) => {
+	})() }), async ({ call, settings, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		assert.equal(apiKey.configured, true);
@@ -3382,7 +3395,7 @@ test("T10 负例：credential 身份漂移/映射缺失/ref 越界/base-only 不
 
 test("T10 并发幂等/审计语义：双票据同 requestId 仅一次写；credential 异常只记一条 unknown；审计终态失败 applied+refreshRequired", async () => {
 	// 并发双票据 secret
-	await withHarness({ rows: [secretRow()] }, async ({ call, settings, profileDir }) => {
+	await withHarness(secretHarnessOptions(), async ({ call, settings, profileDir }) => {
 		const { caps, view } = await capsAndView(call, "third-party-secret");
 		const apiKey = fieldOf(view, "apiKey");
 		const rid = requestId(1201);
@@ -3475,4 +3488,202 @@ test("T10 并发幂等/审计语义：双票据同 requestId 仅一次写；cred
 	} finally {
 		await rm(keepProfile, { recursive: true, force: true }).catch(() => {});
 	}
+});
+
+test("T10 真实脱敏 secret 形状：configEditor 原始 user 层 witness 可清除；无 witness 时禁用 unset 且不误报；继承-only 不误清除", async () => {
+	const ns = "third-party-secret";
+	const rawSecret = "RAW-USER-SECRET-SENTINEL";
+	const rawRow = {
+		ns,
+		revision: 1,
+		autoGenerate: false,
+		applies: "live",
+		schema: secretSchema(),
+		value: { model: "m", apiKey: rawSecret },
+		base: {},
+		user: { apiKey: rawSecret },
+		secrets: [{ path: ["apiKey"], set: true }],
+	};
+	let revision = 1;
+	const mutateCalls = [];
+	const settings = {
+		writable: true,
+		describe() {
+			// 真实 DSH 0.3.0-rc.4：role=secret 值从 value/base/user 三层全部剥离，仅 secrets 侧车给 set。
+			return [{
+				ns,
+				revision,
+				autoGenerate: false,
+				applies: "live",
+				schema: rawRow.schema,
+				value: { model: "m" },
+				base: {},
+				user: {},
+				secrets: [{ path: ["apiKey"], set: Object.hasOwn(rawRow.user, "apiKey") }],
+			}];
+		},
+		async mutate(nsArg, ops, expectedRevision) {
+			mutateCalls.push({ ns: nsArg, ops: structuredClone(ops), expectedRevision });
+			if (expectedRevision !== revision) throw Object.assign(new Error("conflict"), { code: "SETTINGS_CONFLICT" });
+			const next = structuredClone(rawRow.value);
+			for (const op of ops) {
+				if (op.op === "set") {
+					pathSet(next, op.path, op.value);
+					pathSet(rawRow.user, op.path, op.value);
+				} else {
+					pathDelete(next, op.path);
+					pathDelete(rawRow.user, op.path);
+				}
+			}
+			rawRow.value = next;
+			revision += 1;
+			rawRow.revision = revision;
+		},
+	};
+	const configEditor = {
+		entries: () => [{ options: { id: ns, name: "@fixture/dsh-mobile-remote-secret" }, row: rawRow }],
+		load: () => ({}),
+	};
+	await withHarness({ rows: [], settings, configEditor }, async ({ call, profileDir }) => {
+		const { caps, view } = await capsAndView(call, ns);
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal(apiKey.configured, true);
+		assert.equal(apiKey.writable, true);
+		assert.deepEqual(apiKey.allowedOps, ["set", "unset"], "原始 user 层 own-property witness 证明可清除");
+		assert.equal(JSON.stringify(view).includes(rawSecret), false);
+		const body = t10Body({ epoch: caps.epoch, ns, requestId: requestId(1301), slot: { op: "unset", fieldId: apiKey.fieldId } });
+		const prep = await call("/host-settings/v2/secret", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const res = await call("/host-settings/v2/secret", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.effect, "overrideRemoved");
+		assert.equal(res.body.configured, false);
+		assert.equal(res.raw.includes(rawSecret), false);
+		assert.deepEqual(mutateCalls[0].ops, [{ op: "unset", path: ["apiKey"] }]);
+		const auditRaw = JSON.stringify(await auditRecords(profileDir));
+		assert.equal(auditRaw.includes(rawSecret), false);
+	});
+	// 无原始 user witness：只允许 set，unset 禁用（不保留 App 可见却必失败的清除入口）
+	const noWitnessRow = secretRow();
+	await withHarness({ rows: [noWitnessRow] }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "third-party-secret");
+		const apiKey = fieldOf(view, "apiKey");
+		assert.equal(apiKey.writable, true);
+		assert.deepEqual(apiKey.allowedOps, ["set"], "缺原始 user witness 时 unset 不可用");
+		const unsetPrep = await call("/host-settings/v2/secret", { body: t10Body({ epoch: caps.epoch, requestId: requestId(1302), slot: { op: "unset", fieldId: apiKey.fieldId } }) });
+		assert.equal(unsetPrep.status, 403, JSON.stringify(unsetPrep.body));
+		assert.ok(unsetPrep.body.fieldErrors.some((item) => item.code === "override-unproven"));
+		const setBody = t10Body({ epoch: caps.epoch, requestId: requestId(1303), slot: { op: "set", fieldId: apiKey.fieldId } });
+		const setPrep = await call("/host-settings/v2/secret", { body: setBody });
+		assert.equal(setPrep.status, 200, "set 不需要 user 覆盖证明");
+	});
+});
+
+test("T10 契约/回读/映射交错：Config 类型校验与 LAN opt-in；带票据畸形审计；describe/配置回读失败 refreshRequired；锁内映射漂移交错拒绝", async () => {
+	const { Config } = await import("../lib/index.js");
+	const baseParsed = { path: "/m", authToken: TOKEN, warmUpOnStart: false, lanBridge: { enabled: false, port: 3080, host: "127.0.0.1" } };
+	const defaultConfig = Config(baseParsed);
+	assert.equal(defaultConfig.allowInsecureSecretWrites, false, "Config 默认 false");
+	const optedConfig = Config({ ...baseParsed, allowInsecureSecretWrites: true });
+	assert.equal(optedConfig.allowInsecureSecretWrites, true);
+	assert.throws(() => Config({ ...baseParsed, allowInsecureSecretWrites: "yes" }), "非布尔值必须被 Config schema 拒绝");
+	await withHarness({ config: defaultConfig, rows: [secretRow()], remoteAddress: "192.168.50.20" }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, false);
+		assert.equal(caps.reasons.secretWrite, "insecure-transport");
+	});
+	await withHarness({ config: optedConfig, rows: [secretRow()], remoteAddress: "192.168.50.20" }, async ({ call }) => {
+		const caps = (await call("/host-settings/v2/capabilities", { method: "GET" })).body;
+		assert.equal(caps.features.secretWrite, true);
+		assert.equal(caps.secretWrite.optedIn, true);
+		assert.equal(caps.secretWrite.transport, "insecure-opt-in");
+	});
+	// 带票据解析后畸形 → rejected 审计（无 ticket 畸形不写审计已在路由测试覆盖）
+	await withHarness(secretHarnessOptions(), async ({ call, profileDir }) => {
+		const res = await call("/host-settings/v2/secret", {
+			body: { requestId: requestId(1310), ticket: "ticket-x", confirmation: "strong", ns: "third-party-secret" },
+		});
+		assert.equal(res.status, 400, JSON.stringify(res.body));
+		const records = await auditRecords(profileDir);
+		assert.equal(records.length, 1);
+		assert.equal(records[0].result, "rejected");
+		assert.equal(records[0].reasonCode, "malformed");
+	});
+	// 凭据回读抛错 → applied + configured:null + refreshRequired
+	const readFailCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: readFailCreds }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const originalDescribe = readFailCreds.describe.bind(readFailCreds);
+		let failReadback = false;
+		readFailCreds.describe = async (ref) => {
+			if (failReadback) throw new Error("describe-failed");
+			return originalDescribe(ref);
+		};
+		readFailCreds.onSet = () => { failReadback = true; };
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1311), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		const res = await call("/host-settings/v2/credential", { body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "READBACK-FAIL-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.result, "applied");
+		assert.equal(res.body.configured, null);
+		assert.equal(res.body.refreshRequired, true);
+		assert.equal(res.raw.includes("READBACK-FAIL-SECRET"), false);
+	});
+	// 凭据描述非法/缺 configured → 回读按无效处理，applied + configured:null + refreshRequired
+	const invalidDescCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: invalidDescCreds }, async ({ call }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const originalDescribe = invalidDescCreds.describe.bind(invalidDescCreds);
+		let invalid = false;
+		invalidDescCreds.describe = async (ref) => invalid ? { writable: true } : originalDescribe(ref);
+		invalidDescCreds.onSet = () => { invalid = true; };
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1312), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		const res = await call("/host-settings/v2/credential", { body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "INVALID-DESC-SECRET" }, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.configured, null);
+		assert.equal(res.body.refreshRequired, true);
+	});
+	// 写后配置映射回读失败 → applied + refreshRequired
+	const readFailSettingsCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: readFailSettingsCreds }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const originalDescribeSettings = settings.describe.bind(settings);
+		let failConfigReadback = false;
+		settings.describe = (options) => {
+			if (failConfigReadback) throw new Error("config-readback-failed");
+			return originalDescribeSettings(options);
+		};
+		readFailSettingsCreds.onSet = () => { failConfigReadback = true; };
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1313), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		const res = await call("/host-settings/v2/credential", { body: { ...body, slot: { op: "set", fieldId: search.fieldId, value: "CONFIG-READBACK-FAIL" }, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.configured, true);
+		assert.equal(res.body.refreshRequired, true);
+	});
+	// 锁内最终映射 ref 与取得锁时不一致（读取/锁间漂移）→ 409 拒绝、不写 credentials
+	const driftCreds = fakeCredentials({ refs: { DEEPSEEK_SEARCH_API_KEY: { configured: true, source: "file", writable: true }, DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ ...credentialTrustOptions(), rows: [credentialRow()], credentials: driftCreds }, async ({ call, settings }) => {
+		const { caps, view } = await capsAndView(call, "web-deepseek-api");
+		const search = fieldOf(view, "searchApiKeyEnv");
+		const originalDescribe = driftCreds.describe.bind(driftCreds);
+		let mutated = false;
+		driftCreds.describe = async (ref) => {
+			const result = await originalDescribe(ref);
+			if (!mutated) {
+				mutated = true;
+				settings.rows[0].value.searchApiKeyEnv = "DEEPSEEK_API_KEY";
+			}
+			return result;
+		};
+		const body = t10Body({ epoch: caps.epoch, ns: "web-deepseek-api", channel: "credential", requestId: requestId(1314), slot: { op: "set", fieldId: search.fieldId } });
+		const prep = await call("/host-settings/v2/credential", { body });
+		assert.equal(prep.status, 409, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "schema-changed");
+		assert.equal(driftCreds.calls.filter((c) => c.op === "set").length, 0, "锁内映射漂移不得写入");
+	});
 });
