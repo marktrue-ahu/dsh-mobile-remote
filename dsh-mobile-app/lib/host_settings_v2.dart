@@ -1,4 +1,4 @@
-// #231 / #245 / #246：宿主设置 v2 发现 + 标量写入的 App 侧模型。
+// #231 / #245 / #246 / #247：宿主设置 v2 发现 + 标量/结构化写入的 App 侧模型。
 //
 // 安全契约：
 //   - 只解析版本化白名单形状；未知 kind / role / owner 形状按 fail-closed 降级；
@@ -179,6 +179,27 @@ class HostSettingV2Field {
   bool get canSet => isEditableScalar && allowedOps.contains('set');
   bool get canUnset => isEditableScalar && allowedOps.contains('unset');
 
+  /// T9：可写的结构化集合（array/dict）由宿主给出完整安全子树授权；只允许整体 set。
+  bool get isEditableCollection =>
+      writable &&
+      readable &&
+      !hidden &&
+      !businessObject &&
+      role == 'plain' &&
+      (kind == HostSettingV2FieldKind.array || kind == HostSettingV2FieldKind.dict) &&
+      allowedOps.contains('set');
+
+  /// union 分支选择（宿主以 enum 投影 const 分支；若结构化 union 提供 options 也可选择）。
+  bool get isEditableUnion =>
+      writable &&
+      readable &&
+      !hidden &&
+      !businessObject &&
+      role == 'plain' &&
+      kind == HostSettingV2FieldKind.union &&
+      options.isNotEmpty &&
+      allowedOps.contains('set');
+
   String get displayTitle {
     if (title.isNotEmpty) return title;
     if (path.isNotEmpty) return path.last;
@@ -307,7 +328,7 @@ class HostSettingV2Field {
     }
     final rawOptions = json['options'];
     final options = <HostSettingV2Option>[];
-    if (kind == HostSettingV2FieldKind.enumValue && rawOptions is List) {
+    if ((kind == HostSettingV2FieldKind.enumValue || kind == HostSettingV2FieldKind.union) && rawOptions is List) {
       for (final raw in rawOptions) {
         final option = HostSettingV2Option.fromJson(raw);
         if (option != null) options.add(option);

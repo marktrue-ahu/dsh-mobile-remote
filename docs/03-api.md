@@ -2123,7 +2123,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 ### 6.35 电脑端设置 v2 标量写入（GitLab #246 / #231 Slice 2）
 
-**范围**：单命名空间标量叶字段 `set/unset`（`string/integer/number/boolean/enum`，含静态 object 链下的标量叶），强制 `expectedRevision`、短期 `prepare` 票据、敏感强化确认、审计写入。**不做**：复杂字段整体写（T9）、secret/credential-ref 写（T10）、审计查询 UI（T11），也不回退无 revision 的 `update`/`replace`。
+**范围**：单命名空间标量叶字段 `set/unset`（`string/integer/number/boolean/enum`，含静态 object 链下的标量叶），强制 `expectedRevision`、短期 `prepare` 票据、敏感强化确认、审计写入。T9 安全子树结构化整体 set 见 §6.36；**不做**：secret/credential-ref 写（T10）、审计查询 UI（T11），也不回退无 revision 的 `update`/`replace`。
 
 #### 6.35.1 能力门禁（fail-closed）
 
@@ -2164,7 +2164,22 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 #### 6.35.5 App 行为
 
-- 只有宿主 `writable:true` 且 `allowedOps` 含 `set` 的标量叶显示控件（`string/integer/number/boolean/enum`）；容器/复杂字段/secret/credential-ref/只读占位保持只读。凭据类只显示配置状态。
+- 只有宿主 `writable:true` 且 `allowedOps` 含 `set` 的标量叶显示控件（`string/integer/number/boolean/enum`）；复杂字段结构化整体编辑见 §6.36；secret/credential-ref/只读占位保持只读。凭据类只显示配置状态。
 - 草稿按命名空间保存在详情页内存（不落盘、不写日志/搜索）；本地校验数字/范围/step/长度/枚举；保存先 `prepare`（不含值、不发 mutate）→ diff 确认弹层（旧值→新值/恢复继承）→ 敏感项（`requiredConfirmation="strong"`）必须勾选风险确认 → `mutate` 带票据/确认/值；成功后清草稿并用返回 view 或刷新显示。
 - 409 冲突弹层提供「保留草稿」「重新加载」「显式覆盖」：保留草稿不丢输入；重新加载/显式覆盖拉取或使用最新 view，按**路径**把草稿映射到新 fieldId/revision，显式覆盖重新 prepare/确认（旧 fieldId/旧票据不可复用）。**409 `epoch-changed`/`schema-changed`** 必须重新拉取 capabilities，更新可变 epoch/policyVersion 后再按新握手结果加载最新 view、重基草稿并重新 prepare/确认；握手后 `scalarWrite=false` 则保持禁写并提示。422 显示字段错误并保留草稿；离线/数据过期禁用保存；`outcome-unknown` 提示结果未知、禁重复提交、不自动重试，刷新核对后恢复；`audit-unavailable + result:applied` 清草稿并提示已生效但后续写入关闭。手动刷新先重新握手 capabilities：仅新握手 `scalarWrite=true` 才能解除 capability/audit blocked（普通 describe 刷新不清除 blocked）；旧 blocked 期间若握手仍失败/不可用保持关闭。
 - 入口/旧宿主文案只承诺当前支持的范围（不承诺未实现写能力）；T7 只读发现与旧 `/host-settings` 兼容路径保持不变。
+
+
+### 6.36 电脑端设置 v2 复杂字段结构化写入（GitLab #247 / #231 Slice 3）
+
+**范围**：在 §6.35 标量 set/unset 基础上，支持 object / array（及宿主策略允许展开的 dict；独立自由 dict 仍默认不可读/不可写，§6.34）的安全子树**整体 `set`**；列表增删/字典键值/对象字段修改均以完整安全值一次提交（简单列表增删用完整列表一次 set，避免多索引漂移）。不实现 secret/credential-ref 写（T10）、审计查询（T11），不提供裸 JSON 编辑器。
+
+- **协议**：沿用 `prepare/mutate` 信封与 `_PreparedOp` 契约；容器字段使用宿主签发的容器 `fieldId`，mutate 的 `set` op 携带结构化 `value`（object 为纯 JSON 对象，array 为数组，dict 为字符串键对象）；容器 `allowedOps:["set"]`（不允许整体 `unset`）。同一批同时提交父容器与子字段按祖孙重叠拒绝（400 `malformed`）。prepare 仍不带值；ticket/确认/CAS/审计/去重/限流/快照门禁与 §6.35 一致。
+- **完整子树安全证明**：容器仅在命名空间 `complete:true`、非专用/桌面/llm- 入口、`role=plain`、可读、非 hidden/业务对象、子树内不存在 secret/credential-ref/未知角色/unsupported/blocked/策略拒绝/额外键时标记可写；object 必须具备全部静态可标识子字段，array/dict 必须具备可递归校验的 `item` 模板（嵌套数组/对象）；任一子树节点不安全则父容器只读。读投影对 object 当前 `value/base/user` 层出现 schema 外额外键时标 `readOnlyReason:"extra-keys"`、`complete:false` 且不泄漏额外键/值。
+- **值校验（422，整批零写）**：`validateStructuredValue` 递归按投影同源校验：
+  - object：必须是普通对象，键集合与投影子字段精确一致（缺键/额外键/非法键/重复键 → `invalid-value`）；
+  - array：必须是数组，遵守 `minItems/maxItems` 与最多 50 项，逐项按 `item` 模板递归校验（元素对象同样精确键集合）；
+  - dict（受策略允许时）：纯对象、最多 50 键、键满足安全标识规则且非原型键、逐值按模板校验；
+  - 标量叶：沿用 §6.35 同源标量校验（类型/范围/step/长度/枚举/安全内容规则）并对嵌套值递归；错误 `fieldErrors` 指向容器 fieldId（`invalid-type/out-of-range/invalid-step/too-short/too-long/invalid-value/not-in-enum/not-writable`）。
+- **宿主原子写**：一次 `settings.mutate(ns, ops, expectedRevision)` 写入容器完整路径（如 `["webSearch"]` / `["tags"]` / `["entries"]`）；写前持久化 pending 审计、写后 describe 脱敏视图/回读失败 `applied+refreshRequired`、审计终态失败 `503 audit-unavailable+result:applied` 等均与 §6.35 相同。结构值/键绝不进入日志或审计（审计仅记录容器路径模板/动作/结果/revision/requestId）。
+- **App**：递归展示 object 子字段（子标量/子容器沿用各自编辑控件）；可写 array/dict 渲染结构化编辑器（按 item 模板递归；数组添加/删除/编辑、字典添加/删除键值、对象数组成员编辑；不提供裸 JSON/文本整体输入）；本地递归校验与字段错误、内存草稿（按容器路径整体草稿，未变即清除）、diff 确认/敏感强化确认、409 冲突保留草稿与重基、422/离线/未知结果/审计阻塞行为与 §6.35 一致；只读/隐藏/业务对象/unsupported 不显示结构化写控件。union 的 const 分支继续以 enum 下拉选择（T8）；无安全 variants 的结构化 union 保持只读。320dp / 2.0x / 深色无溢出。

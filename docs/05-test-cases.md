@@ -488,3 +488,14 @@
 | B3 生命周期 | `slice(-0)` 修复：500 pending 满时再加终态记录总数仍 500 全为 pending、终态不保留；`close()`/插件 `dispose()` 接线测试：dispose 后新实例 init 将旧 pending 标 `unknown(process-restart)` |
 | B1/P3 Cordis 完整链路 | 真实已安装 DSH SettingsForms 完整方法源码夹具 + 真实 Cordis Service/ctx.get 代理 + 最小可控 Class 覆盖 `prepare→mutate→审计 applied`（不只 prepare）；attestation 绑定实例测试：`{contract,service}` 热替换服务后能力重新验证失败只读；打包空白变化 fail-closed；固定字符串 attestation 残余宿主信任边界写入 docs/03 与风险 |
 | 文档/契约差异 | llm 抛错/非数组补 mutate 503 断言（与 prepare 同）并保留零宿主写断言；docs/03 §6.35、02-architecture、05-test-cases 与测试一致 |
+
+
+### 6.4 复杂字段结构化编辑（#247 / #231 Slice 3）
+
+| 项目 | 内容 |
+|---|---|
+| 宿主结构化写 | `test/host-settings-write.test.mjs`：object 完整键 set、array 列表增删完整 set、对象数组逐项递归校验与 set、嵌套数组模板递归校验、标量叶 T8 回归；缺键/额外键/越界/错误类型/超限/与读擦除同源不安全字符串/嵌套类型错 → 422 整批零写并审计 validation-failed；容器 unset → 403；父容器+子字段同批 → 400 malformed |
+| 子树安全 fail-closed | hidden/secret 子字段使父 object/对象数组不可整体写，额外键对象标 `extra-keys`/不完整且不泄漏额外键/隐藏值/密钥；prepare 403 零审计零宿主写；业务对象/unsupported/动态自由 dict 保持只读（T7 回归） |
+| 校验/性能/审计 | 结构化写入复用每请求一次 `configEditor` 快照（10 字段/结构化 describe 仅 1 次 load）、ticket/确认/CAS/409/unknown 结果/审计 pending/终态；容器路径模板入审计不含值/键名 |
+| App 递归编辑 | `dsh-mobile-app/test/issue246_host_settings_write_test.dart`：数组添加/删除/编辑完整列表一次 set；对象数组递归编辑+添加默认项；本地 maxItems 校验错误且不发 prepare、修正后可保存；object 子字段递归标量编辑；dict 键值编辑/添加/删除保存完整 map；只读数组无写控件；320dp+2.0x+深色结构化编辑器无溢出；T8 标量/冲突/未知结果/能力重握手回归 |
+| 回归 | Node settings 4 文件 111 通过；App issue246 + T7/旧查看器 App 设置测试通过；六门 verify 全绿 |
