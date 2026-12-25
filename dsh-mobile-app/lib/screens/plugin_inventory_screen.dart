@@ -235,12 +235,16 @@ class PluginInventoryScreen extends StatefulWidget {
   final PluginInventoryActions? actions;
   final Future<void> Function()? refreshAll;
 
+  /// #263 A1：官方插件配置卡片只读摘要加载器（默认走宿主只读端点；测试可注入）。
+  final Future<Map<String, dynamic>> Function()? officialCardsLoader;
+
   const PluginInventoryScreen({
     super.key,
     required this.store,
     this.loader,
     this.actions,
     this.refreshAll,
+    this.officialCardsLoader,
   });
 
   @override
@@ -271,6 +275,11 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   PluginUpdateScanController? _scanner;
   PluginUpdateScan _scan = const PluginUpdateScan();
 
+  /// #263 A1：官方插件配置卡片（只读摘要；独立加载/失败，不阻塞插件清单）。
+  Map<String, dynamic>? _officialCards;
+  String? _officialCardsError;
+  bool _officialCardsLoading = true;
+
   PluginInventoryActions get _actions =>
       widget.actions ?? PluginInventoryActions.fromApi(widget.store.api);
 
@@ -291,8 +300,34 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     _refresh();
   }
 
+  Future<void> _loadOfficialCards() async {
+    if (!mounted) return;
+    setState(() {
+      _officialCardsLoading = true;
+      _officialCardsError = null;
+    });
+    try {
+      final data = await (widget.officialCardsLoader ?? widget.store.api.dshSettingsPluginCards)();
+      if (!mounted) return;
+      setState(() {
+        _officialCards = data;
+        _officialCardsLoading = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      final kind = _officialCardsErrorKind(e);
+      setState(() {
+        // 401/403：清除旧卡片并显示权限态；普通失败保留旧卡片并标 stale/retry。
+        if (kind == 'auth' || kind == 'forbidden') _officialCards = null;
+        _officialCardsError = kind;
+        _officialCardsLoading = false;
+      });
+    }
+  }
+
   Future<void> _refresh() async {
     final hadData = _inventory != null;
+    unawaited(_loadOfficialCards());
     setState(() {
       _loading = true;
       if (!hadData) _error = null;
@@ -324,7 +359,8 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     // 都是同等权重的纯图标。这里改成按**倍率**判断：390 正常字号才真的走宽屏分支。
     final compact =
         MediaQuery.sizeOf(context).width <= 340 ||
-        MediaQuery.textScalerOf(context).scale(1) >= 1.4;
+        MediaQuery.textScalerOf(context).scale(1) >= 1.4 ||
+        (L10n.lang == 'en' && MediaQuery.sizeOf(context).width < 420);
     final canScan = _inventory?.supported == true && !_scan.running;
     return Scaffold(
       appBar: AppBar(
@@ -427,6 +463,52 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     // 与 #146/#153 一致：安装可能已改宿主状态，返回后对齐清单与能力。
     await _refresh();
     unawaited((widget.refreshAll ?? widget.store.refreshAll)());
+  }
+
+  Future<void> _showOfficialCard(Map<String, dynamic> card) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('plugin-official-card-dialog'),
+        title: Text(_officialCardTitle(card), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        content: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(_officialCardDescription(card), style: const TextStyle(fontSize: 13, height: 1.45)),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  _officialCardBadge(card),
+                ],
+              ),
+              const SizedBox(height: 10),
+              Text(
+                L10n.t('只读摘要：官方插件配置卡片写入在后续版本提供；当前请在电脑端 DSH 设置中修改。', 'Read-only summary: writing official plugin configuration cards is planned for a later version; change them in DSH settings on the computer for now.'),
+                style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(dialogContext)),
+              ),
+            ],
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('plugin-official-card-close'),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(L10n.t('关闭', 'Close')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _officialCardBadge(Map<String, dynamic> card) {
+    final state = '${card['state'] ?? ''}';
+    final tone = state == 'desktop_only' || state == 'unknown' ? DshColors.ink2(context) : DshColors.brand(context);
+    return _OfficialBadge(label: _officialCardStateLabel(card), color: tone);
   }
 
   /// issue #175 P3：打开插件市场页（索引管理 + 搜索 + 安装）。
@@ -787,6 +869,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     return RefreshIndicator(
       onRefresh: _refresh,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
         children: [
           _HostContextCard(store: widget.store, host: inventory.host),
@@ -835,6 +918,15 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
               actionLabel: L10n.t('重试', 'Retry'),
               onAction: _refresh,
             ),
+          const SizedBox(height: 12),
+          _OfficialPluginCardsSection(
+            data: _officialCards,
+            loading: _officialCardsLoading,
+            failed: _officialCardsError != null,
+            errorKind: _officialCardsError,
+            onRetry: _loadOfficialCards,
+            onOpenCard: _showOfficialCard,
+          ),
           if (categorized) ...[
             if (inventory.classificationMismatch)
               PluginClassificationNotice(classification: inventory.classification),
@@ -1869,6 +1961,265 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                   ),
           ),
         ),
+      ],
+    );
+  }
+}
+
+String _officialCardsErrorKind(Object error) {
+  if (error is ApiException) {
+    final msg = '${error.code ?? ''} ${error.message}'.toLowerCase();
+    if (error.status == 401 || msg.contains('unauthorized') || msg.contains('owner-required')) return 'auth';
+    if (error.status == 403 || msg.contains('forbidden')) return 'forbidden';
+  }
+  return 'error';
+}
+
+String _officialCardTitle(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
+      'subagent' => L10n.t('子智能体', 'Subagent'),
+      'web-search' => L10n.t('网页搜索与获取', 'Web search & fetch'),
+      'agent-loop' => L10n.t('Agent 循环', 'Agent loop'),
+      'shell' => L10n.t('终端', 'Shell'),
+      'session-log' => L10n.t('会话日志', 'Session log'),
+      _ => '${card['title'] ?? ''}',
+    };
+
+String _officialCardDescription(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
+      'subagent' => L10n.t('委派子任务并聚合结果（只读摘要）', 'Delegate subtasks and aggregate results (read-only summary)'),
+      'web-search' => L10n.t('网页搜索与获取；只显示密钥配置状态（只读摘要）', 'Web search and fetch; only key configuration status is shown (read-only summary)'),
+      'agent-loop' => L10n.t('Agent 运行循环与终止条件（只读摘要）', 'Agent loop and stopping conditions (read-only summary)'),
+      'shell' => L10n.t('命令执行与沙箱偏好（只读摘要）', 'Command execution and sandbox preferences (read-only summary)'),
+      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（只读摘要）', 'Session log upload when using the official model API (read-only summary)'),
+      _ => '${card['description'] ?? ''}',
+    };
+
+String _officialKeyStatusLabel(String status) => switch (status) {
+      'configured' => L10n.t('密钥已配置', 'Key configured'),
+      'unconfigured' => L10n.t('密钥未配置', 'Key not configured'),
+      _ => L10n.t('密钥状态未知', 'Key status unknown'),
+    };
+
+String _officialCardStateLabel(Map<String, dynamic> card) {
+  final id = '${card['id'] ?? ''}';
+  final state = '${card['state'] ?? ''}';
+  if (state == 'desktop_only') return L10n.t('电脑端操作', 'On computer');
+  if (id == 'web-search') {
+    return _officialKeyStatusLabel('${card['keyStatus'] ?? state}');
+  }
+  if (state == 'configured') return L10n.t('密钥已配置', 'Key configured');
+  if (state == 'unconfigured') return L10n.t('密钥未配置', 'Key not configured');
+  if (state == 'unknown') return L10n.t('状态未知', 'Status unknown');
+  return L10n.t('只读', 'Read-only');
+}
+
+class _OfficialBadge extends StatelessWidget {
+  final String label;
+  final Color? color;
+  const _OfficialBadge({required this.label, this.color});
+  @override
+  Widget build(BuildContext context) {
+    final tone = color ?? DshColors.brand(context);
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+      decoration: BoxDecoration(
+        color: tone.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(6),
+      ),
+      child: Text(label, style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: tone)),
+    );
+  }
+}
+
+class _OfficialPluginCardsSection extends StatelessWidget {
+  final Map<String, dynamic>? data;
+  final bool loading;
+  final bool failed;
+  final String? errorKind;
+  final VoidCallback onRetry;
+  final ValueChanged<Map<String, dynamic>> onOpenCard;
+  const _OfficialPluginCardsSection({
+    required this.data,
+    required this.loading,
+    required this.failed,
+    required this.errorKind,
+    required this.onRetry,
+    required this.onOpenCard,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final cards = data?['cards'] is List
+        ? (data!['cards'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : const <Map<String, dynamic>>[];
+    final ink2 = DshColors.ink2(context);
+    return Column(
+      key: const ValueKey('plugin-official-cards'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.fromLTRB(2, 8, 2, 8),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  L10n.t('官方插件配置', 'Official plugin configuration'),
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink2),
+                ),
+              ),
+              _OfficialBadge(label: L10n.t('只读', 'Read-only')),
+            ],
+          ),
+        ),
+        if (loading && data == null)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Row(
+              children: [
+                const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Text(L10n.t('正在读取官方插件配置…', 'Loading official plugin configuration…'), style: TextStyle(fontSize: 12, color: ink2)),
+              ],
+            ),
+          )
+        else if (failed && data == null && (errorKind == 'auth' || errorKind == 'forbidden'))
+          Semantics(
+            liveRegion: true,
+            container: true,
+            child: Container(
+              key: const ValueKey('plugin-official-cards-forbidden'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: DshColors.surface(context),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: DshColors.line(context)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.lock_outline, size: 16, color: ink2),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      errorKind == 'auth'
+                          ? L10n.t('当前连接未通过验证，请重新扫码连接后查看官方插件配置。', 'Authentication failed; reconnect from the QR code to view official plugin configuration.')
+                          : L10n.t('当前连接无权查看官方插件配置。', 'This connection cannot view official plugin configuration.'),
+                      style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          )
+        else if (failed && data == null)
+          Container(
+            key: const ValueKey('plugin-official-cards-unavailable'),
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            decoration: BoxDecoration(
+              color: DshColors.surface(context),
+              borderRadius: BorderRadius.circular(10),
+              border: Border.all(color: DshColors.line(context)),
+            ),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Icon(Icons.lock_outline, size: 16, color: ink2),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    L10n.t('官方插件配置暂不可用（只读）。请在电脑端查看，或重试读取。', 'Official plugin configuration is unavailable (read-only). View it on the computer or retry.'),
+                    style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
+                  ),
+                ),
+                TextButton(
+                  key: const ValueKey('plugin-official-cards-retry'),
+                  onPressed: onRetry,
+                  child: Text(L10n.t('重试官方卡片', 'Retry official cards')),
+                ),
+              ],
+            ),
+          )
+        else if (cards.isEmpty)
+          Text(
+            L10n.t('当前电脑没有可显示官方配置卡片。', 'No official configuration cards are available on this computer.'),
+            style: TextStyle(fontSize: 12, color: ink2),
+          )
+        else ...[
+          if (failed)
+            Container(
+              key: const ValueKey('plugin-official-cards-stale'),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: DshColors.surface(context),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: DshColors.line(context)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(child: Text(L10n.t('官方插件配置刷新失败，显示最近一次摘要。', 'Refreshing official plugin configuration failed; showing the last summary.'), style: TextStyle(fontSize: 12, color: ink2))),
+                  TextButton(
+                    key: const ValueKey('plugin-official-cards-retry'),
+                    onPressed: onRetry,
+                    child: Text(L10n.t('重试', 'Retry')),
+                  ),
+                ],
+              ),
+            ),
+          Container(
+            decoration: BoxDecoration(
+              color: DshColors.surface(context),
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(color: DshColors.line(context)),
+            ),
+            child: Column(
+              children: [
+                for (var i = 0; i < cards.length; i += 1) ...[
+                  if (i > 0) Divider(height: 1, color: DshColors.line(context)),
+                  InkWell(
+                    key: ValueKey('plugin-official-card-${cards[i]['id'] ?? i}'),
+                    borderRadius: BorderRadius.circular(14),
+                    onTap: () => onOpenCard(cards[i]),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 52),
+                      child: Padding(
+                        padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
+                        child: Row(
+                          children: [
+                            Icon(Icons.extension_outlined, size: 18, color: ink2),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(_officialCardTitle(cards[i]), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: DshColors.ink(context))),
+                                  const SizedBox(height: 2),
+                                  Text(_officialCardDescription(cards[i]), style: TextStyle(fontSize: 11.5, height: 1.35, color: ink2)),
+                                  const SizedBox(height: 4),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: [
+                                      _OfficialBadge(
+                                        label: _officialCardStateLabel(cards[i]),
+                                        color: cards[i]['state'] == 'desktop_only' || cards[i]['state'] == 'unknown' ? ink2 : DshColors.brand(context),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Icon(Icons.chevron_right, size: 18, color: ink2),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ),
+        ],
       ],
     );
   }

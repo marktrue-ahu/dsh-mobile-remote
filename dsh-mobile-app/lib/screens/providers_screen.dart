@@ -5,13 +5,13 @@ import 'package:flutter/material.dart';
 import '../api.dart';
 import '../l10n.dart';
 import '../store.dart';
+import 'dsh_settings_center_screen.dart';
 import '../theme.dart';
 
 /// Phase 2：统一打开「模型提供商」管理页（设置页与模型弹层共用入口）。
 void openProviders(BuildContext context, AppStore store) {
-  Navigator.of(context).push(
-    MaterialPageRoute(builder: (_) => ProvidersScreen(store: store)),
-  );
+  // #263 A1：旧模型提供商入口统一收口到 DSH 设置中心 → 模型分区；不再打开第二套独立页面。
+  openDshSettingsCenter(context, store, initialSection: DshSettingsSection.models);
 }
 
 class ProvidersScreen extends StatefulWidget {

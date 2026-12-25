@@ -20,7 +20,7 @@ import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
 import '../api.dart';
-import 'providers_screen.dart';
+import 'dsh_settings_center_screen.dart';
 import 'sheets.dart' show askDangerConfirm;
 import '../widgets/team_mode_switch.dart';
 
@@ -65,7 +65,7 @@ Future<void> showModelPermissionDrawer(
             ? null
             : () {
                 Navigator.of(sheetCtx).pop();
-                openProviders(hostContext, store);
+                openDshSettingsCenter(hostContext, store, initialSection: DshSettingsSection.models);
               },
       ),
     ),

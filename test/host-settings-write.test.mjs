@@ -3991,7 +3991,12 @@ test("T11 目录严格校验与 llm-providers：GET 不返回 apiKeyRef；目录
 		assert.equal(res.status, 200, res.raw);
 		const row = res.body.providers.find((item) => item.id === "deepseek-official");
 		assert.equal(row.keyConfigured, true);
-		assert.equal(row.keyWritable, true);
+		assert.equal(row.keyStatus, "configured");
+		// #263 A1 只读：keyWritable 不得由 credentials.info.writable 推导为 true；内部 settings 路径不进 DTO。
+		assert.equal(row.keyWritable, false);
+		assert.equal(Object.hasOwn(row, "settingsNs"), false, "GET 不得返回内部 settingsNs");
+		assert.equal(Object.hasOwn(row, "settingsPath"), false, "GET 不得返回内部 settingsPath");
+		assert.equal(row.baseURL, "https://api.deepseek.com");
 		assert.equal(Object.hasOwn(row, "apiKeyRef"), false, "GET 不得返回引用名");
 		for (const item of res.body.providers) assert.equal(Object.hasOwn(item, "apiKeyRef"), false);
 		assert.equal(res.raw.includes(refSentinel), false, "响应不得含 ref 哨兵");

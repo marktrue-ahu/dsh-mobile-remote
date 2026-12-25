@@ -352,4 +352,261 @@ void main() {
     expect(find.text('包名'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+  testWidgets('#263 A1 官方插件配置卡片：只读摘要/顺序/密钥仅状态/弹层/失败降级；320dp+2.0x+深色', (tester) async {
+    final store = await makeStore();
+    Future<Map<String, dynamic>> cards() async => {
+          'ok': true,
+          'available': true,
+          'cards': [
+            {'id': 'subagent', 'title': '子智能体', 'description': '委派子任务并聚合结果', 'state': 'read_only', 'readOnly': true},
+            {'id': 'web-search', 'title': '网页搜索与获取', 'description': '为 Agent 提供网页搜索与抓取', 'state': 'configured', 'readOnly': true, 'keyStatus': 'configured'},
+            {'id': 'agent-loop', 'title': 'Agent 循环', 'description': 'Agent 运行循环与终止条件', 'state': 'read_only', 'readOnly': true},
+            {'id': 'shell', 'title': '终端', 'description': '命令执行与沙箱偏好', 'state': 'read_only', 'readOnly': true},
+            {'id': 'session-log', 'title': '会话日志', 'description': '使用官方模型 API 时的会话日志上传', 'state': 'read_only', 'readOnly': true},
+          ],
+        };
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      theme: DshTheme.dark(),
+      home: MediaQuery(
+        data: const MediaQueryData(size: Size(320, 640), textScaler: TextScaler.linear(2.0)),
+        child: PluginInventoryScreen(
+          store: store,
+          loader: () async => supported([plugin('dsh-example')]),
+          officialCardsLoader: cards,
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards')), findsOneWidget);
+    for (final id in ['subagent', 'web-search', 'agent-loop', 'shell', 'session-log']) {
+      expect(find.byKey(ValueKey('plugin-official-card-$id')), findsOneWidget);
+    }
+    expect(find.text('密钥已配置'), findsWidgets);
+    expect(find.byType(TextField), findsNothing);
+    expect(tester.takeException(), isNull);
+    final web = find.byKey(const ValueKey('plugin-official-card-web-search'));
+    await tester.ensureVisible(web);
+    await tester.pumpAndSettle();
+    await tester.tap(web);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('plugin-official-card-dialog')), findsOneWidget);
+    expect(find.textContaining('只读摘要'), findsWidgets);
+    expect(find.text('密钥已配置'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+
+    // 官方卡片失败不阻塞插件清单，并明确只读/电脑端操作降级
+    await tester.pumpWidget(MaterialApp(
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async => supported([plugin('dsh-example')]),
+        officialCardsLoader: () async => throw ApiException('boom', status: 503),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards-unavailable')), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-cards')), findsOneWidget);
+    expect(find.text('dsh-example', findRichText: true), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('#263 A1 复核：Web Search 密钥三态不显示使用默认；失败可重试且不清空已有卡片；英文 L10n', (tester) async {
+    final store = await makeStore();
+    var cardCalls = 0;
+    final cards = [
+      {'id': 'web-search', 'title': '网页搜索与获取', 'description': 'x', 'state': 'unconfigured', 'readOnly': true, 'keyStatus': 'unconfigured'},
+      {'id': 'shell', 'title': '终端', 'description': 'x', 'state': 'read_only', 'readOnly': true},
+    ];
+    Future<Map<String, dynamic>> loader() async {
+      cardCalls += 1;
+      if (cardCalls == 1 || cardCalls == 3) throw ApiException('boom', status: 503);
+      if (cardCalls == 5) throw ApiException('unauthorized', status: 401, code: 'unauthorized');
+      return {'ok': true, 'available': true, 'cards': cards};
+    }
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      theme: DshTheme.light(),
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async => supported([plugin('dsh-example')]),
+        officialCardsLoader: loader,
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards-unavailable')), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-cards-retry')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-cards-retry')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget);
+    expect(find.textContaining('密钥未配置'), findsWidgets);
+    expect(tester.takeException(), isNull, reason: 'unconfigured 卡片阶段溢出');
+    expect(find.textContaining('使用默认'), findsNothing);
+    expect(find.textContaining('密钥状态未知'), findsNothing);
+
+    // 刷新失败：保留已有卡片并显示重试，不清空
+    await tester.tap(find.byKey(const ValueKey('plugin-refresh')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cardCalls, 3);
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget, reason: '刷新失败不得清空已有官方卡片');
+    expect(find.byKey(const ValueKey('plugin-official-cards-stale')), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-cards-retry')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-cards-retry')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards-stale')), findsNothing);
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget);
+
+    // Web Search 弹层只显示一个密钥状态药丸（不与额外重复）
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-web-search')));
+    await tester.pumpAndSettle();
+    final dialog = find.byKey(const ValueKey('plugin-official-card-dialog'));
+    expect(dialog, findsOneWidget);
+    expect(find.descendant(of: dialog, matching: find.text('密钥未配置')), findsOneWidget, reason: '弹层密钥药丸去重');
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+    await tester.pumpAndSettle();
+
+    // 401 刷新：清空卡片并显示权限态（不是普通 stale/retry）
+    await tester.tap(find.byKey(const ValueKey('plugin-refresh')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cardCalls, 5);
+    expect(find.byKey(const ValueKey('plugin-official-cards-forbidden')), findsOneWidget);
+    expect(find.textContaining('重新扫码'), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsNothing, reason: '401 必须清空旧卡片');
+    expect(find.byKey(const ValueKey('plugin-official-cards-stale')), findsNothing);
+    expect(find.byKey(const ValueKey('plugin-official-cards-retry')), findsNothing);
+
+    // unknown 三态：状态未知，不是未配置/使用默认
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async => supported([plugin('dsh-example')]),
+        officialCardsLoader: () async => {
+          'ok': true, 'available': true,
+          'cards': [
+            {'id': 'web-search', 'state': 'unknown', 'keyStatus': 'unknown', 'readOnly': true},
+          ],
+        },
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull, reason: 'unknown 卡片阶段溢出');
+    expect(find.textContaining('密钥状态未知'), findsWidgets);
+    expect(find.textContaining('密钥未配置'), findsNothing);
+    expect(find.textContaining('使用默认'), findsNothing);
+
+    // 英文 L10n
+    final enStore = await makeStore();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      home: MediaQuery(
+        data: const MediaQueryData(size: Size(390, 844)),
+        child: PluginInventoryScreen(
+          store: enStore,
+          loader: () async => supported([plugin('dsh-example')]),
+          officialCardsLoader: () async => {
+            'ok': true, 'available': true,
+            'cards': [
+              {'id': 'subagent', 'state': 'read_only', 'readOnly': true},
+              {'id': 'web-search', 'state': 'configured', 'keyStatus': 'configured', 'readOnly': true},
+            ],
+          },
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Official plugin configuration'), findsOneWidget);
+    expect(find.text('Subagent'), findsOneWidget);
+    expect(find.text('Web search & fetch'), findsOneWidget);
+    expect(find.textContaining('Key configured'), findsWidgets);
+    expect(find.textContaining('子智能体'), findsNothing);
+    expect(find.textContaining('只读'), findsNothing);
+    expect(tester.takeException(), isNull, reason: '英文阶段溢出');
+  });
+
+  testWidgets('#263 A1 三轮：英文 320dp/2.0x 官方卡片不溢出且无中文；插件错误横幅在官方卡片前', (tester) async {
+    final store = await makeStore();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      theme: DshTheme.dark(),
+      home: MediaQuery(
+        data: const MediaQueryData(size: Size(320, 640), textScaler: TextScaler.linear(2.0)),
+        child: PluginInventoryScreen(
+          store: store,
+          loader: () async => supported([plugin('dsh-example')]),
+          officialCardsLoader: () async => {
+            'ok': true, 'available': true,
+            'cards': [
+              {'id': 'subagent', 'state': 'read_only', 'readOnly': true},
+              {'id': 'web-search', 'state': 'unknown', 'keyStatus': 'unknown', 'readOnly': true},
+            ],
+          },
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Official plugin configuration'), findsOneWidget);
+    expect(find.text('Subagent'), findsOneWidget);
+    expect(find.text('Web search & fetch'), findsOneWidget);
+    expect(find.textContaining('Key status unknown'), findsWidgets);
+    expect(find.textContaining('子智能体'), findsNothing);
+    expect(find.textContaining('密钥状态未知'), findsNothing);
+    expect(tester.takeException(), isNull, reason: '英文 320dp/2.0x 不得溢出');
+  });
+
+  testWidgets('#263 A1 三轮：插件错误/状态横幅位于官方卡片之前', (tester) async {
+    final store = await makeStore();
+    var inventoryCalls = 0;
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async {
+          inventoryCalls += 1;
+          if (inventoryCalls > 1) throw ApiException('list down', status: 503);
+          return supported([plugin('dsh-example')]);
+        },
+        officialCardsLoader: () async => {
+          'ok': true, 'available': true,
+          'cards': [
+            {'id': 'shell', 'state': 'read_only', 'readOnly': true},
+            {'id': 'web-search', 'state': 'configured', 'keyStatus': 'configured', 'readOnly': true},
+          ],
+        },
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-card-shell')), findsOneWidget);
+    // 刷新清单失败：保留旧清单 + 错误横幅；官方卡片仍成功读取
+    await tester.tap(find.byKey(const ValueKey('plugin-refresh')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final errorBanner = find.textContaining('下面可能不是最新清单');
+    expect(errorBanner, findsOneWidget);
+    final cards = find.byKey(const ValueKey('plugin-official-cards'));
+    expect(cards, findsOneWidget);
+    expect(tester.getTopLeft(errorBanner).dy, lessThan(tester.getTopLeft(cards).dy), reason: '错误/状态横幅必须排在官方卡片之前');
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const ValueKey('plugin-official-card-web-search')), matching: find.textContaining('密钥已配置')), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
 }

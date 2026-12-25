@@ -583,3 +583,47 @@
 | 可访问性/响应式/PopScope | issue246 新增 422 错误 liveRegion 祖先、横幅文本 liveRegion、错误字段自动聚焦、字段 Semantics 含当前值/来源、弹层焦点进入；320dp+2.0x+深色冲突/密钥确认弹层与 1.5x 确认无溢出；`handlePopRoute` 系统返回放弃确认/保存中提示；确认过期文案测试。 |
 | G2 徽标回落/审计设备 | issue249 新增缺 writable 回落 anyWrite（顶部+行级）与 anyWrite=false 只读；行级投影失败/非 live/专用只读及顶部部分不可用；审计 deviceAlias 显示/缺失诚实占位；issue245 模型 nullable writable/deviceAlias 白名单。 |
 | 真机边界 | 仍无真机/真实宿主/真实键盘/TalkBack/系统字体环境；S01–S21 与 K01–K09 继续如实未验证，无落盘真机截图，不伪造通过。 |
+
+### 6.12 #263 A1 DSH 设置中心（只读壳/只读页/旧入口收口/高级降级）
+
+| 项目 | 证据 |
+|---|---|
+| 宿主只读投影 | `test/dsh-settings-center.test.mjs`：5 端点未鉴权 401 / POST 405 / no-store；账户（未登录/缺服务/资料余额独立失败/owner 403/脱敏不泄漏 token/links）；远程（公开 URL 清洗 userinfo/query/hash、loopback、不支持/owner 403、不泄漏登录链接/ticket）；通用（默认权限/代码工作视图/Session Log/DSH 版本、不可读 desktop-only、不泄漏 namespace/字段）；官方插件卡片（固定顺序、密钥仅状态、无 ref/值/settings、失败 unknown、无 settings desktop_only）；Agent 预设（内置/自定义/default/broken 布尔、组合 YAML、not-found/非法 id/缺能力）；只读限流 429+retry-after。`test/endpoint-registration.test.mjs` 登记表保持绿。 |
+| 中心壳/导航 | `dsh-mobile-app/test/issue263_dsh_settings_center_test.dart`：5 标签横向滚动/默认模型/记住上次分区；AppBar 插件与通用「插件」行同一 fake Plugins 页；App 设置只保留 DSH 设置中心，旧「电脑端设置/默认权限预设/默认 Agent 预设/模型提供商」不出现；`issue155_settings_tabs_test` 更新（默认配置卡移除后的对话 Tab 顺序）；`issue106_host_settings_view_test` 更新（入口 → 中心；旧 v2 编辑器不再由 App 设置直达）；`issue189_composer_drawer_test` 模型弹层调用点回归。 |
+| 只读页面状态 | issue263：模型排序/key 状态/折叠未配置/详情模型与高级只读/空/404 旧宿主/离线/目录缺失/无 apiKeyRef/明文/baseURL query；Agent 内置自定义/默认/异常/查看配置/空/不支持/离线/组合失败/无设为默认；账户未登录/已登录/独立失败/不可用/403/无登录按钮；通用行/空/错误/无 namespace；远程地址/loopback/不支持/电脑端操作行。 |
+| 高级/审计与 Plugins 回归 | issue263：通用 → 通用设置编辑器（HostSettingsV2Screen）、修改记录（HostSettingsAuditScreen）；Plugins 官方卡片：`issue145_plugin_inventory_test` 新增只读摘要/顺序/密钥状态/弹层/失败降级/320dp+2.0x+深色；既有 issue145/146/147/153/174/175 插件清单/安装/更新/卸载/启停/保护/市场回归（issue146 320/1.5x 用例适配卡片置顶后滚动）。 |
+| 响应式/真机边界 | issue263 320dp+2.0x+深色 5 分区切换无溢出；无真机/真实宿主/真实键盘/TalkBack/系统字体，A1 真机截图/D01–D12 与 S/K 项未验证，不伪造通过；模型/预设写（#264/#259）与官方卡片写/entry 启停未实现（后续）。 |
+
+### 6.13 #263 A1 复核修复回归
+
+| 复核项 | 测试证据 |
+|---|---|
+| 组合 YAML/截断/预设列表 | `test/dsh-settings-center.test.mjs`：哨兵 condition/rawYaml/非法模块路径/内部地址不出现在安全摘要；broken 无内容；compositionInventory 缺失不 fallback 原始 YAML；UTF-8 字节截断 ≤32KiB 无替代字符；120 条列表 100 条上限保留默认项、`truncated`；<100 全量。 |
+| 模型 DTO/密钥三态/账户并行 | 同文件：`llm-providers` 无 settingsNs/settingsPath/apiKeyRef、baseURL 去 query/userinfo、keyWritable 恒 false、configured/unconfigured/unknown 三态与部分失败；账户 profile/balance 并行启动（deferred 验证）、状态 unknown、邮箱/手机号脱敏；`host-settings-write` T11 断言更新为 keyWritable=false/无内部路径。 |
+| Web Search 卡片 | 同文件：configured/unconfigured/unknown 三态（unconfigured 不返回「使用默认」），credential describe 抛错为 unknown；`issue145_plugin_inventory_test` 复核测试：未配置/未知药丸、失败重试不清空已有卡片、英文标题/描述/状态。 |
+| App 刷新/错误/响应式 | `issue263_dsh_settings_center_test.dart`：401/403 清旧账户快照并显示权限；5xx 保留旧快照并 stale；SocketException/ClientException/TimeoutException/FormatException/ApiException(200/500/403/404) 分类；模型 catalog 独立失败/旧 catalog stale/403 清 provider/模型数 unknown；组合截断禁复制/异常/404；记住分区不预加载 Models + 320dp/2.0x 选中标签滚入；英文 L10n 空/旧宿主/离线；ink2 对比度、48dp 折叠行、AlwaysScrollableScrollPhysics、liveRegion 断言。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
+
+### 6.14 #263 A1 第三轮复核回归
+
+| 复核项 | 证据 |
+|---|---|
+| 组合不可复制/不可选择 | `issue263_dsh_settings_center_test`：截断时 `SelectableText` 不存在、内容为普通 `Text`、复制按钮禁用；正常时保留 `SelectableText`。 |
+| 账户权限/null | `test/dsh-settings-center.test.mjs`：profile/balance owner-required/forbidden → 403 且不返回另一部分快照；profile null + 重新 getState → signed-out；balance null 且仍 credential-stored → 403 丢弃旧资料；`getState` owner 403 既有。 |
+| 组合权限/普通异常 | 同文件：`compositionInventory` owner-required → 403 `agent-presets-forbidden`；普通异常 → 503 `agent-preset-read-failed`；404/405 旧宿主与 not-found 既有。 |
+| Web Search 两凭据聚合 | 同文件：configured+throw → configured；false+throw → unknown；缺引用 → unknown；both false → unconfigured；既有 configured/unconfigured/unknown 卡片测试。 |
+| 通用英文行 | 同文件 `?locale=en`：title/value 英文、中文权限名回退 ID、全部 rows 无中文；`issue263` 英文非空 rows 断言。 |
+| baseURL only origin | 同文件模型 DTO 测试：`https://user:pass@api.one.example/secret-path-SENTINEL?...` → `https://api.one.example`，path/query/userinfo 哨兵均不出现；`issue263` 详情不显示 path。 |
+| FiberState 数值 | 同文件：2→active、0→pending、5→unloading，99 不输出 state/unknown；字符串兼容既有 fixture。 |
+| 预设 >1000 | 同文件：1200 条、默认在第 1100 条 → 100 条含默认项、`truncated:true`；`issue263` `truncated:true` 显示「部分预设未显示…」。 |
+| 插件刷新权限/英文/顺序 | `issue145_plugin_inventory_test`：401 刷新清空卡片并显示 forbidden 权限态（无 stale/retry）；弹层密钥药丸唯一；英文 320dp/2.0x 无溢出无中文；插件错误横幅 y 坐标在官方卡片之前；既有三态/重试不清卡/英文 390 断言。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
+
+### 6.15 #263 A1 第四轮小修回归
+
+| 复核项 | 证据 |
+|---|---|
+| 通用设置真实 locale | `issue263_dsh_settings_center_test.dart`：真实 `Api` + `MockClient` + `ApiDshSettingsCenterDataSource`，请求断言 `/api/dsh-settings/general?locale=en`，渲染英文 `Show code work view`/`On`/`Current version`，无中文旧行；host `dsh-settings-center.test.mjs` 已有 `?locale=en` rows 无中文用例。 |
+| 英文 320dp/2.0x/深色模型行 | 同文件：`L10n.lang='en'` + 320×640 + 2.0x + 深色，provider 含 configured/unknown，断言 `API key configured`/`API key status unknown`、无中文、无溢出（`_CenterRow` trailing Flexible）；滚动到行后断言。 |
+| 账户 401 刷新 | 同文件：401 刷新清空旧资料并显示重新扫码态，无 stale/假重试；既有 403 清除/5xx 保留用例保持。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
