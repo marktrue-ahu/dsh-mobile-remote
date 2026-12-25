@@ -1,6 +1,6 @@
 # 移动端宿主设置采用原生 schema 动态表单，不内嵌桌面 Web
 
-状态：已接受（2026-12-22，GitLab #231；契约与交互草案见 #231 note 4959 / 4964）。补充 [ADR 0017](0017-host-compatibility-by-capability-probing.md) 的宿主能力探测边界与 [ADR 0039](0039-repo-layout-boundaries.md) 的目录边界；不改变现有只读 `/m/api/host-settings` 的兼容承诺。
+状态：已接受（2026-12-22，GitLab #231；契约与交互草案见 #231 note 4959 / 4964）。补充 [ADR 0017](0017-host-compatibility-by-capability-probing.md) 的宿主能力探测边界与 [ADR 0039](0039-repo-layout-boundaries.md) 的目录边界；不改变现有只读 `/m/api/host-settings` 的兼容承诺。**决策 1「对齐对象是配置能力，不是桌面页面结构」由 [ADR 0051](0051-mobile-settings-center-web-ia.md) 部分取代（2026-12-25，GitLab #262）；决策 2–4 继续有效，原文保留。**
 
 ## 背景
 
