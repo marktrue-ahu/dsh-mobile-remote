@@ -1361,7 +1361,8 @@ String _safeBaseUrl(Object? raw) {
   if (text.isEmpty) return '';
   final uri = Uri.tryParse(text);
   if (uri == null || (uri.scheme != 'http' && uri.scheme != 'https') || uri.host.isEmpty) return '';
-  return uri.replace(userInfo: '', query: '', fragment: '').toString();
+  // 只读展示不需要路径：仅显示 origin（scheme+host+port），避免旧宿主/原始 baseURL 泄漏 path。
+  return uri.origin;
 }
 
 bool _isDeepSeekAccount(Map<String, dynamic> provider) => provider['id'] == 'deepseek-account';
@@ -1875,6 +1876,14 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               icon: Icons.cloud_off_outlined,
             ),
           ],
+          if (data['truncated'] == true) ...[
+            const SizedBox(height: 8),
+            _CenterBanner(
+              key: const ValueKey('dsh-agent-presets-truncated'),
+              text: L10n.t('部分预设未显示，请到电脑端查看完整列表。', 'Some presets are hidden; view the full list on the computer.'),
+              icon: Icons.info_outline,
+            ),
+          ],
           const SizedBox(height: 10),
           _CenterBanner(
             text: L10n.t('当前版本暂不支持在手机上修改默认预设；请在电脑端选择。', 'Changing the default preset on the phone is not supported in this version; select it on the computer.'),
@@ -2037,6 +2046,8 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
     final data = _data ?? const <String, dynamic>{};
     final content = '${data['content'] ?? ''}';
     final compositionAvailable = data['compositionAvailable'] == true;
+    // copyAllowed==false / truncated（含 broken 状态）时不得使用 SelectableText，避免系统选择菜单绕过复制禁用。
+    final compositionSelectable = data['truncated'] != true && data['copyAllowed'] != false && data['broken'] != true;
     final title = '${data['name'] ?? widget.presetName}'.trim().isEmpty ? widget.presetName : '${data['name'] ?? widget.presetName}';
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
@@ -2126,7 +2137,7 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
                         ),
                       ],
                       const SizedBox(height: 8),
-                      _buildSummary(context, content),
+                      _buildSummary(context, content, selectable: compositionSelectable),
                     ] else ...[
                       if (data['redactedRows'] is num && (data['redactedRows'] as num) > 0) ...[
                         _CenterBanner(
@@ -2136,14 +2147,16 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
                         ),
                         const SizedBox(height: 8),
                       ],
-                      _buildSummary(context, content),
+                      _buildSummary(context, content, selectable: compositionSelectable),
                     ],
                   ],
                 ),
     );
   }
 
-  Widget _buildSummary(BuildContext context, String content) {
+  Widget _buildSummary(BuildContext context, String content, {required bool selectable}) {
+    final style = TextStyle(fontSize: 12, height: 1.5, fontFamily: 'monospace', color: DshColors.ink(context));
+    final text = content.isEmpty ? L10n.t('（空配置）', '(empty composition)') : content;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(12),
@@ -2154,11 +2167,9 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
       ),
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
-        child: SelectableText(
-          content.isEmpty ? L10n.t('（空配置）', '(empty composition)') : content,
-          key: const ValueKey('dsh-agent-composition-content'),
-          style: TextStyle(fontSize: 12, height: 1.5, fontFamily: 'monospace', color: DshColors.ink(context)),
-        ),
+        child: selectable
+            ? SelectableText(text, key: const ValueKey('dsh-agent-composition-content'), style: style)
+            : Text(text, key: const ValueKey('dsh-agent-composition-content'), softWrap: false, style: style),
       ),
     );
   }

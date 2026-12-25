@@ -644,7 +644,7 @@
 ```json
 { "ok": true, "providers": [
   { "id": "deepseek-official", "name": "DeepSeek", "dormant": false,
-    "baseURL": "https://api.deepseek.com/",
+    "baseURL": "https://api.deepseek.com",
     "keyStatus": "configured", "keyConfigured": true, "keyWritable": false,
     "catalogModels": [{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro"}] },
   { "id": "anthropic", "name": "anthropic", "dormant": true, "baseURL": null,
@@ -2279,7 +2279,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 - `GET /m/api/dsh-settings/account?locale=zh|en`：读取 `deepseekAccount`（或旧名 `account`）`getState/getProfile/getBalance`；缺失服务 → 200 `{available:false,reason:"account-unavailable"}`；owner/forbidden → 403 `account-forbidden`；未登录 → `{available:true,signedIn:false,status:"signed-out"}`；已登录 → `profileStatus/profile`（仅 name/contact/合法 http(s) avatarUrl，去 query/fragment/userinfo）、`balanceStatus/balance`（wallets/bonusWallets 仅 CNY/USD + 十进制字符串）；资料与余额失败独立，不返回 token/links/links 字段；资料失败不显示 0 余额。
 - `GET /m/api/dsh-settings/remote`：读取 `remoteConnection.status(null)`；缺失 → 200 `{available:false,reason:"remote-connection-unavailable"}`；owner/forbidden → 403 `remote-connection-forbidden`；成功仅返回 `url`（清洗 userinfo/query/fragment，仅 http/https）、`loopbackOnly`、`availability`（available/unreachable-host/untrusted-host/unavailable）、`loginUrlAllowed` 布尔；绝不返回 ticket/loginUrl/二维码/令牌/查询串；loopback 地址仅供 App 以「仅本机可用」文案表达，不显示地址。
-- `GET /m/api/dsh-settings/general`：返回手机适用只读行 `rows:[{id,group,title,value,status,readOnly}]`：`default-permission`（`permissionPresets.defaultSettings().defaultPreset` + 名称）、`code-work-view`（`ui-settings.enabled` 布尔 → 已开启/已关闭）、`session-log-upload`（`session-log-deepseek.enabled` 布尔）、`dsh-version`（运行时版本）。不可读/缺服务 → `status:"desktop-only"`/`value:null`；不输出 namespace/字段路径/任意配置值。
+- `GET /m/api/dsh-settings/general?locale=zh|en`：返回手机适用只读行（英文 locale 的 row title 与 On/Off 等 value 均本地化，不固定中文；中文权限名在英文模式回退为安全 ID/已知英文名） `rows:[{id,group,title,value,status,readOnly}]`：`default-permission`（`permissionPresets.defaultSettings().defaultPreset` + 名称）、`code-work-view`（`ui-settings.enabled` 布尔 → 已开启/已关闭）、`session-log-upload`（`session-log-deepseek.enabled` 布尔）、`dsh-version`（运行时版本）。不可读/缺服务 → `status:"desktop-only"`/`value:null`；不输出 namespace/字段路径/任意配置值。
 - `GET /m/api/dsh-settings/plugin-cards`：固定官方卡片顺序 `subagent / web-search / agent-loop / shell / session-log`；按 `settings` 对应命名空间是否存在决定 `state`（`read_only` / `desktop_only`；Web Search 为 `configured`/`unconfigured`/`unknown`）；Web Search 仅通过 `web-deepseek-api` 的 `searchApiKeyEnv/fetchApiKeyEnv` 调 `credentials.describe` 得到 `keyStatus: configured|unconfigured|unknown`，`describe` 失败/无 ref 保持 unknown，不伪造；不返回 namespace/ref/值/掩码/环境变量名；无 settings 时全部 `desktop_only`。
 - `GET /m/api/dsh-settings/agent-presets`：`agentPresets.remoteExportList()`（或 `list()` + `defaultId`）→ `{available,defaultId,canRead,truncated,presets:[{id,name,description,isDefault,broken(boolean),builtin(boolean)}]}`；100 条上限始终保留默认项；`broken` 仅布尔、不返回诊断原文/路径；内置判定仅 `standard/chat/ptc/minimal/cordis`。`?id=<preset>` 只读安全组合摘要：见 §6.42（`compositionInventory` 白名单字段，绝不复制原始 YAML/condition/配置值/路径；UTF-8 32KiB 截断、broken/不可用关闭内容与复制；非法 id 400；not-found 404）；不提供写/设默认。
 - 旧路由保持：`GET /llm-providers` 仍只读（无 `apiKeyRef`/settingsNs/settingsPath，baseURL 清洗，keyStatus 三态，keyWritable 恒 false；见 §6.42）、`POST /llm-providers` 与 `/probe` 仍 409 `dedicated-write-disabled`；旧 `/host-settings/v2` 写/审计/专用页目录校验保持；`/dsh-settings/plugin-cards` 只做显示级读取，不开放通用写/跨 namespace 写。
@@ -2308,3 +2308,16 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - **模型/预设负载与缓存**：模型页 catalog 加载/刷新异步，不阻塞 provider 列表；catalog 失败保留旧 catalog 并标 `dsh-models-catalog-stale`，provider 列表仍可用；provider 刷新 401/403 清 provider+catalog（含 catalog 鉴权竞态），离线/5xx 保留旧数据并标 stale；模型数优先 provider 自带非空列表，否则目录匹配非空计数，否则未知；provider 列表首次/刷新不再被 catalog 等待拖住。Agent 预设组合/列表使用 `canRead = compositionInventory 可用`，不再依赖 `readDocument`。
 - **Web Search 卡片三态**：`plugin-cards` web-search 返回 `state/keyStatus = configured|unconfigured|unknown`（不再用 default 表示未配置）；App 显示「密钥已配置/密钥未配置/密钥状态未知」，不再出现「使用默认」矛盾药丸；`desktop_only` 仍「电脑端操作」。
 - **UI 复核**：首屏读取记住分区前不预加载 Models（默认分区待偏好读取完成/显式 initialSection），选中标签 `ensureVisible` 在恢复后滚入视口；标签 Semantics 采用容器 + `ExcludeSemantics` 避免重复播报、`inMutuallyExclusiveGroup`/selected；错误/空/状态横幅 liveRegion；未配置折叠行最小 48dp；所有页面列表底部 SafeArea、ListView `AlwaysScrollableScrollPhysics`（短列表可下拉）；模型/状态说明改用 ink2（不使用低对比 ink3）；通用→插件行不再标整页「只读」，改为「管理」并说明官方卡片只读、插件管理可用；Plugins 页面操作/结果/警告/错误/部分失败/保护/重启横幅排在官方卡片之前；官方卡片加载失败可重试且不清空已有卡片（旧卡片+stale 提示）；官方卡片标题/描述/状态与中心全部新增文案走 L10n（zh/en）。
+
+### 6.43 #263 A1 第三轮复核修复（backend-architect-19 / ui-designer-6）
+
+- **不可复制即不可选择**：组合摘要 `copyAllowed == false` 或 `truncated == true` 时，App 使用普通 `Text` 而非 `SelectableText`，避免通过系统选择菜单绕过复制禁用；`copyAllowed == true` 且未截断才可选中复制。测试断言截断页无 `SelectableText`。
+- **账户权限与 null 映射**：`getProfile`/`getBalance` 的 rejected 错误或 fulfilled 结果包含 `owner-required|forbidden|unauthorized|permission-denied` 等权限语义时，整个 `/dsh-settings/account` 返回 **403 `account-forbidden`**（不降级为 200 `profileStatus:"failed"`，不返回已读出的另一部分快照）；`getProfile`/`getBalance` 返回 `null`（授权/登录变化）时重新调用 `getState()`：变为未登录 → 200 `signed-out/unknown`；仍为 `credential-stored` → 403 `account-forbidden` 丢弃本次快照；禁止沿用旧登录态。方法缺失用内部 sentinel，不当作 null。
+- **组合权限错误**：`compositionInventory()`（及预设列表 `remoteExportList()/list()`）权限错误 → 403 `agent-presets-forbidden`；普通异常 → 503 `agent-preset-read-failed` / `agent-presets-unavailable`；旧宿主 404/405 仍为 unsupported；`agent-preset-not-found` 404 仍为预设不存在/删除。
+- **Web Search 两凭据聚合**：任一凭据 `configured === true` → `configured`；两项均可判定且均为 false → `unconfigured`；任一查询失败、字段缺失、引用缺失或返回非布尔 → `unknown`（绝不把部分失败误报为未配置）；state 与 keyStatus 同步。
+- **官方卡片刷新权限**：App `_officialCards` 刷新遇 401/403 清空并显示 `plugin-official-cards-forbidden` 权限态（不显示旧卡、不显示 stale/retry）；普通失败保留旧卡并标 `plugin-official-cards-stale` + 重试；初始普通失败显示 unavailable + 重试；`_officialCardsErrorKind` 区分 auth/forbidden/error。Web Search 弹层只保留一个密钥状态药丸（去重）。
+- **通用设置英文行**：`/dsh-settings/general?locale=en` 返回英文 title/value（Default session permission / Show code work view / Upload session log with official model API / Current version / On / Off）；中文权限名回退安全 ID/已知英文名；英文 rows 断言无中文。
+- **模型 baseURL 仅 origin**：`dshSettingsSafeBaseUrl` 与 App `_safeBaseUrl` 均只返回 `origin`（scheme+host+port），禁止 userinfo/query/fragment/任意 path；补充 path 哨兵测试。
+- **FiberState 数值映射**：DSH 真实 `FiberState` 为 0–5；`dshSettingsFiberState` 白名单映射 `0 pending / 1 loading / 2 active / 3 failed / 4 disposed / 5 unloading`，字符串仅兼容已知值；其他数字/字符串不输出 `state`，不原样输出任意值。测试用真实数值 fixture（0/2/5/99）。
+- **预设列表默认项不丢**：列表扫描不再截断前 1000 条；100 条上限始终保留默认项，`truncated` 标明；App 预设列表在 `truncated == true` 时显示 `dsh-agent-presets-truncated`「部分预设未显示，请到电脑端查看完整列表。」；测试用 1200 条、默认项位于 1100 验证。
+- **测试/文档**：新增第三轮 host 测试（账户权限/null、组合权限/普通异常、英文通用、Web Search 三态组合、数值 FiberState、>1000 预设）；App 新增/更新（不可选择/复制、truncated 提示、英文非空通用行、401 清卡权限态、弹层去重、英文 320dp/2.0x、插件横幅顺序）；docs/03/05/07/02 同步。

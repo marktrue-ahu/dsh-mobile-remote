@@ -603,3 +603,18 @@
 | Web Search 卡片 | 同文件：configured/unconfigured/unknown 三态（unconfigured 不返回「使用默认」），credential describe 抛错为 unknown；`issue145_plugin_inventory_test` 复核测试：未配置/未知药丸、失败重试不清空已有卡片、英文标题/描述/状态。 |
 | App 刷新/错误/响应式 | `issue263_dsh_settings_center_test.dart`：401/403 清旧账户快照并显示权限；5xx 保留旧快照并 stale；SocketException/ClientException/TimeoutException/FormatException/ApiException(200/500/403/404) 分类；模型 catalog 独立失败/旧 catalog stale/403 清 provider/模型数 unknown；组合截断禁复制/异常/404；记住分区不预加载 Models + 320dp/2.0x 选中标签滚入；英文 L10n 空/旧宿主/离线；ink2 对比度、48dp 折叠行、AlwaysScrollableScrollPhysics、liveRegion 断言。 |
 | 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
+
+### 6.14 #263 A1 第三轮复核回归
+
+| 复核项 | 证据 |
+|---|---|
+| 组合不可复制/不可选择 | `issue263_dsh_settings_center_test`：截断时 `SelectableText` 不存在、内容为普通 `Text`、复制按钮禁用；正常时保留 `SelectableText`。 |
+| 账户权限/null | `test/dsh-settings-center.test.mjs`：profile/balance owner-required/forbidden → 403 且不返回另一部分快照；profile null + 重新 getState → signed-out；balance null 且仍 credential-stored → 403 丢弃旧资料；`getState` owner 403 既有。 |
+| 组合权限/普通异常 | 同文件：`compositionInventory` owner-required → 403 `agent-presets-forbidden`；普通异常 → 503 `agent-preset-read-failed`；404/405 旧宿主与 not-found 既有。 |
+| Web Search 两凭据聚合 | 同文件：configured+throw → configured；false+throw → unknown；缺引用 → unknown；both false → unconfigured；既有 configured/unconfigured/unknown 卡片测试。 |
+| 通用英文行 | 同文件 `?locale=en`：title/value 英文、中文权限名回退 ID、全部 rows 无中文；`issue263` 英文非空 rows 断言。 |
+| baseURL only origin | 同文件模型 DTO 测试：`https://user:pass@api.one.example/secret-path-SENTINEL?...` → `https://api.one.example`，path/query/userinfo 哨兵均不出现；`issue263` 详情不显示 path。 |
+| FiberState 数值 | 同文件：2→active、0→pending、5→unloading，99 不输出 state/unknown；字符串兼容既有 fixture。 |
+| 预设 >1000 | 同文件：1200 条、默认在第 1100 条 → 100 条含默认项、`truncated:true`；`issue263` `truncated:true` 显示「部分预设未显示…」。 |
+| 插件刷新权限/英文/顺序 | `issue145_plugin_inventory_test`：401 刷新清空卡片并显示 forbidden 权限态（无 stale/retry）；弹层密钥药丸唯一；英文 320dp/2.0x 无溢出无中文；插件错误横幅 y 坐标在官方卡片之前；既有三态/重试不清卡/英文 390 断言。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |

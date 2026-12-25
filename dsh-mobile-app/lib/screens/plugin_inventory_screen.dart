@@ -313,10 +313,13 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
         _officialCards = data;
         _officialCardsLoading = false;
       });
-    } catch (_) {
+    } catch (e) {
       if (!mounted) return;
+      final kind = _officialCardsErrorKind(e);
       setState(() {
-        _officialCardsError = 'unavailable';
+        // 401/403：清除旧卡片并显示权限态；普通失败保留旧卡片并标 stale/retry。
+        if (kind == 'auth' || kind == 'forbidden') _officialCards = null;
+        _officialCardsError = kind;
         _officialCardsLoading = false;
       });
     }
@@ -464,8 +467,6 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
 
   Future<void> _showOfficialCard(Map<String, dynamic> card) async {
     if (!mounted) return;
-    final id = '${card['id'] ?? ''}';
-    final keyStatus = '${card['keyStatus'] ?? card['state'] ?? ''}';
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
@@ -483,8 +484,6 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                 runSpacing: 6,
                 children: [
                   _officialCardBadge(card),
-                  if (id == 'web-search' && keyStatus.isNotEmpty)
-                    _OfficialBadge(label: _officialKeyStatusLabel(keyStatus)),
                 ],
               ),
               const SizedBox(height: 10),
@@ -924,6 +923,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             data: _officialCards,
             loading: _officialCardsLoading,
             failed: _officialCardsError != null,
+            errorKind: _officialCardsError,
             onRetry: _loadOfficialCards,
             onOpenCard: _showOfficialCard,
           ),
@@ -1966,6 +1966,15 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
   }
 }
 
+String _officialCardsErrorKind(Object error) {
+  if (error is ApiException) {
+    final msg = '${error.code ?? ''} ${error.message}'.toLowerCase();
+    if (error.status == 401 || msg.contains('unauthorized') || msg.contains('owner-required')) return 'auth';
+    if (error.status == 403 || msg.contains('forbidden')) return 'forbidden';
+  }
+  return 'error';
+}
+
 String _officialCardTitle(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
       'subagent' => L10n.t('子智能体', 'Subagent'),
       'web-search' => L10n.t('网页搜索与获取', 'Web search & fetch'),
@@ -2025,12 +2034,14 @@ class _OfficialPluginCardsSection extends StatelessWidget {
   final Map<String, dynamic>? data;
   final bool loading;
   final bool failed;
+  final String? errorKind;
   final VoidCallback onRetry;
   final ValueChanged<Map<String, dynamic>> onOpenCard;
   const _OfficialPluginCardsSection({
     required this.data,
     required this.loading,
     required this.failed,
+    required this.errorKind,
     required this.onRetry,
     required this.onOpenCard,
   });
@@ -2068,6 +2079,35 @@ class _OfficialPluginCardsSection extends StatelessWidget {
                 const SizedBox(width: 8),
                 Text(L10n.t('正在读取官方插件配置…', 'Loading official plugin configuration…'), style: TextStyle(fontSize: 12, color: ink2)),
               ],
+            ),
+          )
+        else if (failed && data == null && (errorKind == 'auth' || errorKind == 'forbidden'))
+          Semantics(
+            liveRegion: true,
+            container: true,
+            child: Container(
+              key: const ValueKey('plugin-official-cards-forbidden'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: DshColors.surface(context),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: DshColors.line(context)),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Icon(Icons.lock_outline, size: 16, color: ink2),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      errorKind == 'auth'
+                          ? L10n.t('当前连接未通过验证，请重新扫码连接后查看官方插件配置。', 'Authentication failed; reconnect from the QR code to view official plugin configuration.')
+                          : L10n.t('当前连接无权查看官方插件配置。', 'This connection cannot view official plugin configuration.'),
+                      style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
+                    ),
+                  ),
+                ],
+              ),
             ),
           )
         else if (failed && data == null)

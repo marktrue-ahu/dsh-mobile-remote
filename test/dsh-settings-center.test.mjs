@@ -304,7 +304,7 @@ test("A1 官方插件卡片：只读摘要/密钥仅状态、顺序固定；无 
   } finally { credFail.clean(); }
 
   const unconfigured = createHarness({
-    settings: { get: (ns) => (ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_2" } : ns === "web-search-deepseek" ? {} : undefined) },
+    settings: { get: (ns) => (ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_2", fetchApiKeyEnv: "REF_3" } : ns === "web-search-deepseek" ? {} : undefined) },
     credentials: { describe: async () => ({ configured: false }) },
   });
   try {
@@ -333,8 +333,11 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读安全组合
       {
         id: "standard", name: "标准模式", isDefault: true,
         rows: [
-          { entryId: "safe-entry", moduleName: "@deepseek-ai/dsh-agent-loop", enabled: true, fiberState: "active", condition: "process.env.SECRET_TOKEN_SENTINEL", rawYaml: "apiKey: SECRET_TOKEN_SENTINEL" },
+          { entryId: "safe-entry", moduleName: "@deepseek-ai/dsh-agent-loop", enabled: true, fiberState: 2, condition: "process.env.SECRET_TOKEN_SENTINEL", rawYaml: "apiKey: SECRET_TOKEN_SENTINEL" },
           { entryId: "file-entry", moduleName: "file:/home/mark/secret/path?token=SECRET_TOKEN_SENTINEL", enabled: "conditional", condition: "https://internal.example/?token=SENTINEL" },
+          { entryId: "num-zero", moduleName: "@deepseek-ai/dsh-shell", enabled: false, fiberState: 0 },
+          { entryId: "num-five", moduleName: "@deepseek-ai/dsh-session-log", enabled: true, fiberState: 5 },
+          { entryId: "num-bad", moduleName: "@deepseek-ai/dsh-unknown", enabled: true, fiberState: 99 },
         ],
       },
       { id: "broken-one", name: "损坏预设", isDefault: false, broken: "/home/secret/path/boom", rows: [] },
@@ -364,7 +367,11 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读安全组合
     assert.equal(comp.body.content.includes("preset: standard"), true);
     assert.equal(comp.body.content.includes("module: @deepseek-ai/dsh-agent-loop"), true);
     assert.equal(comp.body.content.includes("enabled: conditional"), true);
-    assert.equal(comp.body.content.includes("state: active"), true);
+    assert.equal(comp.body.content.includes("state: active"), true, "数值 FiberState 2 映射 active");
+    assert.equal(comp.body.content.includes("state: pending"), true, "数值 FiberState 0 映射 pending");
+    assert.equal(comp.body.content.includes("state: unloading"), true, "数值 FiberState 5 映射 unloading");
+    assert.equal(comp.body.content.includes("state: 99"), false, "非白名单 FiberState 不得输出任意值");
+    assert.equal(comp.body.content.includes("state: unknown"), false);
     assert.equal(comp.body.content.includes("SECRET_TOKEN_SENTINEL"), false, "绝不复制原始 YAML/condition/配置值");
     assert.equal(comp.body.content.includes("/home/mark/secret/path"), false, "非法模块路径必须隐藏");
     assert.equal(comp.body.content.includes("internal.example"), false, "内部地址必须隐藏");
@@ -416,31 +423,31 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读安全组合
 });
 
 test("A1 Agent 预设 100 条上限保留默认项；<100 时不截断全量返回", async () => {
-  const many = Array.from({ length: 120 }, (_, i) => ({
-    id: `preset-${String(i).padStart(3, "0")}`,
+  const many = Array.from({ length: 1200 }, (_, i) => ({
+    id: `preset-${String(i).padStart(4, "0")}`,
     name: `预设 ${i}`,
-    isDefault: i === 119,
+    isDefault: i === 1100,
   }));
-  const h = createHarness({ agentPresets: { defaultId: "preset-119", remoteExportList: async () => ({ presets: many }) } });
+  const h = createHarness({ agentPresets: { defaultId: "preset-1100", remoteExportList: async () => ({ presets: many }) } });
   try {
     const res = await call(h.route, "/m/api/dsh-settings/agent-presets");
     assert.equal(res.status, 200);
     assert.equal(res.body.presets.length, 100);
     assert.equal(res.body.truncated, true);
-    assert.equal(res.body.defaultId, "preset-119");
-    const def = res.body.presets.find((p) => p.id === "preset-119");
+    assert.equal(res.body.defaultId, "preset-1100");
+    const def = res.body.presets.find((p) => p.id === "preset-1100");
     assert.ok(def, "默认项不得被 100 条截断丢掉");
     assert.equal(def.isDefault, true);
   } finally { h.clean(); }
 
   const few = many.slice(0, 7).map((row, i) => ({ ...row, isDefault: i === 6 }));
-  const h2 = createHarness({ agentPresets: { defaultId: "preset-006", remoteExportList: async () => ({ presets: few }) } });
+  const h2 = createHarness({ agentPresets: { defaultId: "preset-0006", remoteExportList: async () => ({ presets: few }) } });
   try {
     const res = await call(h2.route, "/m/api/dsh-settings/agent-presets");
     assert.equal(res.body.presets.length, 7);
     assert.equal(res.body.truncated, false);
-    assert.equal(res.body.defaultId, "preset-006");
-    assert.equal(res.body.presets.find((p) => p.id === "preset-006").isDefault, true);
+    assert.equal(res.body.defaultId, "preset-0006");
+    assert.equal(res.body.presets.find((p) => p.id === "preset-0006").isDefault, true);
   } finally { h2.clean(); }
 });
 
@@ -532,7 +539,7 @@ test("A1 模型提供商 GET DTO 收口：baseURL 清洗、无 settingsNs/settin
   const profileSettings = {
     get: (ns) => ns === "llm-custom" ? {
       providers: {
-        one: { baseURL: `https://user:pass@api.one.example/v1?token=${baseSentinel}#frag`, apiKeyEnv: "REF_ONE", models: [{ id: "m1", name: "Model 1" }] },
+        one: { baseURL: `https://user:pass@api.one.example/secret-path-SENTINEL?token=${baseSentinel}#frag`, apiKeyEnv: "REF_ONE", models: [{ id: "m1", name: "Model 1" }] },
         two: { baseURL: "https://api.two.example/v1", apiKeyEnv: "REF_TWO" },
         three: { baseURL: "https://api.three.example/v1", apiKeyEnv: "REF_THREE" },
         four: { baseURL: "file:///etc/passwd?secret=SHOULD_NOT_LEAK" },
@@ -572,7 +579,7 @@ test("A1 模型提供商 GET DTO 收口：baseURL 清洗、无 settingsNs/settin
     assert.equal(byId["provider-one"].keyStatus, "configured");
     assert.equal(byId["provider-one"].keyConfigured, true);
     assert.equal(byId["provider-one"].keyWritable, false, "不得由 credentials.writable 推导为 true");
-    assert.equal(byId["provider-one"].baseURL, "https://api.one.example/v1");
+    assert.equal(byId["provider-one"].baseURL, "https://api.one.example", "仅返回 origin，不含任意 path/query/userinfo");
     assert.equal(byId["provider-one"].catalogModels.length, 1);
     assert.equal(byId["provider-two"].keyStatus, "unconfigured");
     assert.equal(byId["provider-two"].keyConfigured, false);
@@ -587,8 +594,153 @@ test("A1 模型提供商 GET DTO 收口：baseURL 清洗、无 settingsNs/settin
         else assert.equal(Object.hasOwn(provider, forbidden), false, `DTO 不得含 ${forbidden}`);
       }
     }
-    for (const leak of [baseSentinel, "user:pass", "REF_ONE", "REF_TWO", "REF_THREE", "SHOULD_NOT_LEAK", "llm-custom", "MASK"]) {
+    for (const leak of [baseSentinel, "user:pass", "secret-path-SENTINEL", "REF_ONE", "REF_TWO", "REF_THREE", "SHOULD_NOT_LEAK", "llm-custom", "MASK"]) {
       assert.equal(res.raw.includes(leak), false, `响应不得泄漏 ${leak}`);
     }
   } finally { h.clean(); }
+});
+
+test("A1 第三轮：账户 profile/balance 权限拒绝→403；null 重新确认/丢弃旧快照；组合权限→403/普通→503", async () => {
+  const profileForbidden = createHarness({
+    deepseekAccount: {
+      getState: async () => ({ status: "credential-stored" }),
+      getProfile: async () => { const e = new Error("owner only"); e.code = "account/owner-required"; throw e; },
+      getBalance: async () => ({ status: "ready", value: [], bonusWallets: [] }),
+    },
+  });
+  try {
+    const res = await call(profileForbidden.route, "/m/api/dsh-settings/account");
+    assert.equal(res.status, 403, "profile 权限拒绝必须 403，不得以 200 failed 假错误返回");
+    assert.equal(res.body.error, "account-forbidden");
+    assert.equal(res.raw.includes("profileStatus"), false);
+  } finally { profileForbidden.clean(); }
+
+  const balanceForbidden = createHarness({
+    deepseekAccount: {
+      getState: async () => ({ status: "credential-stored" }),
+      getProfile: async () => ({ status: "ready", value: { name: "不应返回" } }),
+      getBalance: async () => { const e = new Error("forbidden"); e.code = "forbidden"; throw e; },
+    },
+  });
+  try {
+    const res = await call(balanceForbidden.route, "/m/api/dsh-settings/account");
+    assert.equal(res.status, 403);
+    assert.equal(res.body.error, "account-forbidden");
+    assert.equal(res.raw.includes("不应返回"), false);
+  } finally { balanceForbidden.clean(); }
+
+  // profile 返回 null 且状态变为 signed-out → 不沿用旧登录态
+  let stateCalls = 0;
+  const signedOutAfterNull = createHarness({
+    deepseekAccount: {
+      getState: async () => { stateCalls += 1; return { status: stateCalls === 1 ? "credential-stored" : "signed-out" }; },
+      getProfile: async () => null,
+      getBalance: async () => ({ status: "ready", value: [], bonusWallets: [] }),
+    },
+  });
+  try {
+    const res = await call(signedOutAfterNull.route, "/m/api/dsh-settings/account");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.signedIn, false);
+    assert.equal(res.body.status, "signed-out");
+    assert.equal(stateCalls, 2, "null 后必须重新确认状态");
+    assert.equal(res.raw.includes("profile"), false);
+  } finally { signedOutAfterNull.clean(); }
+
+  // balance 返回 null 但状态仍 credential-stored → 403 丢弃本次快照
+  const stillStored = createHarness({
+    deepseekAccount: {
+      getState: async () => ({ status: "credential-stored" }),
+      getProfile: async () => ({ status: "ready", value: { name: "旧资料" } }),
+      getBalance: async () => null,
+    },
+  });
+  try {
+    const res = await call(stillStored.route, "/m/api/dsh-settings/account");
+    assert.equal(res.status, 403, "null 且状态变化未确认必须丢弃快照");
+    assert.equal(res.body.error, "account-forbidden");
+    assert.equal(res.raw.includes("旧资料"), false);
+  } finally { stillStored.clean(); }
+
+  // 组合权限错误 → 403；普通异常 → 503
+  const compForbidden = createHarness({ agentPresets: { compositionInventory: async () => { const e = new Error("owner required"); e.code = "owner-required"; throw e; } } });
+  try {
+    const res = await call(compForbidden.route, "/m/api/dsh-settings/agent-presets?id=standard");
+    assert.equal(res.status, 403);
+    assert.equal(res.body.error, "agent-presets-forbidden");
+  } finally { compForbidden.clean(); }
+  const compFailed = createHarness({ agentPresets: { compositionInventory: async () => { throw new Error("unexpected boom"); } } });
+  try {
+    const res = await call(compFailed.route, "/m/api/dsh-settings/agent-presets?id=standard");
+    assert.equal(res.status, 503);
+    assert.equal(res.body.error, "agent-preset-read-failed");
+  } finally { compFailed.clean(); }
+});
+
+test("A1 第三轮：通用设置 locale=en 行标题/值本地化，无中文；Web Search 两凭据三态聚合", async () => {
+  const en = createHarness({
+    settings: { get: (ns) => ns === "ui-settings" ? { enabled: true } : ns === "session-log-deepseek" ? { enabled: false } : undefined },
+    permissionPresets: { presets: { custom: { name: "自定义权限" } }, defaultSettings: () => ({ defaultPreset: "custom" }) },
+  });
+  try {
+    const res = await call(en.route, "/m/api/dsh-settings/general?locale=en");
+    assert.equal(res.status, 200);
+    const byId = Object.fromEntries(res.body.rows.map((r) => [r.id, r]));
+    assert.equal(byId["default-permission"].title, "Default session permission");
+    assert.equal(byId["default-permission"].value, "custom", "英文模式中文权限名回退 ID");
+    assert.equal(byId["code-work-view"].title, "Show code work view");
+    assert.equal(byId["code-work-view"].value, "On");
+    assert.equal(byId["session-log-upload"].value, "Off");
+    assert.equal(byId["dsh-version"].title, "Current version");
+    const titlesValues = res.body.rows.map((r) => `${r.title} ${r.value ?? ""}`).join(" ");
+    assert.equal(/[\u4e00-\u9fff]/.test(titlesValues), false, "英文 rows 不得含中文");
+  } finally { en.clean(); }
+
+  // Web Search: one configured + other throws => configured
+  const oneConfigured = createHarness({
+    settings: { get: (ns) => ns === "web-search-deepseek" ? {} : ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_OK", fetchApiKeyEnv: "REF_FAIL" } : undefined },
+    credentials: { describe: async (ref) => { if (ref === "REF_FAIL") throw new Error("down"); return { configured: true }; } },
+  });
+  try {
+    const res = await call(oneConfigured.route, "/m/api/dsh-settings/plugin-cards");
+    const card = res.body.cards.find((c) => c.id === "web-search");
+    assert.equal(card.keyStatus, "configured");
+    assert.equal(card.state, "configured");
+  } finally { oneConfigured.clean(); }
+
+  // one false + other throws => unknown (not unconfigured)
+  const oneUnknown = createHarness({
+    settings: { get: (ns) => ns === "web-search-deepseek" ? {} : ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_FALSE", fetchApiKeyEnv: "REF_FAIL" } : undefined },
+    credentials: { describe: async (ref) => { if (ref === "REF_FAIL") throw new Error("down"); return { configured: false }; } },
+  });
+  try {
+    const res = await call(oneUnknown.route, "/m/api/dsh-settings/plugin-cards");
+    const card = res.body.cards.find((c) => c.id === "web-search");
+    assert.equal(card.keyStatus, "unknown", "任一凭据失败不得误报未配置");
+    assert.equal(card.state, "unknown");
+  } finally { oneUnknown.clean(); }
+
+  // missing fetch ref => unknown (not unconfigured)
+  const missingRef = createHarness({
+    settings: { get: (ns) => ns === "web-search-deepseek" ? {} : ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_FALSE" } : undefined },
+    credentials: { describe: async () => ({ configured: false }) },
+  });
+  try {
+    const res = await call(missingRef.route, "/m/api/dsh-settings/plugin-cards");
+    const card = res.body.cards.find((c) => c.id === "web-search");
+    assert.equal(card.keyStatus, "unknown", "凭据引用缺失不得误报未配置");
+    assert.equal(card.state, "unknown");
+  } finally { missingRef.clean(); }
+
+  // both false => unconfigured
+  const bothFalse = createHarness({
+    settings: { get: (ns) => ns === "web-search-deepseek" ? {} : ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_A", fetchApiKeyEnv: "REF_B" } : undefined },
+    credentials: { describe: async () => ({ configured: false }) },
+  });
+  try {
+    const res = await call(bothFalse.route, "/m/api/dsh-settings/plugin-cards");
+    const card = res.body.cards.find((c) => c.id === "web-search");
+    assert.equal(card.keyStatus, "unconfigured");
+    assert.equal(card.state, "unconfigured");
+  } finally { bothFalse.clean(); }
 });

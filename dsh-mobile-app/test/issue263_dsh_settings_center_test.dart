@@ -168,7 +168,7 @@ Map<String, dynamic> _presetsData() => {
     };
 
 List<Map<String, dynamic>> _providersData() => [
-      {'id': 'third-party', 'name': '第三方模型', 'dormant': false, 'keyConfigured': false, 'catalogModels': [], 'baseURL': 'https://third.example/v1?token=SECRET-QUERY', 'apiKeyRef': 'SHOULD-NOT-APPEAR-REF'},
+      {'id': 'third-party', 'name': '第三方模型', 'dormant': false, 'keyConfigured': false, 'catalogModels': [], 'baseURL': 'https://third.example/secret-path-SENTINEL?token=SECRET-QUERY', 'apiKeyRef': 'SHOULD-NOT-APPEAR-REF'},
       {'id': 'deepseek-official', 'name': 'DeepSeek API', 'dormant': false, 'keyConfigured': true, 'baseURL': 'https://api.deepseek.com/anthropic', 'catalogModels': []},
       {'id': 'deepseek-account', 'name': 'deepseek-account', 'dormant': false, 'keyConfigured': false, 'catalogModels': null},
       {'id': 'dormant-one', 'name': '未配置提供商', 'dormant': true, 'keyConfigured': false, 'catalogModels': null},
@@ -364,8 +364,10 @@ void main() {
     await tester.ensureVisible(third);
     await tester.tap(third);
     await tester.pumpAndSettle();
-    expect(find.textContaining('https://third.example/v1'), findsOneWidget);
+    expect(find.textContaining('https://third.example'), findsOneWidget);
+    expect(find.textContaining('https://third.example/'), findsNothing, reason: '只读地址仅显示 origin，不显示任意 path');
     expect(find.textContaining('SECRET-QUERY'), findsNothing);
+    expect(find.textContaining('secret-path-SENTINEL'), findsNothing);
     await _popBack(tester, 'dsh-model-detail-back');
     await tester.pumpAndSettle();
 
@@ -788,6 +790,8 @@ void main() {
     expect(find.byKey(const ValueKey('dsh-agent-composition-redacted')), findsOneWidget);
     expect(tester.widget<IconButton>(find.byKey(const ValueKey('dsh-agent-composition-copy'))).onPressed, isNull, reason: '截断后禁止复制');
     expect(find.byKey(const ValueKey('dsh-agent-composition-content')), findsOneWidget);
+    expect(find.byType(SelectableText), findsNothing, reason: 'copyAllowed==false/truncated 不得使用 SelectableText（系统选择菜单可复制）');
+    expect(tester.widget<Text>(find.byKey(const ValueKey('dsh-agent-composition-content'))).softWrap, false);
     await _popBack(tester, 'dsh-agent-composition-back');
     await tester.pumpAndSettle();
 
@@ -838,6 +842,16 @@ void main() {
     expect(find.text('General settings'), findsWidgets);
     expect(find.text('No general settings need to be shown on the phone'), findsOneWidget);
     expect(find.textContaining('电脑端'), findsNothing);
+    // 英文非空行：宿主按 locale 返回英文 title/value，App 不硬编码中文
+    await _pumpCenter(tester, _FakeSource(general: {'ok': true, 'available': true, 'rows': [
+      {'id': 'default-permission', 'group': 'session', 'title': 'Default session permission', 'value': 'Accept Edits', 'status': 'available', 'readOnly': true},
+      {'id': 'code-work-view', 'group': 'session', 'title': 'Show code work view', 'value': 'On', 'status': 'available', 'readOnly': true},
+      {'id': 'dsh-version', 'group': 'about', 'title': 'Current version', 'value': '0.3.0', 'status': 'available', 'readOnly': true},
+    ]}), initialSection: DshSettingsSection.general, store: enStore);
+    expect(find.text('Show code work view'), findsOneWidget);
+    expect(find.text('On'), findsOneWidget);
+    expect(find.textContaining('显示代码工作视图'), findsNothing);
+    expect(find.textContaining('已开启'), findsNothing);
     await _pumpCenter(tester, _FakeSource(providersError: ApiException('old', status: 404)), initialSection: DshSettingsSection.models, store: enStore);
     expect(find.textContaining('This DSH version does not support model settings'), findsOneWidget);
     await _pumpCenter(tester, _FakeSource(accountError: SocketException('down')), initialSection: DshSettingsSection.account, store: enStore);
@@ -846,6 +860,21 @@ void main() {
     expect(find.textContaining('No Agent presets are available'), findsOneWidget);
     expect(find.textContaining('预设'), findsNothing);
     L10n.lang = 'zh';
+  });
+
+  testWidgets('A1 第三轮：预设 truncated 提示部分未显示；组合不可复制时无 SelectableText', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final source = _FakeSource(presets: {
+      'ok': true, 'available': true, 'canRead': true, 'truncated': true,
+      'presets': [
+        {'id': 'standard', 'name': '标准模式', 'isDefault': true, 'broken': false, 'builtin': true},
+      ],
+    });
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.agentPresets);
+    expect(find.byKey(const ValueKey('dsh-agent-presets-truncated')), findsOneWidget);
+    expect(find.textContaining('部分预设未显示'), findsOneWidget);
+    expect(find.byType(SelectableText), findsNothing, reason: '列表页不含组合内容');
+    expect(tester.takeException(), isNull);
   });
 
 }
