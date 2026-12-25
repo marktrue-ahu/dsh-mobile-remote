@@ -27,7 +27,6 @@ import '../turn_process.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
-import '../fmt.dart';
 import '../update_core.dart';
 import '../update_flow.dart';
 import '../updater.dart';
@@ -44,8 +43,7 @@ import '../widgets/voice_input.dart' show
 import '../widgets/voice_settings_card.dart';
 import 'sheets.dart';
 import 'log_sheet.dart';
-import 'providers_screen.dart';
-import 'host_settings_v2_screen.dart';
+import 'dsh_settings_center_screen.dart';
 import 'usage_screen.dart';
 
 /// issue #116：宿主拒绝后的稳定动作 → 可执行文案（未知动作返回空串，由调用方回退到 reason 文案）。
@@ -2350,15 +2348,6 @@ class _SettingsScreenState extends State<SettingsScreen>
     final brand = DshColors.brand(context);
     final danger = DshColors.danger(context);
 
-    String permName(String? id) => permNameOf(id) ?? '…';
-    String presetName(String? id) => switch (id) {
-      'standard' => L10n.t('标准模式', 'Standard'),
-      'code' => L10n.t('PTC 模式', 'PTC'),
-      'minimal' => L10n.t('极简模式', 'Minimal'),
-      'cordis' => L10n.t('创造模式', 'Creative'),
-      _ => '…',
-    };
-
     final factor = MediaQuery.textScalerOf(context).scale(1.0);
     final width = MediaQuery.sizeOf(context).width;
     // #163：连接入口移出设置页后为四等分；英文标签更长/大字号时退化为可滚动，
@@ -2439,49 +2428,6 @@ class _SettingsScreenState extends State<SettingsScreen>
                       style: TextStyle(fontSize: 12, color: brand),
                     ),
                     onTap: _pickInAppAlerts,
-                  ),
-                ]),
-              if (_tabIndex == 0)
-                _card(L10n.t('默认配置', 'Defaults'), [
-                  _row(
-                    leading: const Icon(Icons.security_outlined),
-                    title: L10n.t('默认权限预设', 'Default permission'),
-                    sub: L10n.t('作用于之后新建的会话', 'Applies to new sessions'),
-                    trailing: Text(
-                      permName(
-                        store.catalog?.defaults['permissionPreset'] as String?,
-                      ),
-                      style: TextStyle(fontSize: 12, color: brand),
-                    ),
-                    onTap: () => _pickDefaultPerm(store),
-                  ),
-                  _row(
-                    leading: const Icon(Icons.bolt_outlined),
-                    title: L10n.t('默认 Agent 预设', 'Default agent preset'),
-                    sub: L10n.t('作用于之后新建的会话', 'Applies to new sessions'),
-                    trailing: Text(
-                      presetName(
-                        store.catalog?.defaults['agentPreset'] as String?,
-                      ),
-                      style: TextStyle(fontSize: 12, color: brand),
-                    ),
-                    onTap: () => _pickDefaultPreset(store),
-                  ),
-                  _row(
-                    leading: const Icon(Icons.dns_outlined),
-                    title: L10n.t('模型提供商', 'Model providers'),
-                    sub: L10n.t(
-                      '与 PC 端「设置 → 模型」同一配置通道',
-                      'Same channel as PC Settings → Models',
-                    ),
-                    trailing: Text(
-                      L10n.t('管理', 'Manage'),
-                      style: TextStyle(fontSize: 12, color: brand),
-                    ),
-                    onTap: () {
-                      // Phase 2：与模型弹层共用提供商页打开入口
-                      openProviders(context, store);
-                    },
                   ),
                 ]),
               if (_tabIndex == 3)
@@ -2820,15 +2766,16 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                 ]),
               if (_tabIndex == 3)
-                _card(L10n.t('电脑端设置', 'Computer settings'), [
-                  // #231 / #245：电脑端设置（v2 只读发现；旧宿主降级既有只读页）。
+                _card(L10n.t('DSH 设置中心', 'DSH settings center'), [
+                  // #263 A1：原「电脑端设置」整卡替换为 DSH 设置中心；旧通用编辑器收进
+                  // 中心「通用设置 → 高级」，不再保留第二套入口。
                   _row(
-                    key: const Key('settings-host-settings'),
+                    key: const Key('settings-dsh-settings-center'),
                     leading: const Icon(Icons.tune_outlined),
-                    title: L10n.t('电脑端设置', 'Computer settings'),
+                    title: L10n.t('DSH 设置中心', 'DSH settings center'),
                     sub: L10n.t(
-                      '查看或修改这台电脑的 DSH 设置',
-                      'View or modify DSH settings on this computer',
+                      '账户、通用设置、模型、Agent 预设、远程连接与插件',
+                      'Account, general settings, models, Agent presets, remote connection and plugins',
                     ),
                     trailing: Text(
                       L10n.t('进入 ▸', 'Open ▸'),
@@ -2836,7 +2783,7 @@ class _SettingsScreenState extends State<SettingsScreen>
                     ),
                     onTap: () => Navigator.of(context).push(
                       MaterialPageRoute(
-                        builder: (_) => HostSettingsV2Screen(store: widget.store),
+                        builder: (_) => DshSettingsCenterScreen(store: widget.store),
                       ),
                     ),
                   ),
@@ -3089,28 +3036,6 @@ class _SettingsScreenState extends State<SettingsScreen>
       onPick: (id) async {
         await widget.store.setInAppAlerts(InAppAlertsMode.fromWire(id));
       },
-    );
-  }
-
-  /// 修改默认 Agent 预设（旧无 CAS 写入口已关闭；专用页新协议未交付前只读提示）。
-  void _pickDefaultPreset(AppStore store) {
-    showToastAt(
-      ScaffoldMessenger.of(context),
-      L10n.t(
-        '默认预设旧写入入口已关闭：请在电脑端 DSH 设置中修改，或升级电脑端插件。',
-        'Legacy default preset write is disabled: change it in DSH settings on the computer or update the desktop plugin.',
-      ),
-    );
-  }
-
-  /// 修改默认权限预设（旧无 CAS 写入口已关闭；专用页新协议未交付前只读提示）。
-  void _pickDefaultPerm(AppStore store) {
-    showToastAt(
-      ScaffoldMessenger.of(context),
-      L10n.t(
-        '默认权限旧写入入口已关闭：请在电脑端 DSH 设置中修改，或升级电脑端插件。',
-        'Legacy default permission write is disabled: change it in DSH settings on the computer or update the desktop plugin.',
-      ),
     );
   }
 

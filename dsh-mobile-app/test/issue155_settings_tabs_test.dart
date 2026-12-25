@@ -63,7 +63,10 @@ void main() {
       find.byKey(const ValueKey('connection-settings-section')),
       findsNothing,
     );
-    expect(find.text('默认权限预设'), findsOneWidget);
+    // #263 A1：旧「默认配置」卡（含默认权限/Agent 预设/模型提供商）已收口到 DSH 设置中心。
+    expect(find.text('默认权限预设'), findsNothing);
+    expect(find.text('默认 Agent 预设'), findsNothing);
+    expect(find.text('模型提供商'), findsNothing);
     expect(find.text('对话调试模式'), findsOneWidget);
     expect(find.text('主题皮肤'), findsNothing);
 
@@ -109,12 +112,12 @@ void main() {
     await selectSettingsTab(tester, '对话');
     await tester.pump(const Duration(milliseconds: 200));
 
-    final order = <String>['默认配置', '对话行为', 'Git', '文件浏览'];
+    // #263 A1：默认配置卡已移除，对话 Tab 顺序从对话行为开始。
+    final order = <String>['对话行为', 'Git', '文件浏览'];
     final ys = <double>[];
     for (final title in order) {
       // 卡片标题是大写渲染，用 row 标题做锚点更稳。
       final anchor = switch (title) {
-        '默认配置' => '默认权限预设',
         '对话行为' => '对话调试模式',
         'Git' => 'Git 标签页',
         _ => '显示隐藏文件',

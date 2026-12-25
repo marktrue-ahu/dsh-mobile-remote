@@ -583,3 +583,13 @@
 | 可访问性/响应式/PopScope | issue246 新增 422 错误 liveRegion 祖先、横幅文本 liveRegion、错误字段自动聚焦、字段 Semantics 含当前值/来源、弹层焦点进入；320dp+2.0x+深色冲突/密钥确认弹层与 1.5x 确认无溢出；`handlePopRoute` 系统返回放弃确认/保存中提示；确认过期文案测试。 |
 | G2 徽标回落/审计设备 | issue249 新增缺 writable 回落 anyWrite（顶部+行级）与 anyWrite=false 只读；行级投影失败/非 live/专用只读及顶部部分不可用；审计 deviceAlias 显示/缺失诚实占位；issue245 模型 nullable writable/deviceAlias 白名单。 |
 | 真机边界 | 仍无真机/真实宿主/真实键盘/TalkBack/系统字体环境；S01–S21 与 K01–K09 继续如实未验证，无落盘真机截图，不伪造通过。 |
+
+### 6.12 #263 A1 DSH 设置中心（只读壳/只读页/旧入口收口/高级降级）
+
+| 项目 | 证据 |
+|---|---|
+| 宿主只读投影 | `test/dsh-settings-center.test.mjs`：5 端点未鉴权 401 / POST 405 / no-store；账户（未登录/缺服务/资料余额独立失败/owner 403/脱敏不泄漏 token/links）；远程（公开 URL 清洗 userinfo/query/hash、loopback、不支持/owner 403、不泄漏登录链接/ticket）；通用（默认权限/代码工作视图/Session Log/DSH 版本、不可读 desktop-only、不泄漏 namespace/字段）；官方插件卡片（固定顺序、密钥仅状态、无 ref/值/settings、失败 unknown、无 settings desktop_only）；Agent 预设（内置/自定义/default/broken 布尔、组合 YAML、not-found/非法 id/缺能力）；只读限流 429+retry-after。`test/endpoint-registration.test.mjs` 登记表保持绿。 |
+| 中心壳/导航 | `dsh-mobile-app/test/issue263_dsh_settings_center_test.dart`：5 标签横向滚动/默认模型/记住上次分区；AppBar 插件与通用「插件」行同一 fake Plugins 页；App 设置只保留 DSH 设置中心，旧「电脑端设置/默认权限预设/默认 Agent 预设/模型提供商」不出现；`issue155_settings_tabs_test` 更新（默认配置卡移除后的对话 Tab 顺序）；`issue106_host_settings_view_test` 更新（入口 → 中心；旧 v2 编辑器不再由 App 设置直达）；`issue189_composer_drawer_test` 模型弹层调用点回归。 |
+| 只读页面状态 | issue263：模型排序/key 状态/折叠未配置/详情模型与高级只读/空/404 旧宿主/离线/目录缺失/无 apiKeyRef/明文/baseURL query；Agent 内置自定义/默认/异常/查看配置/空/不支持/离线/组合失败/无设为默认；账户未登录/已登录/独立失败/不可用/403/无登录按钮；通用行/空/错误/无 namespace；远程地址/loopback/不支持/电脑端操作行。 |
+| 高级/审计与 Plugins 回归 | issue263：通用 → 通用设置编辑器（HostSettingsV2Screen）、修改记录（HostSettingsAuditScreen）；Plugins 官方卡片：`issue145_plugin_inventory_test` 新增只读摘要/顺序/密钥状态/弹层/失败降级/320dp+2.0x+深色；既有 issue145/146/147/153/174/175 插件清单/安装/更新/卸载/启停/保护/市场回归（issue146 320/1.5x 用例适配卡片置顶后滚动）。 |
+| 响应式/真机边界 | issue263 320dp+2.0x+深色 5 分区切换无溢出；无真机/真实宿主/真实键盘/TalkBack/系统字体，A1 真机截图/D01–D12 与 S/K 项未验证，不伪造通过；模型/预设写（#264/#259）与官方卡片写/entry 启停未实现（后续）。 |

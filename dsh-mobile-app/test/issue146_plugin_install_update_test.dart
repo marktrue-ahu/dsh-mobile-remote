@@ -360,6 +360,9 @@ void main() {
     );
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
+    // #263 A1：官方插件配置卡片位于清单上方；窄屏/大字号时安装候选需滚动到可见区。
+    await tester.scrollUntilVisible(find.text('安装'), 200, scrollable: find.byType(Scrollable).first);
     expect(find.text('安装'), findsOneWidget);
+    expect(tester.takeException(), isNull);
   });
 }

@@ -2214,6 +2214,18 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     if (prepareId != null) 'prepareId': prepareId,
   }, timeout: const Duration(seconds: 15));
 
+  // ── #263 A1：DSH 设置中心只读摘要（只读 GET；不含密钥/ref/token/登录链接） ──
+  Future<Map<String, dynamic>> dshSettingsAccount({String locale = 'zh'}) =>
+      getJson('/api/dsh-settings/account?locale=${Uri.encodeQueryComponent(locale)}');
+  Future<Map<String, dynamic>> dshSettingsGeneral() => getJson('/api/dsh-settings/general');
+  Future<Map<String, dynamic>> dshSettingsRemote() => getJson('/api/dsh-settings/remote');
+  Future<Map<String, dynamic>> dshSettingsPluginCards() =>
+      getJson('/api/dsh-settings/plugin-cards');
+  Future<Map<String, dynamic>> dshSettingsAgentPresets() =>
+      getJson('/api/dsh-settings/agent-presets');
+  Future<Map<String, dynamic>> dshSettingsAgentPresetComposition(String id) =>
+      getJson('/api/dsh-settings/agent-presets?id=${Uri.encodeQueryComponent(id)}');
+
   // ── v2.6：模型提供商（与 PC 端 设置→模型 同一配置通道） ──
   /// 提供商列表（含 dormant 未激活项、baseURL、密钥状态）。
   Future<List<Map<String, dynamic>>> llmProviders() async {
