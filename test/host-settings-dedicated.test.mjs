@@ -666,6 +666,9 @@ test("安全负例：旧写路由仍 409；通用旁路拒绝专页；客户端 
 		const order = await call("/dsh-settings/dedicated/v1/models/prepare", { body: { ...good, payload: { changes: { models: [{ id: "deepseek-v4-pro" }, { id: "deepseek-flash" }] } } } });
 		assert.equal(order.status, 422);
 		assert.equal(order.body.fieldErrors[0].code, "order-unsupported");
+		const insertMiddle = await call("/dsh-settings/dedicated/v1/models/prepare", { body: { ...good, requestId: REQUEST_ID(42), payload: { changes: { models: [{ id: "deepseek-flash" }, { id: "middle-new" }, { id: "deepseek-v4-pro" }] } } } });
+		assert.equal(insertMiddle.status, 422);
+		assert.equal(insertMiddle.body.fieldErrors[0].code, "order-unsupported");
 		// API Key / baseURL / 添加删除 provider / discover 不存在专用写入口
 		const credential = await call("/dsh-settings/dedicated/v1/models/credential", { method: "POST", body: { targetId: target.targetId, value: "SECRET" } });
 		assert.notEqual(credential.status, 200);

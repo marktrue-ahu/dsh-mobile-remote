@@ -754,6 +754,43 @@ void main() {
     expect(source.mutateBodies.single['targetId'], 'tgt-models-4');
   });
 
+  testWidgets('模型目标在编辑中变为只读：冲突后刷新目标、保留草稿但禁用保存并提示只读', (tester) async {
+    final source = _FakeDedicatedSource();
+    source.onPrepare = (domain, body) async {
+      source.modelsDedicated = _modelsDedicated(canWrite: false);
+      throw ApiException(
+        'conflict',
+        status: 409,
+        code: 'revision-conflict',
+        body: {
+          'error': 'revision-conflict',
+          'view': _modelsTarget(canWrite: false),
+        },
+      );
+    };
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      'Still Drafted',
+    );
+    await tester.ensureVisible(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    expect(source.mutateCalls, 0);
+    expect(find.textContaining('当前提供商配置已变为只读'), findsOneWidget);
+    expect(find.textContaining('Still Drafted'), findsOneWidget);
+    final save = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    expect(save.onPressed, isNull, reason: '目标变为只读后必须禁用保存');
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pump();
+    expect(source.prepareCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('票过期/确认失效：保留草稿、不自动重试；再次保存重新 prepare/确认后成功', (tester) async {
     final source = _FakeDedicatedSource();
     source.onMutate = (domain, body) async {
