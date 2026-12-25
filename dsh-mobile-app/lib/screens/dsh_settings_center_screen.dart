@@ -5,6 +5,9 @@
 // 本切片只读：不提供模型/预设/官方插件配置写入；通用 schema 编辑器降级到
 // 「通用设置 → 高级」，保留既有审计/修改记录与安全语义。
 import 'dart:async';
+import 'dart:io';
+
+import 'package:http/http.dart' show ClientException;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -83,37 +86,78 @@ String _targetComputerName(AppStore store) {
 }
 
 String _dshErrorKind(Object error) {
+  // 真实网络/超时/畸形响应分类：Api.getJson 直接 rethrow 的 SocketException /
+  // ClientException / TimeoutException 与解析 FormatException 都要独立识别。
+  if (error is TimeoutException) return 'timeout';
+  if (error is SocketException || error is HttpException || error is ClientException) return 'offline';
   if (error is FormatException) return 'invalid';
   if (error is ApiException) {
+    if (error.code == 'agent-preset-not-found') return 'preset-not-found';
     if (error.status == 401) return 'auth';
     if (error.status == 403) return 'forbidden';
     if (error.status == 404 || error.status == 405) return 'unsupported';
     if (error.status == 429) return 'rate';
     if (error.status == null) return 'offline';
+    if (error.status == 200) return 'invalid';
+    if (error.status! >= 500) return 'server';
     return 'server';
   }
   return 'server';
 }
 
-String _dshErrorTitle(String kind, {String unsupported = '当前电脑的 DSH 版本不支持此页'}) => switch (kind) {
-      'auth' => L10n.t('访问口令未通过验证', 'Authentication failed'),
+bool _dshClearsSnapshot(String kind) => kind == 'auth' || kind == 'forbidden' || kind == 'unsupported';
+
+String _dshErrorTitle(String kind, {String? unsupported}) => switch (kind) {
+      'auth' => L10n.t('访问口令未通过验证，请重新扫码连接', 'Authentication failed; reconnect from the QR code'),
       'forbidden' => L10n.t('当前连接无权查看', 'This connection cannot view this'),
-      'unsupported' => unsupported,
+      'unsupported' => unsupported ?? L10n.t('当前电脑的 DSH 版本不支持此页', 'This DSH version does not support this page'),
+      'preset-not-found' => L10n.t('预设不存在或已删除', 'Preset not found or deleted'),
       'rate' => L10n.t('请求过于频繁', 'Too many requests'),
+      'timeout' => L10n.t('请求超时', 'Request timed out'),
       'offline' => L10n.t('无法连接电脑端', 'Cannot reach the computer'),
       'invalid' => L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data'),
+      'server' => L10n.t('电脑端处理失败', 'The computer failed to handle the request'),
       _ => L10n.t('读取失败', 'Failed to load'),
     };
 
 String _dshErrorHint(String kind) => switch (kind) {
       'offline' => L10n.t('请检查连接后重试', 'Check the connection and retry'),
-      'forbidden' => L10n.t('请确认电脑端允许当前连接查看，或稍后重试', 'Check that this connection is allowed to view it, or try again later'),
+      'timeout' => L10n.t('电脑端响应超时，请稍后重试', 'The computer timed out; try again later'),
+      'forbidden' => L10n.t('请确认电脑端允许当前连接查看，或重新扫码连接', 'Check that this connection is allowed to view it, or reconnect from the QR code'),
+      'auth' => L10n.t('请在电脑端重新获取二维码后扫码连接', 'Scan a fresh QR code from the computer to reconnect'),
       'unsupported' => L10n.t('请升级电脑端插件或 DSH 后再试', 'Update the desktop plugin or DSH and try again'),
+      'preset-not-found' => L10n.t('该预设可能已在电脑端删除，请返回预设列表刷新', 'The preset may have been removed on the computer; go back and refresh the list'),
       'rate' => L10n.t('稍后再试', 'Try again later'),
+      'server' => L10n.t('电脑端处理失败，请稍后重试', 'The computer failed; try again later'),
       _ => L10n.t('请稍后重试', 'Try again later'),
     };
 
-bool _dshRetryable(String kind) => kind == 'offline' || kind == 'server' || kind == 'invalid' || kind == 'rate';
+bool _dshRetryable(String kind) =>
+    kind == 'offline' || kind == 'timeout' || kind == 'server' || kind == 'invalid' || kind == 'rate';
+
+String _dshStaleText(String kind) {
+  if (kind == 'offline') return L10n.t('离线，显示最近一次数据', 'Offline; showing the last data');
+  if (kind == 'timeout') return L10n.t('请求超时，显示最近一次数据', 'Request timed out; showing the last data');
+  return L10n.t('刷新失败，显示最近一次数据（可能已过期）', 'Refresh failed; showing the last data (may be stale)');
+}
+
+String _maskContact(String raw) {
+  final text = raw.trim();
+  if (text.isEmpty) return '';
+  if (text.contains('*')) {
+    return RegExp(r'^[A-Za-z0-9@._+*-]{1,120}$').hasMatch(text) ? text : '';
+  }
+  final email = RegExp(r'^([^@\s]+)@([^@\s]+\.[^@\s]+)$').firstMatch(text);
+  if (email != null) {
+    final local = email.group(1)!;
+    return '${local.substring(0, 1)}***@${email.group(2)}';
+  }
+  final digits = text.replaceAll(RegExp(r'[\s-]'), '');
+  if (RegExp(r'^[+]?[0-9]{5,20}$').hasMatch(digits)) {
+    return '${digits.substring(0, 3)}****${digits.substring(digits.length - 4)}';
+  }
+  return L10n.t('（已脱敏）', '(masked)');
+}
 
 class _Pill extends StatelessWidget {
   final String label;
@@ -180,7 +224,7 @@ class _CenterRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ink2 = DshColors.ink2(context);
-    final ink3 = DshColors.ink3(context);
+    final ink3 = DshColors.ink2(context);
     final content = ConstrainedBox(
       constraints: const BoxConstraints(minHeight: 52),
       child: Padding(
@@ -229,21 +273,25 @@ class _CenterBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ink2 = DshColors.ink2(context);
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-      decoration: BoxDecoration(
-        color: DshColors.surface(context),
-        borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: DshColors.line(context)),
-      ),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Icon(icon, size: 16, color: ink2),
-          const SizedBox(width: 8),
-          Expanded(child: Text(text, style: TextStyle(fontSize: 12, height: 1.4, color: ink2))),
-          if (action != null) action!,
-        ],
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: DshColors.surface(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: DshColors.line(context)),
+        ),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Icon(icon, size: 16, color: ink2),
+            const SizedBox(width: 8),
+            Expanded(child: Text(text, style: TextStyle(fontSize: 12, height: 1.4, color: ink2))),
+            if (action != null) action!,
+          ],
+        ),
       ),
     );
   }
@@ -256,13 +304,16 @@ class _CenterError extends StatelessWidget {
   const _CenterError({super.key, required this.title, this.hint, this.onRetry});
   @override
   Widget build(BuildContext context) {
-    return Center(
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.cloud_off_outlined, size: 34, color: DshColors.ink3(context)),
+            Icon(Icons.cloud_off_outlined, size: 34, color: DshColors.ink2(context)),
             const SizedBox(height: 10),
             Text(title, textAlign: TextAlign.center, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: DshColors.ink(context))),
             if (hint != null) ...[
@@ -276,6 +327,7 @@ class _CenterError extends StatelessWidget {
           ],
         ),
       ),
+      ),
     );
   }
 }
@@ -287,13 +339,16 @@ class _CenterEmpty extends StatelessWidget {
   const _CenterEmpty({super.key, this.icon = Icons.inbox_outlined, required this.title, this.hint});
   @override
   Widget build(BuildContext context) {
-    return Center(
+    return Semantics(
+      liveRegion: true,
+      container: true,
+      child: Center(
       child: Padding(
         padding: const EdgeInsets.all(28),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(icon, size: 34, color: DshColors.ink3(context)),
+            Icon(icon, size: 34, color: DshColors.ink2(context)),
             const SizedBox(height: 10),
             Text(title, textAlign: TextAlign.center, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: DshColors.ink(context))),
             if (hint != null) ...[
@@ -302,6 +357,7 @@ class _CenterEmpty extends StatelessWidget {
             ],
           ],
         ),
+      ),
       ),
     );
   }
@@ -379,32 +435,42 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
   final ScrollController _tabScroll = ScrollController();
   bool _userPicked = false;
 
+  bool _initialized = false;
+
   @override
   void initState() {
     super.initState();
     _section = widget.initialSection ?? DshSettingsSection.models;
-    _ensurePage(_section);
-    if (widget.initialSection == null) {
+    if (widget.initialSection != null) {
+      _initialized = true;
+      _ensurePage(_section);
+      WidgetsBinding.instance.addPostFrameCallback((_) => _scrollSelectedIntoView());
+    } else {
+      // 读取记住的分区前不预加载默认 Models 页（避免无谓请求与错误状态闪烁）。
       unawaited(_restoreRemembered());
     }
   }
 
   Future<void> _restoreRemembered() async {
+    var target = DshSettingsSection.models;
     try {
       final prefs = await SharedPreferences.getInstance();
       final saved = prefs.getString(_rememberKey);
-      if (!mounted || _userPicked || widget.initialSection != null) return;
       final found = DshSettingsSection.values.where((s) => s.wire == saved || s.name == saved).firstOrNull;
-      if (found != null && found != _section) {
-        setState(() {
-          _section = found;
-          _ensurePage(found);
-        });
-        _scrollSelectedIntoView();
-      }
+      if (found != null) target = found;
     } catch (_) {
       // 偏好读取失败不阻断默认分区。
     }
+    if (!mounted || _userPicked) {
+      if (mounted && _initialized) _scrollSelectedIntoView();
+      return;
+    }
+    setState(() {
+      _section = target;
+      _initialized = true;
+      _ensurePage(target);
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) => _scrollSelectedIntoView());
   }
 
   void _ensurePage(DshSettingsSection section) {
@@ -426,6 +492,7 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
     _userPicked = true;
     setState(() {
       _section = section;
+      _initialized = true;
       _ensurePage(section);
     });
     unawaited(_remember(section));
@@ -443,7 +510,7 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       final ctx = _tabKeys[_section]?.currentContext;
       if (ctx != null) {
-        Scrollable.ensureVisible(ctx, alignment: 0.35, duration: const Duration(milliseconds: 180));
+        Scrollable.ensureVisible(ctx, alignment: 0.35);
       }
     });
   }
@@ -467,7 +534,7 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
   Widget build(BuildContext context) {
     final online = widget.store.connState != 'offline';
     final target = _targetComputerName(widget.store);
-    final ink3 = DshColors.ink3(context);
+    final ink3 = DshColors.ink2(context);
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
@@ -505,12 +572,17 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
         children: [
           _buildTabBar(context),
           Expanded(
-            child: IndexedStack(
-              index: _section.index,
-              children: [
-                for (final section in DshSettingsSection.values)
-                  _pages[section] ?? const SizedBox.shrink(),
-              ],
+            child: SafeArea(
+              top: false,
+              child: _initialized
+                  ? IndexedStack(
+                      index: _section.index,
+                      children: [
+                        for (final section in DshSettingsSection.values)
+                          _pages[section] ?? const SizedBox.shrink(),
+                      ],
+                    )
+                  : const Center(child: CircularProgressIndicator(strokeWidth: 2)),
             ),
           ),
         ],
@@ -534,10 +606,14 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
                 key: _tabKeys[section],
                 padding: const EdgeInsets.only(right: 8),
                 child: Semantics(
+                  container: true,
                   button: true,
                   selected: _section == section,
+                  inMutuallyExclusiveGroup: true,
                   label: section.label(),
-                  child: InkWell(
+                  onTap: () => _select(section),
+                  child: ExcludeSemantics(
+                    child: InkWell(
                     key: ValueKey('dsh-settings-tab-${section.wire}'),
                     borderRadius: BorderRadius.circular(10),
                     onTap: () => _select(section),
@@ -570,6 +646,7 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
                   ),
                 ),
               ),
+            ),
           ],
         ),
       ),
@@ -616,8 +693,10 @@ class _AccountSectionState extends State<_AccountSection> {
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
-        if (_data == null) {
+        if (_data == null || _dshClearsSnapshot(kind)) {
+          _data = null;
           _errorKind = kind;
+          _staleKind = null;
         } else {
           _staleKind = kind;
         }
@@ -630,7 +709,7 @@ class _AccountSectionState extends State<_AccountSection> {
     if (_loading && _data == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     if (_errorKind != null && _data == null) {
       return _CenterError(
-        title: _dshErrorTitle(_errorKind!, unsupported: '当前电脑不支持账户摘要'),
+        title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑不支持账户摘要', 'This computer does not support the account summary')),
         hint: _dshErrorHint(_errorKind!),
         onRetry: _dshRetryable(_errorKind!) ? _load : null,
       );
@@ -642,6 +721,7 @@ class _AccountSectionState extends State<_AccountSection> {
       onRefresh: _load,
       child: ListView(
         key: const PageStorageKey<String>('dsh-settings-account'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _PageHeading(
@@ -655,9 +735,7 @@ class _AccountSectionState extends State<_AccountSection> {
             const SizedBox(height: 8),
             _CenterBanner(
               key: const ValueKey('dsh-account-stale'),
-              text: _staleKind == 'offline'
-                  ? L10n.t('离线，显示最近一次数据', 'Offline; showing the last data')
-                  : L10n.t('数据可能不是最新', 'The data may be stale'),
+              text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
             ),
           ],
@@ -670,7 +748,7 @@ class _AccountSectionState extends State<_AccountSection> {
           if (!available)
             _CenterCard(children: [
               const SizedBox(height: 12),
-              Icon(Icons.lock_outline, size: 30, color: DshColors.ink3(context)),
+              Icon(Icons.lock_outline, size: 30, color: DshColors.ink2(context)),
               const SizedBox(height: 8),
               Text(
                 L10n.t('当前连接无法查看 DSH 账户', 'This connection cannot view the DSH account'),
@@ -689,20 +767,28 @@ class _AccountSectionState extends State<_AccountSection> {
           else if (!signedIn)
             _CenterCard(children: [
               const SizedBox(height: 12),
-              Icon(Icons.account_circle_outlined, size: 30, color: DshColors.ink3(context)),
+              Icon(Icons.account_circle_outlined, size: 30, color: DshColors.ink2(context)),
               const SizedBox(height: 8),
               Text(
-                L10n.t('电脑端尚未登录 DSH 账户', 'DSH is not signed in on the computer'),
-                key: const ValueKey('dsh-account-signed-out'),
+                '${data['status']}' == 'unknown'
+                    ? L10n.t('账户状态未知', 'Account status unknown')
+                    : L10n.t('电脑端尚未登录 DSH 账户', 'DSH is not signed in on the computer'),
+                key: ValueKey('${data['status']}' == 'unknown' ? 'dsh-account-status-unknown' : 'dsh-account-signed-out'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
               ),
               const SizedBox(height: 4),
               Text(
-                L10n.t('请在电脑端登录；登录后可在此查看资料与余额。', 'Sign in on the computer; profile and balance will appear here.'),
+                '${data['status']}' == 'unknown'
+                    ? L10n.t('暂时无法确认电脑端 DSH 的登录状态；请稍后刷新，或到电脑端确认。', 'Could not confirm the DSH sign-in state; refresh later or check on the computer.')
+                    : L10n.t('请在电脑端登录；登录后可在此查看资料与余额。', 'Sign in on the computer; profile and balance will appear here.'),
                 textAlign: TextAlign.center,
                 style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(context)),
               ),
+              if ('${data['status']}' == 'unknown') ...[
+                const SizedBox(height: 6),
+                TextButton(key: const ValueKey('dsh-account-status-retry'), onPressed: _load, child: Text(L10n.t('重试', 'Retry'))),
+              ],
               const SizedBox(height: 12),
             ])
           else ...[
@@ -738,7 +824,7 @@ class _AccountSectionState extends State<_AccountSection> {
           const SizedBox(height: 16),
           Text(
             L10n.t('手机端用量与额度在 App 设置 → 通用 → 用量与额度；DSH 账户登录不影响手机连接。', 'This app\'s usage and allowance are in Settings → General → Usage & allowance; DSH sign-in does not affect the phone connection.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -750,7 +836,7 @@ class _AccountSectionState extends State<_AccountSection> {
     final profile = data['profile'];
     final ready = status == 'ready' && profile is Map;
     final name = ready ? ('${profile['name'] ?? ''}'.trim()) : '';
-    final contact = ready ? ('${profile['contact'] ?? ''}'.trim()) : '';
+    final contact = ready ? _maskContact('${profile['contact'] ?? ''}') : '';
     return _CenterCard(children: [
       Padding(
         padding: const EdgeInsets.fromLTRB(0, 12, 0, 8),
@@ -921,8 +1007,10 @@ class _GeneralSectionState extends State<_GeneralSection> {
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
-        if (_data == null) {
+        if (_data == null || _dshClearsSnapshot(kind)) {
+          _data = null;
           _errorKind = kind;
+          _staleKind = null;
         } else {
           _staleKind = kind;
         }
@@ -957,7 +1045,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
     if (_loading && _data == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     if (_errorKind != null && _data == null) {
       return _CenterError(
-        title: _dshErrorTitle(_errorKind!, unsupported: '当前电脑不支持在手机上查看这些通用设置'),
+        title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑不支持在手机上查看这些通用设置', 'This computer does not support viewing these general settings on the phone')),
         hint: _dshErrorHint(_errorKind!),
         onRetry: _dshRetryable(_errorKind!) ? _load : null,
       );
@@ -979,6 +1067,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
       onRefresh: _load,
       child: ListView(
         key: const PageStorageKey<String>('dsh-settings-general'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _PageHeading(
@@ -989,7 +1078,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
             const SizedBox(height: 8),
             _CenterBanner(
               key: const ValueKey('dsh-general-stale'),
-              text: _staleKind == 'offline' ? L10n.t('离线，显示最近一次数据', 'Offline; showing the last data') : L10n.t('数据可能不是最新', 'The data may be stale'),
+              text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
             ),
           ],
@@ -1028,8 +1117,8 @@ class _GeneralSectionState extends State<_GeneralSection> {
               key: const ValueKey('dsh-settings-general-plugins'),
               leading: Icons.extension_outlined,
               title: L10n.t('插件', 'Plugins'),
-              subtitle: L10n.t('配置官方插件、管理已安装与实验性插件', 'Configure official plugins and manage installed/experimental plugins'),
-              trailing: const _Pill('只读'),
+              subtitle: L10n.t('官方插件配置为只读摘要；可管理已安装/实验性插件、安装更新与启停', 'Official plugin cards are read-only summaries; manage installed/experimental plugins, install/update and enablement'),
+              trailing: _Pill(L10n.t('管理', 'Manage')),
               onTap: widget.onOpenPlugins,
             ),
           ]),
@@ -1055,7 +1144,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
           const SizedBox(height: 14),
           Text(
             L10n.t('以上为电脑端设置；手机本机偏好请返回 App 设置。', 'The above are desktop settings; return to App settings for phone preferences.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -1125,8 +1214,10 @@ class _RemoteSectionState extends State<_RemoteSection> {
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
-        if (_data == null) {
+        if (_data == null || _dshClearsSnapshot(kind)) {
+          _data = null;
           _errorKind = kind;
+          _staleKind = null;
         } else {
           _staleKind = kind;
         }
@@ -1146,7 +1237,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
     if (_loading && _data == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
     if (_errorKind != null && _data == null) {
       return _CenterError(
-        title: _dshErrorTitle(_errorKind!, unsupported: '当前电脑不支持远程连接管理'),
+        title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑不支持远程连接管理', 'This computer does not support remote connection management')),
         hint: _dshErrorHint(_errorKind!),
         onRetry: _dshRetryable(_errorKind!) ? _load : null,
       );
@@ -1160,6 +1251,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
       onRefresh: _load,
       child: ListView(
         key: const PageStorageKey<String>('dsh-settings-remote'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _PageHeading(
@@ -1170,7 +1262,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
             const SizedBox(height: 8),
             _CenterBanner(
               key: const ValueKey('dsh-remote-stale'),
-              text: _staleKind == 'offline' ? L10n.t('离线，显示最近一次数据', 'Offline; showing the last data') : L10n.t('数据可能不是最新', 'The data may be stale'),
+              text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
             ),
           ],
@@ -1186,7 +1278,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
                 padding: const EdgeInsets.symmetric(vertical: 16),
                 child: Column(
                   children: [
-                    Icon(Icons.devices_other_outlined, size: 30, color: DshColors.ink3(context)),
+                    Icon(Icons.devices_other_outlined, size: 30, color: DshColors.ink2(context)),
                     const SizedBox(height: 8),
                     Text(L10n.t('当前电脑不支持远程连接管理', 'This computer does not support remote connection management'), key: const ValueKey('dsh-remote-unavailable'), textAlign: TextAlign.center, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: DshColors.ink(context))),
                     const SizedBox(height: 4),
@@ -1255,7 +1347,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
           const SizedBox(height: 14),
           Text(
             L10n.t('此页管理其他浏览器/设备访问这台电脑；不是当前手机到电脑的连接方案。', 'This page manages other browsers/devices accessing this computer; it is not the current phone-to-computer connection.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -1284,13 +1376,25 @@ String _providerName(Map<String, dynamic> provider) {
 
 String _keyStatusLabel(Map<String, dynamic> provider) {
   if (_isDeepSeekAccount(provider)) return L10n.t('账号', 'Account');
-  return provider['keyConfigured'] == true ? L10n.t('密钥已配置', 'API key configured') : L10n.t('密钥未配置', 'API key not configured');
+  final status = '${provider['keyStatus'] ?? ''}';
+  if (status == 'configured' || (status.isEmpty && provider['keyConfigured'] == true)) {
+    return L10n.t('密钥已配置', 'API key configured');
+  }
+  if (status == 'unconfigured' || (status.isEmpty && provider['keyConfigured'] == false)) {
+    return L10n.t('密钥未配置', 'API key not configured');
+  }
+  return L10n.t('密钥状态未知', 'API key status unknown');
 }
 
 int? _providerModelCount(Map<String, dynamic> provider, Catalog? catalog) {
-  if (catalog != null) return catalog.models.where((m) => m.provider == provider['id']).length;
+  // 模型数优先 provider 自带列表；空/缺失且目录也没有可用模型时返回 unknown（不伪造 0）。
   final raw = provider['catalogModels'];
-  return raw is List ? raw.length : null;
+  if (raw is List && raw.isNotEmpty) return raw.length;
+  if (catalog != null) {
+    final count = catalog.models.where((m) => m.provider == provider['id']).length;
+    if (count > 0) return count;
+  }
+  return null;
 }
 
 class _ModelsSection extends StatefulWidget {
@@ -1307,8 +1411,11 @@ class _ModelsSectionState extends State<_ModelsSection> {
   bool _catalogUnavailable = false;
   String? _errorKind;
   bool _loading = true;
-  bool _stale = false;
+  String? _staleKind;
+  String? _catalogStaleKind;
   bool _dormantExpanded = false;
+  int _loadGeneration = 0;
+  String? _fatalCatalogKind;
 
   @override
   void initState() {
@@ -1318,38 +1425,77 @@ class _ModelsSectionState extends State<_ModelsSection> {
 
   Future<void> _load() async {
     if (!mounted) return;
+    final gen = ++_loadGeneration;
     setState(() {
       _loading = _providers == null;
-      _stale = false;
+      _staleKind = null;
+      _catalogStaleKind = null;
+      _fatalCatalogKind = null;
     });
-    Catalog? catalog;
-    var catalogUnavailable = false;
-    final catalogFuture = widget.source.fetchCatalog().then<Catalog?>((value) => value).catchError((_) {
-      catalogUnavailable = true;
-      return null;
-    });
+    // catalog 异步加载/刷新，不阻塞 provider 列表首次显示与刷新。
+    unawaited(() async {
+      try {
+        final catalog = await widget.source.fetchCatalog();
+        if (!mounted || gen != _loadGeneration) return;
+        setState(() {
+          _catalog = catalog;
+          _catalogUnavailable = false;
+          _catalogStaleKind = null;
+        });
+      } catch (e) {
+        if (!mounted || gen != _loadGeneration) return;
+        final kind = _dshErrorKind(e);
+        setState(() {
+          if (_dshClearsSnapshot(kind)) {
+            _providers = null;
+            _catalog = null;
+            _errorKind = kind;
+            _staleKind = null;
+            _catalogStaleKind = null;
+            _catalogUnavailable = false;
+            _loading = false;
+            _fatalCatalogKind = kind;
+            return;
+          }
+          // 目录刷新失败不拖死提供商列表；保留旧 catalog 并标明 stale kind。
+          _catalogStaleKind = kind;
+          _catalogUnavailable = _catalog == null;
+        });
+      }
+    }());
     try {
       final providers = await widget.source.fetchProviders();
-      catalog = await catalogFuture;
-      if (!mounted) return;
+      if (!mounted || gen != _loadGeneration) return;
       setState(() {
-        _providers = providers;
-        _catalog = catalog;
-        _catalogUnavailable = catalogUnavailable;
-        _errorKind = null;
         _loading = false;
+        if (_fatalCatalogKind != null) {
+          _providers = null;
+          _catalog = null;
+          _errorKind = _fatalCatalogKind;
+          _staleKind = null;
+          _catalogStaleKind = null;
+          return;
+        }
+        _providers = providers;
+        _errorKind = null;
+        _staleKind = null;
       });
     } catch (e) {
-      await catalogFuture;
-      if (!mounted) return;
+      if (!mounted || gen != _loadGeneration) return;
+      final kind = _dshErrorKind(e);
       setState(() {
         _loading = false;
-        if (_providers == null) {
-          _errorKind = _dshErrorKind(e);
-        } else {
-          _stale = true;
-          _catalogUnavailable = _catalog == null;
+        if (_providers == null || _dshClearsSnapshot(kind)) {
+          _providers = null;
+          _catalog = null;
+          _errorKind = kind;
+          _staleKind = null;
+          _catalogStaleKind = null;
+          _catalogUnavailable = false;
+          return;
         }
+        _staleKind = kind;
+        _catalogUnavailable = _catalog == null;
       });
     }
   }
@@ -1360,7 +1506,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
     if (_errorKind != null && _providers == null) {
       return _CenterError(
         key: const ValueKey('dsh-models-error'),
-        title: _dshErrorTitle(_errorKind!, unsupported: '当前电脑的 DSH 版本不支持模型设置'),
+        title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑的 DSH 版本不支持模型设置', 'This DSH version does not support model settings')),
         hint: _dshErrorHint(_errorKind!),
         onRetry: _dshRetryable(_errorKind!) ? _load : null,
       );
@@ -1380,17 +1526,18 @@ class _ModelsSectionState extends State<_ModelsSection> {
       onRefresh: _load,
       child: ListView(
         key: const PageStorageKey<String>('dsh-settings-models'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _PageHeading(
             title: L10n.t('模型', 'Models'),
             description: L10n.t('查看当前电脑的模型提供商配置。当前版本暂不支持在手机上修改。', 'View model provider configuration on this computer. Editing on this phone is not supported in this version.'),
           ),
-          if (_stale) ...[
+          if (_staleKind != null) ...[
             const SizedBox(height: 8),
             _CenterBanner(
               key: const ValueKey('dsh-models-stale'),
-              text: L10n.t('离线，显示最近一次数据', 'Offline; showing the last data'),
+              text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
             ),
           ],
@@ -1402,11 +1549,11 @@ class _ModelsSectionState extends State<_ModelsSection> {
           ),
           if (all.isEmpty) ...[
             const SizedBox(height: 24),
-            const _CenterEmpty(
-              key: ValueKey('dsh-models-empty'),
+            _CenterEmpty(
+              key: const ValueKey('dsh-models-empty'),
               icon: Icons.hub_outlined,
-              title: '尚未配置模型提供商',
-              hint: '请在电脑端添加模型提供商。',
+              title: L10n.t('尚未配置模型提供商', 'No model providers configured'),
+              hint: L10n.t('请在电脑端添加模型提供商。', 'Add model providers on the computer.'),
             ),
           ] else ...[
             const SizedBox(height: 4),
@@ -1424,11 +1571,17 @@ class _ModelsSectionState extends State<_ModelsSection> {
             ]),
             if (dormant.isNotEmpty) ...[
               const SizedBox(height: 8),
-              InkWell(
+              Semantics(
+                button: true,
+                expanded: _dormantExpanded,
+                label: L10n.t('未配置的提供商（${dormant.length}）', 'Not configured (${dormant.length})'),
+                child: InkWell(
                 key: const ValueKey('dsh-models-dormant-toggle'),
                 borderRadius: BorderRadius.circular(8),
                 onTap: () => setState(() => _dormantExpanded = !_dormantExpanded),
-                child: Padding(
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
                   padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
                   child: Row(
                     children: [
@@ -1440,10 +1593,12 @@ class _ModelsSectionState extends State<_ModelsSection> {
                           style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: DshColors.ink2(context)),
                         ),
                       ),
-                      Text(_dormantExpanded ? L10n.t('收起', 'Collapse') : L10n.t('展开', 'Expand'), style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context))),
+                      Text(_dormantExpanded ? L10n.t('收起', 'Collapse') : L10n.t('展开', 'Expand'), style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context))),
                     ],
                   ),
                 ),
+                ),
+              ),
               ),
               if (_dormantExpanded)
                 _CenterCard(children: [
@@ -1455,9 +1610,16 @@ class _ModelsSectionState extends State<_ModelsSection> {
             ],
             if (_catalogUnavailable && _catalog == null) ...[
               const SizedBox(height: 10),
-              const _CenterBanner(
-                key: ValueKey('dsh-models-catalog-unavailable'),
-                text: '模型目录暂不可用；提供商摘要仍可查看，模型列表可能不完整。',
+              _CenterBanner(
+                key: const ValueKey('dsh-models-catalog-unavailable'),
+                text: L10n.t('模型目录暂不可用；提供商摘要仍可查看，模型列表可能不完整。', 'The model catalog is unavailable; the provider summary is still shown and the model list may be incomplete.'),
+                icon: Icons.info_outline,
+              ),
+            ] else if (_catalogStaleKind != null) ...[
+              const SizedBox(height: 10),
+              _CenterBanner(
+                key: const ValueKey('dsh-models-catalog-stale'),
+                text: L10n.t('模型目录可能不是最新（刷新失败），仍显示最近一次可用数据。', 'The model catalog may be stale (refresh failed); the last available data is shown.'),
                 icon: Icons.info_outline,
               ),
             ],
@@ -1465,7 +1627,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           const SizedBox(height: 14),
           Text(
             L10n.t('只读：添加或修改提供商、密钥、模型与重试策略请在电脑端完成。', 'Read-only: add or change providers, keys, models and retry policies on the computer.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -1488,9 +1650,12 @@ class _ModelsSectionState extends State<_ModelsSection> {
       subtitle: subs.join(' · '),
       trailing: isAccount
           ? _Pill(L10n.t('账号', 'Account'))
-          : provider['keyConfigured'] == true
-              ? _Pill(L10n.t('密钥已配置', 'Key configured'), color: DshColors.ok(context))
-              : _Pill(L10n.t('密钥未配置', 'Key not configured')),
+          : _Pill(
+              _keyStatusLabel(provider),
+              color: provider['keyStatus'] == 'configured' || (provider['keyStatus'] == null && provider['keyConfigured'] == true)
+                  ? DshColors.ok(context)
+                  : null,
+            ),
       onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(
         builder: (_) => DshModelProviderDetailPage(
           provider: provider,
@@ -1517,7 +1682,9 @@ class DshModelProviderDetailPage extends StatelessWidget {
     final fromCatalog = catalog?.models.where((m) => m.provider == id).toList() ?? const <CatalogModel>[];
     final rawCatalog = provider['catalogModels'];
     final fallbackModels = rawCatalog is List ? rawCatalog.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : const <Map<String, dynamic>>[];
-    final modelCount = fromCatalog.isNotEmpty ? fromCatalog.length : (rawCatalog is List ? fallbackModels.length : null);
+    final modelCount = fromCatalog.isNotEmpty
+        ? fromCatalog.length
+        : (fallbackModels.isNotEmpty ? fallbackModels.length : null);
     return Scaffold(
       backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
@@ -1539,13 +1706,15 @@ class DshModelProviderDetailPage extends StatelessWidget {
               if (isAccount) _Pill(L10n.t('DeepSeek 账号', 'DeepSeek account')),
               _Pill(
                 isAccount ? L10n.t('由电脑端登录状态决定', 'Set by desktop sign-in') : _keyStatusLabel(provider),
-                color: !isAccount && provider['keyConfigured'] == true ? DshColors.ok(context) : null,
+                color: !isAccount && (provider['keyStatus'] == 'configured' || (provider['keyStatus'] == null && provider['keyConfigured'] == true))
+                    ? DshColors.ok(context)
+                    : null,
               ),
             ],
           ),
           const SizedBox(height: 10),
-          const _CenterBanner(
-            text: '只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。',
+          _CenterBanner(
+            text: L10n.t('只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。', 'Read-only: change model configuration, keys, model lists or retry policies on the computer.'),
             icon: Icons.desktop_windows_outlined,
           ),
           _GroupTitle(L10n.t('提供商信息', 'Provider')),
@@ -1596,7 +1765,7 @@ class DshModelProviderDetailPage extends StatelessWidget {
           const SizedBox(height: 14),
           Text(
             L10n.t('只读：修改请在电脑端完成。', 'Read-only: make changes on the computer.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -1658,8 +1827,10 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
-        if (_data == null) {
+        if (_data == null || _dshClearsSnapshot(kind)) {
+          _data = null;
           _errorKind = kind;
+          _staleKind = null;
         } else {
           _staleKind = kind;
         }
@@ -1673,7 +1844,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     if (_errorKind != null && _data == null) {
       return _CenterError(
         key: const ValueKey('dsh-agent-error'),
-        title: _dshErrorTitle(_errorKind!, unsupported: '当前电脑的 DSH 版本不支持 Agent 预设'),
+        title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑的 DSH 版本不支持 Agent 预设', 'This DSH version does not support Agent presets')),
         hint: _dshErrorHint(_errorKind!),
         onRetry: _dshRetryable(_errorKind!) ? _load : null,
       );
@@ -1689,6 +1860,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       onRefresh: _load,
       child: ListView(
         key: const PageStorageKey<String>('dsh-settings-agent-presets'),
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
         children: [
           _PageHeading(
@@ -1699,31 +1871,31 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
             const SizedBox(height: 8),
             _CenterBanner(
               key: const ValueKey('dsh-agent-stale'),
-              text: _staleKind == 'offline' ? L10n.t('离线，显示最近一次数据', 'Offline; showing the last data') : L10n.t('数据可能不是最新', 'The data may be stale'),
+              text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
             ),
           ],
           const SizedBox(height: 10),
-          const _CenterBanner(
-            text: '当前版本暂不支持在手机上修改默认预设；请在电脑端选择。',
+          _CenterBanner(
+            text: L10n.t('当前版本暂不支持在手机上修改默认预设；请在电脑端选择。', 'Changing the default preset on the phone is not supported in this version; select it on the computer.'),
             icon: Icons.desktop_windows_outlined,
           ),
           const SizedBox(height: 6),
           if (!available) ...[
             const SizedBox(height: 24),
-            const _CenterEmpty(
-              key: ValueKey('dsh-agent-unavailable'),
+            _CenterEmpty(
+              key: const ValueKey('dsh-agent-unavailable'),
               icon: Icons.smart_toy_outlined,
-              title: '当前电脑不支持查看 Agent 预设',
-              hint: '电脑端可能未提供预设清单；请升级电脑端插件或 DSH。',
+              title: L10n.t('当前电脑不支持查看 Agent 预设', 'This computer does not support viewing Agent presets'),
+              hint: L10n.t('电脑端可能未提供预设清单；请升级电脑端插件或 DSH。', 'The desktop may not expose a preset roster; update the desktop plugin or DSH.'),
             ),
           ] else if (rows.isEmpty) ...[
             const SizedBox(height: 24),
-            const _CenterEmpty(
-              key: ValueKey('dsh-agent-empty'),
+            _CenterEmpty(
+              key: const ValueKey('dsh-agent-empty'),
               icon: Icons.smart_toy_outlined,
-              title: '电脑端没有可用的 Agent 预设',
-              hint: '请在电脑端检查预设配置。',
+              title: L10n.t('电脑端没有可用的 Agent 预设', 'No Agent presets are available on the computer'),
+              hint: L10n.t('请在电脑端检查预设配置。', 'Check the preset configuration on the computer.'),
             ),
           ] else ...[
             if (builtin.isNotEmpty) ...[
@@ -1738,7 +1910,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           const SizedBox(height: 14),
           Text(
             L10n.t('只读：设为默认与组合配置修改请在电脑端完成；手机端仅查看。', 'Read-only: set the default and edit compositions on the computer; this phone only views them.'),
-            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink3(context)),
+            style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
       ),
@@ -1790,7 +1962,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
                 Expanded(
                   child: Text(
                     L10n.t('此电脑不支持查看组合配置', 'Composition viewer is not available on this computer'),
-                    style: TextStyle(fontSize: 11.5, color: DshColors.ink3(context)),
+                    style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
                   ),
                 ),
             ],
@@ -1842,15 +2014,17 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _errorKind = _dshErrorKind(e);
+        final kind = _dshErrorKind(e);
         _loading = false;
+        _data = null;
+        _errorKind = kind;
       });
     }
   }
 
   Future<void> _copy() async {
     final content = '${_data?['content'] ?? ''}';
-    if (content.isEmpty) return;
+    if (content.isEmpty || _data?['truncated'] == true || _data?['copyAllowed'] == false || _data?['broken'] == true) return;
     await Clipboard.setData(ClipboardData(text: content));
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
@@ -1883,7 +2057,7 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
             key: const ValueKey('dsh-agent-composition-copy'),
             tooltip: L10n.t('复制配置', 'Copy composition'),
             icon: const Icon(Icons.copy_outlined, size: 20),
-            onPressed: compositionAvailable && content.isNotEmpty ? _copy : null,
+            onPressed: compositionAvailable && content.isNotEmpty && data['truncated'] != true && data['copyAllowed'] != false && data['broken'] != true ? _copy : null,
           ),
         ],
       ),
@@ -1896,7 +2070,9 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
                       ? L10n.t('此电脑不支持查看预设组合配置', 'The preset composition viewer is not available on this computer')
                       : _errorKind == 'server'
                           ? L10n.t('读取预设配置失败', 'Failed to load the preset composition')
-                          : _dshErrorTitle(_errorKind!),
+                          : _errorKind == 'preset-not-found'
+                              ? L10n.t('预设不存在或已删除', 'Preset not found or deleted')
+                              : _dshErrorTitle(_errorKind!),
                   hint: _dshErrorHint(_errorKind!),
                   onRetry: _dshRetryable(_errorKind!) ? _load : null,
                 )
@@ -1916,38 +2092,74 @@ class _DshAgentPresetCompositionScreenState extends State<DshAgentPresetComposit
                       Text('${data['description']}', style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context))),
                       const SizedBox(height: 8),
                     ],
-                    const _CenterBanner(
-                      text: '只读：组合配置由电脑端管理；长行可横向滚动查看。',
+                    _CenterBanner(
+                      text: L10n.t('只读：组合配置由电脑端管理；长行可横向滚动查看。', 'Read-only: compositions are managed on the computer; long lines scroll horizontally.'),
                       icon: Icons.lock_outline,
                     ),
                     const SizedBox(height: 10),
-                    if (!compositionAvailable)
-                      const _CenterEmpty(
-                        key: ValueKey('dsh-agent-composition-unavailable'),
-                        icon: Icons.code_off_outlined,
-                        title: '此电脑不支持查看组合配置',
-                        hint: '请在电脑端 DSH 设置中查看该预设。',
+                    if (data['broken'] == true || data['reason'] == 'composition-broken')
+                      _CenterEmpty(
+                        key: const ValueKey('dsh-agent-composition-broken'),
+                        icon: Icons.warning_amber_outlined,
+                        title: L10n.t('该预设当前不可用（异常）', 'This preset is currently unavailable (broken)'),
+                        hint: L10n.t('组合摘要无法生成；请在电脑端检查该预设。', 'The composition summary cannot be generated; check this preset on the computer.'),
                       )
-                    else
-                      Container(
-                        width: double.infinity,
-                        padding: const EdgeInsets.all(12),
-                        decoration: BoxDecoration(
-                          color: DshColors.surface(context),
-                          borderRadius: BorderRadius.circular(12),
-                          border: Border.all(color: DshColors.line(context)),
-                        ),
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          child: SelectableText(
-                            content.isEmpty ? L10n.t('（空配置）', '(empty composition)') : content,
-                            key: const ValueKey('dsh-agent-composition-content'),
-                            style: TextStyle(fontSize: 12, height: 1.5, fontFamily: 'monospace', color: DshColors.ink(context)),
-                          ),
-                        ),
+                    else if (!compositionAvailable)
+                      _CenterEmpty(
+                        key: const ValueKey('dsh-agent-composition-unavailable'),
+                        icon: Icons.code_off_outlined,
+                        title: L10n.t('此电脑不支持查看组合配置', 'This computer does not support the composition viewer'),
+                        hint: L10n.t('请在电脑端 DSH 设置中查看该预设。', 'View this preset in DSH settings on the computer.'),
+                      )
+                    else if (data['truncated'] == true) ...[
+                      _CenterBanner(
+                        key: const ValueKey('dsh-agent-composition-truncated'),
+                        text: L10n.t('内容已按 UTF-8 字节截断，复制已禁用；完整组合请在电脑端查看。', 'The content was truncated by UTF-8 bytes and copying is disabled; view the full composition on the computer.'),
+                        icon: Icons.info_outline,
                       ),
+                      if (data['redactedRows'] is num && (data['redactedRows'] as num) > 0) ...[
+                        const SizedBox(height: 8),
+                        _CenterBanner(
+                          key: const ValueKey('dsh-agent-composition-redacted'),
+                          text: L10n.t('部分模块/条目名称无法证明安全，已隐藏。', 'Some module/entry names could not be verified as safe and are hidden.'),
+                          icon: Icons.security_outlined,
+                        ),
+                      ],
+                      const SizedBox(height: 8),
+                      _buildSummary(context, content),
+                    ] else ...[
+                      if (data['redactedRows'] is num && (data['redactedRows'] as num) > 0) ...[
+                        _CenterBanner(
+                          key: const ValueKey('dsh-agent-composition-redacted'),
+                          text: L10n.t('部分模块/条目名称无法证明安全，已隐藏。', 'Some module/entry names could not be verified as safe and are hidden.'),
+                          icon: Icons.security_outlined,
+                        ),
+                        const SizedBox(height: 8),
+                      ],
+                      _buildSummary(context, content),
+                    ],
                   ],
                 ),
+    );
+  }
+
+  Widget _buildSummary(BuildContext context, String content) {
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: DshColors.surface(context),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: DshColors.line(context)),
+      ),
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        child: SelectableText(
+          content.isEmpty ? L10n.t('（空配置）', '(empty composition)') : content,
+          key: const ValueKey('dsh-agent-composition-content'),
+          style: TextStyle(fontSize: 12, height: 1.5, fontFamily: 'monospace', color: DshColors.ink(context)),
+        ),
+      ),
     );
   }
 }

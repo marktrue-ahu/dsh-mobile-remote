@@ -644,14 +644,15 @@
 ```json
 { "ok": true, "providers": [
   { "id": "deepseek-official", "name": "DeepSeek", "dormant": false,
-    "settingsNs": "llm-deepseek", "settingsPath": [],
-    "baseURL": "https://api.deepseek.com",
-    "keyConfigured": true, "keyWritable": true, "catalogModels": [{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro"}] },
-  { "id": "anthropic", "name": "anthropic", "dormant": true, "settingsNs": "…", "baseURL": null, "keyConfigured": false }
+    "baseURL": "https://api.deepseek.com/",
+    "keyStatus": "configured", "keyConfigured": true, "keyWritable": false,
+    "catalogModels": [{"id":"deepseek-v4-pro","name":"DeepSeek-V4-Pro"}] },
+  { "id": "anthropic", "name": "anthropic", "dormant": true, "baseURL": null,
+    "keyStatus": "unknown", "keyWritable": false, "catalogModels": null }
 ]}
 ```
 - dormant = 配置目录已声明但未激活（配好 baseURL/密钥即生效）；37 个内置 dormant 提供商（anthropic/openai/google/groq 等）
-- **GET 不再返回 `apiKeyRef`/环境变量引用名**（#249 T11）：只保留 `keyConfigured`/`keyWritable` 等状态与展示所需信息；宿主内部从配置的 `apiKeyEnv` 解析后经 `credentials.describe` 仅投影状态，响应/错误不含引用名哨兵。
+- **GET 不返回 `apiKeyRef`/环境变量引用名/内部 `settingsNs`/`settingsPath`**（#249 T11 + #263 A1）：密钥状态三态 `keyStatus: configured|unconfigured|unknown`（`keyConfigured` 仅在确定时给出；`describe` 失败/部分失败/无 ref 为 unknown，不当未配置）；`keyWritable` 恒为 false（A1 只读，绝不从 `credentials.info.writable` 推导）；`baseURL` 仅保留合法 http(s) 并去除 userinfo/query/fragment；`catalogModels` 仅 `{id,name}`。宿主内部从配置的 `apiKeyEnv` 解析后经 `credentials.describe` 仅投影状态，响应/错误不含引用名哨兵。详见 §6.42。
 - 目录严格校验：`llm.listConfigurableProviders()` 必须为数组且每项含合法 `provider` 字符串与合法 `settingsNs`（可选 `displayName` 字符串、`settingsPath` 字符串数组）；目录失败或任一项畸形 → `503 { "error": "llm-providers-unavailable" }`，不得静默过滤畸形项后返回成功列表（`/catalog` 同样 fail-closed 为 503 `catalog-directory-unavailable`）。
 
 **POST `/m/api/llm-providers/probe`** — **已关闭**（#249 T11）
@@ -2279,9 +2280,9 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - `GET /m/api/dsh-settings/account?locale=zh|en`：读取 `deepseekAccount`（或旧名 `account`）`getState/getProfile/getBalance`；缺失服务 → 200 `{available:false,reason:"account-unavailable"}`；owner/forbidden → 403 `account-forbidden`；未登录 → `{available:true,signedIn:false,status:"signed-out"}`；已登录 → `profileStatus/profile`（仅 name/contact/合法 http(s) avatarUrl，去 query/fragment/userinfo）、`balanceStatus/balance`（wallets/bonusWallets 仅 CNY/USD + 十进制字符串）；资料与余额失败独立，不返回 token/links/links 字段；资料失败不显示 0 余额。
 - `GET /m/api/dsh-settings/remote`：读取 `remoteConnection.status(null)`；缺失 → 200 `{available:false,reason:"remote-connection-unavailable"}`；owner/forbidden → 403 `remote-connection-forbidden`；成功仅返回 `url`（清洗 userinfo/query/fragment，仅 http/https）、`loopbackOnly`、`availability`（available/unreachable-host/untrusted-host/unavailable）、`loginUrlAllowed` 布尔；绝不返回 ticket/loginUrl/二维码/令牌/查询串；loopback 地址仅供 App 以「仅本机可用」文案表达，不显示地址。
 - `GET /m/api/dsh-settings/general`：返回手机适用只读行 `rows:[{id,group,title,value,status,readOnly}]`：`default-permission`（`permissionPresets.defaultSettings().defaultPreset` + 名称）、`code-work-view`（`ui-settings.enabled` 布尔 → 已开启/已关闭）、`session-log-upload`（`session-log-deepseek.enabled` 布尔）、`dsh-version`（运行时版本）。不可读/缺服务 → `status:"desktop-only"`/`value:null`；不输出 namespace/字段路径/任意配置值。
-- `GET /m/api/dsh-settings/plugin-cards`：固定官方卡片顺序 `subagent / web-search / agent-loop / shell / session-log`；按 `settings` 对应命名空间是否存在决定 `state`（`read_only` / `desktop_only`）；Web Search 仅通过 `web-deepseek-api` 的 `searchApiKeyEnv/fetchApiKeyEnv` 调 `credentials.describe` 得到 `keyStatus: configured|unconfigured|unknown`（`state` 对应 configured/default），失败不伪造；不返回 namespace/ref/值/掩码/环境变量名；无 settings 时全部 `desktop_only`。
-- `GET /m/api/dsh-settings/agent-presets`：`agentPresets.remoteExportList()`（或 `list()` + `defaultId`）→ `{available,defaultId,canRead,presets:[{id,name,description,isDefault,broken(boolean),builtin(boolean)}]}`；`broken` 仅布尔、不返回诊断原文/路径；内置判定仅 `standard/chat/ptc/minimal/cordis`。`?id=<preset>` 只读组合：`agentPresets.readDocument(id)` → `{compositionAvailable,id,name,description,content,truncated}`（content 上限 128KiB，去 NUL；`readDocument` 缺失 → 200 `composition-unavailable`；非法 id 400；not-found 404）；不提供写/设默认。
-- 旧路由保持：`GET /llm-providers` 仍只读（无 `apiKeyRef`）、`POST /llm-providers` 与 `/probe` 仍 409 `dedicated-write-disabled`；旧 `/host-settings/v2` 写/审计/专用页目录校验保持；`/dsh-settings/plugin-cards` 只做显示级读取，不开放通用写/跨 namespace 写。
+- `GET /m/api/dsh-settings/plugin-cards`：固定官方卡片顺序 `subagent / web-search / agent-loop / shell / session-log`；按 `settings` 对应命名空间是否存在决定 `state`（`read_only` / `desktop_only`；Web Search 为 `configured`/`unconfigured`/`unknown`）；Web Search 仅通过 `web-deepseek-api` 的 `searchApiKeyEnv/fetchApiKeyEnv` 调 `credentials.describe` 得到 `keyStatus: configured|unconfigured|unknown`，`describe` 失败/无 ref 保持 unknown，不伪造；不返回 namespace/ref/值/掩码/环境变量名；无 settings 时全部 `desktop_only`。
+- `GET /m/api/dsh-settings/agent-presets`：`agentPresets.remoteExportList()`（或 `list()` + `defaultId`）→ `{available,defaultId,canRead,truncated,presets:[{id,name,description,isDefault,broken(boolean),builtin(boolean)}]}`；100 条上限始终保留默认项；`broken` 仅布尔、不返回诊断原文/路径；内置判定仅 `standard/chat/ptc/minimal/cordis`。`?id=<preset>` 只读安全组合摘要：见 §6.42（`compositionInventory` 白名单字段，绝不复制原始 YAML/condition/配置值/路径；UTF-8 32KiB 截断、broken/不可用关闭内容与复制；非法 id 400；not-found 404）；不提供写/设默认。
+- 旧路由保持：`GET /llm-providers` 仍只读（无 `apiKeyRef`/settingsNs/settingsPath，baseURL 清洗，keyStatus 三态，keyWritable 恒 false；见 §6.42）、`POST /llm-providers` 与 `/probe` 仍 409 `dedicated-write-disabled`；旧 `/host-settings/v2` 写/审计/专用页目录校验保持；`/dsh-settings/plugin-cards` 只做显示级读取，不开放通用写/跨 namespace 写。
 - 端点登记：`lib/transport/endpoint-registry.js` 已登记上述 5 个只读端点（`auth: required`）；旧 API 路由与 `test/endpoint-registration.test.mjs` 保持绿。
 
 **移动端 IA（`DshSettingsCenterScreen`）**：
@@ -2296,3 +2297,14 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - Plugins：仍使用唯一 `PluginInventoryScreen`；AppBar 图标、通用设置「插件」行、现有 Drawer 三处同页。清单上方增加「官方插件配置」只读卡片组（子智能体/网页搜索与获取/Agent 循环/终端/会话日志；按宿主 `plugin-cards` 能力显示只读/密钥已配置/电脑端操作；不使用通用写，也不显示密钥/ref；失败仅显示只读不可用提示，不阻塞已安装清单/安装/更新/卸载/行情/市场/bundle 启停）；点卡片只读摘要弹层（无输入框/无保存）；既有安装/更新/卸载/行级启停/当前连接保护/重启提示/市场保持原样。
 - 权限/降级：各页 403 不显示假重试（`当前连接无权查看`），404/405 旧宿主显示不支持文案（不伪装空数据），离线/5xx 显示重试；刷新失败保留旧数据并显示离线/过期横幅；所有页面不泄露 token/登录链接/密钥/ref/字段树。
 - 真机边界：本轮无真机/真实宿主/真实键盘/TalkBack/系统字体；A1 仅 Widget/Node 测试覆盖 320dp/2.0x/深色逻辑无溢出与只读状态，真机截图与 S/K 项继续未验证。
+
+### 6.42 #263 A1 代码复核修复（#263；reviewer-25 / backend-architect-19 / ui-designer-6）
+
+- **Agent 预设组合安全投影**：`GET /dsh-settings/agent-presets?id=` 不再读取/复制 `readDocument().content` 原始 YAML；改用 `agentPresets.compositionInventory()` 的白名单字段（`entryId/moduleName/enabled/fiberState`）生成只读安全摘要。`condition` 表达式、原始 YAML、配置值、相对/绝对路径、`file:`/`http(s)`/`..` 模块名与内部地址一律不出现在响应；无法证明安全的模块/条目名替换为隐藏并返回 `redactedRows`。`compositionInventory` 缺失或预设 broken 时 `compositionAvailable:false`、无 `content`、`copyAllowed:false`；摘要按 UTF-8 字节（32 KiB）截断，截断时 `truncated:true`、`copyAllowed:false`、不产生半个 UTF-8 字符。`broken` 仅布尔；404 `agent-preset-not-found` 与旧宿主 404/405 区分。
+- **预设列表 100 条上限**：默认项不因截断丢失（总保留默认项，其余取前 99 条；`truncated` 标明），`<100` 全量返回；默认来自 `isDefault`/`defaultId`。
+- **模型 GET DTO 收口**：`GET /llm-providers` 不再返回 `settingsNs`/`settingsPath`/`apiKeyRef`；`baseURL` 仅保留合法 http(s) 并去除 userinfo/query/fragment（非法/非 http(s) 返回 null）；`keyWritable` 恒为 false/绝不从 `credentials.info.writable` 推导 true；密钥状态三态 `keyStatus: configured|unconfigured|unknown`（仅 `configured===true/false` 才确定，`describe` 失败/部分失败/字段缺失/无 ref → unknown）；`keyConfigured` 仅在确定时给出，unknown 时省略；`catalogModels` 仅含安全 `{id,name}`；`catalogModels` 空/缺失且目录无匹配时 App 模型数显示未知而非 0。
+- **刷新与错误分类**：App 新增真实 `SocketException`/`ClientException`/`HttpException`、`TimeoutException`、`FormatException`、`ApiException(status 200/5xx/401/403/404/405)` 分类；离线/超时/服务端/权限/旧宿主/畸形分开。所有分区刷新遇 401/403（或旧宿主 404/405）清除旧数据并显示权限/重新扫码/不支持；仅离线/超时/5xx 保留旧快照并显示 `staleKind` 过期横幅。`404 agent-preset-not-found` 显示「预设不存在或已删除」且不重试。
+- **账户/慢网/脱敏**：宿主 `getProfile`/`getBalance` 用 `Promise.allSettled` 并行（不串行 30s+30s），两项失败独立；App 账户请求超时 45s 覆盖并行最坏时延；`status:"unknown"` 显示「账户状态未知」与重试而非未登录（仅 `signed-out` 才未登录）；宿主对原始 contact 做邮箱/手机号脱敏，App 客户端再次脱敏，未知格式不展示原值；`profileStatus`/`balanceStatus` 独立失败。
+- **模型/预设负载与缓存**：模型页 catalog 加载/刷新异步，不阻塞 provider 列表；catalog 失败保留旧 catalog 并标 `dsh-models-catalog-stale`，provider 列表仍可用；provider 刷新 401/403 清 provider+catalog（含 catalog 鉴权竞态），离线/5xx 保留旧数据并标 stale；模型数优先 provider 自带非空列表，否则目录匹配非空计数，否则未知；provider 列表首次/刷新不再被 catalog 等待拖住。Agent 预设组合/列表使用 `canRead = compositionInventory 可用`，不再依赖 `readDocument`。
+- **Web Search 卡片三态**：`plugin-cards` web-search 返回 `state/keyStatus = configured|unconfigured|unknown`（不再用 default 表示未配置）；App 显示「密钥已配置/密钥未配置/密钥状态未知」，不再出现「使用默认」矛盾药丸；`desktop_only` 仍「电脑端操作」。
+- **UI 复核**：首屏读取记住分区前不预加载 Models（默认分区待偏好读取完成/显式 initialSection），选中标签 `ensureVisible` 在恢复后滚入视口；标签 Semantics 采用容器 + `ExcludeSemantics` 避免重复播报、`inMutuallyExclusiveGroup`/selected；错误/空/状态横幅 liveRegion；未配置折叠行最小 48dp；所有页面列表底部 SafeArea、ListView `AlwaysScrollableScrollPhysics`（短列表可下拉）；模型/状态说明改用 ink2（不使用低对比 ink3）；通用→插件行不再标整页「只读」，改为「管理」并说明官方卡片只读、插件管理可用；Plugins 页面操作/结果/警告/错误/部分失败/保护/重启横幅排在官方卡片之前；官方卡片加载失败可重试且不清空已有卡片（旧卡片+stale 提示）；官方卡片标题/描述/状态与中心全部新增文案走 L10n（zh/en）。

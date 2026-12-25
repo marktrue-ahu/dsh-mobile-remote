@@ -415,4 +415,106 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('#263 A1 复核：Web Search 密钥三态不显示使用默认；失败可重试且不清空已有卡片；英文 L10n', (tester) async {
+    final store = await makeStore();
+    var cardCalls = 0;
+    final cards = [
+      {'id': 'web-search', 'title': '网页搜索与获取', 'description': 'x', 'state': 'unconfigured', 'readOnly': true, 'keyStatus': 'unconfigured'},
+      {'id': 'shell', 'title': '终端', 'description': 'x', 'state': 'read_only', 'readOnly': true},
+    ];
+    Future<Map<String, dynamic>> loader() async {
+      cardCalls += 1;
+      if (cardCalls == 1 || cardCalls == 3) throw ApiException('boom', status: 503);
+      return {'ok': true, 'available': true, 'cards': cards};
+    }
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(MaterialApp(
+      theme: DshTheme.light(),
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async => supported([plugin('dsh-example')]),
+        officialCardsLoader: loader,
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards-unavailable')), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-cards-retry')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-cards-retry')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget);
+    expect(find.textContaining('密钥未配置'), findsWidgets);
+    expect(tester.takeException(), isNull, reason: 'unconfigured 卡片阶段溢出');
+    expect(find.textContaining('使用默认'), findsNothing);
+    expect(find.textContaining('密钥状态未知'), findsNothing);
+
+    // 刷新失败：保留已有卡片并显示重试，不清空
+    await tester.tap(find.byKey(const ValueKey('plugin-refresh')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(cardCalls, 3);
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget, reason: '刷新失败不得清空已有官方卡片');
+    expect(find.byKey(const ValueKey('plugin-official-cards-stale')), findsOneWidget);
+    expect(find.byKey(const ValueKey('plugin-official-cards-retry')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-cards-retry')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('plugin-official-cards-stale')), findsNothing);
+    expect(find.byKey(const ValueKey('plugin-official-card-web-search')), findsOneWidget);
+
+    // unknown 三态：状态未知，不是未配置/使用默认
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      home: PluginInventoryScreen(
+        store: store,
+        loader: () async => supported([plugin('dsh-example')]),
+        officialCardsLoader: () async => {
+          'ok': true, 'available': true,
+          'cards': [
+            {'id': 'web-search', 'state': 'unknown', 'keyStatus': 'unknown', 'readOnly': true},
+          ],
+        },
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(tester.takeException(), isNull, reason: 'unknown 卡片阶段溢出');
+    expect(find.textContaining('密钥状态未知'), findsWidgets);
+    expect(find.textContaining('密钥未配置'), findsNothing);
+    expect(find.textContaining('使用默认'), findsNothing);
+
+    // 英文 L10n
+    final enStore = await makeStore();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await tester.pumpWidget(MaterialApp(
+      key: UniqueKey(),
+      home: MediaQuery(
+        data: const MediaQueryData(size: Size(390, 844)),
+        child: PluginInventoryScreen(
+          store: enStore,
+          loader: () async => supported([plugin('dsh-example')]),
+          officialCardsLoader: () async => {
+            'ok': true, 'available': true,
+            'cards': [
+              {'id': 'subagent', 'state': 'read_only', 'readOnly': true},
+              {'id': 'web-search', 'state': 'configured', 'keyStatus': 'configured', 'readOnly': true},
+            ],
+          },
+        ),
+      ),
+    ));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.text('Official plugin configuration'), findsOneWidget);
+    expect(find.text('Subagent'), findsOneWidget);
+    expect(find.text('Web search & fetch'), findsOneWidget);
+    expect(find.textContaining('Key configured'), findsWidgets);
+    expect(find.textContaining('子智能体'), findsNothing);
+    expect(find.textContaining('只读'), findsNothing);
+    expect(tester.takeException(), isNull, reason: '英文阶段溢出');
+  });
+
 }

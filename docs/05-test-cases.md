@@ -593,3 +593,13 @@
 | 只读页面状态 | issue263：模型排序/key 状态/折叠未配置/详情模型与高级只读/空/404 旧宿主/离线/目录缺失/无 apiKeyRef/明文/baseURL query；Agent 内置自定义/默认/异常/查看配置/空/不支持/离线/组合失败/无设为默认；账户未登录/已登录/独立失败/不可用/403/无登录按钮；通用行/空/错误/无 namespace；远程地址/loopback/不支持/电脑端操作行。 |
 | 高级/审计与 Plugins 回归 | issue263：通用 → 通用设置编辑器（HostSettingsV2Screen）、修改记录（HostSettingsAuditScreen）；Plugins 官方卡片：`issue145_plugin_inventory_test` 新增只读摘要/顺序/密钥状态/弹层/失败降级/320dp+2.0x+深色；既有 issue145/146/147/153/174/175 插件清单/安装/更新/卸载/启停/保护/市场回归（issue146 320/1.5x 用例适配卡片置顶后滚动）。 |
 | 响应式/真机边界 | issue263 320dp+2.0x+深色 5 分区切换无溢出；无真机/真实宿主/真实键盘/TalkBack/系统字体，A1 真机截图/D01–D12 与 S/K 项未验证，不伪造通过；模型/预设写（#264/#259）与官方卡片写/entry 启停未实现（后续）。 |
+
+### 6.13 #263 A1 复核修复回归
+
+| 复核项 | 测试证据 |
+|---|---|
+| 组合 YAML/截断/预设列表 | `test/dsh-settings-center.test.mjs`：哨兵 condition/rawYaml/非法模块路径/内部地址不出现在安全摘要；broken 无内容；compositionInventory 缺失不 fallback 原始 YAML；UTF-8 字节截断 ≤32KiB 无替代字符；120 条列表 100 条上限保留默认项、`truncated`；<100 全量。 |
+| 模型 DTO/密钥三态/账户并行 | 同文件：`llm-providers` 无 settingsNs/settingsPath/apiKeyRef、baseURL 去 query/userinfo、keyWritable 恒 false、configured/unconfigured/unknown 三态与部分失败；账户 profile/balance 并行启动（deferred 验证）、状态 unknown、邮箱/手机号脱敏；`host-settings-write` T11 断言更新为 keyWritable=false/无内部路径。 |
+| Web Search 卡片 | 同文件：configured/unconfigured/unknown 三态（unconfigured 不返回「使用默认」），credential describe 抛错为 unknown；`issue145_plugin_inventory_test` 复核测试：未配置/未知药丸、失败重试不清空已有卡片、英文标题/描述/状态。 |
+| App 刷新/错误/响应式 | `issue263_dsh_settings_center_test.dart`：401/403 清旧账户快照并显示权限；5xx 保留旧快照并 stale；SocketException/ClientException/TimeoutException/FormatException/ApiException(200/500/403/404) 分类；模型 catalog 独立失败/旧 catalog stale/403 清 provider/模型数 unknown；组合截断禁复制/异常/404；记住分区不预加载 Models + 320dp/2.0x 选中标签滚入；英文 L10n 空/旧宿主/离线；ink2 对比度、48dp 折叠行、AlwaysScrollableScrollPhysics、liveRegion 断言。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |

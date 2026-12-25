@@ -2216,7 +2216,11 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
 
   // ── #263 A1：DSH 设置中心只读摘要（只读 GET；不含密钥/ref/token/登录链接） ──
   Future<Map<String, dynamic>> dshSettingsAccount({String locale = 'zh'}) =>
-      getJson('/api/dsh-settings/account?locale=${Uri.encodeQueryComponent(locale)}');
+      getJson(
+        '/api/dsh-settings/account?locale=${Uri.encodeQueryComponent(locale)}',
+        // host 并行读取 profile/balance（各自最坏 30s）；App 超时须覆盖并行最坏时延。
+        timeout: const Duration(seconds: 45),
+      );
   Future<Map<String, dynamic>> dshSettingsGeneral() => getJson('/api/dsh-settings/general');
   Future<Map<String, dynamic>> dshSettingsRemote() => getJson('/api/dsh-settings/remote');
   Future<Map<String, dynamic>> dshSettingsPluginCards() =>

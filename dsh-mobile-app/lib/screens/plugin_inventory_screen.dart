@@ -316,7 +316,6 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     } catch (_) {
       if (!mounted) return;
       setState(() {
-        _officialCards = null;
         _officialCardsError = 'unavailable';
         _officialCardsLoading = false;
       });
@@ -357,7 +356,8 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     // 都是同等权重的纯图标。这里改成按**倍率**判断：390 正常字号才真的走宽屏分支。
     final compact =
         MediaQuery.sizeOf(context).width <= 340 ||
-        MediaQuery.textScalerOf(context).scale(1) >= 1.4;
+        MediaQuery.textScalerOf(context).scale(1) >= 1.4 ||
+        (L10n.lang == 'en' && MediaQuery.sizeOf(context).width < 420);
     final canScan = _inventory?.supported == true && !_scan.running;
     return Scaffold(
       appBar: AppBar(
@@ -465,18 +465,18 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   Future<void> _showOfficialCard(Map<String, dynamic> card) async {
     if (!mounted) return;
     final id = '${card['id'] ?? ''}';
-    final keyStatus = '${card['keyStatus'] ?? ''}';
+    final keyStatus = '${card['keyStatus'] ?? card['state'] ?? ''}';
     await showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         key: const ValueKey('plugin-official-card-dialog'),
-        title: Text('${card['title'] ?? ''}', style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+        title: Text(_officialCardTitle(card), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
         content: SingleChildScrollView(
           child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text('${card['description'] ?? ''}', style: const TextStyle(fontSize: 13, height: 1.45)),
+              Text(_officialCardDescription(card), style: const TextStyle(fontSize: 13, height: 1.45)),
               const SizedBox(height: 8),
               Wrap(
                 spacing: 6,
@@ -484,13 +484,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                 children: [
                   _officialCardBadge(card),
                   if (id == 'web-search' && keyStatus.isNotEmpty)
-                    _OfficialBadge(
-                      label: keyStatus == 'configured'
-                          ? L10n.t('密钥已配置', 'Key configured')
-                          : keyStatus == 'unconfigured'
-                              ? L10n.t('密钥未配置', 'Key not configured')
-                              : L10n.t('密钥状态未知', 'Key status unknown'),
-                    ),
+                    _OfficialBadge(label: _officialKeyStatusLabel(keyStatus)),
                 ],
               ),
               const SizedBox(height: 10),
@@ -512,17 +506,9 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     );
   }
 
-  String _officialCardStateLabel(Map<String, dynamic> card) {
-    final state = '${card['state'] ?? ''}';
-    if (state == 'configured') return L10n.t('密钥已配置', 'Key configured');
-    if (state == 'default') return L10n.t('使用默认', 'Using defaults');
-    if (state == 'desktop_only') return L10n.t('电脑端操作', 'On computer');
-    return L10n.t('只读', 'Read-only');
-  }
-
   Widget _officialCardBadge(Map<String, dynamic> card) {
     final state = '${card['state'] ?? ''}';
-    final tone = state == 'desktop_only' ? DshColors.ink2(context) : DshColors.brand(context);
+    final tone = state == 'desktop_only' || state == 'unknown' ? DshColors.ink2(context) : DshColors.brand(context);
     return _OfficialBadge(label: _officialCardStateLabel(card), color: tone);
   }
 
@@ -884,16 +870,10 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     return RefreshIndicator(
       onRefresh: _refresh,
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
         children: [
           _HostContextCard(store: widget.store, host: inventory.host),
-          const SizedBox(height: 12),
-          _OfficialPluginCardsSection(
-            data: _officialCards,
-            loading: _officialCardsLoading,
-            failed: _officialCardsError != null,
-            onOpenCard: _showOfficialCard,
-          ),
           if (_operation != null && _operation!.running)
             _OperationBanner(
               operation: _operation!,
@@ -939,6 +919,14 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
               actionLabel: L10n.t('重试', 'Retry'),
               onAction: _refresh,
             ),
+          const SizedBox(height: 12),
+          _OfficialPluginCardsSection(
+            data: _officialCards,
+            loading: _officialCardsLoading,
+            failed: _officialCardsError != null,
+            onRetry: _loadOfficialCards,
+            onOpenCard: _showOfficialCard,
+          ),
           if (categorized) ...[
             if (inventory.classificationMismatch)
               PluginClassificationNotice(classification: inventory.classification),
@@ -1978,6 +1966,43 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
   }
 }
 
+String _officialCardTitle(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
+      'subagent' => L10n.t('子智能体', 'Subagent'),
+      'web-search' => L10n.t('网页搜索与获取', 'Web search & fetch'),
+      'agent-loop' => L10n.t('Agent 循环', 'Agent loop'),
+      'shell' => L10n.t('终端', 'Shell'),
+      'session-log' => L10n.t('会话日志', 'Session log'),
+      _ => '${card['title'] ?? ''}',
+    };
+
+String _officialCardDescription(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
+      'subagent' => L10n.t('委派子任务并聚合结果（只读摘要）', 'Delegate subtasks and aggregate results (read-only summary)'),
+      'web-search' => L10n.t('网页搜索与获取；只显示密钥配置状态（只读摘要）', 'Web search and fetch; only key configuration status is shown (read-only summary)'),
+      'agent-loop' => L10n.t('Agent 运行循环与终止条件（只读摘要）', 'Agent loop and stopping conditions (read-only summary)'),
+      'shell' => L10n.t('命令执行与沙箱偏好（只读摘要）', 'Command execution and sandbox preferences (read-only summary)'),
+      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（只读摘要）', 'Session log upload when using the official model API (read-only summary)'),
+      _ => '${card['description'] ?? ''}',
+    };
+
+String _officialKeyStatusLabel(String status) => switch (status) {
+      'configured' => L10n.t('密钥已配置', 'Key configured'),
+      'unconfigured' => L10n.t('密钥未配置', 'Key not configured'),
+      _ => L10n.t('密钥状态未知', 'Key status unknown'),
+    };
+
+String _officialCardStateLabel(Map<String, dynamic> card) {
+  final id = '${card['id'] ?? ''}';
+  final state = '${card['state'] ?? ''}';
+  if (state == 'desktop_only') return L10n.t('电脑端操作', 'On computer');
+  if (id == 'web-search') {
+    return _officialKeyStatusLabel('${card['keyStatus'] ?? state}');
+  }
+  if (state == 'configured') return L10n.t('密钥已配置', 'Key configured');
+  if (state == 'unconfigured') return L10n.t('密钥未配置', 'Key not configured');
+  if (state == 'unknown') return L10n.t('状态未知', 'Status unknown');
+  return L10n.t('只读', 'Read-only');
+}
+
 class _OfficialBadge extends StatelessWidget {
   final String label;
   final Color? color;
@@ -2000,37 +2025,22 @@ class _OfficialPluginCardsSection extends StatelessWidget {
   final Map<String, dynamic>? data;
   final bool loading;
   final bool failed;
+  final VoidCallback onRetry;
   final ValueChanged<Map<String, dynamic>> onOpenCard;
   const _OfficialPluginCardsSection({
     required this.data,
     required this.loading,
     required this.failed,
+    required this.onRetry,
     required this.onOpenCard,
   });
 
-  String _label(Map<String, dynamic> card) {
-    final state = '${card['state'] ?? ''}';
-    if (state == 'configured') return L10n.t('密钥已配置', 'Key configured');
-    if (state == 'default') return L10n.t('使用默认', 'Using defaults');
-    if (state == 'desktop_only') return L10n.t('电脑端操作', 'On computer');
-    return L10n.t('只读', 'Read-only');
-  }
-
-  String _description(Map<String, dynamic> card) {
-    final id = '${card['id'] ?? ''}';
-    return switch (id) {
-      'subagent' => L10n.t('委派子任务并聚合结果（只读摘要）', 'Delegate subtasks and aggregate results (read-only summary)'),
-      'web-search' => L10n.t('网页搜索与获取；只显示密钥配置状态（只读摘要）', 'Web search and fetch; only key configuration status is shown (read-only summary)'),
-      'agent-loop' => L10n.t('Agent 运行循环与终止条件（只读摘要）', 'Agent loop and stopping conditions (read-only summary)'),
-      'shell' => L10n.t('命令执行与沙箱偏好（只读摘要）', 'Command execution and sandbox preferences (read-only summary)'),
-      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（只读摘要）', 'Session log upload when using the official model API (read-only summary)'),
-      _ => '${card['description'] ?? ''}',
-    };
-  }
-
   @override
   Widget build(BuildContext context) {
-    final cards = data?['cards'] is List ? (data!['cards'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : const <Map<String, dynamic>>[];
+    final cards = data?['cards'] is List
+        ? (data!['cards'] as List).whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList()
+        : const <Map<String, dynamic>>[];
+    final ink2 = DshColors.ink2(context);
     return Column(
       key: const ValueKey('plugin-official-cards'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2042,17 +2052,23 @@ class _OfficialPluginCardsSection extends StatelessWidget {
               Expanded(
                 child: Text(
                   L10n.t('官方插件配置', 'Official plugin configuration'),
-                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: DshColors.ink2(context)),
+                  style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w700, color: ink2),
                 ),
               ),
-              const _OfficialBadge(label: '只读'),
+              _OfficialBadge(label: L10n.t('只读', 'Read-only')),
             ],
           ),
         ),
         if (loading && data == null)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 10),
-            child: SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10),
+            child: Row(
+              children: [
+                const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2)),
+                const SizedBox(width: 8),
+                Text(L10n.t('正在读取官方插件配置…', 'Loading official plugin configuration…'), style: TextStyle(fontSize: 12, color: ink2)),
+              ],
+            ),
           )
         else if (failed && data == null)
           Container(
@@ -2066,13 +2082,18 @@ class _OfficialPluginCardsSection extends StatelessWidget {
             child: Row(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.lock_outline, size: 16, color: DshColors.ink2(context)),
+                Icon(Icons.lock_outline, size: 16, color: ink2),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    L10n.t('官方插件配置暂不可用（只读）。请在电脑端查看或稍后再试。', 'Official plugin configuration is unavailable (read-only). View it on the computer or try again later.'),
-                    style: TextStyle(fontSize: 12, height: 1.4, color: DshColors.ink2(context)),
+                    L10n.t('官方插件配置暂不可用（只读）。请在电脑端查看，或重试读取。', 'Official plugin configuration is unavailable (read-only). View it on the computer or retry.'),
+                    style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
                   ),
+                ),
+                TextButton(
+                  key: const ValueKey('plugin-official-cards-retry'),
+                  onPressed: onRetry,
+                  child: Text(L10n.t('重试官方卡片', 'Retry official cards')),
                 ),
               ],
             ),
@@ -2080,9 +2101,30 @@ class _OfficialPluginCardsSection extends StatelessWidget {
         else if (cards.isEmpty)
           Text(
             L10n.t('当前电脑没有可显示官方配置卡片。', 'No official configuration cards are available on this computer.'),
-            style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+            style: TextStyle(fontSize: 12, color: ink2),
           )
-        else
+        else ...[
+          if (failed)
+            Container(
+              key: const ValueKey('plugin-official-cards-stale'),
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              decoration: BoxDecoration(
+                color: DshColors.surface(context),
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: DshColors.line(context)),
+              ),
+              child: Row(
+                children: [
+                  Expanded(child: Text(L10n.t('官方插件配置刷新失败，显示最近一次摘要。', 'Refreshing official plugin configuration failed; showing the last summary.'), style: TextStyle(fontSize: 12, color: ink2))),
+                  TextButton(
+                    key: const ValueKey('plugin-official-cards-retry'),
+                    onPressed: onRetry,
+                    child: Text(L10n.t('重试', 'Retry')),
+                  ),
+                ],
+              ),
+            ),
           Container(
             decoration: BoxDecoration(
               color: DshColors.surface(context),
@@ -2103,24 +2145,31 @@ class _OfficialPluginCardsSection extends StatelessWidget {
                         padding: const EdgeInsets.fromLTRB(14, 10, 12, 10),
                         child: Row(
                           children: [
-                            Icon(Icons.extension_outlined, size: 18, color: DshColors.ink2(context)),
+                            Icon(Icons.extension_outlined, size: 18, color: ink2),
                             const SizedBox(width: 10),
                             Expanded(
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text('${cards[i]['title'] ?? ''}', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: DshColors.ink(context))),
+                                  Text(_officialCardTitle(cards[i]), style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: DshColors.ink(context))),
                                   const SizedBox(height: 2),
-                                  Text(_description(cards[i]), style: TextStyle(fontSize: 11.5, height: 1.35, color: DshColors.ink2(context))),
+                                  Text(_officialCardDescription(cards[i]), style: TextStyle(fontSize: 11.5, height: 1.35, color: ink2)),
+                                  const SizedBox(height: 4),
+                                  Wrap(
+                                    spacing: 6,
+                                    runSpacing: 4,
+                                    children: [
+                                      _OfficialBadge(
+                                        label: _officialCardStateLabel(cards[i]),
+                                        color: cards[i]['state'] == 'desktop_only' || cards[i]['state'] == 'unknown' ? ink2 : DshColors.brand(context),
+                                      ),
+                                    ],
+                                  ),
                                 ],
                               ),
                             ),
-                            const SizedBox(width: 8),
-                            _OfficialBadge(
-                              label: _label(cards[i]),
-                              color: cards[i]['state'] == 'desktop_only' ? DshColors.ink2(context) : DshColors.brand(context),
-                            ),
-                            Icon(Icons.chevron_right, size: 18, color: DshColors.ink3(context)),
+                            const SizedBox(width: 4),
+                            Icon(Icons.chevron_right, size: 18, color: ink2),
                           ],
                         ),
                       ),
@@ -2130,6 +2179,7 @@ class _OfficialPluginCardsSection extends StatelessWidget {
               ],
             ),
           ),
+        ],
       ],
     );
   }

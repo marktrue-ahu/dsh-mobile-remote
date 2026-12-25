@@ -1,4 +1,7 @@
 // #263 A1：DSH 设置中心只读壳 + 5 分区 + Plugins 入口 + 旧入口收口 + 高级编辑器降级。
+import 'dart:async';
+import 'dart:io';
+
 import 'package:dsh_mobile_app/api.dart';
 import 'package:dsh_mobile_app/l10n.dart';
 import 'package:dsh_mobile_app/models.dart';
@@ -11,6 +14,7 @@ import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' show ClientException;
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<AppStore> _store() async {
@@ -36,6 +40,7 @@ class _FakeSource implements DshSettingsCenterDataSource {
   Object? providersError;
   Object? catalogError;
   int accountCalls = 0;
+  int providersCalls = 0;
 
   _FakeSource({
     Map<String, dynamic>? account,
@@ -58,7 +63,7 @@ class _FakeSource implements DshSettingsCenterDataSource {
         cards = cards ?? _cardsData(),
         presets = presets ?? _presetsData(),
         compositions = compositions ?? {
-          'standard': {'ok': true, 'available': true, 'compositionAvailable': true, 'id': 'standard', 'name': '标准模式', 'content': 'plugins:\n  - id: standard\n', 'truncated': false},
+          'standard': {'ok': true, 'available': true, 'compositionAvailable': true, 'id': 'standard', 'name': '标准模式', 'content': 'preset: standard\nname: 标准模式\nplugins:\n  - id: standard\n    module: @sample/preset\n    enabled: true\n', 'truncated': false, 'copyAllowed': true, 'redactedRows': 0},
         },
         providers = providers ?? _providersData(),
         catalog = catalog ?? _catalogData();
@@ -92,7 +97,10 @@ class _FakeSource implements DshSettingsCenterDataSource {
   }
 
   @override
-  Future<List<Map<String, dynamic>>> fetchProviders() => _maybe(providersError, providers);
+  Future<List<Map<String, dynamic>>> fetchProviders() {
+    providersCalls += 1;
+    return _maybe(providersError, providers);
+  }
   @override
   Future<Catalog> fetchCatalog() => _maybe(catalogError, catalog);
 }
@@ -235,6 +243,14 @@ Future<void> _popBack(WidgetTester tester, String key) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _pullRefresh(WidgetTester tester) async {
+  final list = find.byType(ListView).last;
+  await tester.drag(list, const Offset(0, 360));
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 300));
+  await tester.pumpAndSettle();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
@@ -274,9 +290,15 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('dsh-settings-tab-general')));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 100));
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-general-plugins')), 200, scrollable: find.byType(Scrollable).last);
     expect(find.byKey(const ValueKey('dsh-settings-general-plugins')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-settings-general-plugins')), matching: find.text('管理')), findsOneWidget);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-settings-general-plugins')), matching: find.text('只读')), findsNothing);
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-advanced-editor')), 200, scrollable: find.byType(Scrollable).last);
     expect(find.byKey(const ValueKey('dsh-settings-advanced-editor')), findsOneWidget);
     expect(find.byKey(const ValueKey('dsh-settings-advanced-audit')), findsOneWidget);
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-general-plugins')), 200, scrollable: find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('dsh-settings-general-plugins')));
     await tester.pumpAndSettle();
     expect(find.text('FAKE_PLUGINS_PAGE'), findsOneWidget);
@@ -318,6 +340,7 @@ void main() {
     expect(find.textContaining('保存'), findsNothing);
     // 未配置折叠组
     expect(find.byKey(const ValueKey('dsh-models-provider-dormant-one')), findsNothing);
+    expect(tester.getSize(find.byKey(const ValueKey('dsh-models-dormant-toggle'))).height >= 48, isTrue, reason: '未配置折叠行命中高度至少 48dp');
     await tester.tap(find.byKey(const ValueKey('dsh-models-dormant-toggle')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('dsh-models-provider-dormant-one')), findsOneWidget);
@@ -386,7 +409,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(DshAgentPresetCompositionScreen), findsOneWidget);
     expect(find.byKey(const ValueKey('dsh-agent-composition-content')), findsOneWidget);
-    expect(tester.widget<SelectableText>(find.byKey(const ValueKey('dsh-agent-composition-content'))).data, contains('plugins:'));
+    expect(tester.widget<SelectableText>(find.byKey(const ValueKey('dsh-agent-composition-content'))).data, contains('preset: standard'));
     expect(find.text('只读'), findsWidgets);
     await _popBack(tester, 'dsh-agent-composition-back');
     await tester.pumpAndSettle();
@@ -419,6 +442,9 @@ void main() {
     await _pumpCenter(tester, source, initialSection: DshSettingsSection.account);
     expect(find.text('测试用户'), findsOneWidget);
     expect(find.text('138****0000'), findsOneWidget);
+    final accountBanner = find.textContaining('登录、退出和充值请在电脑端完成');
+    expect(accountBanner, findsOneWidget);
+    expect(tester.widget<Text>(accountBanner).style?.color, DshColors.ink2(tester.element(accountBanner)), reason: '只读说明用 ink2 而非低对比 ink3');
     expect(find.textContaining('CNY 12.34'), findsOneWidget);
     expect(find.textContaining('CNY 0.50'), findsOneWidget);
     for (final key in ['dsh-account-action-signin', 'dsh-account-action-signout', 'dsh-account-action-topup']) {
@@ -497,7 +523,7 @@ void main() {
     expect(find.textContaining('session-log-deepseek'), findsNothing);
 
     // 高级编辑器
-    await tester.ensureVisible(find.byKey(const ValueKey('dsh-settings-advanced-editor')));
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-advanced-editor')), 200, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('dsh-settings-advanced-editor')));
     await tester.pump();
@@ -508,7 +534,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // 修改记录
-    await tester.ensureVisible(find.byKey(const ValueKey('dsh-settings-advanced-audit')));
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-advanced-audit')), 200, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('dsh-settings-advanced-audit')));
     await tester.pump();
@@ -518,7 +544,7 @@ void main() {
     await tester.pumpAndSettle();
 
     // 通用 → 插件行
-    await tester.ensureVisible(find.byKey(const ValueKey('dsh-settings-general-plugins')));
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-settings-general-plugins')), 200, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('dsh-settings-general-plugins')));
     await tester.pumpAndSettle();
@@ -531,6 +557,7 @@ void main() {
     final empty = _FakeSource(general: {'ok': true, 'available': true, 'rows': []});
     await _pumpCenter(tester, empty, initialSection: DshSettingsSection.general);
     expect(find.byKey(const ValueKey('dsh-general-empty')), findsOneWidget);
+    expect(tester.widget<ListView>(find.byType(ListView).last).physics, isA<AlwaysScrollableScrollPhysics>(), reason: '短列表也可下拉刷新');
     expect(find.byKey(const ValueKey('dsh-settings-general-plugins')), findsOneWidget);
     expect(find.byKey(const ValueKey('dsh-settings-advanced-editor')), findsOneWidget);
 
@@ -635,6 +662,190 @@ void main() {
     expect(find.byType(ProvidersScreen), findsNothing);
     // 默认进入模型分区；无真实宿主时显示读取失败/旧宿主降级而不是空白。
     expect(find.byKey(const ValueKey('dsh-models-error')), findsOneWidget);
+  });
+
+  testWidgets('A1 刷新 401/403 清除旧快照；离线/5xx 保留并标 stale；未知账户状态与联系信息再脱敏', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final source = _FakeSource(account: {
+      'ok': true, 'available': true, 'signedIn': true, 'status': 'signed-in',
+      'profileStatus': 'ready', 'profile': {'name': '旧账户', 'contact': 'user@example.com'},
+      'balanceStatus': 'ready', 'balance': {'wallets': [{'currency': 'CNY', 'balance': '1.00'}], 'bonusWallets': []},
+    });
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.account);
+    expect(find.text('旧账户'), findsOneWidget);
+    expect(find.text('u***@example.com'), findsOneWidget, reason: '客户端再次脱敏原始邮箱');
+    expect(find.text('user@example.com'), findsNothing);
+
+    // 5xx 刷新：保留旧快照并标 stale
+    source.accountError = ApiException('server', status: 503);
+    await _pullRefresh(tester);
+    expect(find.text('旧账户'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-account-stale')), findsOneWidget);
+    expect(find.textContaining('可能已过期'), findsOneWidget);
+
+    // 403 刷新：清除旧账户快照，显示无权限
+    source.accountError = ApiException('forbidden', status: 403, code: 'account-forbidden');
+    await _pullRefresh(tester);
+    expect(find.text('旧账户'), findsNothing, reason: '403 不得继续展示旧账户');
+    expect(find.text('u***@example.com'), findsNothing);
+    expect(find.text('当前连接无权查看'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-account-stale')), findsNothing);
+
+    // unknown 状态不能显示为未登录
+    await _pumpCenter(tester, _FakeSource(account: {'ok': true, 'available': true, 'signedIn': false, 'status': 'unknown'}), initialSection: DshSettingsSection.account);
+    expect(find.byKey(const ValueKey('dsh-account-status-unknown')), findsOneWidget);
+    expect(find.text('账户状态未知'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-account-signed-out')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-account-status-retry')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 真实网络/超时/畸形异常分类与旧宿主/权限区分（非仅 ApiException status:null）', (tester) async {
+    final cases = <Object, String>{
+      SocketException('connection refused'): '无法连接电脑端',
+      ClientException('connection closed'): '无法连接电脑端',
+      TimeoutException('slow'): '请求超时',
+      FormatException('bad json'): '无法识别的数据',
+      ApiException('HTTP 200', status: 200): '无法识别的数据',
+      ApiException('boom', status: 500): '电脑端处理失败',
+      ApiException('denied', status: 403): '当前连接无权查看',
+      ApiException('old', status: 404): '当前电脑不支持账户摘要',
+    };
+    for (final entry in cases.entries) {
+      await _pumpCenter(tester, _FakeSource(accountError: entry.key), initialSection: DshSettingsSection.account);
+      expect(find.textContaining(entry.value), findsWidgets, reason: '${entry.key.runtimeType} 应显示「${entry.value}」');
+    }
+    // 可重试 vs 不可重试：超时/离线/5xx 有重试；403/404 不提供假重试
+    await _pumpCenter(tester, _FakeSource(accountError: TimeoutException('slow')), initialSection: DshSettingsSection.account);
+    expect(find.text('重试'), findsOneWidget);
+    await _pumpCenter(tester, _FakeSource(accountError: ApiException('denied', status: 403)), initialSection: DshSettingsSection.account);
+    expect(find.text('重试'), findsNothing);
+    expect(
+      find.ancestor(of: find.text('当前连接无权查看'), matching: find.byWidgetPredicate((w) => w is Semantics && w.properties.liveRegion == true)),
+      findsWidgets,
+      reason: '错误态必须位于 liveRegion',
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 模型刷新：provider 列表不被 catalog 失败拖死；403 清快照；保留旧 catalog 并标 stale；keyStatus 三态/模型数 unknown 不伪造 0', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final source = _FakeSource(providers: [
+      {'id': 'deepseek-account', 'name': 'deepseek-account', 'dormant': false, 'keyStatus': 'unknown', 'catalogModels': []},
+      {'id': 'configured-provider', 'name': 'Configured', 'dormant': false, 'keyStatus': 'configured', 'keyConfigured': true, 'baseURL': 'https://ok.example/v1', 'catalogModels': [{'id': 'm1', 'name': 'M1'}]},
+      {'id': 'unknown-provider', 'name': 'Unknown', 'dormant': false, 'keyStatus': 'unknown', 'catalogModels': null},
+      {'id': 'legacy-missing', 'name': 'Legacy Missing', 'dormant': false, 'catalogModels': null},
+    ], catalog: Catalog(models: [CatalogModel(provider: 'configured-provider', id: 'cat-model', name: 'Catalog Model')], permissionPresets: const [], agentPresets: const [], defaults: const {}, rechargeUrl: '', providers: const []));
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.models);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-models-provider-configured-provider')), matching: find.textContaining('密钥已配置')), findsWidgets);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-models-provider-unknown-provider')), matching: find.textContaining('密钥状态未知')), findsWidgets);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-models-provider-legacy-missing')), matching: find.textContaining('密钥状态未知')), findsWidgets);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-models-provider-unknown-provider')), matching: find.textContaining('0 个模型')), findsNothing);
+    expect(find.descendant(of: find.byKey(const ValueKey('dsh-models-provider-configured-provider')), matching: find.textContaining('1 个模型')), findsOneWidget, reason: '模型数优先 provider 自带列表');
+
+    // catalog 刷新失败：provider 仍显示旧数据，保留旧 catalog 并标 stale
+    source.catalogError = ApiException('catalog down', status: 503);
+    await _pullRefresh(tester);
+    expect(find.byKey(const ValueKey('dsh-models-provider-configured-provider')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-models-catalog-stale')), findsOneWidget);
+    expect(find.textContaining('模型目录可能不是最新'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-models-stale')), findsNothing, reason: '仅 catalog 失败不算整页 stale');
+
+    // catalog 恢复
+    source.catalogError = null;
+    await _pullRefresh(tester);
+    expect(find.byKey(const ValueKey('dsh-models-catalog-stale')), findsNothing);
+
+    // provider 403 刷新：清旧快照与 catalog
+    source.providersError = ApiException('forbidden', status: 403);
+    await _pullRefresh(tester);
+    expect(find.byKey(const ValueKey('dsh-models-provider-configured-provider')), findsNothing);
+    expect(find.text('当前连接无权查看'), findsOneWidget);
+
+    // provider 503 刷新：保留旧 providers/catalog 并标 stale
+    source.providersError = null;
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.models);
+    source.providersError = ApiException('server', status: 503);
+    await _pullRefresh(tester);
+    expect(find.byKey(const ValueKey('dsh-models-provider-configured-provider')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-models-stale')), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 组合摘要截断禁复制/异常/404 不存在；预设列表英文与只读语义', (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    final truncated = _FakeSource(compositions: {
+      'standard': {
+        'ok': true, 'available': true, 'compositionAvailable': true, 'id': 'standard', 'name': '标准模式',
+        'content': 'preset: standard\\nname: 标准模式\\nplugins:\\n  - id: x\\n    module: @sample/x\\n    enabled: true\\n',
+        'truncated': true, 'copyAllowed': false, 'redactedRows': 1, 'broken': false,
+      },
+    });
+    await _pumpCenter(tester, truncated, initialSection: DshSettingsSection.agentPresets);
+    await tester.tap(find.byKey(const ValueKey('dsh-agent-view-standard')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-agent-composition-truncated')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-agent-composition-redacted')), findsOneWidget);
+    expect(tester.widget<IconButton>(find.byKey(const ValueKey('dsh-agent-composition-copy'))).onPressed, isNull, reason: '截断后禁止复制');
+    expect(find.byKey(const ValueKey('dsh-agent-composition-content')), findsOneWidget);
+    await _popBack(tester, 'dsh-agent-composition-back');
+    await tester.pumpAndSettle();
+
+    final broken = _FakeSource(compositions: {
+      'standard': {'ok': true, 'available': true, 'compositionAvailable': false, 'reason': 'composition-broken', 'broken': true, 'copyAllowed': false},
+    });
+    await _pumpCenter(tester, broken, initialSection: DshSettingsSection.agentPresets);
+    await tester.tap(find.byKey(const ValueKey('dsh-agent-view-standard')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-agent-composition-broken')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-agent-composition-content')), findsNothing);
+    expect(tester.widget<IconButton>(find.byKey(const ValueKey('dsh-agent-composition-copy'))).onPressed, isNull);
+    await _popBack(tester, 'dsh-agent-composition-back');
+    await tester.pumpAndSettle();
+
+    final notFound = _FakeSource(compositionError: ApiException('gone', status: 404, code: 'agent-preset-not-found'));
+    await _pumpCenter(tester, notFound, initialSection: DshSettingsSection.agentPresets);
+    await tester.tap(find.byKey(const ValueKey('dsh-agent-view-standard')));
+    await tester.pumpAndSettle();
+    expect(find.text('预设不存在或已删除'), findsOneWidget);
+    expect(find.text('重试'), findsNothing, reason: '404 预设不存在不可重试');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 首屏记住分区不预加载 Models，选中标签自动滚入视口；英文 L10n 覆盖只读/空/旧宿主/离线', (tester) async {
+    SharedPreferences.setMockInitialValues({'dsh_settings_center_section': 'general'});
+    final source = _FakeSource();
+    await _pumpCenter(tester, source);
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(find.byKey(const ValueKey('dsh-settings-general-plugins')), findsOneWidget);
+    expect(source.providersCalls, 0, reason: '读取记住分区前不得预加载默认 Models');
+    final generalRect = tester.getRect(find.byKey(const ValueKey('dsh-settings-tab-general')));
+    expect(generalRect.left >= 0 && generalRect.right <= 390, isTrue, reason: '记住的标签必须滚入视口');
+
+    // 320dp 下记住远端标签也应滚入视口
+    SharedPreferences.setMockInitialValues({'dsh_settings_center_section': 'remote'});
+    final small = _FakeSource();
+    await _pumpCenter(tester, small, size: const Size(320, 640), scaler: const TextScaler.linear(2.0), theme: DshTheme.dark());
+    await tester.pumpAndSettle();
+    final remoteRect = tester.getRect(find.byKey(const ValueKey('dsh-settings-tab-remote')));
+    expect(remoteRect.left >= 0 && remoteRect.right <= 320, isTrue, reason: '320dp/2.0x 记住的远端标签必须可见');
+    expect(small.providersCalls, 0);
+
+    // English：中心只读页/空态/旧宿主/离线（先加载 store 再设语言，避免 loadPrefs 覆盖）
+    final enStore = await _store();
+    L10n.lang = 'en';
+    await _pumpCenter(tester, _FakeSource(general: {'ok': true, 'available': true, 'rows': []}), initialSection: DshSettingsSection.general, store: enStore);
+    expect(find.text('General settings'), findsWidgets);
+    expect(find.text('No general settings need to be shown on the phone'), findsOneWidget);
+    expect(find.textContaining('电脑端'), findsNothing);
+    await _pumpCenter(tester, _FakeSource(providersError: ApiException('old', status: 404)), initialSection: DshSettingsSection.models, store: enStore);
+    expect(find.textContaining('This DSH version does not support model settings'), findsOneWidget);
+    await _pumpCenter(tester, _FakeSource(accountError: SocketException('down')), initialSection: DshSettingsSection.account, store: enStore);
+    expect(find.textContaining('Cannot reach the computer'), findsOneWidget);
+    await _pumpCenter(tester, _FakeSource(presets: {'ok': true, 'available': true, 'canRead': false, 'presets': []}), initialSection: DshSettingsSection.agentPresets, store: enStore);
+    expect(find.textContaining('No Agent presets are available'), findsOneWidget);
+    expect(find.textContaining('预设'), findsNothing);
+    L10n.lang = 'zh';
   });
 
 }

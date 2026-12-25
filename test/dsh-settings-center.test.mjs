@@ -300,11 +300,28 @@ test("A1 官方插件卡片：只读摘要/密钥仅状态、顺序固定；无 
     const res = await call(credFail.route, "/m/api/dsh-settings/plugin-cards");
     const card = res.body.cards.find((c) => c.id === "web-search");
     assert.equal(card.keyStatus, "unknown");
-    assert.equal(card.state, "read_only");
+    assert.equal(card.state, "unknown");
   } finally { credFail.clean(); }
+
+  const unconfigured = createHarness({
+    settings: { get: (ns) => (ns === "web-deepseek-api" ? { searchApiKeyEnv: "REF_2" } : ns === "web-search-deepseek" ? {} : undefined) },
+    credentials: { describe: async () => ({ configured: false }) },
+  });
+  try {
+    const res = await call(unconfigured.route, "/m/api/dsh-settings/plugin-cards");
+    const card = res.body.cards.find((c) => c.id === "web-search");
+    assert.equal(card.keyStatus, "unconfigured");
+    assert.equal(card.state, "unconfigured", "unconfigured 不得显示为使用默认/只读");
+    assert.equal(JSON.stringify(res.body).includes("使用默认"), false);
+  } finally { unconfigured.clean(); }
 });
 
-test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读组合文档；not-found/非法 id/缺能力降级", async () => {
+test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读安全组合摘要；not-found/非法 id/缺能力降级", async () => {
+  const listenerSentinels = [
+    "SECRET_TOKEN_SENTINEL",
+    "/home/mark/secret/path",
+    "https://internal.example/?token=SENTINEL",
+  ];
   const presetService = {
     defaultId: "standard",
     remoteExportList: async () => ({ presets: [
@@ -312,10 +329,16 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读组合文档
       { id: "custom-review", name: "自定义审查", description: "审查", isDefault: false },
       { id: "broken-one", name: "损坏预设", isDefault: false, broken: "Error: /home/secret/path/boom" },
     ] }),
-    readDocument: async (id) => {
-      if (id === "missing") { const e = new Error("missing"); e.code = "agent-preset/not-found"; throw e; }
-      return { agentPreset: id, name: "标准模式", content: `plugins:\n  - id: ${id}\n`, token: "DOC-SECRET" };
-    },
+    compositionInventory: async () => [
+      {
+        id: "standard", name: "标准模式", isDefault: true,
+        rows: [
+          { entryId: "safe-entry", moduleName: "@deepseek-ai/dsh-agent-loop", enabled: true, fiberState: "active", condition: "process.env.SECRET_TOKEN_SENTINEL", rawYaml: "apiKey: SECRET_TOKEN_SENTINEL" },
+          { entryId: "file-entry", moduleName: "file:/home/mark/secret/path?token=SECRET_TOKEN_SENTINEL", enabled: "conditional", condition: "https://internal.example/?token=SENTINEL" },
+        ],
+      },
+      { id: "broken-one", name: "损坏预设", isDefault: false, broken: "/home/secret/path/boom", rows: [] },
+    ],
   };
   const h = createHarness({ agentPresets: presetService });
   try {
@@ -324,6 +347,7 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读组合文档
     assert.equal(list.body.available, true);
     assert.equal(list.body.defaultId, "standard");
     assert.equal(list.body.canRead, true);
+    assert.equal(list.body.truncated, false);
     const byId = Object.fromEntries(list.body.presets.map((p) => [p.id, p]));
     assert.equal(byId.standard.builtin, true);
     assert.equal(byId.standard.isDefault, true);
@@ -331,23 +355,57 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读组合文档
     assert.equal(byId["broken-one"].broken, true);
     assert.equal("brokenMessage" in byId["broken-one"], false);
     assert.equal(list.raw.includes("/home/secret/path"), false, "不泄漏 broken 诊断原文");
+
     const comp = await call(h.route, "/m/api/dsh-settings/agent-presets?id=standard");
     assert.equal(comp.status, 200);
     assert.equal(comp.body.compositionAvailable, true);
-    assert.equal(comp.body.content, "plugins:\n  - id: standard\n");
-    assert.equal(comp.raw.includes("DOC-SECRET"), false);
+    assert.equal(comp.body.copyAllowed, true);
+    assert.equal(comp.body.truncated, false);
+    assert.equal(comp.body.content.includes("preset: standard"), true);
+    assert.equal(comp.body.content.includes("module: @deepseek-ai/dsh-agent-loop"), true);
+    assert.equal(comp.body.content.includes("enabled: conditional"), true);
+    assert.equal(comp.body.content.includes("state: active"), true);
+    assert.equal(comp.body.content.includes("SECRET_TOKEN_SENTINEL"), false, "绝不复制原始 YAML/condition/配置值");
+    assert.equal(comp.body.content.includes("/home/mark/secret/path"), false, "非法模块路径必须隐藏");
+    assert.equal(comp.body.content.includes("internal.example"), false, "内部地址必须隐藏");
+    assert.equal(comp.body.redactedRows >= 1, true);
+    assert.equal("rawYaml" in comp.body, false);
+    assert.equal("condition" in comp.body, false);
+
+    const broken = await call(h.route, "/m/api/dsh-settings/agent-presets?id=broken-one");
+    assert.equal(broken.status, 200);
+    assert.equal(broken.body.compositionAvailable, false);
+    assert.equal(broken.body.reason, "composition-broken");
+    assert.equal(broken.body.broken, true);
+    assert.equal(broken.body.copyAllowed, false);
+    assert.equal("content" in broken.body, false);
+    assert.equal(broken.raw.includes("/home/secret/path"), false);
+
     const missing = await call(h.route, "/m/api/dsh-settings/agent-presets?id=missing");
     assert.equal(missing.status, 404);
     assert.equal(missing.body.error, "agent-preset-not-found");
     const bad = await call(h.route, "/m/api/dsh-settings/agent-presets?id=../evil");
     assert.equal(bad.status, 400);
-    const noRead = createHarness({ agentPresets: { list: async () => [], defaultId: null } });
-    try {
-      const comp2 = await call(noRead.route, "/m/api/dsh-settings/agent-presets?id=standard");
-      assert.equal(comp2.body.compositionAvailable, false);
-      assert.equal(comp2.body.reason, "composition-unavailable");
-    } finally { noRead.clean(); }
   } finally { h.clean(); }
+
+  // compositionInventory 不可用：不返回内容、不可复制；不 fallback 到原始 readDocument YAML。
+  const noInventory = createHarness({ agentPresets: {
+    list: async () => [{ id: "standard", name: "标准", isDefault: true }],
+    defaultId: "standard",
+    readDocument: async () => ({ agentPreset: "standard", content: "apiKey: SECRET_YAML_SENTINEL" }),
+  } });
+  try {
+    const list = await call(noInventory.route, "/m/api/dsh-settings/agent-presets");
+    assert.equal(list.body.available, true);
+    assert.equal(list.body.canRead, false);
+    const comp = await call(noInventory.route, "/m/api/dsh-settings/agent-presets?id=standard");
+    assert.equal(comp.status, 200);
+    assert.equal(comp.body.compositionAvailable, false);
+    assert.equal(comp.body.reason, "composition-unavailable");
+    assert.equal(comp.body.copyAllowed, false);
+    assert.equal("content" in comp.body, false);
+    assert.equal(comp.raw.includes("SECRET_YAML_SENTINEL"), false);
+  } finally { noInventory.clean(); }
 
   const unavailable = createHarness();
   try {
@@ -355,6 +413,53 @@ test("A1 Agent 预设：roster/默认/builtin/broken 布尔、只读组合文档
     assert.equal(res.body.available, false);
     assert.equal(res.body.reason, "agent-presets-unavailable");
   } finally { unavailable.clean(); }
+});
+
+test("A1 Agent 预设 100 条上限保留默认项；<100 时不截断全量返回", async () => {
+  const many = Array.from({ length: 120 }, (_, i) => ({
+    id: `preset-${String(i).padStart(3, "0")}`,
+    name: `预设 ${i}`,
+    isDefault: i === 119,
+  }));
+  const h = createHarness({ agentPresets: { defaultId: "preset-119", remoteExportList: async () => ({ presets: many }) } });
+  try {
+    const res = await call(h.route, "/m/api/dsh-settings/agent-presets");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.presets.length, 100);
+    assert.equal(res.body.truncated, true);
+    assert.equal(res.body.defaultId, "preset-119");
+    const def = res.body.presets.find((p) => p.id === "preset-119");
+    assert.ok(def, "默认项不得被 100 条截断丢掉");
+    assert.equal(def.isDefault, true);
+  } finally { h.clean(); }
+
+  const few = many.slice(0, 7).map((row, i) => ({ ...row, isDefault: i === 6 }));
+  const h2 = createHarness({ agentPresets: { defaultId: "preset-006", remoteExportList: async () => ({ presets: few }) } });
+  try {
+    const res = await call(h2.route, "/m/api/dsh-settings/agent-presets");
+    assert.equal(res.body.presets.length, 7);
+    assert.equal(res.body.truncated, false);
+    assert.equal(res.body.defaultId, "preset-006");
+    assert.equal(res.body.presets.find((p) => p.id === "preset-006").isDefault, true);
+  } finally { h2.clean(); }
+});
+
+test("A1 Agent 组合摘要：UTF-8 字节截断（非 UTF-16 code unit）并禁用复制", async () => {
+  const rows = Array.from({ length: 200 }, (_, i) => ({
+    entryId: `${String(i).padStart(3, "0")}-${"id".repeat(39)}`,
+    moduleName: `${"a".repeat(120)}`,
+    enabled: true,
+  }));
+  const h = createHarness({ agentPresets: { compositionInventory: async () => [{ id: "big", name: "大预设", rows }] } });
+  try {
+    const res = await call(h.route, "/m/api/dsh-settings/agent-presets?id=big");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.compositionAvailable, true);
+    assert.equal(res.body.truncated, true);
+    assert.equal(res.body.copyAllowed, false);
+    assert.ok(Buffer.byteLength(res.body.content, "utf8") <= 32 * 1024, "必须按 UTF-8 字节限制");
+    assert.equal(res.body.content.includes("�"), false, "不得截断到半个 UTF-8 字符");
+  } finally { h.clean(); }
 });
 
 test("A1 只读限流：同来源超过 120 次/分钟返回 429 且带 retry-after", async () => {
@@ -365,5 +470,125 @@ test("A1 只读限流：同来源超过 120 次/分钟返回 429 且带 retry-af
     assert.equal(last.status, 429);
     assert.equal(last.body.error, "rate-limited");
     assert.equal(last.headers?.["retry-after"], "60");
+  } finally { h.clean(); }
+});
+
+test("A1 账户：profile/balance 并行读取（不串行）；状态未知/联系信息再脱敏", async () => {
+  let profileStarted = false;
+  let balanceStarted = false;
+  let releaseProfile;
+  let releaseBalance;
+  const profileDeferred = new Promise((resolve) => { releaseProfile = resolve; });
+  const balanceDeferred = new Promise((resolve) => { releaseBalance = resolve; });
+  const slow = createHarness({
+    deepseekAccount: {
+      getState: async () => ({ status: "credential-stored" }),
+      getProfile: async () => { profileStarted = true; return profileDeferred; },
+      getBalance: async () => { balanceStarted = true; return balanceDeferred; },
+    },
+  });
+  try {
+    const pending = call(slow.route, "/m/api/dsh-settings/account");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(profileStarted, true, "profile 必须在等待 balance 前启动");
+    assert.equal(balanceStarted, true, "balance 必须与 profile 并行启动，不得串行 30s+30s");
+    releaseProfile({ status: "ready", value: { name: "并行用户", contact: "user@example.com" } });
+    releaseBalance({ status: "ready", value: [{ currency: "CNY", balance: "2.00" }], bonusWallets: [] });
+    const res = await pending;
+    assert.equal(res.status, 200);
+    assert.equal(res.body.profileStatus, "ready");
+    assert.equal(res.body.balanceStatus, "ready");
+    assert.equal(res.body.profile.contact, "u***@example.com", "原始邮箱必须脱敏后再返回");
+    assert.equal(res.raw.includes("user@example.com"), false);
+  } finally { slow.clean(); }
+
+  const rawPhone = createHarness({
+    deepseekAccount: {
+      getState: async () => ({ status: "credential-stored" }),
+      getProfile: async () => ({ status: "ready", value: { name: "电话用户", contact: "13812345678" } }),
+      getBalance: async () => ({ status: "failed" }),
+    },
+  });
+  try {
+    const res = await call(rawPhone.route, "/m/api/dsh-settings/account");
+    assert.equal(res.body.profileStatus, "ready");
+    assert.equal(res.body.profile.contact, "138****5678");
+    assert.equal(res.raw.includes("13812345678"), false);
+    assert.equal(res.body.balanceStatus, "failed");
+    assert.equal(res.body.balance, null);
+  } finally { rawPhone.clean(); }
+
+  const unknown = createHarness({ deepseekAccount: { getState: async () => ({ status: "unknown" }) } });
+  try {
+    const res = await call(unknown.route, "/m/api/dsh-settings/account");
+    assert.equal(res.status, 200);
+    assert.equal(res.body.signedIn, false);
+    assert.equal(res.body.status, "unknown");
+  } finally { unknown.clean(); }
+});
+
+test("A1 模型提供商 GET DTO 收口：baseURL 清洗、无 settingsNs/settingsPath/apiKeyRef、keyStatus 三态、keyWritable 恒 false", async () => {
+  const baseSentinel = "SENTINEL_QUERY_TOKEN";
+  const profileSettings = {
+    get: (ns) => ns === "llm-custom" ? {
+      providers: {
+        one: { baseURL: `https://user:pass@api.one.example/v1?token=${baseSentinel}#frag`, apiKeyEnv: "REF_ONE", models: [{ id: "m1", name: "Model 1" }] },
+        two: { baseURL: "https://api.two.example/v1", apiKeyEnv: "REF_TWO" },
+        three: { baseURL: "https://api.three.example/v1", apiKeyEnv: "REF_THREE" },
+        four: { baseURL: "file:///etc/passwd?secret=SHOULD_NOT_LEAK" },
+      },
+    } : undefined,
+  };
+  const llm = {
+    async listProviders() { return [{ id: "deepseek-account", name: "DeepSeek Account" }]; },
+    async listConfigurableProviders() {
+      return [
+        { provider: "provider-one", displayName: "One", settingsNs: "llm-custom", settingsPath: ["providers", "one"] },
+        { provider: "provider-two", displayName: "Two", settingsNs: "llm-custom", settingsPath: ["providers", "two"] },
+        { provider: "provider-three", displayName: "Three", settingsNs: "llm-custom", settingsPath: ["providers", "three"] },
+        { provider: "provider-four", displayName: "Four", settingsNs: "llm-custom", settingsPath: ["providers", "four"] },
+      ];
+    },
+  };
+  const describeFailures = new Set(["REF_THREE"]);
+  const h = createHarness({
+    settings: profileSettings,
+    llm,
+    credentials: {
+      describe: async (ref) => {
+        if (describeFailures.has(ref)) throw new Error("credential service down");
+        if (ref === "REF_ONE") return { configured: true, writable: true, masked: "MASK" };
+        if (ref === "REF_TWO") return { configured: false, writable: true };
+        return { configured: null };
+      },
+    },
+  });
+  try {
+    const res = await call(h.route, "/m/api/llm-providers");
+    assert.equal(res.status, 200);
+    const byId = Object.fromEntries(res.body.providers.map((p) => [p.id, p]));
+    assert.equal(byId["deepseek-account"].keyStatus, "unknown");
+    assert.equal(Object.hasOwn(byId["deepseek-account"], "keyConfigured"), false);
+    assert.equal(byId["provider-one"].keyStatus, "configured");
+    assert.equal(byId["provider-one"].keyConfigured, true);
+    assert.equal(byId["provider-one"].keyWritable, false, "不得由 credentials.writable 推导为 true");
+    assert.equal(byId["provider-one"].baseURL, "https://api.one.example/v1");
+    assert.equal(byId["provider-one"].catalogModels.length, 1);
+    assert.equal(byId["provider-two"].keyStatus, "unconfigured");
+    assert.equal(byId["provider-two"].keyConfigured, false);
+    assert.equal(byId["provider-three"].keyStatus, "unknown", "凭据查询失败不得当未配置");
+    assert.equal(Object.hasOwn(byId["provider-three"], "keyConfigured"), false);
+    assert.equal(byId["provider-four"].keyStatus, "unknown");
+    assert.equal(byId["provider-four"].baseURL, null, "非 http(s) 地址不得下发");
+    for (const provider of res.body.providers) {
+      assert.equal(provider.keyWritable, false);
+      for (const forbidden of ["settingsNs", "settingsPath", "apiKeyRef", "keyWritable"]) {
+        if (forbidden === "keyWritable") assert.equal(provider[forbidden], false);
+        else assert.equal(Object.hasOwn(provider, forbidden), false, `DTO 不得含 ${forbidden}`);
+      }
+    }
+    for (const leak of [baseSentinel, "user:pass", "REF_ONE", "REF_TWO", "REF_THREE", "SHOULD_NOT_LEAK", "llm-custom", "MASK"]) {
+      assert.equal(res.raw.includes(leak), false, `响应不得泄漏 ${leak}`);
+    }
   } finally { h.clean(); }
 });
