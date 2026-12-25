@@ -1,0 +1,1165 @@
+// #264 A2：模型列表编辑 + Agent 默认预设专用页最小安全写 UI（最小闭环）。
+// 覆盖：写流程/确认/取消、409 保留草稿与重基、票过期重确认、未知冻结回读不重试、
+// 只读降级/旧宿主无控件、英文/320dp/2.0x/深色布局，以及请求体不含 ns/path/ref。
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dsh_mobile_app/api.dart';
+import 'package:dsh_mobile_app/l10n.dart';
+import 'package:dsh_mobile_app/models.dart';
+import 'package:dsh_mobile_app/screens/dsh_settings_center_screen.dart';
+import 'package:dsh_mobile_app/store.dart';
+import 'package:dsh_mobile_app/theme.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+Map<String, dynamic> _copy(Map<String, dynamic> source) =>
+    (jsonDecode(jsonEncode(source)) as Map).cast<String, dynamic>();
+List<Map<String, dynamic>> _copyList(List<Map<String, dynamic>> source) =>
+    (jsonDecode(jsonEncode(source)) as List).cast<Map<String, dynamic>>();
+
+Future<AppStore> _store() async {
+  final store = AppStore();
+  await store.loadPrefs();
+  store.api.baseUrl = 'http://192.168.1.20:3080';
+  return store;
+}
+
+Map<String, dynamic> _modelsTarget({
+  int revision = 3,
+  String targetId = 'tgt-models-3',
+  bool canWrite = true,
+  String flashName = 'DeepSeek Flash',
+}) => {
+  'providerId': 'deepseek-official',
+  'name': 'DeepSeek API',
+  if (canWrite) 'targetId': targetId,
+  if (canWrite) 'revision': revision,
+  'canWrite': canWrite,
+  if (!canWrite) 'reason': 'write-identity-unproven',
+  'actions': canWrite ? ['editModels'] : <String>[],
+  'values': {
+    'models': [
+      {'id': 'deepseek-flash', 'name': flashName},
+      {'id': 'deepseek-v4-pro'},
+    ],
+  },
+  'limits': {
+    'maxModels': 100,
+    'modelIdMaxLength': 120,
+    'modelNameMaxLength': 120,
+  },
+  'key': {
+    'state': 'unknown',
+    'canSet': false,
+    'canUnset': false,
+    'reason': 'credential-write-not-enabled',
+  },
+};
+
+Map<String, dynamic> _modelsDedicated({
+  int revision = 3,
+  String targetId = 'tgt-models-3',
+  bool canWrite = true,
+  String flashName = 'DeepSeek Flash',
+}) => {
+  'ok': true,
+  'protocol': 1,
+  'epoch': 'epoch-1',
+  'policyVersion': 1,
+  'targets': [
+    _modelsTarget(
+      revision: revision,
+      targetId: targetId,
+      canWrite: canWrite,
+      flashName: flashName,
+    ),
+  ],
+};
+
+Map<String, dynamic> _agentTarget({
+  int revision = 2,
+  String targetId = 'tgt-agent-2',
+  bool canWrite = true,
+  String defaultId = 'standard',
+}) => {
+  'canWrite': canWrite,
+  if (canWrite) 'targetId': targetId,
+  if (canWrite) 'revision': revision,
+  if (!canWrite) 'reason': 'write-identity-unproven',
+  'actions': canWrite ? ['setAgentDefault'] : <String>[],
+  'values': {'defaultId': defaultId},
+  'choices': [
+    {'choiceId': 'standard', 'label': 'Standard', 'disabled': false},
+    {'choiceId': 'custom-review', 'label': 'Custom Review', 'disabled': false},
+    {'choiceId': 'broken-one', 'label': 'Broken preset', 'disabled': true},
+  ],
+  'limits': {},
+};
+
+Map<String, dynamic> _agentDedicated({
+  int revision = 2,
+  String targetId = 'tgt-agent-2',
+  bool canWrite = true,
+  String defaultId = 'standard',
+}) => {
+  'ok': true,
+  'protocol': 1,
+  'epoch': 'epoch-1',
+  'policyVersion': 1,
+  'agentDefault': _agentTarget(
+    revision: revision,
+    targetId: targetId,
+    canWrite: canWrite,
+    defaultId: defaultId,
+  ),
+  'permissionDefault': {
+    'available': false,
+    'readOnly': true,
+    'reason': 'read-only-this-version',
+    'actions': <String>[],
+  },
+  'creator': {
+    'available': false,
+    'readOnly': true,
+    'reason': 'read-only-this-version',
+  },
+};
+
+Map<String, dynamic> _presetsData({String defaultId = 'standard'}) => {
+  'ok': true,
+  'available': true,
+  'defaultId': defaultId,
+  'canRead': true,
+  'presets': [
+    {
+      'id': 'standard',
+      'name': 'Standard',
+      'description': 'Default preset',
+      'isDefault': defaultId == 'standard',
+      'broken': false,
+      'builtin': true,
+    },
+    {
+      'id': 'custom-review',
+      'name': 'Custom Review',
+      'description': 'Custom preset',
+      'isDefault': defaultId == 'custom-review',
+      'broken': false,
+      'builtin': false,
+    },
+    {
+      'id': 'broken-one',
+      'name': 'Broken preset',
+      'description': 'Broken preset',
+      'isDefault': defaultId == 'broken-one',
+      'broken': true,
+      'builtin': true,
+    },
+  ],
+  'truncated': false,
+};
+
+List<Map<String, dynamic>> _providersData({
+  String flashName = 'DeepSeek Flash',
+}) => [
+  {
+    'id': 'deepseek-account',
+    'name': 'DeepSeek Account',
+    'dormant': false,
+    'keyConfigured': false,
+    'catalogModels': null,
+  },
+  {
+    'id': 'deepseek-official',
+    'name': 'DeepSeek API',
+    'dormant': false,
+    'keyStatus': 'configured',
+    'baseURL': 'https://api.deepseek.com',
+    'catalogModels': [
+      {'id': 'deepseek-flash', 'name': flashName},
+      {'id': 'deepseek-v4-pro'},
+    ],
+  },
+];
+
+Catalog _catalogData({String flashName = 'DeepSeek Flash'}) => Catalog(
+  models: [
+    CatalogModel(
+      provider: 'deepseek-official',
+      id: 'deepseek-flash',
+      name: flashName,
+      contextWindow: 128000,
+    ),
+  ],
+  permissionPresets: const [],
+  agentPresets: const [],
+  defaults: const {},
+  rechargeUrl: '',
+  providers: const [],
+);
+
+class _FakeDedicatedSource
+    implements DshSettingsCenterDataSource, DshSettingsDedicatedSource {
+  Map<String, dynamic> modelsDedicated;
+  Map<String, dynamic> agentDedicated;
+  Map<String, dynamic> presets;
+  List<Map<String, dynamic>> providers;
+  Catalog catalog;
+  Object? modelsDedicatedError;
+  Object? agentDedicatedError;
+  Future<Map<String, dynamic>?> Function(
+    String domain,
+    Map<String, dynamic> body,
+  )?
+  onPrepare;
+  Future<Map<String, dynamic>?> Function(
+    String domain,
+    Map<String, dynamic> body,
+  )?
+  onMutate;
+
+  int modelsDedicatedCalls = 0;
+  int agentDedicatedCalls = 0;
+  int prepareCalls = 0;
+  int mutateCalls = 0;
+  final List<Map<String, dynamic>> prepareBodies = [];
+  final List<Map<String, dynamic>> mutateBodies = [];
+
+  _FakeDedicatedSource({
+    Map<String, dynamic>? modelsDedicated,
+    Map<String, dynamic>? agentDedicated,
+    Map<String, dynamic>? presets,
+    List<Map<String, dynamic>>? providers,
+    Catalog? catalog,
+    this.modelsDedicatedError,
+    this.agentDedicatedError,
+  }) : modelsDedicated = modelsDedicated ?? _modelsDedicated(),
+       agentDedicated = agentDedicated ?? _agentDedicated(),
+       presets = presets ?? _presetsData(),
+       providers = providers ?? _providersData(),
+       catalog = catalog ?? _catalogData();
+
+  @override
+  Future<Map<String, dynamic>> fetchAccount({String locale = 'zh'}) async => {
+    'ok': true,
+    'available': true,
+    'signedIn': true,
+    'status': 'signed-in',
+    'profileStatus': 'ready',
+    'profile': {'name': 'Test User', 'contact': '138****0000'},
+    'balanceStatus': 'ready',
+    'balance': {'wallets': [], 'bonusWallets': []},
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchGeneral({String locale = 'zh'}) async => {
+    'ok': true,
+    'available': true,
+    'rows': [
+      {
+        'id': 'dsh-version',
+        'group': 'about',
+        'title': 'Version',
+        'value': '0.3.0-rc.4',
+        'status': 'available',
+        'readOnly': true,
+      },
+    ],
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchRemote() async => {
+    'ok': true,
+    'available': true,
+    'url': '',
+    'availability': 'available',
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchPluginCards() async => {
+    'ok': true,
+    'available': true,
+    'cards': [],
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchAgentPresets() async => _copy(presets);
+
+  @override
+  Future<Map<String, dynamic>> fetchAgentPresetComposition(String id) async => {
+    'ok': true,
+    'available': true,
+    'compositionAvailable': true,
+    'id': id,
+    'name': id,
+    'content': 'preset: $id\n',
+    'truncated': false,
+    'copyAllowed': true,
+    'redactedRows': 0,
+  };
+
+  @override
+  Future<List<Map<String, dynamic>>> fetchProviders() async =>
+      _copyList(providers);
+
+  @override
+  Future<Catalog> fetchCatalog() async => catalog;
+
+  @override
+  Future<Map<String, dynamic>> fetchDedicatedModels() async {
+    modelsDedicatedCalls += 1;
+    if (modelsDedicatedError != null) throw modelsDedicatedError!;
+    return _copy(modelsDedicated);
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchDedicatedAgentPresets() async {
+    agentDedicatedCalls += 1;
+    if (agentDedicatedError != null) throw agentDedicatedError!;
+    return _copy(agentDedicated);
+  }
+
+  List<Map<String, dynamic>> _modelDiff(
+    Map<String, dynamic> body,
+    Map<String, dynamic> target,
+  ) {
+    final values = _asMap(target['values']);
+    final current = _asList(values['models']);
+    final desired = _asList(
+      _asMap(_asMap(body['payload'])['changes'])['models'],
+    );
+    final currentById = {for (final item in current) '${item['id']}': item};
+    final desiredIds = desired.map((item) => '${item['id']}').toSet();
+    final out = <Map<String, dynamic>>[];
+    for (final item in desired) {
+      final id = '${item['id']}';
+      final before = currentById[id];
+      if (before == null) {
+        out.add({'kind': 'add', 'id': id, 'name': '${item['name'] ?? ''}'});
+      } else if ('${before['name'] ?? ''}' != '${item['name'] ?? ''}') {
+        out.add({
+          'kind': 'edit',
+          'id': id,
+          'before': '${before['name'] ?? ''}',
+          'after': '${item['name'] ?? ''}',
+        });
+      }
+    }
+    for (final item in current) {
+      final id = '${item['id']}';
+      if (!desiredIds.contains(id)) {
+        out.add({'kind': 'remove', 'id': id, 'name': '${item['name'] ?? ''}'});
+      }
+    }
+    return out;
+  }
+
+  Map<String, dynamic> _defaultPrepare(
+    String domain,
+    Map<String, dynamic> body,
+  ) {
+    final requestId = '${body['requestId'] ?? ''}';
+    if (domain == 'models') {
+      final target = _asMap(_asList(modelsDedicated['targets']).first);
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': requestId,
+        'ticket': 'TICKET-$prepareCalls',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['models-changed', 'strong-confirmation'],
+        'diff': _modelDiff(body, target),
+        'revision': target['revision'],
+      };
+    }
+    final target = _asMap(agentDedicated['agentDefault']);
+    final before = '${_asMap(target['values'])['defaultId'] ?? ''}';
+    final after = '${_asMap(body['payload'])['choiceId'] ?? ''}';
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': requestId,
+      'ticket': 'TICKET-$prepareCalls',
+      'expiresAt': '2026-01-01T00:00:00.000Z',
+      'requiredConfirmation': 'strong',
+      'confirmationRequired': true,
+      'riskReasons': ['default-preset-changed', 'strong-confirmation'],
+      'diff': [
+        {
+          'kind': 'edit',
+          'field': 'selectedDefault',
+          'before': before,
+          'after': after,
+        },
+      ],
+      'revision': target['revision'],
+    };
+  }
+
+  Map<String, dynamic> _defaultMutate(
+    String domain,
+    Map<String, dynamic> body,
+  ) {
+    final requestId = '${body['requestId'] ?? ''}';
+    if (domain == 'models') {
+      final target = _rawMap(_rawList(modelsDedicated['targets']).first);
+      final desired = _asList(
+        _asMap(_asMap(body['payload'])['changes'])['models'],
+      );
+      final revision = (target['revision'] as int) + 1;
+      target['revision'] = revision;
+      target['targetId'] = 'tgt-models-$revision';
+      target['values'] = {'models': desired};
+      final first = desired.isNotEmpty ? desired.first : null;
+      final flashName = first == null ? '' : '${first['name'] ?? ''}';
+      providers = _providersData(
+        flashName: flashName.isEmpty ? 'DeepSeek Flash' : flashName,
+      );
+      catalog = _catalogData(
+        flashName: flashName.isEmpty ? 'DeepSeek Flash' : flashName,
+      );
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': requestId,
+        'result': 'applied',
+        'revision': revision,
+        'view': _copy(target),
+      };
+    }
+    final target = _rawMap(agentDedicated['agentDefault']);
+    final choiceId = '${_asMap(body['payload'])['choiceId'] ?? ''}';
+    final revision = (target['revision'] as int) + 1;
+    target['revision'] = revision;
+    target['targetId'] = 'tgt-agent-$revision';
+    target['values'] = {..._asMap(target['values']), 'defaultId': choiceId};
+    presets = _presetsData(defaultId: choiceId);
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': requestId,
+      'result': 'applied',
+      'revision': revision,
+      'view': _copy(target),
+    };
+  }
+
+  @override
+  Future<Map<String, dynamic>> prepareDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  ) async {
+    prepareCalls += 1;
+    final copy = _copy(body);
+    prepareBodies.add(copy);
+    final custom = onPrepare == null ? null : await onPrepare!(domain, copy);
+    if (custom != null) return custom;
+    return _defaultPrepare(domain, copy);
+  }
+
+  @override
+  Future<Map<String, dynamic>> mutateDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  ) async {
+    mutateCalls += 1;
+    final copy = _copy(body);
+    mutateBodies.add(copy);
+    final custom = onMutate == null ? null : await onMutate!(domain, copy);
+    if (custom != null) return custom;
+    return _defaultMutate(domain, copy);
+  }
+}
+
+Map<String, dynamic> _asMap(Object? value) => value is Map
+    ? value.map((key, val) => MapEntry('$key', val))
+    : <String, dynamic>{};
+List<Map<String, dynamic>> _asList(Object? value) => value is List
+    ? value.whereType<Map>().map((item) => _asMap(item)).toList()
+    : <Map<String, dynamic>>[];
+Map<String, dynamic> _rawMap(Object? value) =>
+    (value as Map).cast<String, dynamic>();
+List<Map<String, dynamic>> _rawList(Object? value) =>
+    (value as List).cast<Map<String, dynamic>>();
+
+Future<void> _pumpCenter(
+  WidgetTester tester,
+  DshSettingsCenterDataSource source, {
+  Size size = const Size(390, 844),
+  TextScaler scaler = TextScaler.noScaling,
+  ThemeData? theme,
+  DshSettingsSection initialSection = DshSettingsSection.models,
+  AppStore? store,
+}) async {
+  tester.view.devicePixelRatio = 1.0;
+  tester.view.physicalSize = size;
+  addTearDown(() {
+    tester.view.resetPhysicalSize();
+    tester.view.resetDevicePixelRatio();
+  });
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
+  final resolvedStore = store ?? await _store();
+  await tester.pumpWidget(
+    MaterialApp(
+      key: UniqueKey(),
+      theme: theme ?? DshTheme.light(),
+      home: MediaQuery(
+        data: MediaQueryData(size: size, textScaler: scaler),
+        child: DshSettingsCenterScreen(
+          store: resolvedStore,
+          dataSource: source,
+          initialSection: initialSection,
+        ),
+      ),
+    ),
+  );
+  await tester.pump();
+  await tester.pump(const Duration(milliseconds: 80));
+  await tester.pump(const Duration(milliseconds: 80));
+}
+
+Future<void> _openEditSheet(WidgetTester tester) async {
+  final provider = find.byKey(
+    const ValueKey('dsh-models-provider-deepseek-official'),
+  );
+  final modelsList = find.byKey(
+    const PageStorageKey<String>('dsh-settings-models'),
+  );
+  final modelsScroll = find
+      .descendant(of: modelsList, matching: find.byType(Scrollable))
+      .first;
+  await tester.scrollUntilVisible(provider, 200, scrollable: modelsScroll);
+  await Scrollable.ensureVisible(
+    tester.element(provider),
+    alignment: 0.5,
+    duration: Duration.zero,
+  );
+  await tester.pumpAndSettle();
+  await tester.tap(provider);
+  await tester.pumpAndSettle();
+  expect(find.byType(DshModelProviderDetailPage), findsOneWidget);
+  final edit = find.byKey(const ValueKey('dsh-models-edit'));
+  await tester.ensureVisible(edit);
+  await tester.tap(edit);
+  await tester.pumpAndSettle();
+  expect(find.byKey(const ValueKey('dsh-model-edit-save')), findsOneWidget);
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+    L10n.lang = 'zh';
+  });
+
+  testWidgets(
+    '模型列表写闭环：改显示名/删/加 → prepare 差异 → 强确认 mutate → 刷新；请求体无 ns/path/ref',
+    (tester) async {
+      final source = _FakeDedicatedSource();
+      await _pumpCenter(tester, source);
+      await _openEditSheet(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('dsh-model-edit-name-0')),
+        'DeepSeek Flash 2',
+      );
+      await tester.tap(find.byKey(const ValueKey('dsh-model-edit-remove-1')));
+      await tester.pump();
+      await tester.tap(find.byKey(const ValueKey('dsh-model-edit-add')));
+      await tester.pump();
+      await tester.enterText(
+        find.byKey(const ValueKey('dsh-model-edit-id-1')),
+        'new-model',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('dsh-model-edit-name-1')),
+        'New Model',
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('dsh-model-edit-save')),
+      );
+      await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+      await tester.pumpAndSettle();
+      // 先 prepare，弹确认；尚未 mutate
+      expect(source.prepareCalls, 1);
+      expect(source.mutateCalls, 0);
+      expect(
+        find.byKey(const ValueKey('dsh-dedicated-confirm-ok')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('修改显示名：deepseek-flash'), findsOneWidget);
+      expect(find.textContaining('新增模型：new-model'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+      await tester.pumpAndSettle();
+      expect(source.mutateCalls, 1);
+      expect(find.byType(BottomSheet), findsNothing);
+      expect(find.byType(DshModelProviderDetailPage), findsNothing);
+      expect(
+        source.modelsDedicatedCalls,
+        greaterThanOrEqualTo(2),
+        reason: '保存成功后应刷新列表与专用目标',
+      );
+      final prep = source.prepareBodies.single;
+      expect(prep['action'], 'editModels');
+      expect(prep['targetId'], 'tgt-models-3');
+      expect(prep['epoch'], 'epoch-1');
+      expect(prep['policyVersion'], 1);
+      expect(prep['expectedRevision'], 3);
+      final requestId = '${prep['requestId']}';
+      expect(
+        RegExp(
+          r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+        ).hasMatch(requestId),
+        isTrue,
+      );
+      final payload = _asMap(prep['payload']);
+      expect(_asList(_asMap(payload['changes'])['models']), [
+        {'id': 'deepseek-flash', 'name': 'DeepSeek Flash 2'},
+        {'id': 'new-model', 'name': 'New Model'},
+      ]);
+      for (final forbidden in [
+        'ns',
+        'path',
+        'ref',
+        'ops',
+        'baseURL',
+        'apiKey',
+      ]) {
+        expect(prep.containsKey(forbidden), isFalse);
+        expect(payload.containsKey(forbidden), isFalse);
+      }
+      final mutation = source.mutateBodies.single;
+      expect(mutation['action'], 'editModels');
+      expect(mutation['targetId'], prep['targetId']);
+      expect(mutation['requestId'], requestId);
+      expect(mutation['expectedRevision'], 3);
+      expect(mutation['ticket'], 'TICKET-1');
+      expect(mutation['confirmation'], 'strong');
+      for (final forbidden in ['ns', 'path', 'ref', 'ops']) {
+        expect(mutation.containsKey(forbidden), isFalse);
+      }
+      expect(source.prepareCalls, 1);
+      expect(source.mutateCalls, 1);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('模型编辑取消与本地校验：取消不保存；重复/空 ID 不请求 prepare', (tester) async {
+    final source = _FakeDedicatedSource();
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    // 本地校验：添加空 ID 后保存不发请求
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-add')));
+    await tester.pump();
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pump();
+    expect(source.prepareCalls, 0);
+    expect(find.textContaining('模型 ID 需为'), findsOneWidget);
+    // 重复 ID 也不发请求
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-id-2')),
+      'deepseek-flash',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pump();
+    expect(source.prepareCalls, 0);
+    expect(find.text('模型 ID 不能重复'), findsOneWidget);
+    // 修好 ID 后 prepare 成功，但取消确认 → 不 mutate
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-id-2')),
+      'added-model',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-remove-1')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')),
+    );
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 0);
+    expect(find.textContaining('已取消确认'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-model-edit-save')), findsOneWidget);
+  });
+
+  testWidgets('模型 409 冲突：保留草稿并载入最新 view/revision，手动重基后新 ID 新票保存', (
+    tester,
+  ) async {
+    final source = _FakeDedicatedSource();
+    source.onPrepare = (domain, body) async {
+      // 模拟外部已改动：revision 3→4，目标句柄更新
+      source.modelsDedicated = _modelsDedicated(
+        revision: 4,
+        targetId: 'tgt-models-4',
+      );
+      throw ApiException(
+        'conflict',
+        status: 409,
+        code: 'revision-conflict',
+        body: {
+          'error': 'revision-conflict',
+          'latestRevision': 4,
+          'view': _modelsTarget(revision: 4, targetId: 'tgt-models-4'),
+        },
+      );
+    };
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      'Kept Draft',
+    );
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    expect(source.mutateCalls, 0);
+    expect(find.textContaining('草稿已保留'), findsWidgets);
+    expect(
+      find.textContaining('Kept Draft'),
+      findsOneWidget,
+      reason: '冲突后草稿内容必须保留',
+    );
+    // 手动重基：同草稿再次保存，使用新 targetId/revision/requestId
+    source.onPrepare = null;
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 2);
+    expect(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-ok')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    final second = source.prepareBodies[1];
+    final first = source.prepareBodies[0];
+    expect(second['targetId'], 'tgt-models-4');
+    expect(second['expectedRevision'], 4);
+    expect(second['requestId'], isNot(first['requestId']));
+    expect(_asList(_asMap(_asMap(second['payload'])['changes'])['models']), [
+      {'id': 'deepseek-flash', 'name': 'Kept Draft'},
+      {'id': 'deepseek-v4-pro'},
+    ]);
+    expect(source.mutateBodies.single['targetId'], 'tgt-models-4');
+  });
+
+  testWidgets('票过期/确认失效：保留草稿、不自动重试；再次保存重新 prepare/确认后成功', (tester) async {
+    final source = _FakeDedicatedSource();
+    source.onMutate = (domain, body) async {
+      throw ApiException(
+        'expired',
+        status: 409,
+        code: 'ticket-expired',
+        body: {'error': 'ticket-expired'},
+      );
+    };
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      'After Expiry',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    expect(source.prepareCalls, 1);
+    expect(find.textContaining('确认已过期'), findsOneWidget);
+    expect(find.textContaining('请重新点击保存并确认'), findsOneWidget);
+    expect(find.textContaining('After Expiry'), findsOneWidget);
+    // 未自动重试
+    await tester.pump(const Duration(seconds: 1));
+    expect(source.mutateCalls, 1);
+    expect(source.prepareCalls, 1);
+    source.onMutate = null;
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 2);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 2);
+    expect(source.mutateBodies[1]['ticket'], 'TICKET-2');
+    expect(source.mutateBodies[0]['ticket'], 'TICKET-1');
+  });
+
+  testWidgets('未知结果：冻结草稿、回读目标、不自动重试；刷新状态后返回列表', (tester) async {
+    final source = _FakeDedicatedSource();
+    source.onMutate = (domain, body) async {
+      throw ApiException(
+        'unknown',
+        status: 503,
+        code: 'outcome-unknown',
+        body: {'error': 'outcome-unknown', 'result': 'unknown'},
+      );
+    };
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      'Maybe Saved',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    expect(source.prepareCalls, 1);
+    expect(find.textContaining('保存结果未知'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('dsh-model-edit-refresh')),
+      findsOneWidget,
+    );
+    expect(
+      source.modelsDedicatedCalls,
+      greaterThanOrEqualTo(2),
+      reason: 'unknown 后应回读目标但不能推断成功',
+    );
+    final saveButton = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    expect(saveButton.onPressed, isNull, reason: '未知结果必须冻结保存');
+    await tester.pump(const Duration(seconds: 1));
+    expect(source.mutateCalls, 1, reason: '未知结果不得自动重试');
+    expect(source.prepareCalls, 1);
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-refresh')));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.byType(DshModelProviderDetailPage), findsNothing);
+    expect(source.mutateCalls, 1);
+  });
+
+  testWidgets('Agent 默认预设写闭环：仅可选/未损坏/非当前预设显示按钮；确认后强确认保存并刷新默认', (tester) async {
+    final source = _FakeDedicatedSource();
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-standard')),
+      findsNothing,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-broken-one')),
+      findsNothing,
+    );
+    expect(find.textContaining('可在手机上把已验证的预设设为新会话默认'), findsOneWidget);
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+    );
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    expect(source.mutateCalls, 0);
+    expect(
+      find.textContaining('默认预设：standard → custom-review'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    final prep = source.prepareBodies.single;
+    expect(prep['action'], 'setAgentDefault');
+    expect(prep['targetId'], 'tgt-agent-2');
+    expect(prep['expectedRevision'], 2);
+    expect(prep['epoch'], 'epoch-1');
+    expect(prep['policyVersion'], 1);
+    expect(_asMap(prep['payload']), {'choiceId': 'custom-review'});
+    for (final forbidden in ['ns', 'path', 'ref', 'ops']) {
+      expect(prep.containsKey(forbidden), isFalse);
+      expect(_asMap(prep['payload']).containsKey(forbidden), isFalse);
+    }
+    final mutation = source.mutateBodies.single;
+    expect(mutation['ticket'], 'TICKET-1');
+    expect(mutation['confirmation'], 'strong');
+    expect(mutation['requestId'], prep['requestId']);
+    // 刷新后新默认生效：默认胶囊移到 custom-review，standard 可重新设为默认
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('dsh-agent-card-custom-review')),
+        matching: find.text('默认'),
+      ),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-standard')),
+      findsOneWidget,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+      findsNothing,
+    );
+    expect(find.text('设为默认'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 冲突保留所选预设并可重试；未知冻结不自动重试；损坏/同值不显示写入口', (tester) async {
+    final source = _FakeDedicatedSource();
+    source.onPrepare = (domain, body) async {
+      source.agentDedicated = _agentDedicated(
+        revision: 3,
+        targetId: 'tgt-agent-3',
+        defaultId: 'standard',
+      );
+      throw ApiException(
+        'conflict',
+        status: 409,
+        code: 'revision-conflict',
+        body: {
+          'error': 'revision-conflict',
+          'latestRevision': 3,
+          'view': _agentTarget(revision: 3, targetId: 'tgt-agent-3'),
+        },
+      );
+    };
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+    );
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    expect(find.textContaining('已保留选择的预设'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('dsh-agent-retry-default')),
+      findsOneWidget,
+    );
+    // 手动重基并重试
+    source.onPrepare = null;
+    await tester.tap(find.byKey(const ValueKey('dsh-agent-retry-default')));
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 2);
+    expect(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-ok')),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    expect(source.prepareBodies[1]['targetId'], 'tgt-agent-3');
+    expect(source.prepareBodies[1]['expectedRevision'], 3);
+
+    // 未知结果：冻结、不弹重试、回读，不自动重试
+    final unknown = _FakeDedicatedSource();
+    unknown.onMutate = (domain, body) async {
+      throw ApiException(
+        'unknown',
+        status: 503,
+        code: 'outcome-unknown',
+        body: {'error': 'outcome-unknown', 'result': 'unknown'},
+      );
+    };
+    await _pumpCenter(
+      tester,
+      unknown,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(unknown.mutateCalls, 1);
+    expect(find.textContaining('保存结果未知'), findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('dsh-agent-refresh-status')),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('dsh-agent-retry-default')), findsNothing);
+    expect(unknown.agentDedicatedCalls, greaterThanOrEqualTo(2));
+    await tester.pump(const Duration(seconds: 1));
+    expect(unknown.mutateCalls, 1);
+    await tester.tap(find.byKey(const ValueKey('dsh-agent-refresh-status')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+      findsOneWidget,
+    );
+
+    // 损坏当前默认：只读，不显示写入口
+    final broken = _FakeDedicatedSource(
+      agentDedicated: {
+        ..._agentDedicated(),
+        'agentDefault':
+            {
+                ..._agentTarget(),
+                'canWrite': false,
+                'actions': <String>[],
+                'reason': 'default-preset-unavailable',
+              }
+              ..remove('targetId')
+              ..remove('revision'),
+      },
+    );
+    await _pumpCenter(
+      tester,
+      broken,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    expect(
+      find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+      findsNothing,
+    );
+    expect(find.text('设为默认'), findsNothing);
+    expect(find.textContaining('当前版本暂不支持在手机上修改默认预设'), findsOneWidget);
+  });
+
+  testWidgets('只读降级：专用端点 404/不可写或旧源无能力时保持 A1 只读，无编辑控件', (tester) async {
+    final oldHost = _FakeDedicatedSource(
+      modelsDedicatedError: ApiException(
+        'not-found',
+        status: 404,
+        code: 'not-found',
+      ),
+      agentDedicatedError: ApiException(
+        'not-found',
+        status: 404,
+        code: 'not-found',
+      ),
+    );
+    await _pumpCenter(tester, oldHost);
+    expect(find.textContaining('当前版本暂不支持在手机上修改'), findsOneWidget);
+    expect(find.textContaining('只读：添加或修改提供商'), findsOneWidget);
+    final provider = find.byKey(
+      const ValueKey('dsh-models-provider-deepseek-official'),
+    );
+    await tester.ensureVisible(provider);
+    await tester.tap(provider);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-models-edit')), findsNothing);
+    expect(find.textContaining('只读：修改模型配置'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-model-detail-back')));
+    await tester.pumpAndSettle();
+
+    final notWritable = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(canWrite: false),
+      agentDedicated: _agentDedicated(canWrite: false),
+    );
+    await _pumpCenter(
+      tester,
+      notWritable,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    expect(find.textContaining('当前版本暂不支持在手机上修改默认预设'), findsOneWidget);
+    expect(find.text('设为默认'), findsNothing);
+    await _pumpCenter(tester, notWritable);
+    expect(find.textContaining('当前版本暂不支持在手机上修改'), findsOneWidget);
+    expect(find.textContaining('只读：添加或修改提供商'), findsOneWidget);
+  });
+
+  testWidgets('英文/320dp/2.0x/深色：模型弹层与确认对话框、Agent 确认可用且无溢出/无中文', (tester) async {
+    final enStore = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    final source = _FakeDedicatedSource();
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      store: enStore,
+    );
+    await _openEditSheet(tester);
+    expect(find.text('Edit model list'), findsWidgets);
+    expect(find.text('Save'), findsOneWidget);
+    expect(find.text('Cancel'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    final sheetTexts = find
+        .descendant(of: find.byType(BottomSheet), matching: find.byType(Text))
+        .evaluate()
+        .map((element) => (element.widget as Text).data ?? '')
+        .join(' ');
+    expect(
+      RegExp(r'[\u4e00-\u9fff]').hasMatch(sheetTexts),
+      isFalse,
+      reason: '英文弹层不得夹带中文: $sheetTexts',
+    );
+    await tester.ensureVisible(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-ok')),
+      findsOneWidget,
+    );
+    final dialogTexts = find
+        .descendant(of: find.byType(AlertDialog), matching: find.byType(Text))
+        .evaluate()
+        .map((element) => (element.widget as Text).data ?? '')
+        .join(' ');
+    expect(
+      RegExp(r'[\u4e00-\u9fff]').hasMatch(dialogTexts),
+      isFalse,
+      reason: '英文确认框不得夹带中文: $dialogTexts',
+    );
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')),
+    );
+    await tester.pumpAndSettle();
+    // 关闭弹层后单独渲染 Agent 预设计页面并确认弹框不溢出
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-close')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-model-detail-back')));
+    await tester.pumpAndSettle();
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      initialSection: DshSettingsSection.agentPresets,
+      store: enStore,
+    );
+    final setDefault = find.byKey(
+      const ValueKey('dsh-agent-set-default-custom-review'),
+    );
+    final presetList = find.byKey(
+      const PageStorageKey<String>('dsh-settings-agent-presets'),
+    );
+    final presetScroll = find
+        .descendant(of: presetList, matching: find.byType(Scrollable))
+        .first;
+    await tester.scrollUntilVisible(setDefault, 200, scrollable: presetScroll);
+    await Scrollable.ensureVisible(
+      tester.element(setDefault),
+      alignment: 0.5,
+      duration: Duration.zero,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(setDefault);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-ok')),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Default preset'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')),
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+}

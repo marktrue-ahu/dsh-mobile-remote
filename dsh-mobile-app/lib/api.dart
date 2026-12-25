@@ -2232,6 +2232,35 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   Future<Map<String, dynamic>> dshSettingsAgentPresetComposition(String id) =>
       getJson('/api/dsh-settings/agent-presets?id=${Uri.encodeQueryComponent(id)}');
 
+  // ── #264 A2：专用页面最小安全写入（模型列表编辑 + Agent 默认预设） ──
+  /// 模型专用页目标证明（只读发现；无证明的目标 canWrite=false 且无 targetId）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedModels() =>
+      getJson('/api/dsh-settings/dedicated/v1/models');
+
+  /// Agent 预设默认目标证明（permissionDefault / Creator 本版本保持只读）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedAgentPresets() =>
+      getJson('/api/dsh-settings/dedicated/v1/agent-presets');
+
+  /// 专用写预检（仅返回票据/差异/风险；不写宿主）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedPrepare(
+    String domain,
+    Map<String, dynamic> body,
+  ) => postJson(
+    '/api/dsh-settings/dedicated/v1/$domain/prepare',
+    body,
+    timeout: const Duration(seconds: 30),
+  );
+
+  /// 专用写提交（原 E + 一次性票据 + 强确认；结果未知时不得自动重试）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedMutate(
+    String domain,
+    Map<String, dynamic> body,
+  ) => postJson(
+    '/api/dsh-settings/dedicated/v1/$domain/mutate',
+    body,
+    timeout: const Duration(seconds: 30),
+  );
+
   // ── v2.6：模型提供商（与 PC 端 设置→模型 同一配置通道） ──
   /// 提供商列表（含 dormant 未激活项、baseURL、密钥状态）。
   Future<List<Map<String, dynamic>>> llmProviders() async {
