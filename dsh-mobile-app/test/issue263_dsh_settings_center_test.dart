@@ -1,5 +1,6 @@
 // #263 A1：DSH 设置中心只读壳 + 5 分区 + Plugins 入口 + 旧入口收口 + 高级编辑器降级。
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 
 import 'package:dsh_mobile_app/api.dart';
@@ -14,7 +15,9 @@ import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
 import 'package:http/http.dart' show ClientException;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 Future<AppStore> _store() async {
@@ -81,7 +84,7 @@ class _FakeSource implements DshSettingsCenterDataSource {
   }
 
   @override
-  Future<Map<String, dynamic>> fetchGeneral() => _maybe(generalError, general);
+  Future<Map<String, dynamic>> fetchGeneral({String locale = 'zh'}) => _maybe(generalError, general);
   @override
   Future<Map<String, dynamic>> fetchRemote() => _maybe(null, remote);
   @override
@@ -693,6 +696,21 @@ void main() {
     expect(find.text('当前连接无权查看'), findsOneWidget);
     expect(find.byKey(const ValueKey('dsh-account-stale')), findsNothing);
 
+    // 401 刷新：同样清除旧快照并显示重新扫码态
+    final source401 = _FakeSource(account: {
+      'ok': true, 'available': true, 'signedIn': true, 'status': 'signed-in',
+      'profileStatus': 'ready', 'profile': {'name': '旧账户401', 'contact': 'u***@example.com'},
+      'balanceStatus': 'ready', 'balance': {'wallets': [{'currency': 'CNY', 'balance': '1.00'}], 'bonusWallets': []},
+    });
+    await _pumpCenter(tester, source401, initialSection: DshSettingsSection.account);
+    expect(find.text('旧账户401'), findsOneWidget);
+    source401.accountError = ApiException('unauthorized', status: 401, code: 'unauthorized');
+    await _pullRefresh(tester);
+    expect(find.text('旧账户401'), findsNothing, reason: '401 刷新不得继续展示旧账户');
+    expect(find.text('访问口令未通过验证，请重新扫码连接'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-account-stale')), findsNothing);
+    expect(find.text('重试'), findsNothing, reason: '401 不提供假重试');
+
     // unknown 状态不能显示为未登录
     await _pumpCenter(tester, _FakeSource(account: {'ok': true, 'available': true, 'signedIn': false, 'status': 'unknown'}), initialSection: DshSettingsSection.account);
     expect(find.byKey(const ValueKey('dsh-account-status-unknown')), findsOneWidget);
@@ -875,6 +893,78 @@ void main() {
     expect(find.textContaining('部分预设未显示'), findsOneWidget);
     expect(find.byType(SelectableText), findsNothing, reason: '列表页不含组合内容');
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 四轮：通用设置经真实 Api/data source mock HTTP 发送 locale=en 并显示英文行', (tester) async {
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    final urls = <Uri>[];
+    final api = Api(
+      client: MockClient((request) async {
+        urls.add(request.url);
+        if (request.url.path.endsWith('/api/dsh-settings/general')) {
+          expect(request.url.queryParameters['locale'], 'en');
+          return http.Response(
+            jsonEncode({
+              'ok': true,
+              'available': true,
+              'rows': [
+                {'id': 'code-work-view', 'group': 'session', 'title': 'Show code work view', 'value': 'On', 'status': 'available', 'readOnly': true},
+                {'id': 'dsh-version', 'group': 'about', 'title': 'Current version', 'value': '0.3.0', 'status': 'available', 'readOnly': true},
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 404, headers: {'content-type': 'application/json'});
+      }),
+    )
+      ..baseUrl = 'http://127.0.0.1:1'
+      ..token = 'test-token';
+    final source = ApiDshSettingsCenterDataSource(api);
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.general, store: store);
+    expect(
+      urls.any((u) => u.path.endsWith('/api/dsh-settings/general') && u.queryParameters['locale'] == 'en'),
+      isTrue,
+      reason: '生产数据源必须把 L10n.lang 作为 locale query 传给宿主',
+    );
+    expect(find.text('Show code work view'), findsOneWidget);
+    expect(find.text('On'), findsOneWidget);
+    expect(find.text('Current version'), findsOneWidget);
+    expect(find.textContaining('显示代码工作视图'), findsNothing);
+    expect(find.textContaining('已开启'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('A1 四轮：中心页英文 320dp/2.0x/深色，模型 provider configured/unknown 药丸不溢出', (tester) async {
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    final source = _FakeSource(providers: [
+      {'id': 'deepseek-account', 'name': 'deepseek-account', 'dormant': false, 'keyStatus': 'unknown', 'catalogModels': []},
+      {'id': 'configured-provider', 'name': 'Configured Provider With A Very Long Display Name', 'dormant': false, 'keyStatus': 'configured', 'keyConfigured': true, 'baseURL': 'https://configured.example', 'catalogModels': [{'id': 'm1', 'name': 'M1'}]},
+      {'id': 'unknown-provider', 'name': 'Unknown Provider With A Very Long Display Name', 'dormant': false, 'keyStatus': 'unknown', 'catalogModels': null},
+    ]);
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.models,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      store: store,
+    );
+    expect(find.text('Models'), findsWidgets);
+    expect(find.textContaining('Account'), findsWidgets);
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-models-provider-configured-provider')), 160, scrollable: find.byType(Scrollable).last);
+    expect(find.textContaining('API key configured'), findsWidgets);
+    expect(find.textContaining('密钥已配置'), findsNothing);
+    await tester.scrollUntilVisible(find.byKey(const ValueKey('dsh-models-provider-unknown-provider')), 160, scrollable: find.byType(Scrollable).last);
+    expect(find.textContaining('API key status unknown'), findsWidgets);
+    expect(find.textContaining('密钥状态未知'), findsNothing);
+    expect(tester.takeException(), isNull, reason: '英文 320dp/2.0x/深色模型行与药丸不得溢出');
   });
 
 }

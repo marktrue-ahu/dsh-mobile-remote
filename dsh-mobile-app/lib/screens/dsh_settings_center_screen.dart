@@ -46,7 +46,7 @@ extension DshSettingsSectionX on DshSettingsSection {
 /// 设置中心只读数据源（测试可注入 fake；生产走 [Api]）。
 abstract class DshSettingsCenterDataSource {
   Future<Map<String, dynamic>> fetchAccount({String locale});
-  Future<Map<String, dynamic>> fetchGeneral();
+  Future<Map<String, dynamic>> fetchGeneral({String locale});
   Future<Map<String, dynamic>> fetchRemote();
   Future<Map<String, dynamic>> fetchPluginCards();
   Future<Map<String, dynamic>> fetchAgentPresets();
@@ -63,7 +63,8 @@ class ApiDshSettingsCenterDataSource implements DshSettingsCenterDataSource {
   Future<Map<String, dynamic>> fetchAccount({String locale = 'zh'}) =>
       api.dshSettingsAccount(locale: locale);
   @override
-  Future<Map<String, dynamic>> fetchGeneral() => api.dshSettingsGeneral();
+  Future<Map<String, dynamic>> fetchGeneral({String locale = 'zh'}) =>
+      api.dshSettingsGeneral(locale: locale);
   @override
   Future<Map<String, dynamic>> fetchRemote() => api.dshSettingsRemote();
   @override
@@ -250,7 +251,10 @@ class _CenterRow extends StatelessWidget {
             ),
             if (trailing != null) ...[
               const SizedBox(width: 8),
-              trailing!,
+              Flexible(
+                fit: FlexFit.loose,
+                child: Align(alignment: Alignment.centerRight, child: trailing!),
+              ),
             ],
             if (onTap != null) ...[
               const SizedBox(width: 4),
@@ -995,7 +999,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
       _staleKind = null;
     });
     try {
-      final data = await widget.source.fetchGeneral();
+      final data = await widget.source.fetchGeneral(locale: L10n.lang);
       if (!mounted) return;
       setState(() {
         _data = data;

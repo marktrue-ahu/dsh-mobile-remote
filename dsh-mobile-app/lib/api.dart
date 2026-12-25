@@ -2221,7 +2221,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
         // host 并行读取 profile/balance（各自最坏 30s）；App 超时须覆盖并行最坏时延。
         timeout: const Duration(seconds: 45),
       );
-  Future<Map<String, dynamic>> dshSettingsGeneral() => getJson('/api/dsh-settings/general');
+  Future<Map<String, dynamic>> dshSettingsGeneral({String locale = 'zh'}) => getJson(
+        '/api/dsh-settings/general?locale=${Uri.encodeQueryComponent(locale)}',
+      );
   Future<Map<String, dynamic>> dshSettingsRemote() => getJson('/api/dsh-settings/remote');
   Future<Map<String, dynamic>> dshSettingsPluginCards() =>
       getJson('/api/dsh-settings/plugin-cards');

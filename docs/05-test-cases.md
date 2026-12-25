@@ -618,3 +618,12 @@
 | 预设 >1000 | 同文件：1200 条、默认在第 1100 条 → 100 条含默认项、`truncated:true`；`issue263` `truncated:true` 显示「部分预设未显示…」。 |
 | 插件刷新权限/英文/顺序 | `issue145_plugin_inventory_test`：401 刷新清空卡片并显示 forbidden 权限态（无 stale/retry）；弹层密钥药丸唯一；英文 320dp/2.0x 无溢出无中文；插件错误横幅 y 坐标在官方卡片之前；既有三态/重试不清卡/英文 390 断言。 |
 | 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
+
+### 6.15 #263 A1 第四轮小修回归
+
+| 复核项 | 证据 |
+|---|---|
+| 通用设置真实 locale | `issue263_dsh_settings_center_test.dart`：真实 `Api` + `MockClient` + `ApiDshSettingsCenterDataSource`，请求断言 `/api/dsh-settings/general?locale=en`，渲染英文 `Show code work view`/`On`/`Current version`，无中文旧行；host `dsh-settings-center.test.mjs` 已有 `?locale=en` rows 无中文用例。 |
+| 英文 320dp/2.0x/深色模型行 | 同文件：`L10n.lang='en'` + 320×640 + 2.0x + 深色，provider 含 configured/unknown，断言 `API key configured`/`API key status unknown`、无中文、无溢出（`_CenterRow` trailing Flexible）；滚动到行后断言。 |
+| 账户 401 刷新 | 同文件：401 刷新清空旧资料并显示重新扫码态，无 stale/假重试；既有 403 清除/5xx 保留用例保持。 |
+| 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
