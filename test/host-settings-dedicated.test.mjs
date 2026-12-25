@@ -167,10 +167,10 @@ const piAiSchema = () => schemaEnvelope({
 	10: { type: "object", meta: {}, dict: { providers: 9 } },
 }, 10);
 
+// 真实 DSH describe 只投影 volatile 字段：仅 selectedDefault，不含非 volatile 的 default。
 const agentSchema = () => schemaEnvelope({
-	1: { type: "object", meta: {}, dict: { selectedDefault: 2, default: 3 } },
-	2: { type: "string", meta: { volatile: true } },
-	3: { type: "string", meta: {} },
+	1: { type: "object", meta: {}, dict: { selectedDefault: 2 } },
+	2: { type: "string", meta: {} },
 }, 1);
 
 const deepseekRow = (overrides = {}) => ({
@@ -216,7 +216,7 @@ const agentRow = (selectedDefault = undefined, revision = 2) => ({
 	ns: "agent-preset-registry",
 	revision,
 	schema: agentSchema(),
-	value: { default: "standard", ...(selectedDefault === undefined ? {} : { selectedDefault }) },
+	value: selectedDefault === undefined ? {} : { selectedDefault },
 	base: {},
 	user: {},
 	secrets: [],
@@ -293,7 +293,7 @@ async function withHarness(options = {}, fn) {
 	];
 	const getDefaultId = () => {
 		const row = (settings.rows ?? []).find((item) => item.ns === "agent-preset-registry");
-		return row?.value?.selectedDefault ?? row?.value?.default ?? "standard";
+		return row?.value?.selectedDefault ?? "standard";
 	};
 	if (options.agentPresets !== null) provided.set("agentPresets", options.agentPresets ?? fakePresets(getDefaultId, presetRowsRef));
 	const ctx = {
@@ -1257,6 +1257,9 @@ test("Agent 权限分类：owner-only/forbidden/unauthorized/permission-denied/a
 		() => new Error("not_authorized"),
 		() => Object.assign(new Error("x"), { status: 401 }),
 		() => Object.assign(new Error("x"), { status: 403 }),
+		() => new Error("access/denied"),
+		() => Object.assign(new Error("x"), { code: "permission/denied" }),
+		() => Object.assign(new Error("outer"), { cause: Object.assign(new Error("inner"), { code: "access/denied" }) }),
 	];
 	await withHarness({}, async ({ call, provided, settings }) => {
 		for (const make of variants) {
@@ -1343,5 +1346,99 @@ test("保存后 /catalog 15s 缓存失效：模型显示名与 Agent 默认值�
 		const third = await call("/catalog", { method: "GET" });
 		assert.equal(third.status, 200);
 		assert.equal(third.body.defaults?.agentPreset, "custom-review");
+	});
+});
+
+test("Agent 真实 describe 形态：value:{}（仅 volatile selectedDefault 投影）+ 服务默认 standard → GET→prepare→mutate；显式不一致只读零写", async () => {
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const row = settings.rows.find((item) => item.ns === "agent-preset-registry");
+		assert.deepEqual(row.value, {}, "真实 describe 新装 profile 仅投影 volatile selectedDefault，value 为空对象");
+		const ctx = await agentContext(call);
+		assert.equal(ctx.agentDefault.canWrite, true);
+		assert.equal(ctx.agentDefault.values.defaultId, "standard");
+		assert.equal(typeof ctx.agentDefault.targetId, "string");
+		const body = agentBody(ctx.agentDefault, 2, REQUEST_ID(170), "custom-review");
+		body.epoch = ctx.epoch;
+		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.deepEqual(prep.body.diff, [{ kind: "edit", field: "selectedDefault", before: "standard", after: "custom-review" }]);
+		assert.equal(settings.mutateCalls.length, 0);
+		const done = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.view.values.defaultId, "custom-review");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "set", path: ["selectedDefault"], value: "custom-review" }]);
+		assert.deepEqual(row.value, { selectedDefault: "custom-review" }, "只写 volatile selectedDefault，不造 default");
+	});
+	// 显式 selectedDefault 与服务有效默认不一致 → 只读、不签发目标、零写
+	const mismatchPresets = {
+		async remoteExportList() {
+			return { presets: [{ id: "standard", name: "Standard", isDefault: true }, { id: "custom-review", name: "Custom", isDefault: false }] };
+		},
+		get defaultId() { return "standard"; },
+		async list() { return []; },
+		async compositionInventory() { return []; },
+	};
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow("custom-review", 2)], agentPresets: mismatchPresets }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200);
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "default-effective-unproven");
+		assert.equal(Object.hasOwn(res.body.agentDefault, "targetId"), false);
+		assert.equal(Object.hasOwn(res.body.agentDefault, "revision"), false);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("catalog 清缓存 generation：在途旧读（模型改名前的 catalog）不回填缓存", async () => {
+	let settingsRef = null;
+	let resolveStarted;
+	const started = new Promise((resolve) => { resolveStarted = resolve; });
+	let releaseFirst;
+	const gate = new Promise((resolve) => { releaseFirst = resolve; });
+	let resolveCalls = 0;
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
+		async listConfigurableProviders() {
+			return [{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [] }];
+		},
+		async listModels(providerId) {
+			if (providerId !== "deepseek-official" || !settingsRef) return [];
+			const row = settingsRef.rows.find((item) => item.ns === "llm-deepseek");
+			return (row?.value?.models ?? []).map((model) => ({ id: model.id, name: model.name ?? model.id }));
+		},
+		async resolveModelInfo() {
+			resolveCalls += 1;
+			if (resolveCalls === 1) {
+				resolveStarted();
+				await gate;
+			}
+			return { inputModalities: [] };
+		},
+		async discoverModels() { throw new Error("must not discover"); },
+	};
+	await withHarness({ llm }, async ({ call, settings }) => {
+		settingsRef = settings;
+		const ctx = await modelsContext(call);
+		const target = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const body = modelBody(target, 3, REQUEST_ID(180), [{ id: "deepseek-flash", name: "竞态新名" }, { id: "deepseek-v4-pro" }]);
+		body.epoch = ctx.epoch;
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		// 旧读在模型列表构造后暂停（持有旧名），此时完成专用写并清缓存
+		const pendingCatalog = call("/catalog", { method: "GET" });
+		await started;
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		releaseFirst();
+		const raced = await pendingCatalog;
+		assert.equal(raced.status, 200, JSON.stringify(raced.body));
+		// 下一次无 refresh=1 的 catalog 必须重新计算得到新名；旧读不能回填缓存
+		const next = await call("/catalog", { method: "GET" });
+		assert.equal(next.status, 200);
+		const flash = next.body.models.find((m) => m.provider === "deepseek-official" && m.id === "deepseek-flash");
+		assert.ok(flash, JSON.stringify(next.body));
+		assert.equal(flash.name, "竞态新名");
 	});
 });
