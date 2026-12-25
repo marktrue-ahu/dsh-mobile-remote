@@ -877,6 +877,111 @@ void main() {
     expect(source.mutateCalls, 1);
   });
 
+  testWidgets('未知结果分类：mutate 阶段 500/502/504/HTTP200 畸形体冻结回读不自动重试；503 capability 保持已知失败可重试', (tester) async {
+    for (final status in [500, 502, 504, 200]) {
+      final source = _FakeDedicatedSource();
+      source.onMutate = (domain, body) async {
+        throw ApiException('mutate failed', status: status, body: null);
+      };
+      await _pumpCenter(tester, source);
+      await _openEditSheet(tester);
+      await tester.enterText(
+        find.byKey(const ValueKey('dsh-model-edit-name-0')),
+        'Unknown-$status',
+      );
+      await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+      await tester.pumpAndSettle();
+      expect(source.mutateCalls, 1, reason: 'status=$status');
+      expect(
+        find.textContaining('保存结果未知'),
+        findsOneWidget,
+        reason: 'status=$status 必须按未知冻结',
+      );
+      expect(
+        find.byKey(const ValueKey('dsh-model-edit-refresh')),
+        findsOneWidget,
+        reason: 'status=$status 应提供刷新核对',
+      );
+      final save = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('dsh-model-edit-save')),
+      );
+      expect(save.onPressed, isNull, reason: 'status=$status 未知后禁用保存');
+      expect(
+        source.modelsDedicatedCalls,
+        greaterThanOrEqualTo(2),
+        reason: 'status=$status 未知后应回读目标',
+      );
+      await tester.pump(const Duration(seconds: 1));
+      expect(source.mutateCalls, 1, reason: 'status=$status 不自动重试');
+      expect(source.prepareCalls, 1);
+      await tester.tap(find.byKey(const ValueKey('dsh-model-edit-refresh')));
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+    }
+    // 503 capability-unavailable 是已知失败：不冻结、不清空草稿，允许用户再次保存
+    final known = _FakeDedicatedSource();
+    known.onMutate = (domain, body) async {
+      throw ApiException(
+        'capability unavailable',
+        status: 503,
+        code: 'capability-unavailable',
+        body: {'error': 'capability-unavailable'},
+      );
+    };
+    await _pumpCenter(tester, known);
+    await _openEditSheet(tester);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      'Known Fail',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(known.mutateCalls, 1);
+    expect(find.textContaining('保存结果未知'), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-model-edit-refresh')), findsNothing);
+    expect(find.textContaining('电脑端暂时无法保存'), findsOneWidget);
+    expect(find.textContaining('Known Fail'), findsOneWidget);
+    final save = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-model-edit-save')),
+    );
+    expect(save.onPressed, isNotNull, reason: '503 capability 已知失败可修正后重试');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('清除显示名：确认 diff 与提示明确恢复继承/默认，提交不再携带 name', (tester) async {
+    final source = _FakeDedicatedSource();
+    await _pumpCenter(tester, source);
+    await _openEditSheet(tester);
+    expect(
+      find.textContaining('清除显示名会恢复继承/默认显示名（若没有则留空）'),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-model-edit-name-0')),
+      '',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('清除显示名：deepseek-flash'), findsOneWidget);
+    expect(
+      find.text('清除显示名：deepseek-flash（DeepSeek Flash → 恢复继承/默认或留空）'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    final desired = _asList(
+      _asMap(_asMap(source.mutateBodies.single['payload'])['changes'])['models'],
+    );
+    expect(desired.first, {'id': 'deepseek-flash'});
+    expect(desired.first.containsKey('name'), isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('Agent 默认预设写闭环：仅可选/未损坏/非当前预设显示按钮；确认后强确认保存并刷新默认', (tester) async {
     final source = _FakeDedicatedSource();
     await _pumpCenter(

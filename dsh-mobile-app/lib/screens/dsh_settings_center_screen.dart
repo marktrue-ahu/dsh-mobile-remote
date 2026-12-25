@@ -1,9 +1,10 @@
-// #263 A1：DSH 设置中心（只读壳 + 5 个分区 + Plugins 独立入口）。
+// #263 A1 + #264 A2：DSH 设置中心（5 个分区 + Plugins 独立入口；账户/通用/远程只读，模型列表与 Agent 默认按证明安全写入）。
 //
 // 信息架构对齐 DSH Web：账户 / 通用设置 / 模型 / Agent 预设 / 远程连接；Plugins 从
 // AppBar 图标、通用设置行与现有 Drawer 进入同一页，不占第 6 个顶部标签。
-// 本切片只读：不提供模型/预设/官方插件配置写入；通用 schema 编辑器降级到
-// 「通用设置 → 高级」，保留既有审计/修改记录与安全语义。
+// #264 A2 起：模型列表（显示名/删除/末尾追加）与 Agent 默认预设按服务端证明走专用
+// prepare/确认/mutate 安全写入；baseURL、密钥、添加/删除提供商、发现、permission 默认、
+// Creator、官方插件卡片写入仍只读/电脑端；通用 schema 编辑器仍降级到「通用设置 → 高级」。
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -167,6 +168,9 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('too-long')) {
     return L10n.t('模型 ID 或显示名过长', 'A model ID or display name is too long');
   }
+  if (codes.contains('too-many-ops')) {
+    return L10n.t('一次修改的模型项过多，请分批保存', 'Too many model changes at once; save in smaller batches');
+  }
   if (codes.contains('disabled')) {
     return L10n.t('该选项当前不可用', 'This choice is currently unavailable');
   }
@@ -185,8 +189,15 @@ String _dedicatedValidationText(Object? fieldErrors) {
 bool _dedicatedUnknownOutcome(Object error, {required bool mutating}) {
   if (!mutating) return false;
   if (error is ApiException) {
-    return error.code == 'outcome-unknown' ||
-        (error.body?['result'] == 'unknown');
+    if (error.code == 'outcome-unknown' || error.body?['result'] == 'unknown') {
+      return true;
+    }
+    // mutate 已发出：500/502/504 与 HTTP 200 畸形/非对象体均不能证明未写入 → 按未知处理；
+    // 503 capability-unavailable/audit-unavailable（无 result=unknown/applied）保留已知失败语义。
+    return error.status == 500 ||
+        error.status == 502 ||
+        error.status == 504 ||
+        error.status == 200;
   }
   // 提交已发出后网络中断/超时：结果未知，不能当失败重试。
   return error is SocketException ||
@@ -1538,7 +1549,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
   }
 }
 
-// ── 模型（只读） ─────────────────────────────────────────────────────────────
+// ── 模型（只读 + 按证明编辑模型列表） ─────────────────────────────────────────
 String _safeBaseUrl(Object? raw) {
   final text = raw is String ? raw.trim() : '';
   if (text.isEmpty) return '';
@@ -2133,9 +2144,15 @@ String _dedicatedDiffLine(Object? raw) {
   if (kind == 'edit') {
     final before = '${item['before'] ?? ''}';
     final after = '${item['after'] ?? ''}';
+    if (item['inherit'] == true || after.isEmpty) {
+      return L10n.t(
+        '清除显示名：$id（${before.isEmpty ? '未设置' : before} → 恢复继承/默认或留空）',
+        'Clear display name: $id (${before.isEmpty ? 'not set' : before} → inherited/default or unset)',
+      );
+    }
     return L10n.t(
-      '修改显示名：$id（${before.isEmpty ? '未设置' : before} → ${after.isEmpty ? '未设置' : after}）',
-      'Change display name: $id (${before.isEmpty ? 'not set' : before} → ${after.isEmpty ? 'not set' : after})',
+      '修改显示名：$id（${before.isEmpty ? '未设置' : before} → $after）',
+      'Change display name: $id (${before.isEmpty ? 'not set' : before} → $after)',
     );
   }
   return '—';
@@ -2632,8 +2649,8 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
                   children: [
                     Text(
                       L10n.t(
-                        '可修改显示名、添加或删除模型；不支持调整顺序。API 地址、密钥与重试策略请在电脑端修改。',
-                        'Edit display names, add or remove models; reordering is not supported. Change API addresses, keys and retry policies on the computer.',
+                        '可修改显示名、添加或删除模型；不支持调整顺序。清除显示名会恢复继承/默认显示名（若没有则留空）；API 地址、密钥与重试策略请在电脑端修改。',
+                        'Edit display names, add or remove models; reordering is not supported. Clearing a display name restores the inherited/default name when present (otherwise unset). Change API addresses, keys and retry policies on the computer.',
                       ),
                       style: TextStyle(
                         fontSize: 12,
@@ -2774,7 +2791,7 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
   }
 }
 
-// ── Agent 预设（只读） ───────────────────────────────────────────────────────
+// ── Agent 预设（只读 + 按证明设为默认） ──────────────────────────────────────
 class _AgentPresetsSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
   const _AgentPresetsSection({required this.source});

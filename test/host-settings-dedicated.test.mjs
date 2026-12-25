@@ -529,8 +529,8 @@ test("模型编辑：prepare 不写；强确认 mutate 定点 ops（改/删/加�
 	});
 });
 
-test("pi-ai 模型编辑：路径 providers.<route>.models 定点写，保留同 provider 其它字段", async () => {
-	await withHarness({}, async ({ call, settings }) => {
+test("pi-ai 模型编辑：路径 providers.<route>.models 定点写，保留同 provider 其它字段；审计仅策略通配模板", async () => {
+	await withHarness({}, async ({ call, settings, profileDir }) => {
 		const ctx = await modelsContext(call);
 		const target = ctx.targets.find((t) => t.providerId === "opencode-go");
 		const body = modelBody(target, 5, REQUEST_ID(20), [{ id: "hy4", name: "Hy4 更新" }, { id: "hy4-mini" }]);
@@ -551,6 +551,24 @@ test("pi-ai 模型编辑：路径 providers.<route>.models 定点写，保留同
 		assert.equal(row.value.providers["opencode-go"].models[0].name, "Hy4 更新");
 		assert.equal(row.value.providers["opencode-go"].models[1].id, "hy4-mini");
 		assert.equal(row.value.providers["untrusted-shape"].models, "not-array");
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 1);
+		assert.equal(audit[0].source, "mobileDedicated");
+		assert.equal(audit[0].ns, "llm-pi-ai");
+		assert.deepEqual(audit[0].fields, [
+			{ pathTemplate: "providers.*.models.*.name", action: "set" },
+			{ pathTemplate: "providers.*.models.*", action: "set" },
+		]);
+		assert.equal(JSON.stringify(audit).includes("opencode-go"), false, "审计不得含真实 provider route");
+		const auditQuery = await call(`/host-settings/v2/audit?requestId=${REQUEST_ID(20)}`, { method: "GET" });
+		assert.equal(auditQuery.status, 200, JSON.stringify(auditQuery.body));
+		const item = auditQuery.body.items.find((entry) => entry.requestId === REQUEST_ID(20));
+		assert.ok(item);
+		assert.deepEqual(item.fields, [
+			{ pathTemplate: "providers.*.models.*.name", action: "set" },
+			{ pathTemplate: "providers.*.models.*", action: "set" },
+		]);
+		assert.equal(auditQuery.raw.includes("opencode-go"), false);
 	});
 });
 
@@ -690,7 +708,7 @@ test("票据/身份/目标/epoch/策略/篡改/过期/重放与跨目标负例�
 		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: base });
 		assert.equal(prep.status, 200);
 		// 篡改票据 / 缺票据
-		for (const ticket of ["TAMPER", `${prep.body.ticket.slice(0, -2)}xx`]) {
+		for (const ticket of ["TAMPER", `${prep.body.ticket}x`]) {
 			const bad = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...base, ticket, confirmation: "strong" } });
 			assert.equal(bad.status, 403, JSON.stringify(bad.body));
 			assert.equal(bad.body.error, "confirmation-required");
@@ -700,7 +718,7 @@ test("票据/身份/目标/epoch/策略/篡改/过期/重放与跨目标负例�
 		assert.equal(crossed.status, 409);
 		assert.equal(crossed.body.error, "target-changed");
 		// 篡改 targetId
-		const tamperedTarget = await call("/dsh-settings/dedicated/v1/models/prepare", { body: { ...base, requestId: REQUEST_ID(52), targetId: `${target.targetId.slice(0, -1)}x` } });
+		const tamperedTarget = await call("/dsh-settings/dedicated/v1/models/prepare", { body: { ...base, requestId: REQUEST_ID(52), targetId: `${target.targetId}x` } });
 		assert.equal(tamperedTarget.status, 409);
 		// epoch / policyVersion
 		const badEpoch = await call("/dsh-settings/dedicated/v1/models/prepare", { body: { ...base, requestId: REQUEST_ID(53), epoch: "old-epoch" } });
@@ -731,8 +749,11 @@ test("票据/身份/目标/epoch/策略/篡改/过期/重放与跨目标负例�
 		// 同一 requestId 再来：回放摘要、不二次写；不同 payload 同 ID → request-reused
 		const replay = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...base2, ticket: prep2.body.ticket, confirmation: "strong" } });
 		assert.equal(replay.status, 200);
+		assert.equal(replay.body.protocol, DEDICATED_SETTINGS_PROTOCOL_VERSION);
+		assert.equal(Object.hasOwn(replay.body, "contractVersion"), false, "专用重放不得返回通用 contractVersion:2");
 		assert.equal(replay.body.result, "applied");
 		assert.equal(replay.body.refreshRequired, true);
+		assert.equal(typeof replay.body.revision, "number");
 		assert.equal(settings.mutateCalls.length, 1, "同 requestId 不得重复执行宿主写");
 		const reused = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...base2, payload: { changes: { models: [{ id: "deepseek-flash", name: "别的" }] } }, ticket: prep2.body.ticket, confirmation: "strong" } });
 		assert.equal(reused.status, 409);
@@ -901,6 +922,16 @@ test("目录/身份/版本/并发漂移：锁内重验、零写或仅一成功�
 		assert.equal(audit.length, 1);
 		assert.equal(audit[0].result, "conflict");
 		assert.equal(audit[0].reasonCode, "revision-conflict");
+		// 同 requestId 重放 409：专用协议错误摘要，不返回 contractVersion:2、不再调用宿主
+		const conflictReplay = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(conflictReplay.status, 409, JSON.stringify(conflictReplay.body));
+		assert.equal(conflictReplay.body.ok, false);
+		assert.equal(conflictReplay.body.protocol, DEDICATED_SETTINGS_PROTOCOL_VERSION);
+		assert.equal(Object.hasOwn(conflictReplay.body, "contractVersion"), false);
+		assert.equal(conflictReplay.body.error, "revision-conflict");
+		assert.equal(conflictReplay.body.latestRevision, 4);
+		assert.equal(conflictReplay.body.refreshRequired, true);
+		assert.equal(settings.mutateCalls.length, 1);
 	});
 });
 
@@ -932,7 +963,11 @@ test("unknown 结果：不自动重试/不误报成功；回读仍在原状态�
 		const beforeCalls = settings.mutateCalls.length;
 		const replay = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(replay.status, 503);
+		assert.equal(replay.body.ok, false);
+		assert.equal(replay.body.protocol, DEDICATED_SETTINGS_PROTOCOL_VERSION);
+		assert.equal(Object.hasOwn(replay.body, "contractVersion"), false);
 		assert.equal(replay.body.error, "outcome-unknown");
+		assert.equal(replay.body.result, "unknown");
 		assert.equal(replay.body.refreshRequired, true);
 		assert.equal(settings.mutateCalls.length, beforeCalls, "unknown 结果不得自动重试宿主写");
 	});
@@ -1031,5 +1066,282 @@ test("Agent 权限拒绝/当前默认损坏/候选漂移：只读或拒绝，零
 		assert.equal(res.status, 409, JSON.stringify(res.body));
 		assert.equal(res.body.error, "target-changed");
 		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("pi-ai 继承目录：models 为空/缺失/仅 modelOverrides 时只读 models-inherited，不签发 target/revision", async () => {
+	const providers = ["empty-models", "missing-models", "overrides-only", "explicit-models"];
+	const rows = [
+		deepseekRow(),
+		piAiRow({
+			value: {
+				providers: {
+					"empty-models": { apiKeyEnv: "X", baseURL: "https://x.example", models: [] },
+					"missing-models": { apiKeyEnv: "X", baseURL: "https://x.example" },
+					"overrides-only": { apiKeyEnv: "X", baseURL: "https://x.example", modelOverrides: { m1: { name: "M1" } } },
+					"explicit-models": { apiKeyEnv: "X", baseURL: "https://x.example", models: [{ id: "m1", name: "M1" }] },
+				},
+			},
+		}),
+		agentRow(),
+	];
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
+		async listConfigurableProviders() {
+			return providers.map((provider) => ({ provider, displayName: provider, settingsNs: "llm-pi-ai", settingsPath: ["providers", provider] }));
+		},
+		async discoverModels() { throw new Error("must not discover"); },
+	};
+	await withHarness({ rows, llm }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/models");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		const byId = Object.fromEntries(res.body.targets.map((t) => [t.providerId, t]));
+		for (const provider of ["empty-models", "missing-models", "overrides-only"]) {
+			const target = byId[provider];
+			assert.equal(target.canWrite, false, provider);
+			assert.equal(target.reason, "models-inherited", provider);
+			assert.equal(Object.hasOwn(target, "targetId"), false, provider);
+			assert.equal(Object.hasOwn(target, "revision"), false, provider);
+			assert.deepEqual(target.actions, [], provider);
+			assert.deepEqual(target.values.models, [], provider);
+		}
+		const explicit = byId["explicit-models"];
+		assert.equal(explicit.canWrite, true);
+		assert.equal(typeof explicit.targetId, "string");
+		assert.equal(explicit.revision, 5);
+		assert.deepEqual(explicit.values.models, [{ id: "m1", name: "M1" }]);
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: {
+				targetId: byId["empty-models"].targetId ?? "forged",
+				epoch: res.body.epoch,
+				policyVersion: DEDICATED_SETTINGS_POLICY_VERSION,
+				expectedRevision: 5,
+				requestId: REQUEST_ID(110),
+				action: "editModels",
+				payload: { changes: { models: [{ id: "m1" }] } },
+			},
+		});
+		assert.equal(prep.status, 409);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("模型 schema 完整子路径证明：id/name 必须为非隐藏/非密钥/非凭据引用普通 string；不满足只读且不投影", async () => {
+	const stringNode = (mutate) => (schema) => mutate(schema.refs[4]);
+	const cases = [
+		["hidden-name", (schema) => { schema.refs[4].meta = { title: "显示名", hidden: true }; }, "schema-unverified"],
+		["secret-id", (schema) => { schema.refs[3].meta = { title: "ID", role: "secret" }; }, "schema-unverified"],
+		["credential-name", (schema) => { schema.refs[4].meta = { title: "显示名", role: "credential-ref" }; }, "schema-unverified"],
+		["unknown-role-name", (schema) => { schema.refs[4].meta = { title: "显示名", role: "business-object" }; }, "schema-unverified"],
+		["id-not-string", (schema) => { schema.refs[3].type = "number"; }, "schema-unverified"],
+		["name-not-string", (schema) => { schema.refs[4].type = "number"; }, "schema-unverified"],
+		["models-hidden", (schema) => { schema.refs[1].meta = { hidden: true }; }, "schema-unverified"],
+		["models-secret", (schema) => { schema.refs[1].meta = { role: "secret" }; }, "schema-unverified"],
+		["element-not-object", (schema) => { schema.refs[2].type = "string"; }, "schema-unverified"],
+	];
+	for (const [name, mutate, reason] of cases) {
+		const schema = deepseekSchema();
+		mutate(schema);
+		await withHarness({ rows: [deepseekRow({ schema }), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+			const res = await call("/dsh-settings/dedicated/v1/models");
+			assert.equal(res.status, 200, JSON.stringify(res.body));
+			const target = res.body.targets.find((t) => t.providerId === "deepseek-official");
+			assert.equal(target.canWrite, false, name);
+			assert.equal(target.reason, reason, name);
+			assert.equal(Object.hasOwn(target, "targetId"), false, name);
+			assert.equal(Object.hasOwn(target, "revision"), false, name);
+			assert.deepEqual(target.actions, [], name);
+			assert.deepEqual(target.values.models, [], `${name}: 不投影未证明模型字段`);
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	for (const badName of [123, null, { x: 1 }, "", "   "]) {
+		const row = deepseekRow();
+		row.value.models[0] = { ...row.value.models[0], name: badName };
+		await withHarness({ rows: [row, piAiRow(), agentRow()] }, async ({ call, settings }) => {
+			const res = await call("/dsh-settings/dedicated/v1/models");
+			const target = res.body.targets.find((t) => t.providerId === "deepseek-official");
+			assert.equal(target.canWrite, false, JSON.stringify(badName));
+			assert.equal(target.reason, "models-unavailable", JSON.stringify(badName));
+			assert.equal(Object.hasOwn(target, "targetId"), false);
+			assert.deepEqual(target.values.models, [], "非字符串/空 name 不当不存在，也不投影");
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	// 正常 schema 的 name 仍可写
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()] }, async ({ call }) => {
+		const res = await call("/dsh-settings/dedicated/v1/models");
+		const target = res.body.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(target.canWrite, true);
+		assert.equal(target.values.models[0].name, "旧显示名");
+	});
+});
+
+test("Agent 代际/effective 证明：双注册、plain list 回退、selectedDefault 与有效默认不一致 → 只读；锁内双注册漂移零写", async () => {
+	// 旧 agent-presets entry 与新 registry 双注册
+	const dualEntries = [
+		...basePatchEntries,
+		{ id: "agent-presets", name: "@deepseek-ai/dsh-agent-presets" },
+	];
+	await withHarness({ configEditor: configEditorFixture(dualEntries) }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200);
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "agent-preset-generation-ambiguous");
+		assert.equal(Object.hasOwn(res.body.agentDefault, "targetId"), false);
+		assert.equal(Object.hasOwn(res.body.agentDefault, "revision"), false);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 旧 agent-presets settings 行与 registry 共存
+	const dualRow = { ns: "agent-presets", revision: 1, schema: agentSchema(), value: { default: "standard" }, base: {}, user: {}, secrets: [] };
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), dualRow] }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "agent-preset-generation-ambiguous");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 仅 list 回退（无 remoteExportList）不证明同代
+	const listOnlyPresets = {
+		async list() { return [{ id: "standard", name: "Standard" }, { id: "custom-review", name: "Custom" }]; },
+		get defaultId() { return "standard"; },
+		async compositionInventory() { return []; },
+	};
+	await withHarness({ agentPresets: listOnlyPresets }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200);
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "agent-presets-unavailable");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 存储 selectedDefault 与实际有效默认不一致（service effective=standard，stored=custom-review）
+	const mismatchPresets = {
+		async remoteExportList() {
+			return { presets: [{ id: "standard", name: "Standard", isDefault: true }, { id: "custom-review", name: "Custom", isDefault: false }] };
+		},
+		get defaultId() { return "standard"; },
+		async list() { return [{ id: "standard", name: "Standard" }, { id: "custom-review", name: "Custom" }]; },
+		async compositionInventory() { return []; },
+	};
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow("custom-review", 2)], agentPresets: mismatchPresets }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200);
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "default-effective-unproven");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 锁内出现双注册：prepare 后新增旧 entry → mutate 409 target-changed 零写
+	const dynamicEntries = [...basePatchEntries];
+	const dynamicEditor = configEditorFixture(dynamicEntries);
+	await withHarness({ configEditor: dynamicEditor }, async ({ call, settings }) => {
+		const ctx = await agentContext(call);
+		const body = agentBody(ctx.agentDefault, 2, REQUEST_ID(120), "custom-review");
+		body.epoch = ctx.epoch;
+		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		dynamicEntries.push({ id: "agent-presets", name: "@deepseek-ai/dsh-agent-presets" });
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 409, JSON.stringify(res.body));
+		assert.equal(res.body.error, "target-changed");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("Agent 权限分类：owner-only/forbidden/unauthorized/permission-denied/access-denied/not-authorized/401/403 均 403 不降级只读", async () => {
+	const variants = [
+		() => Object.assign(new Error("x"), { code: "owner-only" }),
+		() => Object.assign(new Error("x"), { code: "owner-required" }),
+		() => Object.assign(new Error(""), { name: "ForbiddenError" }),
+		() => new Error("unauthorized"),
+		() => new Error("permission-denied"),
+		() => new Error("access denied"),
+		() => new Error("not_authorized"),
+		() => Object.assign(new Error("x"), { status: 401 }),
+		() => Object.assign(new Error("x"), { status: 403 }),
+	];
+	await withHarness({}, async ({ call, provided, settings }) => {
+		for (const make of variants) {
+			provided.set("agentPresets", {
+				async remoteExportList() { throw make(); },
+				get defaultId() { return "standard"; },
+				async list() { return []; },
+				async compositionInventory() { return []; },
+			});
+			const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+			assert.equal(res.status, 403, `${String(make())} → ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.error, "agent-presets-forbidden");
+			assert.equal(res.body.agentDefault, undefined, "权限错误不得降级 200 只读目标");
+		}
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("100→100 模型替换：200 个定点 ops 在 maxOps=256 内成功，不误报 409/422", async () => {
+	const current = Array.from({ length: 100 }, (_, index) => ({ id: `m${index}` }));
+	const row = deepseekRow({ value: { ...deepseekRow().value, models: current } });
+	await withHarness({ rows: [row, piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const target = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const desired = Array.from({ length: 100 }, (_, index) => ({ id: `n${index}` }));
+		const body = modelBody(target, 3, REQUEST_ID(130), desired);
+		body.epoch = ctx.epoch;
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.equal(settings.mutateCalls[0].ops.length, 200);
+		const updated = settings.rows.find((item) => item.ns === "llm-deepseek");
+		assert.equal(updated.value.models.length, 100);
+		assert.deepEqual(updated.value.models.map((m) => m.id), desired.map((m) => m.id));
+	});
+});
+
+test("保存后 /catalog 15s 缓存失效：模型显示名与 Agent 默认值重新读取即见新值", async () => {
+	let settingsRef = null;
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
+		async listConfigurableProviders() {
+			return [{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [] }];
+		},
+		async listModels(providerId) {
+			if (providerId !== "deepseek-official" || !settingsRef) return [];
+			const row = settingsRef.rows.find((item) => item.ns === "llm-deepseek");
+			return (row?.value?.models ?? []).map((model) => ({ id: model.id, name: model.name ?? model.id }));
+		},
+		async discoverModels() { throw new Error("must not discover"); },
+	};
+	await withHarness({ llm }, async ({ call, settings }) => {
+		settingsRef = settings;
+		const first = await call("/catalog", { method: "GET" });
+		assert.equal(first.status, 200, JSON.stringify(first.body));
+		const firstFlash = first.body.models.find((m) => m.provider === "deepseek-official" && m.id === "deepseek-flash");
+		assert.ok(firstFlash, JSON.stringify(first.body));
+		assert.equal(firstFlash.name, "旧显示名");
+		assert.equal(first.body.defaults?.agentPreset, "standard");
+		// 模型列表修改 → 不需要 refresh=1 即读到新名字（说明 15s 缓存已清）
+		const ctx = await modelsContext(call);
+		const target = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const body = modelBody(target, 3, REQUEST_ID(140), [{ id: "deepseek-flash", name: "缓存后新名" }, { id: "deepseek-v4-pro" }]);
+		body.epoch = ctx.epoch;
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const second = await call("/catalog", { method: "GET" });
+		assert.equal(second.status, 200);
+		const secondFlash = second.body.models.find((m) => m.provider === "deepseek-official" && m.id === "deepseek-flash");
+		assert.ok(secondFlash);
+		assert.equal(secondFlash.name, "缓存后新名");
+		// Agent 默认预设修改 → 下一次 catalog 也见新默认
+		const agentCtx = await agentContext(call);
+		const agentReq = agentBody(agentCtx.agentDefault, 2, REQUEST_ID(141), "custom-review");
+		agentReq.epoch = agentCtx.epoch;
+		const agentPrep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body: agentReq });
+		assert.equal(agentPrep.status, 200, JSON.stringify(agentPrep.body));
+		const agentDone = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...agentReq, ticket: agentPrep.body.ticket, confirmation: "strong" } });
+		assert.equal(agentDone.status, 200, JSON.stringify(agentDone.body));
+		const third = await call("/catalog", { method: "GET" });
+		assert.equal(third.status, 200);
+		assert.equal(third.body.defaults?.agentPreset, "custom-review");
 	});
 });
