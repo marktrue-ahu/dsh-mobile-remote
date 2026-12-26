@@ -246,6 +246,8 @@ class HostSettingsV2Screen extends StatefulWidget {
   final HostSettingV2DataSource? dataSource;
   final HostSettingV2AuditSource? auditSource;
   final Future<HostSettingsView> Function()? legacyLoader;
+  /// #265 C1：仅列出第三方插件（非内置）schema 命名空间。
+  final bool thirdPartyOnly;
 
   const HostSettingsV2Screen({
     super.key,
@@ -253,6 +255,7 @@ class HostSettingsV2Screen extends StatefulWidget {
     this.dataSource,
     this.auditSource,
     this.legacyLoader,
+    this.thirdPartyOnly = false,
   });
 
   @override
@@ -350,7 +353,16 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
       setState(() {
         _caps = caps;
         _auditRead = caps.auditRead;
-        _items = result.items;
+        _items = widget.thirdPartyOnly
+            ? result.items
+                .where((item) =>
+                    !item.builtin &&
+                    !item.isDedicated &&
+                    !item.isDesktopKnown &&
+                    item.pluginId.isNotEmpty &&
+                    !item.pluginId.startsWith('@deepseek-ai/'))
+                .toList()
+            : result.items;
         _partial = result.partialError != null;
         _loading = false;
         _refreshing = false;
@@ -468,7 +480,9 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
           children: [
             Flexible(
               child: Text(
-                L10n.t('电脑端设置', 'Computer settings'),
+                widget.thirdPartyOnly
+                    ? L10n.t('第三方插件设置', 'Third-party plugin settings')
+                    : L10n.t('电脑端设置', 'Computer settings'),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
@@ -533,6 +547,17 @@ class _HostSettingsV2ScreenState extends State<HostSettingsV2Screen> {
           if (_staleKind.isNotEmpty) ...[
             const SizedBox(height: 10),
             _Banner(text: _staleText(_staleKind), icon: Icons.cloud_off_outlined),
+          ],
+          if (widget.thirdPartyOnly) ...[
+            const SizedBox(height: 10),
+            _Banner(
+              key: const ValueKey('host-settings-v2-third-party-hint'),
+              text: L10n.t(
+                '仅显示第三方插件通过 schema 提供的字段（含 autoGenerate:false）；隐藏字段、业务对象与不可读项保持只读。插件自定义 React 设置页不在手机端渲染，请在电脑端使用。',
+                "Only fields exposed by third-party plugin schemas are shown (including autoGenerate:false); hidden fields, business objects and unreadable items stay read-only. Custom React settings pages are not rendered on the phone; use them on the computer.",
+              ),
+              icon: Icons.extension_outlined,
+            ),
           ],
           if (_partial) ...[
             const SizedBox(height: 10),

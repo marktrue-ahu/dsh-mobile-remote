@@ -83,17 +83,67 @@ Map<String, dynamic> _agentTarget({
   String targetId = 'tgt-agent-2',
   bool canWrite = true,
   String defaultId = 'standard',
+  String? storedDefaultId,
+  String? reason,
 }) => {
   'canWrite': canWrite,
   if (canWrite) 'targetId': targetId,
   if (canWrite) 'revision': revision,
-  if (!canWrite) 'reason': 'write-identity-unproven',
+  if (!canWrite) 'reason': reason ?? 'write-identity-unproven',
   'actions': canWrite ? ['setAgentDefault'] : <String>[],
-  'values': {'defaultId': defaultId},
+  'values': {
+    'defaultId': defaultId,
+    'effectiveDefaultId': defaultId,
+    'storedDefaultId': storedDefaultId,
+  },
   'choices': [
     {'choiceId': 'standard', 'label': 'Standard', 'disabled': false},
     {'choiceId': 'custom-review', 'label': 'Custom Review', 'disabled': false},
     {'choiceId': 'broken-one', 'label': 'Broken preset', 'disabled': true},
+  ],
+  'limits': {},
+};
+
+Map<String, dynamic> _permissionTarget({
+  int revision = 4,
+  String targetId = 'tgt-permission-4',
+  bool canWrite = true,
+  String defaultId = 'workspace-write',
+  String? storedDefaultId,
+  String? reason,
+}) => {
+  'canWrite': canWrite,
+  if (canWrite) 'targetId': targetId,
+  if (canWrite) 'revision': revision,
+  if (!canWrite) 'reason': reason ?? 'permission-presets-unavailable',
+  'actions': canWrite ? ['setPermissionDefault'] : <String>[],
+  'values': {
+    'defaultId': defaultId,
+    'effectiveDefaultId': defaultId,
+    'storedDefaultId': storedDefaultId,
+  },
+  'choices': [
+    {
+      'choiceId': 'read-only',
+      'label': 'Read-only',
+      'sandbox': 'read-only',
+      'approval': 'ask',
+      'disabled': false,
+    },
+    {
+      'choiceId': 'workspace-write',
+      'label': 'Workspace write',
+      'sandbox': 'workspace-write',
+      'approval': 'ask',
+      'disabled': false,
+    },
+    {
+      'choiceId': 'danger-full-access',
+      'label': 'Full access',
+      'sandbox': 'danger-full-access',
+      'approval': 'never',
+      'disabled': false,
+    },
   ],
   'limits': {},
 };
@@ -103,6 +153,12 @@ Map<String, dynamic> _agentDedicated({
   String targetId = 'tgt-agent-2',
   bool canWrite = true,
   String defaultId = 'standard',
+  bool permissionCanWrite = false,
+  bool creatorAvailable = false,
+  String? agentReason,
+  String? permissionReason,
+  String? storedAgentDefaultId,
+  String? storedPermissionDefaultId,
 }) => {
   'ok': true,
   'protocol': 1,
@@ -113,18 +169,18 @@ Map<String, dynamic> _agentDedicated({
     targetId: targetId,
     canWrite: canWrite,
     defaultId: defaultId,
+    storedDefaultId: storedAgentDefaultId,
+    reason: agentReason,
   ),
-  'permissionDefault': {
-    'available': false,
-    'readOnly': true,
-    'reason': 'read-only-this-version',
-    'actions': <String>[],
-  },
-  'creator': {
-    'available': false,
-    'readOnly': true,
-    'reason': 'read-only-this-version',
-  },
+  'permissionDefault': _permissionTarget(
+    canWrite: permissionCanWrite,
+    defaultId: 'workspace-write',
+    storedDefaultId: storedPermissionDefaultId,
+    reason: permissionReason,
+  ),
+  'creator': creatorAvailable
+      ? {'available': true, 'presetId': 'cordis'}
+      : {'available': false, 'reason': 'cordis-unavailable'},
 };
 
 Map<String, dynamic> _presetsData({String defaultId = 'standard'}) => {
@@ -209,6 +265,7 @@ class _FakeDedicatedSource
   Catalog catalog;
   Object? modelsDedicatedError;
   Object? agentDedicatedError;
+  Object? presetsError;
   Future<Map<String, dynamic>?> Function(
     String domain,
     Map<String, dynamic> body,
@@ -235,6 +292,7 @@ class _FakeDedicatedSource
     Catalog? catalog,
     this.modelsDedicatedError,
     this.agentDedicatedError,
+    this.presetsError,
   }) : modelsDedicated = modelsDedicated ?? _modelsDedicated(),
        agentDedicated = agentDedicated ?? _agentDedicated(),
        presets = presets ?? _presetsData(),
@@ -285,7 +343,10 @@ class _FakeDedicatedSource
   };
 
   @override
-  Future<Map<String, dynamic>> fetchAgentPresets() async => _copy(presets);
+  Future<Map<String, dynamic>> fetchAgentPresets() async {
+    if (presetsError != null) throw presetsError!;
+    return _copy(presets);
+  }
 
   @override
   Future<Map<String, dynamic>> fetchAgentPresetComposition(String id) async => {
@@ -376,9 +437,24 @@ class _FakeDedicatedSource
         'revision': target['revision'],
       };
     }
-    final target = _asMap(agentDedicated['agentDefault']);
-    final before = '${_asMap(target['values'])['defaultId'] ?? ''}';
+    final isPermission = body['action'] == 'setPermissionDefault';
+    final target = _asMap(
+      isPermission ? agentDedicated['permissionDefault'] : agentDedicated['agentDefault'],
+    );
+    final before = '${_asMap(target['values'])['effectiveDefaultId'] ?? _asMap(target['values'])['defaultId'] ?? ''}';
     final after = '${_asMap(body['payload'])['choiceId'] ?? ''}';
+    Map<String, dynamic> effectOf(String id) {
+      if (!isPermission) return const {};
+      for (final choice in _asList(target['choices'])) {
+        if ('${choice['choiceId'] ?? ''}' == id) {
+          return {
+            'sandbox': choice['sandbox'],
+            'approval': choice['approval'],
+          };
+        }
+      }
+      return const {};
+    }
     return {
       'ok': true,
       'protocol': 1,
@@ -387,13 +463,17 @@ class _FakeDedicatedSource
       'expiresAt': '2026-01-01T00:00:00.000Z',
       'requiredConfirmation': 'strong',
       'confirmationRequired': true,
-      'riskReasons': ['default-preset-changed', 'strong-confirmation'],
+      'riskReasons': isPermission
+          ? ['permission-default-changed', 'strong-confirmation']
+          : ['default-preset-changed', 'strong-confirmation'],
       'diff': [
         {
           'kind': 'edit',
-          'field': 'selectedDefault',
+          'field': isPermission ? 'defaultPreset' : 'selectedDefault',
           'before': before,
           'after': after,
+          if (isPermission) 'beforeEffect': effectOf(before),
+          if (isPermission) 'afterEffect': effectOf(after),
         },
       ],
       'revision': target['revision'],
@@ -431,13 +511,22 @@ class _FakeDedicatedSource
         'view': _copy(target),
       };
     }
-    final target = _rawMap(agentDedicated['agentDefault']);
+    final isPermission = body['action'] == 'setPermissionDefault';
+    final target = _rawMap(
+      isPermission ? agentDedicated['permissionDefault'] : agentDedicated['agentDefault'],
+    );
     final choiceId = '${_asMap(body['payload'])['choiceId'] ?? ''}';
     final revision = (target['revision'] as int) + 1;
     target['revision'] = revision;
-    target['targetId'] = 'tgt-agent-$revision';
-    target['values'] = {..._asMap(target['values']), 'defaultId': choiceId};
-    presets = _presetsData(defaultId: choiceId);
+    target['targetId'] = isPermission
+        ? 'tgt-permission-$revision'
+        : 'tgt-agent-$revision';
+    target['values'] = {
+      ..._asMap(target['values']),
+      'defaultId': choiceId,
+      'effectiveDefaultId': choiceId,
+    };
+    if (!isPermission) presets = _presetsData(defaultId: choiceId);
     return {
       'ok': true,
       'protocol': 1,
@@ -1001,7 +1090,7 @@ void main() {
       find.byKey(const ValueKey('dsh-agent-set-default-broken-one')),
       findsNothing,
     );
-    expect(find.textContaining('可在手机上把已验证的预设设为新会话默认'), findsOneWidget);
+    expect(find.textContaining('可在手机上按证明设置默认 Agent 预设'), findsOneWidget);
     await tester.tap(
       find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
     );
@@ -1302,6 +1391,338 @@ void main() {
       find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')),
     );
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('权限默认预设与 Creator：独立动作/强确认/CAS；Creator 仅打开草稿不自动创建；只读降级', (tester) async {
+    final source = _FakeDedicatedSource(
+      agentDedicated: _agentDedicated(
+        permissionCanWrite: true,
+        creatorAvailable: true,
+      ),
+    );
+    final store = await _store();
+    store.catalog = _catalogData();
+    store.workspaces = [
+      {'path': '/work'},
+    ];
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.agentPresets,
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final list = find.byKey(
+      const PageStorageKey<String>('dsh-settings-agent-presets'),
+    );
+    final scroll = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    final permissionSet = find.byKey(
+      const ValueKey('dsh-permission-set-read-only'),
+    );
+    await tester.scrollUntilVisible(permissionSet, 200, scrollable: scroll);
+    await Scrollable.ensureVisible(
+      tester.element(permissionSet),
+      alignment: 0.5,
+      duration: Duration.zero,
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前生效：workspace-write'), findsOneWidget);
+    await tester.tap(permissionSet);
+    await tester.pumpAndSettle();
+    expect(source.prepareCalls, 1);
+    final prep = source.prepareBodies.single;
+    expect(prep['targetId'], 'tgt-permission-4');
+    expect(prep['expectedRevision'], 4);
+    expect(prep['action'], 'setPermissionDefault');
+    expect(prep['payload'], {'choiceId': 'read-only'});
+    expect(
+      find.textContaining(
+        '默认权限预设：workspace-write（沙箱：工作区写入 / 审批：每次询问） → read-only（沙箱：只读 / 审批：每次询问）',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1);
+    final mutated = source.mutateBodies.single;
+    expect(mutated['action'], 'setPermissionDefault');
+    expect(mutated['targetId'], 'tgt-permission-4');
+    expect(mutated['confirmation'], 'strong');
+    expect(find.textContaining('默认权限预设已更新'), findsOneWidget);
+    expect(find.textContaining('当前生效：read-only'), findsOneWidget);
+    // Agent 默认未受影响
+    expect(source.agentDedicated['agentDefault']['values']['defaultId'], 'standard');
+    // Creator：只打开新会话草稿，不自动创建/发送
+    final creator = find.byKey(const ValueKey('dsh-agent-creator-draft'));
+    await tester.scrollUntilVisible(creator, -200, scrollable: scroll);
+    await Scrollable.ensureVisible(
+      tester.element(creator),
+      alignment: 0.5,
+      duration: Duration.zero,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(creator);
+    await tester.pumpAndSettle();
+    expect(find.text('新建会话'), findsOneWidget);
+    expect(find.text('创建会话'), findsOneWidget);
+    expect(source.mutateCalls, 1);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('权限默认只读降级：不可证明时不显示写入口与 Creator，并说明原因', (tester) async {
+    final source = _FakeDedicatedSource(
+      agentDedicated: _agentDedicated(
+        permissionCanWrite: false,
+        creatorAvailable: false,
+      ),
+    );
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    await tester.pumpAndSettle();
+    final list = find.byKey(
+      const PageStorageKey<String>('dsh-settings-agent-presets'),
+    );
+    final scroll = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    final readonly = find.byKey(
+      const ValueKey('dsh-permission-default-readonly'),
+    );
+    await tester.scrollUntilVisible(readonly, 200, scrollable: scroll);
+    expect(find.textContaining('电脑端权限预设服务不可用'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-permission-set-read-only')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-agent-creator-draft')), findsNothing);
+    expect(source.prepareCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('权限卡脱离 Agent roster 独立渲染；dedicated 401/403 显式鉴权错误不吞为不支持', (tester) async {
+    // roster 不可用（available:false）但权限目标可写 → 权限卡与按钮仍渲染可操作
+    final rosterUnavailable = _FakeDedicatedSource(
+      presets: {
+        'ok': true,
+        'available': false,
+        'defaultId': null,
+        'canRead': false,
+        'presets': <dynamic>[],
+        'truncated': false,
+      },
+      agentDedicated: _agentDedicated(permissionCanWrite: true),
+    );
+    await _pumpCenter(
+      tester,
+      rosterUnavailable,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    await tester.pumpAndSettle();
+    final list = find.byKey(
+      const PageStorageKey<String>('dsh-settings-agent-presets'),
+    );
+    final scroll = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    final setButton = find.byKey(const ValueKey('dsh-permission-set-read-only'));
+    await tester.scrollUntilVisible(setButton, 200, scrollable: scroll);
+    expect(setButton, findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-permission-default-card')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-agent-error')), findsNothing);
+
+    // Agent roster 请求失败（离线）但 dedicated 权限可写 → 仍显示权限卡 + roster 提示
+    final rosterError = _FakeDedicatedSource(
+      presetsError: ApiException('offline', status: null),
+      agentDedicated: _agentDedicated(permissionCanWrite: true),
+    );
+    await _pumpCenter(
+      tester,
+      rosterError,
+      initialSection: DshSettingsSection.agentPresets,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-agent-roster-error')), findsOneWidget);
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('dsh-permission-set-read-only')),
+      200,
+      scrollable: find.descendant(
+        of: find.byKey(const PageStorageKey<String>('dsh-settings-agent-presets')),
+        matching: find.byType(Scrollable),
+      ).first,
+    );
+    expect(find.byKey(const ValueKey('dsh-permission-set-read-only')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-agent-error')), findsNothing);
+
+    // dedicated GET 401/403 必须显式提示鉴权/无权限，不吞成“不支持”或普通只读
+    for (final entry in [
+      [401, ApiException('unauthorized', status: 401, code: 'auth-required'), '401'],
+      [403, ApiException('forbidden', status: 403, code: 'forbidden'), '403'],
+    ]) {
+      final status = entry[0] as int;
+      final error = entry[1] as ApiException;
+      final source = _FakeDedicatedSource(agentDedicatedError: error);
+      await _pumpCenter(
+        tester,
+        source,
+        initialSection: DshSettingsSection.agentPresets,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('dsh-agent-dedicated-auth')),
+        findsOneWidget,
+        reason: 'status=$status 必须显示专用写入口鉴权错误',
+      );
+      expect(find.textContaining('$status'), findsWidgets);
+      expect(find.byKey(const ValueKey('dsh-agent-error')), findsNothing);
+      expect(
+        find.byKey(const ValueKey('dsh-permission-set-read-only')),
+        findsNothing,
+        reason: 'status=$status 时不显示写控件',
+      );
+      expect(
+        find.byKey(const ValueKey('dsh-agent-set-default-custom-review')),
+        findsNothing,
+      );
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('权限默认与 Creator 英文/320dp/2.0x/深色：语义标签与按钮无溢出', (tester) async {
+    final source = _FakeDedicatedSource(
+      agentDedicated: _agentDedicated(
+        permissionCanWrite: true,
+        creatorAvailable: true,
+        storedPermissionDefaultId: 'workspace-write',
+      ),
+    );
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    store.catalog = _catalogData();
+    store.workspaces = [
+      {'path': '/work'},
+    ];
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      initialSection: DshSettingsSection.agentPresets,
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final list = find.byKey(
+      const PageStorageKey<String>('dsh-settings-agent-presets'),
+    );
+    final scroll = find
+        .descendant(of: list, matching: find.byType(Scrollable))
+        .first;
+    final creatorButton = find.byKey(const ValueKey('dsh-agent-creator-draft'));
+    await tester.scrollUntilVisible(creatorButton, 100, scrollable: scroll);
+    expect(find.text('New Creator session draft'), findsOneWidget);
+    final permissionCard = find.byKey(
+      const ValueKey('dsh-permission-default-card'),
+    );
+    await tester.scrollUntilVisible(permissionCard, 200, scrollable: scroll);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Current effective:'), findsOneWidget);
+    expect(find.textContaining('Sandbox:'), findsWidgets);
+    expect(find.textContaining('Approval:'), findsWidgets);
+    expect(find.textContaining('Default permission preset'), findsOneWidget);
+    expect(find.textContaining('默认权限预设'), findsNothing);
+    expect(
+      find.text('Stored: workspace-write (effective: workspace-write)'),
+      findsOneWidget,
+    );
+    // 权限确认弹层：英文/320dp/2.0x/深色展示旧→新权限效果且无溢出
+    final setReadOnly = find.byKey(
+      const ValueKey('dsh-permission-set-read-only'),
+    );
+    await tester.scrollUntilVisible(setReadOnly, 100, scrollable: scroll);
+    await tester.pumpAndSettle();
+    await tester.tap(setReadOnly);
+    await tester.pumpAndSettle();
+    expect(find.text('Set as default permission preset'), findsOneWidget);
+    expect(
+      find.textContaining(
+        'Default permission preset: workspace-write (Sandbox: Workspace write / Approval: Ask) → read-only (Sandbox: Read-only / Approval: Ask)',
+      ),
+      findsOneWidget,
+    );
+    expect(find.textContaining('默认权限预设'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Agent 默认只读原因在 App 卡片显示，中英文均可读', (tester) async {
+    final source = _FakeDedicatedSource(
+      agentDedicated: _agentDedicated(
+        canWrite: false,
+        permissionCanWrite: false,
+        agentReason: 'schema-unverified',
+      ),
+    );
+    final store = await _store();
+    await _pumpCenter(
+      tester,
+      source,
+      initialSection: DshSettingsSection.agentPresets,
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final scroll = find
+        .descendant(
+          of: find.byKey(
+            const PageStorageKey<String>('dsh-settings-agent-presets'),
+          ),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    final reason = find.byKey(const ValueKey('dsh-agent-default-readonly'));
+    await tester.scrollUntilVisible(reason, 120, scrollable: scroll);
+    await tester.pumpAndSettle();
+    expect(find.text('默认 Agent 预设 schema 未通过验证，当前只读。'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-agent-set-default-custom-review')), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      initialSection: DshSettingsSection.agentPresets,
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final enScroll = find
+        .descendant(
+          of: find.byKey(
+            const PageStorageKey<String>('dsh-settings-agent-presets'),
+          ),
+          matching: find.byType(Scrollable),
+        )
+        .first;
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('dsh-agent-default-readonly')),
+      120,
+      scrollable: enScroll,
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.text('The default Agent preset schema could not be verified; read-only.'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 }

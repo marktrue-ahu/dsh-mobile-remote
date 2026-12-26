@@ -1,16 +1,19 @@
-// issue #145：设置 → 插件管理（只读）。
+// issue #145/#147/#265：设置 → 插件管理。
 //
-// 只展示当前连接宿主返回的清单/版本/来源/启停/健康/兼容；不提供安装/升级/卸载/启停/重启。
-// 旧宿主/缺能力整页降级；加载/空/失败/刷新失败都有独立形态。
+// 展示当前连接宿主返回的清单/版本/来源/启停/健康/兼容；bundle 与独立 entry 启停、
+// 官方卡片信任字段逐项安全写、第三方 schema 设置入口；旧宿主/缺能力降级只读。
 import 'dart:async';
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../dedicated_outcome.dart';
 import '../l10n.dart';
 import '../plugin_inventory.dart';
 import '../store.dart';
 import '../theme.dart';
+import 'host_settings_v2_screen.dart';
 import 'plugin_install_source_screen.dart';
 import 'plugin_management_widgets.dart';
 import 'plugin_market_screen.dart';
@@ -29,6 +32,14 @@ class PluginInventoryActions {
   final Future<PluginOperation> Function(String name, String version) upgrade;
   final Future<PluginOperation> Function(String name) uninstall;
   final Future<PluginOperation> Function(String name, bool enabled) toggle;
+  /// #265 C1：单 entry 启停（旧宿主/旧注入为 null → 独立 entry 保持只读）。
+  final Future<PluginOperation> Function(
+    String entryId,
+    bool enabled, {
+    bool? expectedEnabled,
+    bool? confirm,
+  })?
+  toggleEntry;
   final Future<String> Function() restartHost;
   final Future<PluginOperation> Function(String opId) poll;
   final Future<String> Function(String opId) cancel;
@@ -74,6 +85,7 @@ class PluginInventoryActions {
     required this.restartHost,
     required this.poll,
     required this.cancel,
+    this.toggleEntry,
     this.checkVersionsAt,
     this.installAt,
     this.upgradeAt,
@@ -89,6 +101,13 @@ class PluginInventoryActions {
     upgrade: api.pluginUpgrade,
     uninstall: api.pluginUninstall,
     toggle: api.pluginToggle,
+    toggleEntry: (entryId, enabled, {expectedEnabled, confirm}) =>
+        api.pluginEntryToggle(
+          entryId,
+          enabled,
+          expectedEnabled: expectedEnabled,
+          confirm: confirm == true,
+        ),
     restartHost: api.pluginRestartHost,
     poll: api.pluginOperation,
     cancel: api.pluginCancelOperation,
@@ -223,6 +242,51 @@ String pluginOperationErrorText(String code) {
       'The profile must be stopped first',
     ),
     'bundle-in-use' => L10n.t('插件正在使用中', 'The plugin is in use'),
+    'plugin-entry-not-found' => L10n.t(
+      '配置条目不存在或已移除，请刷新清单',
+      'The configured entry was not found; refresh the list',
+    ),
+    'entry-bundle-managed' => L10n.t(
+      '该配置条目由插件包管理，不能单独启停',
+      'This configured entry is managed by a bundle and cannot be toggled separately',
+    ),
+    'entry-ambiguous' => L10n.t(
+      '条目存在歧义匹配，无法安全启停；请刷新清单',
+      'The entry matches ambiguously and cannot be toggled safely; refresh the list',
+    ),
+    'entry-identity-mismatch' => L10n.t(
+      '条目身份与运行态不一致，已拒绝启停；请刷新清单',
+      'Entry identity no longer matches the runtime; refresh the list',
+    ),
+    'entry-state-mismatch' => L10n.t(
+      '条目运行态与配置状态不一致，已拒绝启停；请刷新清单',
+      'Entry runtime state and configured state differ; refresh the list',
+    ),
+    'entry-state-changed' => L10n.t(
+      '条目状态已变化，请刷新清单后重试',
+      'The entry state changed; refresh the list and try again',
+    ),
+    'entry-state-unchanged' => L10n.t(
+      '条目已是目标状态，无需操作',
+      'The entry is already in the requested state',
+    ),
+    'entry-toggle-in-progress' => L10n.t(
+      '该条目已有启停操作进行中，请等待完成',
+      'A toggle is already running for this entry; wait for it to finish',
+    ),
+    'entry-toggle-unavailable' => L10n.t(
+      '当前电脑端无法单独启停该条目',
+      'This entry cannot be toggled separately on the desktop',
+    ),
+    'confirmation-required' => L10n.t(
+      '需要先确认启用或停用操作',
+      'Confirm the enable or disable action first',
+    ),
+    'invalid-entry-id' => L10n.t('条目 ID 无效', 'Invalid entry ID'),
+    'invalid-entry-enabled' => L10n.t('启停目标状态无效', 'Invalid enable/disable state'),
+    'invalid-expected-enabled' => L10n.t('期望状态参数无效', 'Invalid expected state'),
+    'invalid-confirm' => L10n.t('确认参数无效', 'Invalid confirmation'),
+    'invalid-body' || 'unknown-field' => L10n.t('请求参数无效', 'Invalid request'),
     'plugin-install-failed' ||
     'plugin-update-failed' => L10n.t('操作失败', 'Operation failed'),
     _ => key.isEmpty ? L10n.t('操作失败', 'Operation failed') : key,
@@ -237,6 +301,8 @@ class PluginInventoryScreen extends StatefulWidget {
 
   /// #263 A1：官方插件配置卡片只读摘要加载器（默认走宿主只读端点；测试可注入）。
   final Future<Map<String, dynamic>> Function()? officialCardsLoader;
+  /// #265 C1：官方插件卡片安全字段目标加载器（失败/旧宿主 → 字段只读）。
+  final Future<Map<String, dynamic>> Function()? officialTargetsLoader;
 
   const PluginInventoryScreen({
     super.key,
@@ -245,6 +311,7 @@ class PluginInventoryScreen extends StatefulWidget {
     this.actions,
     this.refreshAll,
     this.officialCardsLoader,
+    this.officialTargetsLoader,
   });
 
   @override
@@ -277,6 +344,8 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
 
   /// #263 A1：官方插件配置卡片（只读摘要；独立加载/失败，不阻塞插件清单）。
   Map<String, dynamic>? _officialCards;
+  Map<String, dynamic>? _officialTargets;
+  String? _officialTargetsAuthError;
   String? _officialCardsError;
   bool _officialCardsLoading = true;
 
@@ -308,9 +377,12 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     });
     try {
       final data = await (widget.officialCardsLoader ?? widget.store.api.dshSettingsPluginCards)();
+      final targets = await _fetchOfficialTargets();
       if (!mounted) return;
       setState(() {
         _officialCards = data;
+        _officialTargets = targets.data;
+        _officialTargetsAuthError = targets.authKind;
         _officialCardsLoading = false;
       });
     } catch (e) {
@@ -318,11 +390,37 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
       final kind = _officialCardsErrorKind(e);
       setState(() {
         // 401/403：清除旧卡片并显示权限态；普通失败保留旧卡片并标 stale/retry。
-        if (kind == 'auth' || kind == 'forbidden') _officialCards = null;
+        if (kind == 'auth' || kind == 'forbidden') {
+          _officialCards = null;
+          _officialTargets = null;
+          _officialTargetsAuthError = null;
+        }
         _officialCardsError = kind;
         _officialCardsLoading = false;
       });
     }
+  }
+
+  Future<({Map<String, dynamic>? data, String? authKind})>
+  _fetchOfficialTargets() async {
+    Future<({Map<String, dynamic>? data, String? authKind})> fetch(
+      Future<Map<String, dynamic>> Function() loader,
+    ) async {
+      try {
+        return (data: await loader(), authKind: null);
+      } catch (e) {
+        if (e is ApiException && (e.status == 401 || e.status == 403)) {
+          return (data: null, authKind: e.status == 401 ? 'auth' : 'forbidden');
+        }
+        return (data: null, authKind: null);
+      }
+    }
+    if (widget.officialTargetsLoader != null) {
+      return fetch(widget.officialTargetsLoader!);
+    }
+    // 注入 officialCardsLoader 的旧测试/自定义源未提供目标加载器时保持只读摘要。
+    if (widget.officialCardsLoader != null) return (data: null, authKind: null);
+    return fetch(widget.store.api.dshSettingsDedicatedOfficialCards);
   }
 
   Future<void> _refresh() async {
@@ -467,40 +565,172 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
 
   Future<void> _showOfficialCard(Map<String, dynamic> card) async {
     if (!mounted) return;
+    Map<String, dynamic>? targets = _officialTargets;
+    String? targetsAuthError = _officialTargetsAuthError;
+    if (targets == null) {
+      final fetched = await _fetchOfficialTargets();
+      targets = fetched.data;
+      targetsAuthError = fetched.authKind;
+    }
+    if (!mounted) return;
+    final cardId = '${card['id'] ?? ''}';
     await showDialog<void>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        key: const ValueKey('plugin-official-card-dialog'),
-        title: Text(_officialCardTitle(card), style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-        content: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text(_officialCardDescription(card), style: const TextStyle(fontSize: 13, height: 1.45)),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 6,
-                runSpacing: 6,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) {
+          final raw = targets?['targets'];
+          final fields = raw is List
+              ? raw
+                    .whereType<Map>()
+                    .map((e) => Map<String, dynamic>.from(e))
+                    .where((e) => '${e['cardId'] ?? ''}' == cardId)
+                    .toList()
+              : const <Map<String, dynamic>>[];
+          final epoch = '${targets?['epoch'] ?? ''}';
+          final policyVersion = targets?['policyVersion'];
+          return AlertDialog(
+            key: const ValueKey('plugin-official-card-dialog'),
+            title: Text(
+              _officialCardTitle(card),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+            ),
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _officialCardBadge(card),
+                  Text(
+                    _officialCardDescription(card),
+                    style: const TextStyle(fontSize: 13, height: 1.45),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(spacing: 6, runSpacing: 6, children: [_officialCardBadge(card)]),
+                  const SizedBox(height: 10),
+                  if (fields.isEmpty)
+                    Text(
+                      targetsAuthError == 'auth'
+                          ? L10n.t(
+                              '读取安全字段失败：专用写入口鉴权失败（401），请重新扫码连接后再试。',
+                              'Could not read safe fields: dedicated write endpoint authentication failed (401); reconnect from the QR code.',
+                            )
+                          : targetsAuthError == 'forbidden'
+                              ? L10n.t(
+                                  '读取安全字段失败：当前连接无权使用专用写入口（403），请检查权限后再试。',
+                                  'Could not read safe fields: this connection cannot use the dedicated write endpoint (403); check permissions.',
+                                )
+                              : L10n.t(
+                                  '只读摘要：当前没有可证明安全的可写字段；其余配置请在电脑端 DSH 设置中修改。',
+                                  'Read-only summary: no safely provable writable fields are available; change other settings in DSH settings on the computer.',
+                                ),
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.45,
+                        color: DshColors.ink2(dialogContext),
+                      ),
+                    )
+                  else
+                    for (final field in fields)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    _officialFieldLabel(field),
+                                    style: const TextStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    _officialFieldValueLabel(field),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      color: DshColors.ink2(dialogContext),
+                                    ),
+                                  ),
+                                  if (field['canWrite'] != true)
+                                    Text(
+                                      _officialFieldReadOnlyReason(field),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: DshColors.ink2(dialogContext),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                            ),
+                            if (field['canWrite'] == true &&
+                                epoch.isNotEmpty &&
+                                policyVersion is int)
+                              TextButton(
+                                key: ValueKey(
+                                  'plugin-official-field-$cardId-${field['key']}',
+                                ),
+                                onPressed: () async {
+                                  final changed = await showDialog<Object?>(
+                                    context: dialogContext,
+                                    barrierDismissible: false,
+                                    builder: (_) => _OfficialFieldEditDialog(
+                                      api: widget.store.api,
+                                      target: field,
+                                      epoch: epoch,
+                                      policyVersion: policyVersion,
+                                    ),
+                                  );
+                                  if ((changed != true && changed != 'refresh') || !mounted) {
+                                    return;
+                                  }
+                                  final fresh = await _fetchOfficialTargets();
+                                  if (!mounted) return;
+                                  setState(() {
+                                    _officialTargets = fresh.data;
+                                    _officialTargetsAuthError = fresh.authKind;
+                                  });
+                                  if (dialogContext.mounted) {
+                                    setDialogState(() {
+                                      targets = fresh.data;
+                                      targetsAuthError = fresh.authKind;
+                                    });
+                                  }
+                                  unawaited(_loadOfficialCards());
+                                },
+                                child: Text(L10n.t('修改', 'Edit')),
+                              ),
+                          ],
+                        ),
+                      ),
+                  if (fields.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      L10n.t(
+                        '仅列出的安全字段可改，逐项强确认并校验版本；其他字段只读。凭据/密钥仅在高级通用设置中按 T10 可信槽位处理。',
+                        'Only the listed safe fields are editable, one at a time with strong confirmation and revision checks; other fields are read-only. Credentials/keys are handled only in the advanced general editor through T10 trusted slots.',
+                      ),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        height: 1.4,
+                        color: DshColors.ink2(dialogContext),
+                      ),
+                    ),
+                  ],
                 ],
               ),
-              const SizedBox(height: 10),
-              Text(
-                L10n.t('只读摘要：官方插件配置卡片写入在后续版本提供；当前请在电脑端 DSH 设置中修改。', 'Read-only summary: writing official plugin configuration cards is planned for a later version; change them in DSH settings on the computer for now.'),
-                style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(dialogContext)),
+            ),
+            actions: [
+              TextButton(
+                key: const ValueKey('plugin-official-card-close'),
+                onPressed: () => Navigator.of(dialogContext).pop(),
+                child: Text(L10n.t('关闭', 'Close')),
               ),
             ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            key: const ValueKey('plugin-official-card-close'),
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: Text(L10n.t('关闭', 'Close')),
-          ),
-        ],
+          );
+        },
       ),
     );
   }
@@ -721,7 +951,50 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
       );
       if (!ok) return;
     }
+    if (plugin.source.kind == 'entry') {
+      final toggleEntry = _actions.toggleEntry;
+      if (toggleEntry == null) {
+        setState(() {
+          _actionError = L10n.t(
+            '当前电脑端插件不支持单 entry 启停，请刷新或在电脑端操作。',
+            'This desktop plugin cannot toggle a single entry; refresh or use the computer.',
+          );
+        });
+        return;
+      }
+      final ok = await _confirm(
+        title: enabled
+            ? L10n.t('启用配置条目？', 'Enable configured entry?')
+            : L10n.t('停用配置条目？', 'Disable configured entry?'),
+        body: L10n.t(
+          '将按当前版本与运行态校验后由宿主应用；停用后该条目功能停止，状态变化需刷新核对。',
+          'The host rechecks revision and runtime state before applying; disabling stops this entry. Refresh to verify the resulting state.',
+        ),
+        confirmLabel: enabled ? L10n.t('启用', 'Enable') : L10n.t('停用', 'Disable'),
+      );
+      if (!ok) return;
+      await _runAction(
+        () => toggleEntry(
+          plugin.id,
+          enabled,
+          expectedEnabled: plugin.enabled,
+          confirm: true,
+        ),
+      );
+      return;
+    }
     await _runAction(() => _actions.toggle(plugin.name, enabled));
+  }
+
+  void _openThirdPartySettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => HostSettingsV2Screen(
+          store: widget.store,
+          thirdPartyOnly: true,
+        ),
+      ),
+    );
   }
 
   Future<void> _restartHost() async {
@@ -771,8 +1044,22 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
       if (!mounted) return;
       final code = e is ApiException ? (e.code ?? '') : '';
       setState(() => _actionError = pluginOperationErrorText(code));
+      if (_entryRefreshErrorCodes.contains(code)) {
+        unawaited(_refresh());
+        unawaited((widget.refreshAll ?? widget.store.refreshAll)());
+      }
     }
   }
+
+  static const _entryRefreshErrorCodes = <String>{
+    'entry-bundle-managed',
+    'entry-ambiguous',
+    'entry-identity-mismatch',
+    'entry-state-mismatch',
+    'entry-state-changed',
+    'entry-toggle-unavailable',
+    'plugin-entry-not-found',
+  };
 
   void _watchOperation(PluginOperation operation) {
     _operationTimer?.cancel();
@@ -949,6 +1236,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             if (_scan.running || _scan.results.isNotEmpty)
               PluginUpdateScanBanner(scan: _scan, onCancel: _cancelScan),
             _hiddenToggle(context, inventory),
+            ..._unclassifiedContent(context, inventory),
             ..._tabContent(context, inventory, selectedTab),
           ] else ...[
             if (inventory.supported)
@@ -959,6 +1247,21 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             _hiddenToggle(context, inventory),
             ..._flatContent(context, inventory),
           ],
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: OutlinedButton.icon(
+              key: const ValueKey('plugin-third-party-settings'),
+              onPressed: _openThirdPartySettings,
+              icon: const Icon(Icons.tune, size: 18),
+              label: Text(
+                L10n.t(
+                  '第三方插件设置（schema 字段）',
+                  'Third-party plugin settings (schema fields)',
+                ),
+              ),
+            ),
+          ),
           const SizedBox(height: 18),
           Text(
             L10n.t(
@@ -1132,6 +1435,37 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
       );
     }
     return widgets;
+  }
+
+  /// 独立配置条目（category=unclassified）不属于内置/实验性/自定义三 Tab，
+  /// 单独列在三 Tab 之上，避免 entry 级启停入口不可见；不重算/猜测分类。
+  List<Widget> _unclassifiedContent(
+    BuildContext context,
+    PluginInventory inventory,
+  ) {
+    final query = _search.trim().toLowerCase();
+    final plugins = inventory
+        .visiblePlugins(showHidden: _showHidden)
+        .where((p) => p.category.isUnclassified)
+        .where((p) => _matchesQuery(p, query))
+        .toList();
+    if (plugins.isEmpty) return const [];
+    return [
+      _SectionTitle(
+        title: L10n.t('独立配置条目', 'Configured entries'),
+        count: plugins.length,
+      ),
+      for (final plugin in plugins)
+        _PluginRow(
+          plugin: plugin,
+          actions: _actions,
+          onUpgrade: _startUpgrade,
+          onToggle: _startToggle,
+          onUninstall: _startUninstall,
+          scanResult: _scan.results[plugin.name],
+          onRetryScan: _rescanOne,
+        ),
+    ];
   }
 
   List<Widget> _flatContent(BuildContext context, PluginInventory inventory) {
@@ -1376,6 +1710,12 @@ class _OperationResultBanner extends StatelessWidget {
     if (operation.wasCancelled) {
       return L10n.t('已取消，未留下半安装', 'Cancelled; no partial installation remains');
     }
+    if (operation.overridden) {
+      return L10n.t(
+        '已保存但被更高优先级覆盖，未生效',
+        'Saved but overridden by a higher-priority setting; not applied',
+      );
+    }
     if (operation.succeeded) {
       final version = operation.version.isEmpty ? '' : ' v${operation.version}';
       final base = switch (operation.action) {
@@ -1442,11 +1782,14 @@ class _OperationResultBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ok = operation.succeeded;
+    final overridden = operation.overridden;
     final color = ok
         ? (operation.restartRequired
               ? DshColors.warn(context)
               : DshColors.ok(context))
-        : DshColors.danger(context);
+        : overridden
+            ? DshColors.warn(context)
+            : DshColors.danger(context);
     return Container(
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
@@ -1462,7 +1805,9 @@ class _OperationResultBanner extends StatelessWidget {
                 ? (operation.restartRequired
                       ? Icons.info_outline
                       : Icons.check_circle_outline)
-                : Icons.error_outline,
+                : overridden
+                    ? Icons.info_outline
+                    : Icons.error_outline,
             size: 17,
             color: color,
           ),
@@ -1981,17 +2326,56 @@ String _officialCardTitle(Map<String, dynamic> card) => switch ('${card['id'] ??
       'agent-loop' => L10n.t('Agent 循环', 'Agent loop'),
       'shell' => L10n.t('终端', 'Shell'),
       'session-log' => L10n.t('会话日志', 'Session log'),
+      'action-cards' => L10n.t('交互卡片', 'Action cards'),
       _ => '${card['title'] ?? ''}',
     };
 
 String _officialCardDescription(Map<String, dynamic> card) => switch ('${card['id'] ?? ''}') {
-      'subagent' => L10n.t('委派子任务并聚合结果（只读摘要）', 'Delegate subtasks and aggregate results (read-only summary)'),
-      'web-search' => L10n.t('网页搜索与获取；只显示密钥配置状态（只读摘要）', 'Web search and fetch; only key configuration status is shown (read-only summary)'),
-      'agent-loop' => L10n.t('Agent 运行循环与终止条件（只读摘要）', 'Agent loop and stopping conditions (read-only summary)'),
-      'shell' => L10n.t('命令执行与沙箱偏好（只读摘要）', 'Command execution and sandbox preferences (read-only summary)'),
-      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（只读摘要）', 'Session log upload when using the official model API (read-only summary)'),
+      'subagent' => L10n.t('委派子任务并聚合结果；安全字段可改，其余只读', 'Delegate subtasks and aggregate results; safe fields are editable, others read-only'),
+      'web-search' => L10n.t('网页搜索与获取；模型与 token 上限可改，凭据仅显示状态', 'Web search and fetch; model and token cap are editable, credentials show status only'),
+      'agent-loop' => L10n.t('Agent 运行循环与终止条件；并发上限可改，其余只读', 'Agent loop and stopping conditions; parallel cap is editable, others read-only'),
+      'shell' => L10n.t('命令执行与沙箱偏好（当前无可证明安全字段，只读）', 'Command execution and sandbox preferences (no safely proven fields; read-only)'),
+      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（当前只读）', 'Session log upload when using the official model API (read-only)'),
+      'action-cards' => L10n.t('会话交互卡片与推荐（启用开关可改）', 'Interactive cards and recommendations in sessions (enable switch is editable)'),
       _ => '${card['description'] ?? ''}',
     };
+
+String _officialFieldLabel(Map<String, dynamic> field) {
+  final label = L10n.lang == 'en'
+      ? '${field['labelEn'] ?? field['label'] ?? field['key'] ?? ''}'
+      : '${field['label'] ?? field['key'] ?? ''}';
+  return label.isEmpty ? '${field['key'] ?? ''}' : label;
+}
+
+String _officialFormatValue(Object? value) {
+  if (value is bool) {
+    return value ? L10n.t('已启用', 'Enabled') : L10n.t('已停用', 'Disabled');
+  }
+  if (value == null) return L10n.t('未知', 'Unknown');
+  return '$value';
+}
+
+String _officialFieldValueLabel(Map<String, dynamic> field) =>
+    '${L10n.t('当前值', 'Current')}：${_officialFormatValue(field['value'])}';
+
+String _officialFieldReadOnlyReason(Map<String, dynamic> field) {
+  final reason = '${field['reason'] ?? ''}';
+  return switch (reason) {
+    'write-identity-unproven' =>
+      L10n.t('无法证明可信来源，保持只读', 'Trusted source is not proven; read-only'),
+    'schema-unverified' =>
+      L10n.t('字段类型/来源未证明，保持只读', 'Field schema is not proven; read-only'),
+    'field-unavailable' =>
+      L10n.t('当前值不可用，保持只读', 'Current value is unavailable; read-only'),
+    'settings-unavailable' =>
+      L10n.t('电脑端配置暂不可用，保持只读', 'Desktop setting is unavailable; read-only'),
+    'settings-not-writable' ||
+    'capability-unavailable' ||
+    'audit-unavailable' =>
+      L10n.t('电脑端暂不可写，保持只读', 'Writing is currently unavailable; read-only'),
+    _ => L10n.t('只读', 'Read-only'),
+  };
+}
 
 String _officialKeyStatusLabel(String status) => switch (status) {
       'configured' => L10n.t('密钥已配置', 'Key configured'),
@@ -2225,6 +2609,377 @@ class _OfficialPluginCardsSection extends StatelessWidget {
   }
 }
 
+class _OfficialFieldEditDialog extends StatefulWidget {
+  final Api api;
+  final Map<String, dynamic> target;
+  final String epoch;
+  final int policyVersion;
+  const _OfficialFieldEditDialog({
+    required this.api,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+  });
+
+  @override
+  State<_OfficialFieldEditDialog> createState() =>
+      _OfficialFieldEditDialogState();
+}
+
+class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
+  late final TextEditingController _controller;
+  bool _boolean = false;
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+
+  String get _kind => '${widget.target['kind'] ?? 'string'}';
+  String get _label => _officialFieldLabel(widget.target);
+
+  @override
+  void initState() {
+    super.initState();
+    _boolean = widget.target['value'] == true;
+    _controller = TextEditingController(
+      text: _kind == 'boolean' ? '' : '${widget.target['value'] ?? ''}',
+    );
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  String _newRequestId() {
+    final rnd = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    String hex(int from, int to) => bytes
+        .sublist(from, to)
+        .map((b) => b.toRadixString(16).padLeft(2, '0'))
+        .join();
+    return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+  }
+
+  String _validationText(Object? fieldErrors) {
+    final codes = <String>{};
+    if (fieldErrors is List) {
+      for (final item in fieldErrors) {
+        if (item is Map && item['code'] is String) {
+          codes.add(item['code'] as String);
+        }
+      }
+    }
+    if (codes.contains('out-of-range')) {
+      return L10n.t('数值超出允许范围，请检查后重试', 'The number is outside the allowed range');
+    }
+    if (codes.contains('invalid-type')) {
+      return L10n.t('值类型不符合要求，请检查后重试', 'The value type is invalid');
+    }
+    if (codes.contains('too-long')) {
+      return L10n.t('内容过长，请缩短后重试', 'The value is too long');
+    }
+    if (codes.contains('no-changes')) {
+      return L10n.t('没有需要保存的变化', 'There are no changes to save');
+    }
+    return L10n.t('输入内容不符合要求，请检查后重试', 'Some fields are invalid; check and try again');
+  }
+
+  void _handleError(Object error, {required bool mutating}) {
+    if (!mounted) return;
+    final unknown = dedicatedUnknownOutcome(error, mutating: mutating);
+    var message = L10n.t('保存失败，请稍后重试', 'Save failed; try again later');
+    if (unknown) {
+      message = L10n.t(
+        '保存结果未知，请关闭并刷新核对；不会自动重试。',
+        'Save outcome is unknown; close and refresh to verify. It will not retry automatically.',
+      );
+    } else if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'validation') {
+        message = _validationText(error.body?['fieldErrors']);
+      } else if (code == 'confirmation-required' || code == 'ticket-expired') {
+        message = L10n.t('确认已失效，请重新确认。', 'Confirmation expired; confirm again.');
+      } else if (code == 'revision-conflict' ||
+          code == 'target-changed' ||
+          code == 'epoch-changed' ||
+          code == 'schema-changed') {
+        message = L10n.t(
+          '设置已变化，请关闭并刷新后重试。',
+          'Settings changed; close, refresh and try again.',
+        );
+      } else if (code == 'auth-required' ||
+          tokenErrorStatus(error.status)) {
+        message = L10n.t(
+          '当前连接无权修改或鉴权已失效。',
+          'This connection cannot modify settings or authentication expired.',
+        );
+      }
+    }
+    setState(() {
+      _busy = false;
+      _unknown = unknown;
+      _error = message;
+    });
+  }
+
+  bool tokenErrorStatus(int? status) => status == 401 || status == 403;
+
+  Future<void> _save() async {
+    if (_busy || _unknown) return;
+    Object value;
+    if (_kind == 'boolean') {
+      value = _boolean;
+    } else if (_kind == 'number') {
+      final parsed = int.tryParse(_controller.text.trim());
+      if (parsed == null) {
+        setState(() {
+          _error = L10n.t('请输入整数', 'Enter a whole number');
+        });
+        return;
+      }
+      final limits = widget.target['limits'];
+      if (limits is Map) {
+        final min = limits['min'];
+        final max = limits['max'];
+        if ((min is num && parsed < min) || (max is num && parsed > max)) {
+          setState(() {
+            _error = L10n.t('数值超出允许范围', 'The number is outside the allowed range');
+          });
+          return;
+        }
+      }
+      value = parsed;
+    } else {
+      final text = _controller.text.trim();
+      if (text.isEmpty) {
+        setState(() {
+          _error = L10n.t('请输入内容', 'Enter a value');
+        });
+        return;
+      }
+      value = text;
+    }
+    if (value == widget.target['value']) {
+      setState(() {
+        _error = L10n.t('没有需要保存的变化', 'There are no changes to save');
+      });
+      return;
+    }
+    final body = <String, dynamic>{
+      'targetId': widget.target['targetId'],
+      'epoch': widget.epoch,
+      'policyVersion': widget.policyVersion,
+      'expectedRevision': widget.target['revision'],
+      'requestId': _newRequestId(),
+      'action': 'setOfficialCardField',
+      'payload': {'value': value},
+    };
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.api.dshSettingsDedicatedPrepare(
+        'official-cards',
+        body,
+      );
+    } catch (e) {
+      _handleError(e, mutating: false);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t(
+          '电脑端返回了无法识别的数据',
+          'The computer returned unrecognized data',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('plugin-official-confirm-dialog'),
+        title: Text(
+          L10n.t('确认修改官方插件字段', 'Confirm official plugin field change'),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        content: Text(
+          L10n.t(
+            '$_label：${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。',
+            '$_label: ${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.',
+          ),
+          style: const TextStyle(fontSize: 13, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('plugin-official-confirm-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(L10n.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            key: const ValueKey('plugin-official-confirm-ok'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(L10n.t('确认', 'Confirm')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() => _busy = false);
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.api.dshSettingsDedicatedMutate(
+        'official-cards',
+        {...body, 'ticket': ticket, 'confirmation': 'strong'},
+      );
+      if (!mounted) return;
+      if (done['result'] == 'applied' || done['ok'] == true) {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = L10n.t(
+          '保存结果未知，请关闭并刷新核对；不会自动重试。',
+          'Save outcome is unknown; close and refresh to verify. It will not retry automatically.',
+        );
+      });
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
+      _handleError(e, mutating: true);
+      if (_unknown) {
+        // 未知结果：主动回读目标（不重试），保留冻结态由用户刷新核对。
+        try {
+          await widget.api.dshSettingsDedicatedOfficialCards();
+        } catch (_) {}
+      }
+    }
+  }
+
+  Future<void> _refreshAfterUnknown() async {
+    if (_busy) return;
+    try {
+      await widget.api.dshSettingsDedicatedOfficialCards();
+    } catch (_) {}
+    if (mounted) Navigator.of(context).pop('refresh');
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final editable = !_busy && !_unknown;
+    return AlertDialog(
+      key: const ValueKey('plugin-official-edit-dialog'),
+      title: Text(
+        L10n.t('修改 $_label', 'Edit $_label'),
+        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (_kind == 'boolean')
+              SwitchListTile(
+                key: const ValueKey('plugin-official-edit-value'),
+                contentPadding: EdgeInsets.zero,
+                title: Text(L10n.t('启用', 'Enabled')),
+                value: _boolean,
+                onChanged: editable
+                    ? (value) => setState(() => _boolean = value)
+                    : null,
+              )
+            else
+              TextField(
+                key: const ValueKey('plugin-official-edit-value'),
+                controller: _controller,
+                enabled: editable,
+                keyboardType:
+                    _kind == 'number' ? TextInputType.number : TextInputType.text,
+                decoration: InputDecoration(
+                  labelText: _label,
+                  helperText: _kind == 'number'
+                      ? (widget.target['limits'] is Map &&
+                              widget.target['limits']['min'] != null &&
+                              widget.target['limits']['max'] != null
+                          ? L10n.t(
+                              '范围 ${widget.target['limits']['min']}–${widget.target['limits']['max']}',
+                              'Range ${widget.target['limits']['min']}–${widget.target['limits']['max']}',
+                            )
+                          : null)
+                      : null,
+                ),
+              ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                key: const ValueKey('plugin-official-edit-error'),
+                style: TextStyle(fontSize: 12, color: DshColors.danger(context)),
+              ),
+            ],
+            if (_unknown) ...[
+              const SizedBox(height: 6),
+              Text(
+                L10n.t(
+                  '结果未知时不会自动重试；请刷新核对官方卡片。',
+                  'Unknown outcomes are never retried automatically; refresh to verify the official card.',
+                ),
+                style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+              ),
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('plugin-official-edit-refresh'),
+                  onPressed: _busy ? null : _refreshAfterUnknown,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: Text(L10n.t('刷新状态', 'Refresh status')),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('plugin-official-edit-cancel'),
+          onPressed: _busy
+              ? null
+              : () => Navigator.of(context).pop(_unknown ? 'refresh' : false),
+          child: Text(L10n.t('取消', 'Cancel')),
+        ),
+        FilledButton(
+          key: const ValueKey('plugin-official-edit-save'),
+          onPressed: editable ? _save : null,
+          child: _busy
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(L10n.t('保存', 'Save')),
+        ),
+      ],
+    );
+  }
+}
+
 class _HostContextCard extends StatelessWidget {
   final AppStore store;
   final PluginInventoryHost host;
@@ -2257,6 +3012,7 @@ class _HostContextCard extends StatelessWidget {
         border: Border.all(color: DshColors.line(context)),
       ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
             width: 36,
@@ -2294,31 +3050,32 @@ class _HostContextCard extends StatelessWidget {
                     color: DshColors.ink3(context),
                   ),
                 ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: stateColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    Text(
+                      stateText,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: stateColor,
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
-          ),
-          const SizedBox(width: 8),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  color: stateColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                stateText,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: stateColor,
-                ),
-              ),
-            ],
           ),
         ],
       ),
@@ -2336,13 +3093,16 @@ class _SectionTitle extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: DshColors.ink2(context),
+          Flexible(
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: DshColors.ink2(context),
+              ),
             ),
           ),
           const SizedBox(width: 6),

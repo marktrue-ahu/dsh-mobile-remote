@@ -967,4 +967,21 @@ void main() {
     expect(tester.takeException(), isNull, reason: '英文 320dp/2.0x/深色模型行与药丸不得溢出');
   });
 
+
+
+  testWidgets('C1 第三方插件 schema 设置入口：设置中心高级区可打开第三方编辑器', (tester) async {
+    final source = _FakeSource();
+    await _pumpCenter(tester, source, initialSection: DshSettingsSection.general);
+    final entry = find.byKey(const ValueKey('dsh-settings-third-party-schema'));
+    await tester.scrollUntilVisible(entry, 200, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(entry);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('编辑第三方插件 schema 字段'), findsOneWidget);
+    await tester.tap(entry);
+    await tester.pumpAndSettle();
+    expect(find.byType(HostSettingsV2Screen), findsOneWidget);
+    Navigator.of(tester.element(find.byType(HostSettingsV2Screen))).pop();
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }

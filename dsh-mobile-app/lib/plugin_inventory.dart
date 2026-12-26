@@ -683,6 +683,9 @@ class PluginOperation {
   bool get succeeded => status == 'succeeded';
   bool get failed => status == 'failed';
   bool get wasCancelled => status == 'cancelled';
+
+  /// 宿主已保存但被更高优先级覆盖（如 HMR 覆盖）：不是成功、无需重启，也未生效。
+  bool get overridden => status == 'overridden';
 }
 
 /// #153：一个安装源（宿主只读投影；App 不能增删）。
