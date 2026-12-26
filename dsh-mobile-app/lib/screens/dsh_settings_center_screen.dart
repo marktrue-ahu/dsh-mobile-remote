@@ -75,6 +75,7 @@ abstract class DshSettingsDedicatedSource
     String domain,
     Map<String, dynamic> body,
   );
+  Future<Map<String, dynamic>> writeModelCredential(Map<String, dynamic> body);
 }
 
 class ApiDshSettingsCenterDataSource
@@ -117,6 +118,9 @@ class ApiDshSettingsCenterDataSource
     String domain,
     Map<String, dynamic> body,
   ) => api.dshSettingsDedicatedMutate(domain, body);
+  @override
+  Future<Map<String, dynamic>> writeModelCredential(Map<String, dynamic> body) =>
+      api.dshSettingsModelCredential(body);
 }
 
 String _newDshRequestId() {
@@ -257,6 +261,48 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('mode-change-unsupported')) {
     return L10n.t('当前版本不开放重试模式切换（仅可调整当前分支的已证明字段）', 'Switching retry mode is not supported in this version (only proven fields of the current branch are editable)');
   }
+  if (codes.contains('credential-ref-custom')) {
+    return L10n.t('当前 apiKeyEnv 是自定义引用，手机端只写默认/派生凭据引用；密钥只读', 'The current apiKeyEnv is a custom reference; the phone only writes the default/derived credential reference, so the key is read-only');
+  }
+  if (codes.contains('credential-provider-unverified')) {
+    return L10n.t('仅官方 DeepSeek 或目录声明的内置 provider 允许写入 API Key；当前路由只读', 'API keys can only be written for official DeepSeek or catalog-declared built-in providers; this route is read-only');
+  }
+  if (codes.contains('credential-identity-unproven') || codes.contains('credential-ref-unproven')) {
+    return L10n.t('无法证明该 provider 的凭据身份/字段来源，密钥只读', 'The provider credential identity or field source cannot be proven; the key is read-only');
+  }
+  if (codes.contains('credential-ref-missing')) {
+    return L10n.t('该 provider 尚未绑定凭据引用，请先绑定（写入配置），再保存 API Key', 'This provider has no bound credential reference yet; bind it in config first, then save the API key');
+  }
+  if (codes.contains('credential-shared-ref')) {
+    return L10n.t('该凭据引用仍被其它配置/功能共享；为避免影响其它用途，拒绝写入或清除', 'This credential reference is shared with other configuration/features; writing or clearing it is refused to avoid affecting them');
+  }
+  if (codes.contains('credential-shared-unconfirmed')) {
+    return L10n.t('无法完整确认凭据引用是否被共享；保守拒绝写入或清除', 'Shared use of the credential reference cannot be fully verified; writing or clearing is conservatively refused');
+  }
+  if (codes.contains('credentials-unavailable')) {
+    return L10n.t('电脑端受管凭据服务不可用，暂不能读写密钥状态', 'The managed credential service on the computer is unavailable; key state cannot be read or written');
+  }
+  if (codes.contains('credential-not-writable')) {
+    return L10n.t('该凭据当前不可写（只读来源）', 'This credential is not writable (read-only source)');
+  }
+  if (codes.contains('credential-source-unknown')) {
+    return L10n.t('无法确认该凭据的来源，保守保持只读', 'The credential source cannot be confirmed; conservatively read-only');
+  }
+  if (codes.contains('credential-not-managed')) {
+    return L10n.t('只有受管文件中的凭据可清除；环境/项目环境凭据为 ambient，不会被清除', 'Only credentials in the managed file can be cleared; environment/project-environment credentials are ambient and are not removed');
+  }
+  if (codes.contains('credential-state-unavailable')) {
+    return L10n.t('密钥状态尚未读取，请刷新核对', 'Key state has not been read yet; refresh to verify');
+  }
+  if (codes.contains('insecure-transport')) {
+    return L10n.t('当前连接不是回环/HTTPS（LAN 明文）；默认禁止密钥写入，需电脑端显式允许不安全写入 opt-in 并确认风险', 'The current transport is not loopback/HTTPS (plain LAN); key writes are disabled by default and require explicit desktop insecure-write opt-in and risk confirmation');
+  }
+  if (codes.contains('credential-write-not-enabled')) {
+    return L10n.t('当前 provider 未开放 API Key 写入', 'API key writing is not enabled for this provider');
+  }
+  if (codes.contains('invalid-value')) {
+    return L10n.t('密钥值无效（不能为空或仅空白）', 'The key value is invalid (must be non-empty)');
+  }
   if (codes.contains('settings-not-writable') || codes.contains('capability-unavailable') || codes.contains('audit-unavailable')) {
     return L10n.t('电脑端暂不可写（只读或审计不可用）', 'Writing is unavailable on the computer (read-only or audit unavailable)');
   }
@@ -264,6 +310,13 @@ String _dedicatedValidationText(Object? fieldErrors) {
     '输入内容不符合要求，请检查后重试',
     'Some fields are invalid; check and try again',
   );
+}
+
+String _credentialReasonText(String code) {
+  if (code.isEmpty) return '';
+  return _dedicatedValidationText([
+    {'code': code},
+  ]);
 }
 
 String _dedicatedErrorText(Object error) {
@@ -1696,6 +1749,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
   List<Map<String, dynamic>> _addTargets = const [];
   String? _dedicatedEpoch;
   int? _dedicatedPolicyVersion;
+  Map<String, dynamic>? _dedicatedCredentialWrite;
 
   bool get _hasWritableModel => _dedicatedTargets.values.any(
     (target) => _dedicatedTargetReady(target, 'editModels'),
@@ -1756,6 +1810,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
         _dedicatedPolicyVersion = dedicated?['policyVersion'] is int
             ? dedicated!['policyVersion'] as int
             : null;
+        _dedicatedCredentialWrite = _mapOf(dedicated?['credentialWrite']);
       });
     }());
     // catalog 异步加载/刷新，不阻塞 provider 列表首次显示与刷新。
@@ -2056,6 +2111,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           dedicatedTarget: _dedicatedTargets[id],
           dedicatedEpoch: _dedicatedEpoch,
           dedicatedPolicyVersion: _dedicatedPolicyVersion,
+          dedicatedCredentialWrite: _dedicatedCredentialWrite,
           dedicatedSource: widget.source is DshSettingsDedicatedSource
               ? widget.source as DshSettingsDedicatedSource
               : null,
@@ -2073,6 +2129,7 @@ class DshModelProviderDetailPage extends StatelessWidget {
   final Map<String, dynamic>? dedicatedTarget;
   final String? dedicatedEpoch;
   final int? dedicatedPolicyVersion;
+  final Map<String, dynamic>? dedicatedCredentialWrite;
   final DshSettingsDedicatedSource? dedicatedSource;
   final Future<void> Function()? onChanged;
   const DshModelProviderDetailPage({
@@ -2083,6 +2140,7 @@ class DshModelProviderDetailPage extends StatelessWidget {
     this.dedicatedTarget,
     this.dedicatedEpoch,
     this.dedicatedPolicyVersion,
+    this.dedicatedCredentialWrite,
     this.dedicatedSource,
     this.onChanged,
   });
@@ -2190,6 +2248,20 @@ class DshModelProviderDetailPage extends StatelessWidget {
               target: dedicatedTarget,
               epoch: dedicatedEpoch,
               policyVersion: dedicatedPolicyVersion,
+              providerName: name,
+              onChanged: onChanged,
+            ),
+          if (!isAccount &&
+              dedicatedSource != null &&
+              dedicatedTarget != null &&
+              (dedicatedEpoch ?? '').isNotEmpty &&
+              dedicatedPolicyVersion != null)
+            _ProviderKeyCard(
+              source: dedicatedSource!,
+              target: dedicatedTarget!,
+              epoch: dedicatedEpoch,
+              policyVersion: dedicatedPolicyVersion,
+              credentialWrite: dedicatedCredentialWrite,
               providerName: name,
               onChanged: onChanged,
             ),
@@ -2473,11 +2545,13 @@ class _DedicatedConfirmDialog extends StatelessWidget {
   final Object? diff;
   final Object? riskReasons;
   final String confirmLabel;
+  final String? message;
   const _DedicatedConfirmDialog({
     required this.title,
     required this.diff,
     required this.riskReasons,
     required this.confirmLabel,
+    this.message,
   });
 
   @override
@@ -2501,6 +2575,14 @@ class _DedicatedConfirmDialog extends StatelessWidget {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if ((message ?? '').isNotEmpty) ...[
+              Text(
+                message!,
+                key: const ValueKey('dsh-dedicated-confirm-message'),
+                style: TextStyle(fontSize: 13, height: 1.45, color: DshColors.ink(context)),
+              ),
+              const SizedBox(height: 8),
+            ],
             for (final line in lines)
               Padding(
                 padding: const EdgeInsets.only(bottom: 6),
@@ -3819,6 +3901,502 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
   }
 }
 
+
+class _ProviderKeyCard extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final Map<String, dynamic> target;
+  final String? epoch;
+  final int? policyVersion;
+  final Map<String, dynamic>? credentialWrite;
+  final String providerName;
+  final Future<void> Function()? onChanged;
+  const _ProviderKeyCard({
+    required this.source,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+    this.credentialWrite,
+    required this.providerName,
+    this.onChanged,
+  });
+
+  @override
+  State<_ProviderKeyCard> createState() => _ProviderKeyCardState();
+}
+
+class _ProviderKeyCardState extends State<_ProviderKeyCard> {
+  final TextEditingController _keyController = TextEditingController();
+  Map<String, dynamic>? _target;
+  String? _epoch;
+  int? _policyVersion;
+  Map<String, dynamic>? _credentialWrite;
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.target;
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+    _credentialWrite = widget.credentialWrite;
+  }
+
+  @override
+  void dispose() {
+    _keyController.dispose();
+    super.dispose();
+  }
+
+  Map<String, dynamic>? get _key => _mapOf(_target?['key']);
+
+  bool get _ready =>
+      _target != null &&
+      '${_epoch ?? ''}'.isNotEmpty &&
+      _policyVersion != null &&
+      '${_target?['targetId'] ?? ''}'.isNotEmpty;
+
+  Future<bool> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return false;
+      final providerId = '${widget.target['providerId'] ?? ''}';
+      Map<String, dynamic>? found;
+      final raw = data['targets'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null && '${map['providerId'] ?? ''}' == providerId) {
+            found = map;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        _credentialWrite = _mapOf(data['credentialWrite']) ?? _credentialWrite;
+        _target = found;
+      });
+      return found != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Map<String, dynamic> _body(String action) => {
+    'targetId': _target!['targetId'],
+    'epoch': _epoch,
+    'policyVersion': _policyVersion,
+    'expectedRevision': _target!['revision'],
+    'requestId': _newDshRequestId(),
+    'action': action,
+    'payload': <String, dynamic>{},
+  };
+
+  Future<void> _handleUnknown(String action) async {
+    _keyController.clear();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _unknown = true;
+      _error = null;
+      final bind = action == 'bindCredentialRef';
+      _notice = bind
+          ? L10n.t('绑定结果未确认（未知/非 applied）：配置可能已保存，但不会自动重试，也不会继续写入密钥；请返回刷新核对后重新操作。', 'Bind outcome unconfirmed (unknown / not applied): config may be saved, but it will not retry automatically and no key will be written; go back, refresh and verify before retrying.')
+          : L10n.t('API Key 操作结果未确认（未知/非 applied）：已清空输入，不会自动重试；请核对刷新后的密钥状态。', 'API key outcome unconfirmed (unknown / not applied): the input was cleared and no automatic retry will occur; verify the refreshed key state.');
+    });
+    final found = await _refreshTarget();
+    if (mounted) {
+      setState(() {
+        if (!found) {
+          _notice = L10n.t('结果未确认且目标已不在最新列表；请返回刷新核对，不会自动重试。', 'Outcome unconfirmed and the target is no longer listed; go back and refresh. No automatic retry will occur.');
+        }
+      });
+    }
+    await widget.onChanged?.call();
+  }
+
+  Future<void> _handleAppliedUnconfirmed(String action) async {
+    _keyController.clear();
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _unknown = true;
+      _error = null;
+      _notice = action == 'bindCredentialRef'
+          ? L10n.t('凭据引用绑定已执行，但确认未完成；已刷新状态，不会自动重试。请核对后仅在显示可写密钥时再单独操作。', 'Credential reference bind ran but confirmation was incomplete; state refreshed and no automatic retry. Verify, then only write the key separately once it is shown as writable.')
+          : L10n.t('密钥操作已执行，但确认未完成；已清空输入并刷新状态，不会自动重试。请核对当前已设置/未设置状态。', 'The key operation ran but confirmation was incomplete; input cleared and state refreshed, with no automatic retry. Verify the current set/unset state.');
+    });
+    await _refreshTarget();
+    await widget.onChanged?.call();
+  }
+
+  Future<void> _handleError(Object error) async {
+    if (!mounted) return;
+    _keyController.clear();
+    final code = error is ApiException ? (error.code ?? '') : '';
+    if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+      final found = await _refreshTarget();
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = _dedicatedErrorText(error);
+        _notice = found
+            ? L10n.t('已载入最新目标；请核对后重新输入密钥并确认（输入框保持为空）。', 'Latest target loaded; review, then re-enter the key and confirm (the input stays empty).')
+            : L10n.t('目标已变化或不存在，请返回刷新列表核对。', 'The target changed or no longer exists; go back and refresh the list.');
+      });
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  Future<void> _bindCredentialRef() async {
+    if (_busy || _unknown || !_ready) return;
+    final target = _target!;
+    if (!_dedicatedTargetReady(target, 'bindCredentialRef')) return;
+    final body = _body('bindCredentialRef');
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.prepareDedicated('models', body);
+    } catch (e) {
+      await _handleError(e);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认绑定凭据引用', 'Confirm binding the credential reference'),
+        message: L10n.t(
+          '将把服务端派生的凭据引用写入该目录 provider 的配置（CAS，强确认）；不会显示引用名，也不会在此步写入 API Key。绑定成功后需另行输入并保存密钥。',
+          'The server-derived credential reference will be written to this catalog provider config (CAS, strong confirmation); the reference name is not shown and no API key is written in this step. After binding succeeds, enter and save the key separately.',
+        ),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认绑定', 'Confirm bind'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _notice = L10n.t('已取消绑定，配置未修改。', 'Binding cancelled; configuration unchanged.');
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.mutateDedicated('models', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        setState(() {
+          _busy = false;
+          _unknown = false;
+          _error = null;
+          _notice = L10n.t('凭据引用已绑定（配置已保存）；尚未写入 API Key，请继续输入并保存密钥。', 'Credential reference bound (config saved); no API key has been written yet. Enter and save the key next.');
+        });
+        await _refreshTarget();
+        await widget.onChanged?.call();
+        return;
+      }
+      await _handleUnknown('bindCredentialRef');
+    } catch (e) {
+      if (!mounted) return;
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        await _handleAppliedUnconfirmed('bindCredentialRef');
+        return;
+      }
+      if (dedicatedUnknownOutcome(e, mutating: true)) {
+        await _handleUnknown('bindCredentialRef');
+        return;
+      }
+      await _handleError(e);
+    }
+  }
+
+  Future<void> _submitKey(String action) async {
+    if (_busy || _unknown || !_ready) return;
+    final key = _key ?? const <String, dynamic>{};
+    if (action == 'setKey' && key['canSet'] != true) return;
+    if (action == 'unsetKey' && key['canUnset'] != true) return;
+    final secretValue = action == 'setKey' ? _keyController.text.trim() : '';
+    if (action == 'setKey' && secretValue.isEmpty) {
+      setState(() => _error = L10n.t('请输入 API Key（留空不会写入）', 'Enter an API key (leaving it empty writes nothing)'));
+      return;
+    }
+    // 输入仅保存在本次内存局部变量中；立即清空输入框，任何结果后都不保留/不记录/不回显。
+    _keyController.clear();
+    final body = _body(action);
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.writeModelCredential(body);
+    } catch (e) {
+      await _handleError(e);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    final risks = prepared['riskReasons'] is List
+        ? (prepared['riskReasons'] as List).map((e) => '$e').toList()
+        : const <String>[];
+    final insecureOptIn = risks.contains('insecure-transport');
+    final message = action == 'setKey'
+        ? L10n.t(
+            '将把新 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）。${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in），密钥将经该连接发送，请仅在可信网络继续。' : ''}',
+            'The new API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone).${insecureOptIn ? ' This connection is an explicitly opted-in insecure LAN transport; the key will be sent over it, so continue only on a trusted network.' : ''}',
+          )
+        : L10n.t(
+            '将清除电脑端受管凭据文件中的该 API Key。环境/项目环境中的 ambient 凭据不受影响，清除后可能仍回落到已配置状态；请输入框保持为空。${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in）。' : ''}',
+            'The managed credential file entry for this API key will be cleared. Ambient environment/project credentials are unaffected and may remain configured afterwards; the input stays empty.${insecureOptIn ? ' This connection is explicitly opted in to insecure LAN transport.' : ''}',
+          );
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: action == 'setKey'
+            ? L10n.t('确认替换模型 API Key', 'Confirm replacing the model API key')
+            : L10n.t('确认清除模型 API Key', 'Confirm clearing the model API key'),
+        message: message,
+        diff: const <Object>[],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: action == 'setKey' ? L10n.t('确认写入', 'Confirm write') : L10n.t('确认清除', 'Confirm clear'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _notice = L10n.t('已取消，密钥未修改。', 'Cancelled; the key was not changed.');
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.writeModelCredential({
+        ...body,
+        'payload': action == 'setKey' ? {'value': secretValue} : <String, dynamic>{},
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        final configured = done['configured'];
+        final effect = '${done['effect'] ?? ''}';
+        String notice;
+        if (action == 'setKey') {
+          if (configured == true) {
+            notice = done['overriddenAmbient'] == true
+                ? L10n.t('API Key 已替换为受管文件凭据（已覆盖 ambient 来源）。', 'The API key was replaced with the managed file credential (overriding an ambient source).')
+                : L10n.t('API Key 已替换（已设置）；不会显示或回显。', 'The API key was replaced (configured) and is never shown or echoed.');
+          } else if (configured == false) {
+            notice = L10n.t('请求已提交，但回读显示仍未设置，请刷新核对。', 'The request was submitted, but readback still shows unset; refresh to verify.');
+          } else {
+            notice = L10n.t('请求已提交，但状态未能回读，请刷新核对。', 'The request was submitted, but the state could not be read back; refresh to verify.');
+          }
+        } else if (done['fallbackRemaining'] == true) {
+          notice = L10n.t('受管 API Key 已清除，但仍检测到 ambient（环境/项目）凭据，可能继续显示已配置。', 'The managed API key was cleared, but ambient (environment/project) credentials remain, so it may still show as configured.');
+        } else if (configured == false) {
+          notice = L10n.t('受管 API Key 已清除（未设置）。', 'The managed API key was cleared (unset).');
+        } else {
+          notice = L10n.t('清除请求已提交，但状态未能确认未设置，请刷新核对来源。', 'The clear request was submitted, but the unset state could not be confirmed; refresh and verify the source.');
+        }
+        if (effect.isNotEmpty) {
+          // effect 仅用于内部语义校验，不下发到 UI 文案。
+        }
+        setState(() {
+          _busy = false;
+          _unknown = false;
+          _error = null;
+          _notice = notice;
+        });
+        await _refreshTarget();
+        await widget.onChanged?.call();
+        return;
+      }
+      await _handleUnknown(action);
+    } catch (e) {
+      if (!mounted) return;
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        await _handleAppliedUnconfirmed(action);
+        return;
+      }
+      if (dedicatedUnknownOutcome(e, mutating: true)) {
+        await _handleUnknown(action);
+        return;
+      }
+      await _handleError(e);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final target = _target;
+    final key = _key;
+    if (target == null || key == null) return const SizedBox.shrink();
+    final canSet = key['canSet'] == true;
+    final canUnset = key['canUnset'] == true;
+    final canBind = key['canBind'] == true && _dedicatedTargetReady(target, 'bindCredentialRef');
+    final reasonCode = '${key['reason'] ?? ''}';
+    if (reasonCode == 'credential-write-not-enabled' && !canSet && !canUnset && !canBind) {
+      return const SizedBox.shrink();
+    }
+    var reason = reasonCode;
+    if (reason.isEmpty && !canUnset && '${key['state'] ?? ''}' == 'configured') {
+      reason = '${key['unsetReason'] ?? ''}';
+    }
+    if (reason.isEmpty && canBind && !canSet) reason = 'credential-ref-missing';
+    final state = '${key['state'] ?? 'unknown'}';
+    final stateLabel = state == 'configured'
+        ? L10n.t('已设置', 'Configured')
+        : state == 'missing'
+            ? L10n.t('未设置', 'Not set')
+            : L10n.t('未知', 'Unknown');
+    final insecureOptIn = _credentialWrite?['optedIn'] == true && _credentialWrite?['secureTransport'] != true;
+    final keyValue = _keyController.text.trim();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _GroupTitle(L10n.t('API Key（凭据）', 'API Key (credential)')),
+        _CenterCard(
+          padding: const EdgeInsets.fromLTRB(14, 10, 14, 12),
+          children: [
+            Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    L10n.t('密钥状态：$stateLabel', 'Key state: $stateLabel'),
+                    key: const ValueKey('dsh-provider-key-state'),
+                    style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                  ),
+                ),
+                if (_unknown) Icon(Icons.help_outline, size: 18, color: DshColors.ink2(context)),
+              ],
+            ),
+            const SizedBox(height: 4),
+            Text(
+              L10n.t('API Key 只写不读：不会显示、回显、复制或保存在本机；输入框每次为空，留空不会写入。',
+                  'API keys are write-only: never shown, echoed, copied or saved on this phone; the input starts empty each time and leaving it empty writes nothing.'),
+              style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+            ),
+            if (insecureOptIn) ...[
+              const SizedBox(height: 8),
+              Text(
+                L10n.t('风险提示：当前为 LAN 明文连接，电脑端已显式开启不安全写入 opt-in；密钥会经该连接发送，请仅在可信网络使用。',
+                    'Risk: this is a plain LAN connection with insecure secret writes explicitly opted in on the computer; the key is sent over it, so use only on a trusted network.'),
+                key: const ValueKey('dsh-provider-key-insecure-banner'),
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.danger(context)),
+              ),
+            ],
+            if (reason.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                _credentialReasonText(reason),
+                key: const ValueKey('dsh-provider-key-reason'),
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              _DedicatedMessageBanner(text: _error!, error: true),
+            ],
+            if (_notice != null) ...[
+              const SizedBox(height: 8),
+              _DedicatedMessageBanner(text: _notice!),
+            ],
+            if (canBind) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-provider-key-bind'),
+                  onPressed: _busy || _unknown ? null : _bindCredentialRef,
+                  icon: const Icon(Icons.link, size: 18),
+                  label: Text(L10n.t('绑定凭据引用（配置）', 'Bind credential reference (config)')),
+                ),
+              ),
+            ],
+            if (canSet) ...[
+              const SizedBox(height: 10),
+              TextField(
+                key: const ValueKey('dsh-provider-key-input'),
+                controller: _keyController,
+                enabled: !_busy && !_unknown,
+                obscureText: true,
+                enableSuggestions: false,
+                autocorrect: false,
+                enableInteractiveSelection: false,
+                autofillHints: const <String>[],
+                keyboardType: TextInputType.visiblePassword,
+                onChanged: (_) => setState(() {}),
+                decoration: InputDecoration(
+                  isDense: true,
+                  labelText: L10n.t('新 API Key（每次为空，留空不写入）', 'New API key (empty each time; empty writes nothing)'),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: FilledButton(
+                  key: const ValueKey('dsh-provider-key-save'),
+                  onPressed: _busy || _unknown || keyValue.isEmpty ? null : () => _submitKey('setKey'),
+                  child: Text(L10n.t('替换 API Key', 'Replace API key')),
+                ),
+              ),
+            ],
+            if (canUnset) ...[
+              const SizedBox(height: 8),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-provider-key-clear'),
+                  onPressed: _busy || _unknown ? null : () => _submitKey('unsetKey'),
+                  icon: Icon(Icons.key_off_outlined, size: 18, color: DshColors.danger(context)),
+                  label: Text(L10n.t('清除 API Key', 'Clear API key')),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ],
+    );
+  }
+}
 
 class _ModelListEditSheet extends StatefulWidget {
   final DshSettingsDedicatedSource source;

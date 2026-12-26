@@ -2282,6 +2282,15 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     timeout: const Duration(seconds: 30),
   );
 
+  /// #267 C2b：模型 API Key 只写替换/清除（两阶段：无票预检返回票据/风险；带票 strong 提交）。
+  Future<Map<String, dynamic>> dshSettingsModelCredential(
+    Map<String, dynamic> body,
+  ) => postJson(
+    '/api/dsh-settings/dedicated/v1/models/credential',
+    body,
+    timeout: const Duration(seconds: 30),
+  );
+
   // ── v2.6：模型提供商（与 PC 端 设置→模型 同一配置通道） ──
   /// 提供商列表（含 dormant 未激活项、baseURL、密钥状态）。
   Future<List<Map<String, dynamic>>> llmProviders() async {
