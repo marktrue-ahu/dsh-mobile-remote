@@ -185,6 +185,81 @@ String _dedicatedValidationText(Object? fieldErrors) {
       'This choice is not available; refresh and try again',
     );
   }
+  if (codes.contains('destination-not-allowed')) {
+    return L10n.t(
+      'API 地址只允许修改为同源（协议、主机、端口不变），且必须是公网 HTTPS 地址',
+      'API base URL may only change within the same origin (scheme, host and port unchanged) and must be a public HTTPS URL',
+    );
+  }
+  if (codes.contains('https-required') || codes.contains('invalid-url')) {
+    return L10n.t('API 地址必须是有效的公网 HTTPS 地址', 'API base URL must be a valid public HTTPS URL');
+  }
+  if (codes.contains('credentials-not-allowed') || codes.contains('query-or-fragment-not-allowed') || codes.contains('path-not-allowed')) {
+    return L10n.t(
+      'API 地址不得包含账号密码、查询参数、片段或可疑路径',
+      'API base URL must not contain credentials, query parameters, fragments or unsafe path segments',
+    );
+  }
+  if (codes.contains('base-url-unproven')) {
+    return L10n.t('当前无法证明 API 地址可安全修改，保持只读', 'The API base URL cannot be safely changed; read-only');
+  }
+  if (codes.contains('reasoning-current-invalid')) {
+    return L10n.t('当前推理等级值不合法/不在真实 schema 允许范围，推理字段保持只读', 'The current reasoning value is invalid or outside the real schema choices; reasoning stays read-only');
+  }
+  if (codes.contains('retry-current-invalid')) {
+    return L10n.t('当前重试策略值不合法/超出范围，相关重试字段保持只读', 'The current retry value is invalid or out of range; related retry fields stay read-only');
+  }
+  if (codes.contains('settings-unavailable')) {
+    return L10n.t('电脑端设置服务不可用，当前只读', 'The desktop settings service is unavailable; read-only');
+  }
+  if (codes.contains('reasoning-unproven')) {
+    return L10n.t('无法证明推理等级字段，保持只读', 'Reasoning level cannot be proven; read-only');
+  }
+  if (codes.contains('retry-unproven')) {
+    return L10n.t('无法证明重试策略字段，保持只读', 'Retry policy fields cannot be proven; read-only');
+  }
+  if (codes.contains('provider-builtin')) {
+    return L10n.t('内置提供商不可删除', 'Built-in providers cannot be removed');
+  }
+  if (codes.contains('provider-default')) {
+    return L10n.t('默认提供商不可删除', 'The default provider cannot be removed');
+  }
+  if (codes.contains('provider-in-use')) {
+    return L10n.t('提供商仍被其它配置引用，影响不明，拒绝删除', 'The provider is still referenced elsewhere; removal refused');
+  }
+  if (codes.contains('default-provider-unproven')) {
+    return L10n.t('无法证明当前默认提供商，拒绝删除', 'The default provider cannot be proven; removal refused');
+  }
+  if (codes.contains('already-exists')) {
+    return L10n.t('提供商 ID 已存在或是内置/保留 ID', 'Provider ID already exists or is reserved');
+  }
+  if (codes.contains('invalid-id')) {
+    return L10n.t('提供商 ID 需小写字母开头，仅含小写字母、数字和连字符', 'Provider ID must start with a lowercase letter and contain only lowercase letters, digits and hyphens');
+  }
+  if (codes.contains('required')) {
+    return L10n.t('缺少必填字段', 'A required field is missing');
+  }
+  if (codes.contains('schema-unverified')) {
+    return L10n.t('缺少可信 schema 证明，相关字段保持只读', 'Trusted schema proof is missing; related fields stay read-only');
+  }
+  if (codes.contains('write-identity-unproven')) {
+    return L10n.t('无法证明该来源/身份，保持只读', 'The source and identity cannot be proven; read-only');
+  }
+  if (codes.contains('provider-not-supported')) {
+    return L10n.t('当前提供商不在可信配置策略内，只读', 'This provider is outside the trusted configuration policy; read-only');
+  }
+  if (codes.contains('custom-provider-disabled')) {
+    return L10n.t('自定义提供商在当前版本关闭（后续版本再开放）；不写入/不继承密钥', 'Custom providers are disabled in this version (planned for a later release); no key is written or inherited');
+  }
+  if (codes.contains('default-endpoint-unavailable')) {
+    return L10n.t('目录未声明受信任的默认端点，不能安全添加', 'The directory declares no trusted default endpoint; it cannot be added safely');
+  }
+  if (codes.contains('mode-change-unsupported')) {
+    return L10n.t('当前版本不开放重试模式切换（仅可调整当前分支的已证明字段）', 'Switching retry mode is not supported in this version (only proven fields of the current branch are editable)');
+  }
+  if (codes.contains('settings-not-writable') || codes.contains('capability-unavailable') || codes.contains('audit-unavailable')) {
+    return L10n.t('电脑端暂不可写（只读或审计不可用）', 'Writing is unavailable on the computer (read-only or audit unavailable)');
+  }
   return L10n.t(
     '输入内容不符合要求，请检查后重试',
     'Some fields are invalid; check and try again',
@@ -1618,6 +1693,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
   int _loadGeneration = 0;
   String? _fatalCatalogKind;
   Map<String, Map<String, dynamic>> _dedicatedTargets = const {};
+  List<Map<String, dynamic>> _addTargets = const [];
   String? _dedicatedEpoch;
   int? _dedicatedPolicyVersion;
 
@@ -1663,8 +1739,17 @@ class _ModelsSectionState extends State<_ModelsSection> {
           if (map != null && providerId.isNotEmpty) targets[providerId] = map;
         }
       }
+      final addTargets = <Map<String, dynamic>>[];
+      final rawAddTargets = dedicated?['addTargets'];
+      if (rawAddTargets is List) {
+        for (final item in rawAddTargets) {
+          final map = _mapOf(item);
+          if (map != null) addTargets.add(map);
+        }
+      }
       setState(() {
         _dedicatedTargets = targets;
+        _addTargets = addTargets;
         _dedicatedEpoch = dedicated?['epoch'] is String
             ? dedicated!['epoch'] as String
             : null;
@@ -1741,6 +1826,31 @@ class _ModelsSectionState extends State<_ModelsSection> {
     }
   }
 
+  Future<void> _openAddProvider() async {
+    final source = widget.source;
+    final epoch = _dedicatedEpoch;
+    final policyVersion = _dedicatedPolicyVersion;
+    if (source is! DshSettingsDedicatedSource ||
+        _addTargets.isEmpty ||
+        epoch == null ||
+        policyVersion == null) {
+      return;
+    }
+    final result = await showModalBottomSheet<Object?>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _AddProviderSheet(
+        source: source,
+        addTargets: _addTargets,
+        epoch: epoch,
+        policyVersion: policyVersion,
+      ),
+    );
+    if (!mounted) return;
+    if (result == true || result == 'refresh') await _load();
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_loading && _providers == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
@@ -1773,7 +1883,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           _PageHeading(
             title: L10n.t('模型', 'Models'),
             description: _hasWritableModel
-                ? L10n.t('查看当前电脑的模型提供商配置；可在手机上编辑支持修改的模型列表。', 'View model provider configuration on this computer; supported model lists can be edited on this phone.')
+                ? L10n.t('查看当前电脑的模型提供商配置；可在手机上编辑支持的模型列表、同源 API 地址、推理/重试与安全添加/删除自定义提供商。', 'View model provider configuration on this computer; edit supported model lists, same-origin API URLs, reasoning/retry and safe custom provider add/remove on this phone.')
                 : L10n.t('查看当前电脑的模型提供商配置。当前版本暂不支持在手机上修改。', 'View model provider configuration on this computer. Editing on this phone is not supported in this version.'),
           ),
           if (_staleKind != null) ...[
@@ -1787,7 +1897,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           const SizedBox(height: 10),
           _CenterBanner(
             text: _hasWritableModel
-                ? L10n.t('模型列表可在手机上编辑（新增、删除、修改显示名）。API 地址、密钥、添加/删除提供商、获取模型与重试策略请在电脑端操作；密钥仅显示是否已配置。', 'Model lists can be edited on this phone (add, remove, change display names). API addresses, keys, adding/removing providers, model discovery and retry policies stay on the computer; keys only show configured status.')
+                ? L10n.t('可编辑模型列表、同源 API 地址、推理等级/重试策略，并安全添加/删除自定义提供商；API 密钥、凭据写入与模型发现/探测仍在电脑端，密钥仅显示是否已配置，不复制/继承已有密钥。', 'Edit model lists, same-origin API URLs, reasoning/retry policies, and safely add/remove custom providers; API keys, credential writes and model discovery/probing stay on the computer. Keys only show configured status and are never copied or inherited.')
                 : L10n.t('修改模型配置需在电脑端操作，或等待后续版本提供手机端编辑。密钥仅显示是否已配置，不显示值、长度或引用名。', 'Change model settings on the computer, or wait for a later version. Keys only show configured status; values, length and references are never shown.'),
             icon: _hasWritableModel ? Icons.edit_outlined : Icons.desktop_windows_outlined,
             action: _Pill(
@@ -1818,6 +1928,37 @@ class _ModelsSectionState extends State<_ModelsSection> {
                   child: Text(L10n.t('没有已配置的模型提供商', 'No configured model providers'), style: TextStyle(fontSize: 12.5, color: DshColors.ink2(context))),
                 ),
             ]),
+            if (_addTargets.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              if (_addTargets.any(
+                (target) =>
+                    target['canWrite'] == true &&
+                    target['actions'] is List &&
+                    (target['actions'] as List).isNotEmpty,
+              ))
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('dsh-models-add-provider'),
+                    onPressed: _openAddProvider,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text(L10n.t('添加模型提供商', 'Add model provider')),
+                  ),
+                )
+              else
+                Text(
+                  key: const ValueKey('dsh-models-add-unavailable'),
+                  L10n.t(
+                    '当前没有可安全添加的模型提供商模板（自定义 provider 添加未开放）。',
+                    'No safely addable model provider templates are available (custom provider add is disabled).',
+                  ),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.4,
+                    color: DshColors.ink2(context),
+                  ),
+                ),
+            ],
             if (dormant.isNotEmpty) ...[
               const SizedBox(height: 8),
               Semantics(
@@ -1983,6 +2124,11 @@ class DshModelProviderDetailPage extends StatelessWidget {
         dedicatedSource != null &&
         (dedicatedEpoch ?? '').isNotEmpty &&
         dedicatedPolicyVersion != null;
+    final cfg = _mapOf(_mapOf(dedicatedTarget?['values'])?['config']);
+    final baseOrigin = '${cfg?['apiBaseOrigin'] ?? ''}';
+    final cfgReasoning = _mapOf(cfg?['reasoning']);
+    final cfgRetry = _mapOf(cfg?['retry']);
+    final cfgRetryValues = _mapOf(cfgRetry?['values']);
     final fromCatalog = catalog?.models.where((m) => m.provider == id).toList() ?? const <CatalogModel>[];
     final rawCatalog = provider['catalogModels'];
     final fallbackModels = rawCatalog is List ? rawCatalog.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : const <Map<String, dynamic>>[];
@@ -2018,8 +2164,8 @@ class DshModelProviderDetailPage extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           _CenterBanner(
-            text: canEditModels
-                ? L10n.t('模型列表可在手机上编辑；API 地址、密钥、添加/删除提供商、获取模型与重试策略请在电脑端操作。', 'Model lists can be edited on this phone; API addresses, keys, adding/removing providers, model discovery and retry policies stay on the computer.')
+            text: canEditModels || cfg != null
+                ? L10n.t('可编辑支持的模型列表、同源 API 地址、推理/重试，并安全删除自定义提供商配置（不删除凭据）；API 密钥/凭据写入与模型发现/探测仍在电脑端。', 'Edit supported model lists, same-origin API URLs, reasoning/retry and safely remove custom provider config (credentials are not deleted); API keys/credential writes and model discovery/probing stay on the computer.')
                 : L10n.t('只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。', 'Read-only: change model configuration, keys, model lists or retry policies on the computer.'),
             icon: canEditModels ? Icons.edit_outlined : Icons.desktop_windows_outlined,
           ),
@@ -2035,6 +2181,18 @@ class DshModelProviderDetailPage extends StatelessWidget {
               ),
             ),
           ],
+          if (dedicatedSource != null &&
+              dedicatedTarget != null &&
+              (dedicatedEpoch ?? '').isNotEmpty &&
+              dedicatedPolicyVersion != null)
+            _ProviderConfigActions(
+              source: dedicatedSource!,
+              target: dedicatedTarget,
+              epoch: dedicatedEpoch,
+              policyVersion: dedicatedPolicyVersion,
+              providerName: name,
+              onChanged: onChanged,
+            ),
           _GroupTitle(L10n.t('提供商信息', 'Provider')),
           _CenterCard(children: [
             _CenterRow(title: L10n.t('名称', 'Name'), subtitle: name),
@@ -2075,15 +2233,45 @@ class DshModelProviderDetailPage extends StatelessWidget {
           _GroupTitle(L10n.t('高级信息', 'Advanced')),
           _CenterCard(children: [
             _CenterRow(title: L10n.t('模型数量', 'Model count'), subtitle: modelCount == null ? '—' : '$modelCount'),
-            Divider(height: 1, color: DshColors.line(context)),
-            _CenterRow(title: L10n.t('重试策略与推理等级', 'Retry policy & reasoning'), subtitle: L10n.t('请在电脑端 DSH 设置查看；手机端只读', 'View in DSH settings on the computer; read-only here')),
+            if (baseOrigin.isNotEmpty) ...[
+              Divider(height: 1, color: DshColors.line(context)),
+              _CenterRow(
+                key: const ValueKey('dsh-model-api-origin'),
+                title: L10n.t('API 地址策略', 'API URL policy'),
+                subtitle: L10n.t('当前源：$baseOrigin（仅允许同源修改，协议/主机/端口不变）', 'Current origin: $baseOrigin (same-origin edits only; scheme/host/port unchanged)'),
+              ),
+            ],
+            if (cfgReasoning == null && (cfgRetryValues == null || cfgRetryValues.isEmpty)) ...[
+              Divider(height: 1, color: DshColors.line(context)),
+              _CenterRow(
+                title: L10n.t('重试策略与推理等级', 'Retry policy & reasoning'),
+                subtitle: L10n.t('请在电脑端 DSH 设置查看；手机端只读', 'View in DSH settings on the computer; read-only here'),
+              ),
+            ] else ...[
+              Divider(height: 1, color: DshColors.line(context)),
+              _CenterRow(
+                key: const ValueKey('dsh-model-reasoning'),
+                title: L10n.t('推理等级', 'Reasoning level'),
+                subtitle: cfgReasoning == null
+                    ? L10n.t('未证明可编辑，当前只读', 'Not proven editable; read-only')
+                    : '${cfgReasoning['value'] ?? L10n.t('未设置', 'not set')}',
+              ),
+              Divider(height: 1, color: DshColors.line(context)),
+              _CenterRow(
+                key: const ValueKey('dsh-model-retry'),
+                title: L10n.t('重试策略', 'Retry policy'),
+                subtitle: cfgRetryValues == null || cfgRetryValues.isEmpty
+                    ? L10n.t('未证明可编辑，当前只读', 'Not proven editable; read-only')
+                    : cfgRetryValues.entries.map((e) => '${e.key}=${e.value}').join(' · '),
+              ),
+            ],
             Divider(height: 1, color: DshColors.line(context)),
             _CenterRow(title: L10n.t('获取可用模型', 'Discover models'), subtitle: L10n.t('获取模型与探测端点需在电脑端操作', 'Discovering models and probing endpoints requires the computer')),
           ]),
           const SizedBox(height: 14),
           Text(
-            canEditModels
-                ? L10n.t('仅模型列表可编辑（新增、删除、修改显示名）；其他模型配置仍只读。', 'Only the model list is editable (add, remove, change display names); other model settings remain read-only.')
+            canEditModels || cfg != null
+                ? L10n.t('密钥/凭据写入、添加/删除内置提供商、模型发现/探测与未证明字段仍在电脑端；删除提供商仅移除配置实例，不删除凭据。', 'Key/credential writes, built-in provider add/remove, model discovery/probing and unproven fields stay on the computer; removing a provider only deletes its config instance, not credentials.')
                 : L10n.t('只读：修改请在电脑端完成。', 'Read-only: make changes on the computer.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
@@ -2191,6 +2379,26 @@ String _dedicatedDiffLine(Object? raw) {
   final kind = '${item['kind'] ?? ''}';
   final id = '${item['id'] ?? ''}';
   final name = '${item['name'] ?? ''}';
+  if (kind == 'add-provider') {
+    final apiBase = '${item['apiBase'] ?? ''}';
+    final modelCount = item['models'];
+    final nativeNote = item['nativeAuthMayApply'] == true
+        ? L10n.t(
+            '；该 provider 自身声明的原生环境/账号认证如适用将由宿主用于此默认端点',
+            '; the provider\'s own declared native env/account auth, if any, applies at this default endpoint',
+          )
+        : '';
+    return L10n.t(
+      '新增模型提供商：${item['provider'] ?? ''}（${item['name'] ?? ''}，采用目录声明的默认端点：$apiBase，模型 ${modelCount ?? 0} 个；不写入/不复制凭据引用$nativeNote）',
+      'Add model provider: ${item['provider'] ?? ''} (${item['name'] ?? ''}, uses the directory-declared default endpoint: $apiBase, ${modelCount ?? 0} model(s); no credential reference is written or copied$nativeNote)',
+    );
+  }
+  if (kind == 'remove-provider') {
+    return L10n.t(
+      '删除模型提供商配置：${item['name'] ?? item['provider'] ?? ''}（仅移除配置实例；不删除凭据，已存凭据或环境变量可能保留）',
+      'Remove model provider config: ${item['name'] ?? item['provider'] ?? ''} (config instance only; credentials are not deleted and stored credentials or environment values may remain)',
+    );
+  }
   if (kind == 'add') {
     return name.isEmpty
         ? L10n.t('新增模型：$id', 'Add model: $id')
@@ -2202,6 +2410,25 @@ String _dedicatedDiffLine(Object? raw) {
         : L10n.t('删除模型：$id（$name）', 'Remove model: $id ($name)');
   }
   if (kind == 'edit' && item.containsKey('field')) {
+    final field = '${item['field'] ?? ''}';
+    if (field == 'apiBase') {
+      return L10n.t(
+        'API 地址（仅允许同源，协议/主机/端口不变）：${item['before'] ?? '—'} → ${item['after'] ?? '—'}（不改变已有密钥引用）',
+        'API base URL (same origin only; scheme/host/port unchanged): ${item['before'] ?? '—'} → ${item['after'] ?? '—'} (existing key reference unchanged)',
+      );
+    }
+    if (field == 'reasoning') {
+      return L10n.t(
+        '推理等级：${item['before'] ?? '未设置'} → ${item['after'] ?? '—'}',
+        'Reasoning level: ${item['before'] ?? 'not set'} → ${item['after'] ?? '—'}',
+      );
+    }
+    if (field.startsWith('retry.')) {
+      return L10n.t(
+        '重试策略 ${field.substring('retry.'.length)}：${item['before'] ?? '未设置'} → ${item['after'] ?? '—'}',
+        'Retry policy ${field.substring('retry.'.length)}: ${item['before'] ?? 'not set'} → ${item['after'] ?? '—'}',
+      );
+    }
     if (item['field'] == 'defaultPreset') {
       String effect(Object? raw) {
         final map = _mapOf(raw);
@@ -2359,6 +2586,1239 @@ class _DedicatedMessageBanner extends StatelessWidget {
     );
   }
 }
+
+String _modelDeleteReasonText(String code) {
+  if (code.isEmpty) return '';
+  return _dedicatedValidationText([
+    {'code': code},
+  ]);
+}
+
+String _modelAddActionFor(Map<String, dynamic> target) =>
+    '${target['kind'] ?? ''}' == 'custom'
+        ? 'addCustomProvider'
+        : 'addCatalogProvider';
+
+String _modelAddTitle(Map<String, dynamic> target) =>
+    '${target['kind'] ?? ''}' == 'custom'
+        ? L10n.t('自定义提供商', 'Custom provider')
+        : '${target['name'] ?? target['providerId'] ?? ''}';
+
+String _modelRetryFieldLabel(String key) => switch (key) {
+  'mode' => L10n.t('重试模式', 'Retry mode'),
+  'maxRetries' => L10n.t('最大重试次数（0–10）', 'Max retries (0–10)'),
+  'initialDelayMs' => L10n.t('初始延迟毫秒（1–60000）', 'Initial delay ms (1–60000)'),
+  'maxDelayMs' => L10n.t('最大延迟毫秒（1–60000）', 'Max delay ms (1–60000)'),
+  'jitterRatio' => L10n.t('抖动比例（0–1）', 'Jitter ratio (0–1)'),
+  _ => key,
+};
+
+class _AddProviderSheet extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final List<Map<String, dynamic>> addTargets;
+  final String epoch;
+  final int policyVersion;
+  const _AddProviderSheet({
+    required this.source,
+    required this.addTargets,
+    required this.epoch,
+    required this.policyVersion,
+  });
+
+  @override
+  State<_AddProviderSheet> createState() => _AddProviderSheetState();
+}
+
+class _AddProviderSheetState extends State<_AddProviderSheet> {
+  late List<Map<String, dynamic>> _targets;
+  late String _epoch;
+  late int _policyVersion;
+  int? _selected;
+  final _providerId = TextEditingController();
+  final _baseURL = TextEditingController();
+  final _displayName = TextEditingController();
+  final _modelId = TextEditingController();
+  final _modelName = TextEditingController();
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+
+  @override
+  void initState() {
+    super.initState();
+    _targets = widget.addTargets.map((item) => Map<String, dynamic>.from(item)).toList();
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+  }
+
+  @override
+  void dispose() {
+    _providerId.dispose();
+    _baseURL.dispose();
+    _displayName.dispose();
+    _modelId.dispose();
+    _modelName.dispose();
+    super.dispose();
+  }
+
+  Map<String, dynamic>? get _target {
+    final index = _selected;
+    if (index == null || index < 0 || index >= _targets.length) return null;
+    return _targets[index];
+  }
+
+  Future<void> _refreshTargets() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return;
+      final raw = data['addTargets'];
+      final next = <Map<String, dynamic>>[];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null) next.add(map);
+        }
+      }
+      final selected = _target;
+      int? nextIndex;
+      if (selected != null) {
+        final kind = '${selected['kind'] ?? ''}';
+        final providerId = '${selected['providerId'] ?? ''}';
+        for (var i = 0; i < next.length; i += 1) {
+          if ('${next[i]['kind'] ?? ''}' == kind &&
+              '${next[i]['providerId'] ?? ''}' == providerId) {
+            nextIndex = i;
+            break;
+          }
+        }
+      }
+      setState(() {
+        _targets = next;
+        _selected = nextIndex;
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        if (nextIndex == null && selected != null) {
+          _notice = L10n.t('该添加模板已变化或不再可用，请重新选择。', 'The add template changed or is no longer available; choose again.');
+        }
+      });
+    } catch (_) {
+      // 保留原目标；错误由后续提交提示。
+    }
+  }
+
+  Future<void> _handleError(Object error, {required bool mutating}) async {
+    if (dedicatedUnknownOutcome(error, mutating: mutating)) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _refreshTargets();
+      return;
+    }
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+        await _refreshTargets();
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t('已刷新目标；请核对草稿后重新保存并确认。', 'Targets refreshed; review the draft and save again to confirm.');
+        });
+        return;
+      }
+      if (code == 'confirmation-required' || code == 'ticket-expired') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t('请重新点击保存并确认。', 'Tap save again to confirm.');
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  String? _validateLocal(Map<String, dynamic> target) {
+    final custom = '${target['kind'] ?? ''}' == 'custom';
+    final modelId = _modelId.text.trim();
+    final modelName = _modelName.text.trim();
+    if (custom) {
+      if (!RegExp(r'^[a-z][a-z0-9-]{0,63}$').hasMatch(_providerId.text.trim())) {
+        return L10n.t('提供商 ID 需小写字母开头，仅含小写字母、数字和连字符（至多 64 位）', 'Provider ID must start with a lowercase letter and use only lowercase letters, digits and hyphens (max 64)');
+      }
+    }
+    if (custom) return L10n.t('自定义提供商在当前版本关闭', 'Custom providers are disabled in this version');
+    final cfg = _mapOf(_mapOf(target['values'])?['config']);
+    if ('${cfg?['defaultApiOrigin'] ?? ''}'.isEmpty) {
+      return L10n.t('目录未声明受信任的默认端点', 'The directory declares no trusted default endpoint');
+    }
+    if (modelId.isEmpty || !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$').hasMatch(modelId)) {
+      return L10n.t('模型 ID 需为 1–120 位字母、数字或 . _ : @ + / -', 'Model ID must be 1–120 letters, digits or . _ : @ + / -');
+    }
+    if (modelName.length > 120) {
+      return L10n.t('显示名不能超过 120 个字符', 'Display name must be at most 120 characters');
+    }
+    if (_displayName.text.trim().length > 80) {
+      return L10n.t('提供商名称不能超过 80 个字符', 'Provider name must be at most 80 characters');
+    }
+    return null;
+  }
+
+  Map<String, dynamic> _payload(Map<String, dynamic> target) {
+    final custom = '${target['kind'] ?? ''}' == 'custom';
+    final models = [
+      {
+        'id': _modelId.text.trim(),
+        if (_modelName.text.trim().isNotEmpty) 'name': _modelName.text.trim(),
+      },
+    ];
+    if (custom) {
+      return {
+        'provider': _providerId.text.trim(),
+        'baseURL': _baseURL.text.trim(),
+        if (_displayName.text.trim().isNotEmpty) 'displayName': _displayName.text.trim(),
+        'models': models,
+      };
+    }
+    return {'models': models};
+  }
+
+  Future<void> _save() async {
+    if (_busy || _unknown) return;
+    final target = _target;
+    if (target == null) return;
+    final action = _modelAddActionFor(target);
+    if (!_dedicatedTargetReady(target, action)) {
+      setState(() => _error = L10n.t('当前添加模板不可写，请关闭后刷新。', 'This add template is not writable; close and refresh.'));
+      return;
+    }
+    final localError = _validateLocal(target);
+    if (localError != null) {
+      setState(() {
+        _error = localError;
+        _notice = null;
+      });
+      return;
+    }
+    final body = <String, dynamic>{
+      'targetId': target['targetId'],
+      'epoch': _epoch,
+      'policyVersion': _policyVersion,
+      'expectedRevision': target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': action,
+      'payload': _payload(target),
+    };
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.prepareDedicated('models', body);
+    } catch (e) {
+      await _handleError(e, mutating: false);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认添加模型提供商', 'Confirm adding a model provider'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认添加', 'Confirm add'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _error = null;
+        _notice = L10n.t('已取消确认，未添加提供商。', 'Confirmation cancelled; no provider was added.');
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.mutateDedicated('models', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = L10n.t('保存结果未知，请先刷新核对；不会自动重试。', 'Save outcome is unknown; refresh to verify first. It will not retry automatically.');
+      });
+      await _refreshTargets();
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
+      await _handleError(e, mutating: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final target = _target;
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        L10n.t('添加模型提供商', 'Add model provider'),
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('dsh-add-provider-close'),
+                      tooltip: L10n.t('关闭', 'Close'),
+                      onPressed: _busy ? null : () => Navigator.of(context).pop(_unknown ? 'refresh' : false),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                  ],
+                ),
+              ),
+              if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
+              if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                  children: [
+                    Text(
+                      L10n.t(
+                        '仅支持安全子集：目录模板可按目录声明的受信任默认端点采用（不接受客户端自定义地址）；自定义 provider 在当前版本关闭（后续版本再开放）。不写入/不复制凭据引用，目录 provider 自身声明的原生环境/账号认证如适用仍会用于其默认端点；不接受 API Key/凭据字段。',
+                        'Safe subset only: catalog templates may be adopted at the directory-declared trusted default endpoint (no client-supplied URL); custom providers are disabled in this version. No credential reference is written or copied; a catalog provider\'s own declared native env/account auth may still apply at its default endpoint. API key/credential fields are not accepted.',
+                      ),
+                      style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(context)),
+                    ),
+                    if (target == null) ...[
+                      const SizedBox(height: 8),
+                      if (_targets.isEmpty)
+                        Text(L10n.t('当前没有可证明安全的添加模板。', 'No safely provable add templates are available.'))
+                      else
+                        for (var i = 0; i < _targets.length; i += 1)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: _AddTargetTile(
+                              key: ValueKey('dsh-add-target-${_targets[i]['kind']}-${_targets[i]['providerId']}'),
+                              target: _targets[i],
+                              onTap: _busy || _unknown
+                                  ? null
+                                  : () {
+                                      final action = _modelAddActionFor(_targets[i]);
+                                      if (!_dedicatedTargetReady(_targets[i], action)) return;
+                                      setState(() {
+                                        _selected = i;
+                                        _error = null;
+                                        _notice = null;
+                                      });
+                                    },
+                            ),
+                          ),
+                    ] else ...[
+                      const SizedBox(height: 8),
+                      if ('${target['kind'] ?? ''}' == 'custom')
+                        Text(
+                          L10n.t('自定义提供商在当前版本关闭，仅可按目录默认端点采用模板。', 'Custom providers are disabled; only catalog templates at their default endpoint can be adopted.'),
+                          style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+                        )
+                      else ...[
+                        Text(
+                          L10n.t(
+                            '采用目录声明的默认端点：${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? '—'}',
+                            'Uses the directory-declared default endpoint: ${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? '—'}',
+                          ),
+                          key: const ValueKey('dsh-add-provider-default-endpoint'),
+                          style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+                        ),
+                        if (_mapOf(_mapOf(target['values'])?['config'])?['nativeAuthMayApply'] == true) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            L10n.t(
+                              '该目录 provider 声明了原生环境/账号认证：如适用，宿主会在上述默认端点使用它；本操作不写入也不复制凭据引用。',
+                              'This catalog provider declares native env/account auth; if applicable the host uses it at the default endpoint above. This action writes and copies no credential reference.',
+                            ),
+                            style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                          ),
+                        ],
+                      ],
+                      const SizedBox(height: 6),
+                      TextField(
+                        key: const ValueKey('dsh-add-provider-model-id'),
+                        controller: _modelId,
+                        enabled: !_busy && !_unknown,
+                        decoration: InputDecoration(labelText: L10n.t('初始模型 ID（必填）', 'Initial model ID (required)'), isDense: true),
+                      ),
+                      const SizedBox(height: 6),
+                      TextField(
+                        key: const ValueKey('dsh-add-provider-model-name'),
+                        controller: _modelName,
+                        enabled: !_busy && !_unknown,
+                        decoration: InputDecoration(labelText: L10n.t('模型显示名（可选）', 'Model display name (optional)'), isDense: true),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 6,
+                        children: [
+                          OutlinedButton(
+                            key: const ValueKey('dsh-add-provider-back'),
+                            onPressed: _busy || _unknown ? null : () => setState(() => _selected = null),
+                            child: Text(L10n.t('返回', 'Back')),
+                          ),
+                          FilledButton(
+                            key: const ValueKey('dsh-add-provider-submit'),
+                            onPressed: _busy || _unknown ? null : _save,
+                            child: Text(L10n.t('保存并确认', 'Save and confirm')),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AddTargetTile extends StatelessWidget {
+  final Map<String, dynamic> target;
+  final VoidCallback? onTap;
+  const _AddTargetTile({super.key, required this.target, this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final action = _modelAddActionFor(target);
+    final ready = _dedicatedTargetReady(target, action);
+    final reason = '${target['reason'] ?? ''}';
+    final subtitle = ready
+        ? L10n.t('安全添加（不复制密钥）', 'Safe add (no key copied)')
+        : _modelDeleteReasonText(reason).isEmpty
+            ? L10n.t('当前不可添加', 'Not available')
+            : _modelDeleteReasonText(reason);
+    return Material(
+      color: DshColors.surface(context),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(10),
+        side: BorderSide(color: DshColors.line(context)),
+      ),
+      child: ListTile(
+        enabled: ready && onTap != null,
+        onTap: ready ? onTap : null,
+        title: Text(_modelAddTitle(target)),
+        subtitle: Text(subtitle, style: TextStyle(fontSize: 12, color: DshColors.ink2(context))),
+        trailing: Icon(ready ? Icons.chevron_right : Icons.lock_outline, size: 20),
+      ),
+    );
+  }
+}
+
+class _ProviderConfigEditSheet extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final Map<String, dynamic> target;
+  final String epoch;
+  final int policyVersion;
+  const _ProviderConfigEditSheet({
+    required this.source,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+  });
+
+  @override
+  State<_ProviderConfigEditSheet> createState() => _ProviderConfigEditSheetState();
+}
+
+class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
+  late Map<String, dynamic> _target;
+  late String _epoch;
+  late int _policyVersion;
+  final _baseURL = TextEditingController();
+  final Map<String, TextEditingController> _retryControllers = {};
+  final Set<String> _dirtyRetry = {};
+  String? _reasoning;
+  bool _reasoningDirty = false;
+  Map<String, dynamic> _cfg = const {};
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+
+  bool get _canEditTarget => _dedicatedTargetReady(_target, 'editProvider') && _epoch.isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = Map<String, dynamic>.from(widget.target);
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+    _readConfig(resetDraft: true);
+  }
+
+  /// 重新读取目标配置；冲突/未知重载只保留用户实际修改过的草稿字段，
+  /// 未修改的预填 reasoning/retry 采用最新 view 的基线值（不把旧预填值当草稿提交）。
+  void _readConfig({bool resetDraft = false}) {
+    final values = _mapOf(_target['values']);
+    _cfg = _mapOf(values?['config']) ?? const {};
+    final reasoning = _mapOf(_cfg['reasoning']);
+    final currentReasoning = '${reasoning?['value'] ?? ''}';
+    final baselineReasoning = currentReasoning.isEmpty ? null : currentReasoning;
+    if (resetDraft) {
+      _reasoning = baselineReasoning;
+      _reasoningDirty = false;
+    } else if (!_reasoningDirty) {
+      _reasoning = baselineReasoning;
+    }
+    final retry = _mapOf(_cfg['retry']);
+    final retryValues = _mapOf(retry?['values']);
+    final editable = retry?['editable'] is List ? (retry!['editable'] as List).whereType<String>() : const <String>[];
+    if (resetDraft) _dirtyRetry.clear();
+    final next = <String, TextEditingController>{};
+    for (final key in editable) {
+      if (key == 'mode') continue;
+      final value = retryValues?[key];
+      final text = value == null ? '' : '$value';
+      final existing = _retryControllers[key];
+      if (!resetDraft && existing != null) {
+        next[key] = existing;
+        if (!_dirtyRetry.contains(key)) existing.text = text;
+      } else {
+        existing?.dispose();
+        next[key] = TextEditingController(text: text);
+      }
+    }
+    for (final entry in _retryControllers.entries) {
+      if (!next.containsKey(entry.key)) {
+        entry.value.dispose();
+        _dirtyRetry.remove(entry.key);
+      }
+    }
+    _retryControllers
+      ..clear()
+      ..addAll(next);
+    if (resetDraft) _dirtyRetry.clear();
+  }
+
+  @override
+  void dispose() {
+    _baseURL.dispose();
+    for (final controller in _retryControllers.values) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return;
+      final providerId = '${_target['providerId'] ?? ''}';
+      Map<String, dynamic>? found;
+      final raw = data['targets'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null && '${map['providerId'] ?? ''}' == providerId) {
+            found = map;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        if (found != null) {
+          _target = found;
+          _readConfig(resetDraft: false);
+        }
+      });
+    } catch (_) {
+      // 保留原目标与草稿，由用户决定关闭/重试。
+    }
+  }
+
+  Future<void> _handleError(Object error, {required bool mutating}) async {
+    if (dedicatedUnknownOutcome(error, mutating: mutating)) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t('保存结果未知，请先刷新核对；不会自动重试。', 'Save outcome is unknown; refresh to verify first. It will not retry automatically.');
+      });
+      await _refreshTarget();
+      return;
+    }
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+        final view = _mapOf(error.body?['view']);
+        if (view != null && _dedicatedTargetReady(view, 'editProvider')) {
+          if (mounted) {
+            setState(() {
+              _target = view;
+              _readConfig(resetDraft: false);
+            });
+          }
+        } else {
+          await _refreshTarget();
+        }
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t('已载入最新版本，草稿值保留；请核对后重新保存并确认。', 'Latest revision loaded; draft values are kept — review and save again to confirm.');
+        });
+        return;
+      }
+      if (code == 'confirmation-required' || code == 'ticket-expired') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t('请重新点击保存并确认。', 'Tap save again to confirm.');
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  Map<String, dynamic>? _buildChanges() {
+    final changes = <String, dynamic>{};
+    final baseText = _baseURL.text.trim();
+    if (baseText.isNotEmpty) changes['baseURL'] = baseText;
+    final reasoning = _mapOf(_cfg['reasoning']);
+    if (reasoning != null && _reasoningDirty) {
+      if (_reasoning == null) {
+        setState(() => _error = L10n.t('请选择推理等级或撤销修改', 'Choose a reasoning level or cancel the change'));
+        return null;
+      }
+      final choices = reasoning['choices'] is List
+          ? (reasoning['choices'] as List).whereType<String>().toList()
+          : const <String>[];
+      if (!choices.contains(_reasoning)) {
+        setState(() => _error = L10n.t('保留的推理等级已不在最新可选范围，请重新选择', 'The kept reasoning level is no longer in the latest allowed choices; choose again'));
+        return null;
+      }
+      final current = '${reasoning['value'] ?? ''}';
+      final initial = current.isEmpty ? null : current;
+      if (_reasoning != initial) changes['reasoning'] = _reasoning;
+    }
+    final retry = _mapOf(_cfg['retry']);
+    if (retry != null) {
+      final retryValues = _mapOf(retry['values']) ?? const <String, dynamic>{};
+      final out = <String, dynamic>{};
+      for (final entry in _retryControllers.entries) {
+        final key = entry.key;
+        if (!_dirtyRetry.contains(key)) continue;
+        final text = entry.value.text.trim();
+        final before = retryValues[key];
+        final beforeText = before == null ? '' : '$before';
+        if (text == beforeText) continue;
+        if (text.isEmpty) continue;
+        if (key == 'jitterRatio') {
+          final parsed = double.tryParse(text);
+          if (parsed == null || !parsed.isFinite || parsed < 0 || parsed > 1) {
+            setState(() => _error = L10n.t('抖动比例需为 0–1 的数字', 'Jitter ratio must be a number from 0 to 1'));
+            return null;
+          }
+          out[key] = parsed;
+        } else {
+          final parsed = int.tryParse(text);
+          final min = key == 'maxRetries' ? 0 : 1;
+          final max = key == 'maxRetries' ? 10 : 60000;
+          if (parsed == null || parsed < min || parsed > max) {
+            setState(() => _error = L10n.t('${_modelRetryFieldLabel(key)} 超出范围', '${_modelRetryFieldLabel(key)} is out of range'));
+            return null;
+          }
+          out[key] = parsed;
+        }
+      }
+      if (out.isNotEmpty) changes['retry'] = out;
+    }
+    if (changes.isEmpty) {
+      setState(() => _error = L10n.t('没有需要保存的修改', 'No changes to save'));
+      return null;
+    }
+    return changes;
+  }
+
+  Future<void> _save() async {
+    if (_busy || _unknown) return;
+    if (!_canEditTarget) {
+      setState(() => _error = L10n.t('当前提供商配置已变为只读，请关闭后刷新。', 'This provider config is now read-only; close and refresh.'));
+      return;
+    }
+    final changes = _buildChanges();
+    if (changes == null) return;
+    final body = <String, dynamic>{
+      'targetId': _target['targetId'],
+      'epoch': _epoch,
+      'policyVersion': _policyVersion,
+      'expectedRevision': _target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': 'editProvider',
+      'payload': {'changes': changes},
+    };
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.prepareDedicated('models', body);
+    } catch (e) {
+      await _handleError(e, mutating: false);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认修改提供商配置', 'Confirm provider configuration changes'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认保存', 'Confirm save'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _error = null;
+        _notice = L10n.t('已取消确认，未保存任何修改。', 'Confirmation cancelled; nothing was saved.');
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.mutateDedicated('models', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t(
+          '保存结果未确认（非 applied），请先刷新核对；不会自动重试。',
+          'Save outcome was not confirmed as applied; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _refreshTarget();
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
+      await _handleError(e, mutating: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final canWrite = _canEditTarget;
+    final editable = canWrite && !_busy && !_unknown;
+    final baseEditable = _cfg['apiBaseEditable'] == true && _cfg['apiBaseOrigin'] is String;
+    final baseReason = '${_cfg['apiBaseReason'] ?? ''}';
+    final reasoning = _mapOf(_cfg['reasoning']);
+    final reasoningChoices = reasoning?['choices'] is List ? (reasoning!['choices'] as List).whereType<String>().toList() : const <String>[];
+    final retry = _mapOf(_cfg['retry']);
+    final retryValues = _mapOf(retry?['values']) ?? const <String, dynamic>{};
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.9),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        L10n.t('编辑提供商配置', 'Edit provider configuration'),
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('dsh-provider-config-close'),
+                      tooltip: L10n.t('关闭', 'Close'),
+                      onPressed: _busy ? null : () => Navigator.of(context).pop(_unknown ? 'refresh' : false),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                  ],
+                ),
+              ),
+              if (!canWrite && !_unknown)
+                _DedicatedMessageBanner(
+                  text: L10n.t('当前提供商配置已变为只读，请关闭后刷新。', 'This provider config is now read-only; close and refresh.'),
+                  error: true,
+                ),
+              if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
+              if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+              if (_unknown)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('dsh-provider-config-refresh'),
+                      onPressed: () async {
+                        await _refreshTarget();
+                        if (context.mounted) Navigator.of(context).pop('refresh');
+                      },
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: Text(L10n.t('刷新状态', 'Refresh status')),
+                    ),
+                  ),
+                ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 10),
+                  children: [
+                    Text(
+                      L10n.t(
+                        'API 地址仅允许同源修改（协议/主机/端口不变，最多改路径）；不同源即使强确认也会拒绝。推理/重试仅按已证明 schema 定点修改并保留未知兄弟字段；API Key/凭据不在此处修改。',
+                        'API base URL may only change within the same origin (scheme/host/port unchanged; path only). Cross-origin changes are rejected even with strong confirmation. Reasoning/retry edits are point updates proven by schema and preserve unknown siblings; API keys/credentials are never edited here.',
+                      ),
+                      style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(context)),
+                    ),
+                    const SizedBox(height: 8),
+                    if (baseEditable) ...[
+                      Text(
+                        L10n.t('当前源：${_cfg['apiBaseOrigin']}（仅同源修改）', 'Current origin: ${_cfg['apiBaseOrigin']} (same-origin edits only)'),
+                        style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+                      ),
+                      const SizedBox(height: 4),
+                      TextField(
+                        key: const ValueKey('dsh-provider-edit-baseurl'),
+                        controller: _baseURL,
+                        enabled: editable,
+                        decoration: InputDecoration(
+                          labelText: L10n.t('新 API 地址（留空不修改）', 'New API base URL (leave blank to keep)'),
+                          hintText: '${_cfg['apiBaseOrigin']}/v1',
+                          isDense: true,
+                        ),
+                      ),
+                    ] else
+                      Text(
+                        baseReason.isEmpty
+                            ? L10n.t('API 地址不可安全修改，保持只读。', 'API base URL cannot be safely changed; read-only.')
+                            : _modelDeleteReasonText(baseReason),
+                        key: const ValueKey('dsh-provider-edit-baseurl-readonly'),
+                        style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+                      ),
+                    if (reasoning != null) ...[
+                      const SizedBox(height: 8),
+                      InputDecorator(
+                        decoration: InputDecoration(
+                          labelText: L10n.t('推理等级（不改请保持）', 'Reasoning level'),
+                          isDense: true,
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String?>(
+                            key: const ValueKey('dsh-provider-edit-reasoning'),
+                            value: reasoningChoices.contains(_reasoning) ? _reasoning : null,
+                            isExpanded: true,
+                            items: [
+                              DropdownMenuItem<String?>(value: null, child: Text(L10n.t('不修改', 'Keep unchanged'))),
+                              for (final choice in reasoningChoices)
+                                DropdownMenuItem<String?>(value: choice, child: Text(choice)),
+                            ],
+                            onChanged: editable
+                                ? (value) => setState(() {
+                                    _reasoning = value;
+                                    _reasoningDirty = value != null;
+                                  })
+                                : null,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (retry != null) ...[
+                      const SizedBox(height: 8),
+                      for (final entry in _retryControllers.entries) ...[
+                        const SizedBox(height: 6),
+                        TextField(
+                          key: ValueKey('dsh-provider-edit-retry-${entry.key}'),
+                          controller: entry.value,
+                          enabled: editable,
+                          onChanged: (_) => _dirtyRetry.add(entry.key),
+                          keyboardType: TextInputType.numberWithOptions(decimal: entry.key == 'jitterRatio'),
+                          decoration: InputDecoration(
+                            labelText: _modelRetryFieldLabel(entry.key),
+                            hintText: retryValues[entry.key] == null ? L10n.t('未设置（留空不修改）', 'Not set (leave blank to keep)') : '${retryValues[entry.key]}',
+                            isDense: true,
+                          ),
+                        ),
+                      ],
+                    ],
+                    const SizedBox(height: 8),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: FilledButton(
+                        key: const ValueKey('dsh-provider-edit-save'),
+                        onPressed: editable ? _save : null,
+                        child: Text(L10n.t('保存并确认', 'Save and confirm')),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ProviderConfigActions extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final Map<String, dynamic>? target;
+  final String? epoch;
+  final int? policyVersion;
+  final String providerName;
+  final Future<void> Function()? onChanged;
+  const _ProviderConfigActions({
+    required this.source,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+    required this.providerName,
+    this.onChanged,
+  });
+
+  @override
+  State<_ProviderConfigActions> createState() => _ProviderConfigActionsState();
+}
+
+class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+  Map<String, dynamic>? _target;
+  String? _epoch;
+  int? _policyVersion;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.target;
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+  }
+
+  bool get _canEditConfig =>
+      _target != null &&
+      '${_epoch ?? ''}'.isNotEmpty &&
+      _policyVersion != null &&
+      _dedicatedTargetReady(_target, 'editProvider');
+
+  bool get _canDelete =>
+      _target != null &&
+      '${_epoch ?? ''}'.isNotEmpty &&
+      _policyVersion != null &&
+      _dedicatedTargetReady(_target, 'deleteProvider');
+
+  /// 409/未知结果后回读专用目标；返回最新目标是否仍存在。保留本地提示由调用方展示。
+  Future<bool> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return false;
+      final providerId = '${widget.target?['providerId'] ?? ''}';
+      Map<String, dynamic>? found;
+      final raw = data['targets'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null && '${map['providerId'] ?? ''}' == providerId) {
+            found = map;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        _target = found;
+      });
+      return found != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _handleDeleteError(Object error) async {
+    if (!mounted) return;
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+        final found = await _refreshTarget();
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = found
+              ? L10n.t('已载入最新目标，请核对当前状态后重新确认。', 'Latest target loaded; review the current state and confirm again.')
+              : L10n.t('提供商目标已变化或不存在，请返回刷新列表核对。', 'The provider target changed or no longer exists; go back and refresh the list.');
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  Future<void> _openEditConfig() async {
+    final source = widget.source;
+    final target = _target;
+    final epoch = _epoch;
+    final policy = _policyVersion;
+    if (!_canEditConfig || target == null || epoch == null || policy == null) return;
+    final result = await showModalBottomSheet<Object?>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _ProviderConfigEditSheet(
+        source: source,
+        target: target,
+        epoch: epoch,
+        policyVersion: policy,
+      ),
+    );
+    if (!mounted) return;
+    if (result == true || result == 'refresh') {
+      await widget.onChanged?.call();
+      if (mounted) Navigator.of(context).pop();
+    }
+  }
+
+  Future<void> _delete() async {
+    final source = widget.source;
+    final target = _target;
+    final epoch = _epoch;
+    final policy = _policyVersion;
+    if (_busy || _unknown || !_canDelete || target == null || epoch == null || policy == null) return;
+    final body = <String, dynamic>{
+      'targetId': target['targetId'],
+      'epoch': epoch,
+      'policyVersion': policy,
+      'expectedRevision': target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': 'deleteProvider',
+      'payload': <String, dynamic>{},
+    };
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await source.prepareDedicated('models', body);
+    } catch (e) {
+      await _handleDeleteError(e);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认删除模型提供商', 'Confirm removing the model provider'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认删除', 'Confirm remove'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _notice = L10n.t('已取消删除，配置未修改。', 'Removal cancelled; configuration unchanged.');
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    Future<void> handleUnknownOutcome() async {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t('删除结果未确认（未知/非 applied），请先刷新核对；不会自动重试。', 'Removal outcome was not confirmed (unknown / not applied); refresh to verify first. It will not retry automatically.');
+      });
+      final found = await _refreshTarget();
+      if (mounted) {
+        setState(() {
+          _notice = found
+              ? L10n.t('删除结果未确认；已刷新目标，请核对当前状态；不会自动重试。', 'Removal outcome unconfirmed; target refreshed — review the current state. It will not retry automatically.')
+              : L10n.t('删除结果未确认且目标已不在最新列表（可能已删除/变化）；请返回刷新列表核对，不会自动重试。', 'Removal outcome unconfirmed and the target is no longer listed (it may have been removed or changed); go back and refresh. It will not retry automatically.');
+        });
+      }
+      await widget.onChanged?.call();
+    }
+    try {
+      final done = await source.mutateDedicated('models', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        await widget.onChanged?.call();
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      await handleUnknownOutcome();
+    } catch (e) {
+      if (!mounted) return;
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        await widget.onChanged?.call();
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+      if (dedicatedUnknownOutcome(e, mutating: true)) {
+        await handleUnknownOutcome();
+        return;
+      }
+      await _handleDeleteError(e);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final target = _target;
+    final deleteReason = '${target?['deleteReason'] ?? ''}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
+        if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+        if (_canEditConfig || _canDelete || deleteReason.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                if (_canEditConfig)
+                  OutlinedButton.icon(
+                    key: const ValueKey('dsh-models-edit-provider'),
+                    onPressed: _busy || _unknown ? null : _openEditConfig,
+                    icon: const Icon(Icons.tune_outlined, size: 18),
+                    label: Text(L10n.t('编辑 API/推理/重试', 'Edit API/reasoning/retry')),
+                  ),
+                if (_canDelete)
+                  OutlinedButton.icon(
+                    key: const ValueKey('dsh-models-delete-provider'),
+                    onPressed: _busy || _unknown ? null : _delete,
+                    icon: Icon(Icons.delete_outline, size: 18, color: DshColors.danger(context)),
+                    label: Text(L10n.t('删除提供商配置', 'Remove provider config')),
+                  ),
+              ],
+            ),
+          ),
+        if (deleteReason.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.only(top: 4),
+            child: Text(
+              key: const ValueKey('dsh-models-delete-reason'),
+              _modelDeleteReasonText(deleteReason),
+              style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
 
 class _ModelListEditSheet extends StatefulWidget {
   final DshSettingsDedicatedSource source;
@@ -2633,7 +4093,7 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         Navigator.of(context).pop(true);
         return;
       }
@@ -3195,7 +4655,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         setState(() {
           _busy = false;
           _pendingChoiceId = null;
@@ -3307,7 +4767,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         setState(() {
           _busy = false;
           _pendingPermissionChoiceId = null;

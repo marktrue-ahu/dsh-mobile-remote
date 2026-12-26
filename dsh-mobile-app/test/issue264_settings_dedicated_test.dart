@@ -31,19 +31,26 @@ Map<String, dynamic> _modelsTarget({
   String targetId = 'tgt-models-3',
   bool canWrite = true,
   String flashName = 'DeepSeek Flash',
+  List<String>? actions,
+  Map<String, dynamic>? config,
+  String? deleteReason,
+  String providerId = 'deepseek-official',
+  String name = 'DeepSeek API',
 }) => {
-  'providerId': 'deepseek-official',
-  'name': 'DeepSeek API',
+  'providerId': providerId,
+  'name': name,
   if (canWrite) 'targetId': targetId,
   if (canWrite) 'revision': revision,
   'canWrite': canWrite,
   if (!canWrite) 'reason': 'write-identity-unproven',
-  'actions': canWrite ? ['editModels'] : <String>[],
+  if (canWrite && deleteReason != null) 'deleteReason': deleteReason,
+  'actions': canWrite ? (actions ?? ['editModels']) : <String>[],
   'values': {
     'models': [
       {'id': 'deepseek-flash', 'name': flashName},
       {'id': 'deepseek-v4-pro'},
     ],
+    if (config != null) 'config': config,
   },
   'limits': {
     'maxModels': 100,
@@ -63,19 +70,24 @@ Map<String, dynamic> _modelsDedicated({
   String targetId = 'tgt-models-3',
   bool canWrite = true,
   String flashName = 'DeepSeek Flash',
+  List<Map<String, dynamic>>? targets,
+  List<Map<String, dynamic>> addTargets = const [],
 }) => {
   'ok': true,
   'protocol': 1,
   'epoch': 'epoch-1',
   'policyVersion': 1,
-  'targets': [
-    _modelsTarget(
-      revision: revision,
-      targetId: targetId,
-      canWrite: canWrite,
-      flashName: flashName,
-    ),
-  ],
+  'targets':
+      targets ??
+      [
+        _modelsTarget(
+          revision: revision,
+          targetId: targetId,
+          canWrite: canWrite,
+          flashName: flashName,
+        ),
+      ],
+  'addTargets': addTargets,
 };
 
 Map<String, dynamic> _agentTarget({
@@ -1724,5 +1736,1088 @@ void main() {
       findsOneWidget,
     );
     expect(tester.takeException(), isNull);
+  });
+
+
+  Map<String, dynamic> c2aConfig() => {
+    'sameOriginOnly': true,
+    'apiBaseOrigin': 'https://api.deepseek.com',
+    'apiBaseEditable': true,
+    'reasoning': {
+      'value': 'high',
+      'choices': ['off', 'low', 'high', 'max'],
+    },
+    'retry': {
+      'values': {
+        'mode': 'normal',
+        'maxRetries': 5,
+        'initialDelayMs': 500,
+        'maxDelayMs': 10000,
+        'jitterRatio': 0.1,
+      },
+      'editable': ['maxRetries', 'initialDelayMs', 'maxDelayMs', 'jitterRatio'],
+      'mode': {
+        'value': 'normal',
+        'choices': ['normal', 'always'],
+      },
+    },
+  };
+
+  testWidgets('C2a 提供商配置编辑：同源 baseURL 与 retry 定点提交、确认 diff、请求体无 ns/path/ref', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      deleteReason: 'provider-builtin',
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    source.onPrepare = (domain, body) async {
+      final action = '${body['action'] ?? ''}';
+      if (action != 'editProvider') return null;
+      final changes = _asMap(_asMap(body['payload'])['changes']);
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-EDIT-CONFIG',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-config-changed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'edit',
+            'field': 'apiBase',
+            'before': 'https://api.deepseek.com',
+            'after': changes['baseURL'],
+            'sameOrigin': true,
+          },
+          {'kind': 'edit', 'field': 'retry.maxRetries', 'before': 5, 'after': 3},
+        ],
+        'revision': target['revision'],
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'revision': 4,
+        'view': _modelsTarget(
+          revision: 4,
+          targetId: 'tgt-models-4',
+          actions: ['editModels', 'editProvider'],
+          config: c2aConfig(),
+          deleteReason: 'provider-builtin',
+        ),
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-models-edit-provider')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-models-delete-provider')), findsNothing);
+    expect(find.text('内置提供商不可删除'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前源：https://api.deepseek.com'), findsWidgets);
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-baseurl')),
+      'https://api.deepseek.com/anthropic/v2',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-retry-maxRetries')),
+      '3',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认修改提供商配置'), findsOneWidget);
+    expect(find.textContaining('API 地址（仅允许同源'), findsOneWidget);
+    expect(find.textContaining('重试策略 maxRetries：5 → 3'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(1));
+    final body = source.prepareBodies.single;
+    expect(body.keys.toSet(), {
+      'targetId',
+      'epoch',
+      'policyVersion',
+      'expectedRevision',
+      'requestId',
+      'action',
+      'payload',
+    });
+    expect(body['action'], 'editProvider');
+    final changes = _asMap(_asMap(body['payload'])['changes']);
+    expect(changes['baseURL'], 'https://api.deepseek.com/anthropic/v2');
+    expect(changes['retry'], {'maxRetries': 3});
+    expect(body.toString().contains('apiKeyEnv'), isFalse);
+    expect(body.toString().contains('ns'), isFalse);
+    expect(source.mutateBodies, hasLength(1));
+    expect(source.mutateBodies.single['confirmation'], 'strong');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 添加提供商：自定义关闭只读；目录模板仅用默认端点、无任意 baseURL/密钥提交，确认含 ambient 说明', (tester) async {
+    final custom = <String, dynamic>{
+      'kind': 'custom',
+      'providerId': '',
+      'name': '自定义提供商',
+      'canWrite': false,
+      'reason': 'custom-provider-disabled',
+      'actions': <String>[],
+      'values': {'config': {'sameOriginOnly': true, 'custom': false}},
+      'limits': <String, dynamic>{},
+    };
+    final catalog = <String, dynamic>{
+      'kind': 'catalog',
+      'providerId': 'catalog-openai',
+      'name': 'Catalog OpenAI',
+      'canWrite': true,
+      'targetId': 'tgt-add-catalog-1',
+      'revision': 5,
+      'actions': ['addCatalogProvider'],
+      'values': {
+        'config': {
+          'sameOriginOnly': true,
+          'defaultApiOrigin': 'https://api.openai.example',
+          'nativeAuthMayApply': true,
+        },
+      },
+      'limits': <String, dynamic>{},
+    };
+    final noEndpoint = <String, dynamic>{
+      'kind': 'catalog',
+      'providerId': 'no-endpoint',
+      'name': 'No Endpoint',
+      'canWrite': false,
+      'reason': 'default-endpoint-unavailable',
+      'actions': <String>[],
+      'values': {'config': {'sameOriginOnly': true, 'defaultApiOrigin': null}},
+      'limits': <String, dynamic>{},
+    };
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(addTargets: [custom, catalog, noEndpoint]),
+    );
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'addCatalogProvider') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-ADD',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-added', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'add-provider',
+            'provider': 'catalog-openai',
+            'name': 'Catalog OpenAI',
+            'apiBase': 'https://api.openai.example/v1',
+            'models': 1,
+            'credentialsCopied': false,
+            'credentialRefWritten': false,
+            'nativeAuthMayApply': true,
+            'defaultEndpoint': true,
+          },
+        ],
+        'revision': 5,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'addCatalogProvider') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'revision': 6,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-add-provider')));
+    await tester.pumpAndSettle();
+    final customTile = find.byKey(const ValueKey('dsh-add-target-custom-'));
+    expect(customTile, findsOneWidget);
+    expect(find.text('自定义提供商在当前版本关闭（后续版本再开放）；不写入/不继承密钥'), findsOneWidget);
+    expect(
+      find.text('目录未声明受信任的默认端点，不能安全添加'),
+      findsOneWidget,
+    );
+    // 只读模板不可选
+    await tester.tap(customTile);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-provider-submit')), findsNothing);
+    await tester.tap(
+      find.byKey(const ValueKey('dsh-add-target-catalog-catalog-openai')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('dsh-add-provider-default-endpoint')),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('采用目录声明的默认端点：https://api.openai.example'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('本操作不写入也不复制凭据引用'),
+      findsOneWidget,
+    );
+    expect(find.byKey(const ValueKey('dsh-add-provider-baseurl')), findsNothing);
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-model-id')), 'gpt-x');
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-model-name')), 'GPT X');
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认添加模型提供商'), findsOneWidget);
+    expect(
+      find.textContaining('新增模型提供商：catalog-openai'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('原生环境/账号认证如适用将由宿主用于此默认端点'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(1));
+    final body = source.prepareBodies.single;
+    expect(body['action'], 'addCatalogProvider');
+    expect(_asMap(body['payload']), {
+      'models': [
+        {'id': 'gpt-x', 'name': 'GPT X'},
+      ],
+    });
+    expect(body.toString().contains('baseURL'), isFalse);
+    expect(body.toString().contains('apiKeyEnv'), isFalse);
+    expect(source.mutateBodies, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 删除提供商：确认含凭据保留提示；请求仅 deleteProvider 空 payload', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'deleteProvider'],
+      config: c2aConfig(),
+      providerId: 'custom-del',
+      name: 'Custom Del',
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+      providers: [
+        ..._providersData(),
+        {
+          'id': 'custom-del',
+          'name': 'Custom Del',
+          'dormant': false,
+          'keyStatus': 'configured',
+          'baseURL': 'https://custom.example/v1',
+        },
+      ],
+    );
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'deleteProvider') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-DEL',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-removed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'remove-provider',
+            'provider': 'custom-del',
+            'name': 'Custom Del',
+            'credentialsRetained': true,
+          },
+        ],
+        'revision': 3,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'deleteProvider') return null;
+      source.modelsDedicated = _modelsDedicated(targets: [
+        _modelsTarget(providerId: 'deepseek-official'),
+      ]);
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'revision': 4,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-custom-del')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-delete-provider')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认删除模型提供商'), findsOneWidget);
+    expect(find.textContaining('不删除凭据'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(1));
+    expect(source.prepareBodies.single['action'], 'deleteProvider');
+    expect(_asMap(source.prepareBodies.single['payload']), isEmpty);
+    expect(source.mutateBodies, hasLength(1));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 冲突/未知：editProvider 冲突保留草稿并载入最新目标；unknown 冻结不自动重试', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    var conflictOnce = true;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      if (conflictOnce) {
+        conflictOnce = false;
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {
+            'ok': false,
+            'error': 'revision-conflict',
+            'latestRevision': 4,
+            'view': _modelsTarget(
+              revision: 4,
+              targetId: 'tgt-models-4',
+              actions: ['editModels', 'editProvider'],
+              config: c2aConfig(),
+            ),
+          },
+        );
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-EDIT',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-config-changed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'edit',
+            'field': 'apiBase',
+            'before': 'https://api.deepseek.com',
+            'after': _asMap(_asMap(body['payload'])['changes'])['baseURL'],
+            'sameOrigin': true,
+          },
+        ],
+        'revision': 4,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      throw ApiException(
+        'outcome-unknown',
+        status: 503,
+        code: 'outcome-unknown',
+        body: {'ok': false, 'error': 'outcome-unknown', 'result': 'unknown'},
+      );
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-baseurl')),
+      'https://api.deepseek.com/anthropic/v2',
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-retry-maxRetries')),
+      '2',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-reasoning')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('max').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('配置已在电脑端或其他设备上变化'), findsOneWidget);
+    expect(find.textContaining('已载入最新版本，草稿值保留'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-baseurl')))
+          .controller!
+          .text,
+      'https://api.deepseek.com/anthropic/v2',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-retry-maxRetries')))
+          .controller!
+          .text,
+      '2',
+      reason: '冲突重载不得覆盖 retry 草稿',
+    );
+    expect(find.text('max'), findsOneWidget, reason: '冲突重载不得覆盖 reasoning 草稿');
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认修改提供商配置'), findsOneWidget);
+    expect(source.prepareBodies, hasLength(2));
+    final retriedChanges = _asMap(
+      _asMap(source.prepareBodies[1]['payload'])['changes'],
+    );
+    expect(retriedChanges['baseURL'], 'https://api.deepseek.com/anthropic/v2');
+    expect(retriedChanges['reasoning'], 'max');
+    expect(retriedChanges['retry'], {'maxRetries': 2});
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('保存结果未知'), findsOneWidget);
+    final save = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-provider-edit-save')),
+    );
+    expect(save.onPressed, isNull, reason: 'unknown 后冻结保存');
+    final callsBefore = source.mutateCalls;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, callsBefore, reason: '不自动重试');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a HTTP200 非 applied：不关闭弹层、冻结保存、回读目标、不自动重试', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-200',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-config-changed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'edit',
+            'field': 'apiBase',
+            'before': 'https://api.deepseek.com',
+            'after': 'https://api.deepseek.com/v2',
+            'sameOrigin': true,
+          },
+        ],
+        'revision': 3,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      // HTTP 200 但 result 非 applied：必须视为未确认/失败，不得成功关闭
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'pending',
+        'revision': 3,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-baseurl')),
+      'https://api.deepseek.com/v2',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-provider-edit-save')), findsOneWidget);
+    expect(find.text('确认修改提供商配置'), findsNothing);
+    expect(find.textContaining('保存结果未确认（非 applied）'), findsOneWidget);
+    final save = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-provider-edit-save')),
+    );
+    expect(save.onPressed, isNull, reason: '非 applied 必须冻结保存');
+    final callsBefore = source.mutateCalls;
+    final getsBefore = source.modelsDedicatedCalls;
+    expect(getsBefore, greaterThanOrEqualTo(2), reason: 'HTTP200 非 applied 后应回读目标');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, callsBefore, reason: '不自动重试');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 删除 readback：prepare 409 刷新目标并展示；mutate unknown 回读冻结不自动重试', (tester) async {
+    final targetV3 = _modelsTarget(
+      actions: ['editModels', 'deleteProvider'],
+      config: c2aConfig(),
+      providerId: 'custom-del',
+      name: 'Custom Del',
+      revision: 3,
+      targetId: 'tgt-del-3',
+    );
+    final targetV4 = _modelsTarget(
+      actions: ['editModels', 'deleteProvider'],
+      config: c2aConfig(),
+      providerId: 'custom-del',
+      name: 'Custom Del',
+      revision: 4,
+      targetId: 'tgt-del-4',
+    );
+    final customProvider = {
+      'id': 'custom-del',
+      'name': 'Custom Del',
+      'dormant': false,
+      'keyStatus': 'configured',
+      'baseURL': 'https://custom.example/v1',
+    };
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [targetV3]),
+      providers: [..._providersData(), customProvider],
+    );
+    var prepareCount = 0;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'deleteProvider') return null;
+      prepareCount += 1;
+      if (prepareCount == 1) {
+        // 模拟远端已更新到 revision4：客户端需回读最新目标并展示
+        source.modelsDedicated = _modelsDedicated(targets: [targetV4]);
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {'ok': false, 'error': 'revision-conflict', 'latestRevision': 4},
+        );
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-DEL',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-removed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'remove-provider',
+            'provider': 'custom-del',
+            'name': 'Custom Del',
+            'credentialsRetained': true,
+          },
+        ],
+        'revision': 4,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'deleteProvider') return null;
+      // 保持目标仍存在，便于验证 unknown 后回读并冻结
+      throw ApiException(
+        'outcome-unknown',
+        status: 503,
+        code: 'outcome-unknown',
+        body: {'ok': false, 'error': 'outcome-unknown', 'result': 'unknown'},
+      );
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-custom-del')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-delete-provider')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('配置已在电脑端或其他设备上变化'), findsOneWidget);
+    expect(find.textContaining('已载入最新目标'), findsOneWidget);
+    final getsAfterConflict = source.modelsDedicatedCalls;
+    expect(getsAfterConflict, greaterThanOrEqualTo(2), reason: 'prepare 409 后回读目标');
+    // 新目标已刷新（revision4），可再次删除
+    await tester.tap(find.byKey(const ValueKey('dsh-models-delete-provider')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies[1]['expectedRevision'], 4);
+    expect(find.text('确认删除模型提供商'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('删除结果未确认'), findsOneWidget);
+    expect(find.textContaining('已刷新目标'), findsOneWidget);
+    expect(source.mutateCalls, 1);
+    expect(source.modelsDedicatedCalls, greaterThan(getsAfterConflict), reason: 'mutate unknown 后回读目标');
+    // 删除按钮冻结/禁用；不自动重试
+    final deleteButton = tester.widget<OutlinedButton>(
+      find.byKey(const ValueKey('dsh-models-delete-provider')),
+    );
+    expect(deleteButton.onPressed, isNull, reason: 'unknown 后冻结删除按钮');
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(source.mutateCalls, 1, reason: '不自动重试');
+    expect(find.byKey(const ValueKey('dsh-models-provider-custom-del')), findsNothing,
+        reason: '仍停留在详情页，未误报删除成功返回列表');
+    expect(tester.takeException(), isNull);
+  });
+
+  Map<String, dynamic> c2aConfigVariant({
+    String reasoning = 'high',
+    List<String> reasoningChoices = const ['off', 'low', 'high', 'max'],
+    int maxRetries = 5,
+    String failureReason = 'current-invalid',
+  }) {
+    final base = c2aConfig();
+    final retry = _asMap(base['retry']);
+    return {
+      ...base,
+      'reasoning': {'value': reasoning, 'choices': reasoningChoices},
+      'retry': {
+        ...retry,
+        'values': {
+          ..._asMap(retry['values']),
+          'maxRetries': maxRetries,
+        },
+      },
+    };
+  }
+
+  testWidgets('C2a 409 只保留用户实际修改字段：未编辑的 reasoning/retry 采用新 view 基线，不把旧预填值当草稿', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfigVariant(reasoning: 'high', maxRetries: 5),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    var conflictOnce = true;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      if (conflictOnce) {
+        conflictOnce = false;
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {
+            'ok': false,
+            'error': 'revision-conflict',
+            'latestRevision': 4,
+            'view': _modelsTarget(
+              revision: 4,
+              targetId: 'tgt-models-4',
+              actions: ['editModels', 'editProvider'],
+              config: c2aConfigVariant(reasoning: 'low', maxRetries: 7),
+            ),
+          },
+        );
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-ONLY-BASE',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-config-changed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'edit',
+            'field': 'apiBase',
+            'before': 'https://api.deepseek.com',
+            'after': 'https://api.deepseek.com/v2',
+            'sameOrigin': true,
+          },
+        ],
+        'revision': 4,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    // 只编辑 baseURL；不触碰预填的 reasoning/retry
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-baseurl')),
+      'https://api.deepseek.com/v2',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已载入最新版本，草稿值保留'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-baseurl')))
+          .controller!
+          .text,
+      'https://api.deepseek.com/v2',
+    );
+    // 未编辑的 reasoning/retry 更新为最新 view 基线，而不是保留旧预填 high/5 作为草稿
+    expect(
+      tester
+          .widget<DropdownButton<String?>>(
+            find.byKey(const ValueKey('dsh-provider-edit-reasoning')),
+          )
+          .value,
+      'low',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-retry-maxRetries')))
+          .controller!
+          .text,
+      '7',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(2));
+    final changes = _asMap(_asMap(source.prepareBodies[1]['payload'])['changes']);
+    expect(changes, {'baseURL': 'https://api.deepseek.com/v2'},
+        reason: '未编辑的预填 reasoning/retry 不得作为草稿提交');
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-config-close')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 409 已编辑 reasoning 不在新 choices：保留草稿但拒绝提交并提示重选', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfigVariant(
+        reasoning: 'high',
+        reasoningChoices: const ['off', 'low', 'high', 'max'],
+      ),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    var conflictOnce = true;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      if (conflictOnce) {
+        conflictOnce = false;
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {
+            'ok': false,
+            'error': 'revision-conflict',
+            'latestRevision': 4,
+            'view': _modelsTarget(
+              revision: 4,
+              targetId: 'tgt-models-4',
+              actions: ['editModels', 'editProvider'],
+              config: c2aConfigVariant(
+                reasoning: 'low',
+                reasoningChoices: const ['off', 'low', 'high'],
+              ),
+            ),
+          },
+        );
+      }
+      throw StateError('should not prepare with stale reasoning draft');
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-reasoning')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('max').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已载入最新版本，草稿值保留'), findsOneWidget);
+    // 草稿 max 仍保留，但已不在新 choices；再次保存必须本地拒绝、不调用 prepare
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('保留的推理等级已不在最新可选范围，请重新选择'),
+      findsOneWidget,
+    );
+    expect(source.prepareBodies, hasLength(1), reason: '无效 reasoning 草稿不得提交');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 添加按钮：无任何可写模板时隐藏并说明，不提供自定义添加入口', (tester) async {
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        addTargets: [
+          {
+            'kind': 'custom',
+            'providerId': '',
+            'name': 'Custom provider',
+            'canWrite': false,
+            'reason': 'custom-provider-disabled',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true, 'custom': false}},
+            'limits': <String, dynamic>{},
+          },
+          {
+            'kind': 'catalog',
+            'providerId': 'no-endpoint',
+            'name': 'No Endpoint',
+            'canWrite': false,
+            'reason': 'default-endpoint-unavailable',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true}},
+            'limits': <String, dynamic>{},
+          },
+        ],
+      ),
+    );
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-models-add-provider')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-models-add-unavailable')), findsOneWidget);
+    expect(
+      find.textContaining('当前没有可安全添加的模型提供商模板'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 英文/320dp/2.0x/深色：添加/编辑/删除与确认弹层、只读原因均无溢出', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider', 'deleteProvider'],
+      config: c2aConfig(),
+      providerId: 'custom-del',
+      name: 'Custom Del',
+      revision: 3,
+      targetId: 'tgt-del-3',
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        addTargets: [
+          {
+            'kind': 'catalog',
+            'providerId': 'catalog-openai',
+            'name': 'Catalog OpenAI',
+            'canWrite': true,
+            'targetId': 'tgt-add-1',
+            'revision': 5,
+            'actions': ['addCatalogProvider'],
+            'values': {
+              'config': {
+                'sameOriginOnly': true,
+                'defaultApiOrigin': 'https://api.openai.example',
+                'nativeAuthMayApply': true,
+              },
+            },
+            'limits': <String, dynamic>{},
+          },
+          {
+            'kind': 'catalog',
+            'providerId': 'no-endpoint',
+            'name': 'No Endpoint',
+            'canWrite': false,
+            'reason': 'default-endpoint-unavailable',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true}},
+            'limits': <String, dynamic>{},
+          },
+          {
+            'kind': 'custom',
+            'providerId': '',
+            'name': 'Custom provider',
+            'canWrite': false,
+            'reason': 'custom-provider-disabled',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true, 'custom': false}},
+            'limits': <String, dynamic>{},
+          },
+        ],
+      ),
+      providers: [
+        ..._providersData(),
+        {
+          'id': 'custom-del',
+          'name': 'Custom Del',
+          'dormant': false,
+          'keyStatus': 'configured',
+          'baseURL': 'https://custom.example/v1',
+        },
+      ],
+    );
+    source.onPrepare = (domain, body) async {
+      final action = '${body['action'] ?? ''}';
+      if (action == 'addCatalogProvider') {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-ADD',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['provider-added', 'strong-confirmation'],
+          'diff': [
+            {
+              'kind': 'add-provider',
+              'provider': 'catalog-openai',
+              'name': 'Catalog OpenAI',
+              'apiBase': 'https://api.openai.example/v1',
+              'models': 1,
+              'credentialsCopied': false,
+              'credentialRefWritten': false,
+              'nativeAuthMayApply': true,
+              'defaultEndpoint': true,
+            },
+          ],
+          'revision': 5,
+        };
+      }
+      if (action == 'deleteProvider') {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-DEL',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['provider-removed', 'strong-confirmation'],
+          'diff': [
+            {
+              'kind': 'remove-provider',
+              'provider': 'custom-del',
+              'name': 'Custom Del',
+              'credentialsRetained': true,
+            },
+          ],
+          'revision': 3,
+        };
+      }
+      return null;
+    };
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final modelsList = find.byKey(
+      const PageStorageKey<String>('dsh-settings-models'),
+    );
+    // 添加弹层（英文/320dp/2.0x/深色）：只读模板原因 + 目录默认端点确认弹层
+    final addButton = find.byKey(const ValueKey('dsh-models-add-provider'));
+    await tester.dragUntilVisible(addButton, modelsList, const Offset(0, -160), maxIteration: 80);
+    await tester.pumpAndSettle();
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Add model provider'), findsWidgets);
+    final addScroll = find.byType(Scrollable).last;
+    final customTile = find.byKey(const ValueKey('dsh-add-target-custom-'));
+    await tester.scrollUntilVisible(customTile, 100, scrollable: addScroll);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Custom providers are disabled in this version'),
+      findsOneWidget,
+    );
+    final noEndpointTile = find.byKey(const ValueKey('dsh-add-target-catalog-no-endpoint'));
+    await tester.scrollUntilVisible(noEndpointTile, 100, scrollable: addScroll);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('The directory declares no trusted default endpoint'),
+      findsOneWidget,
+    );
+    final catalogTile = find.byKey(
+      const ValueKey('dsh-add-target-catalog-catalog-openai'),
+    );
+    await tester.scrollUntilVisible(
+      catalogTile,
+      100,
+      scrollable: addScroll,
+    );
+    await tester.tap(catalogTile);
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Uses the directory-declared default endpoint: https://api.openai.example'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('This catalog provider declares native env/account auth'),
+      findsOneWidget,
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('dsh-add-provider-model-id')),
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-add-provider-model-id')),
+      'gpt-x',
+    );
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('dsh-add-provider-submit')),
+      100,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm adding a model provider'), findsOneWidget);
+    expect(
+      find.textContaining('uses the directory-declared default endpoint'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('native env/account auth, if any, applies at this default endpoint'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-close')));
+    await tester.pumpAndSettle();
+    // 详情页：编辑配置弹层 + 删除确认弹层（含凭据保留提示）
+    final providerRow = find.byKey(const ValueKey('dsh-models-provider-custom-del'));
+    await tester.dragUntilVisible(providerRow, modelsList, const Offset(0, 160), maxIteration: 80);
+    await tester.pumpAndSettle();
+    await tester.tap(providerRow);
+    await tester.pumpAndSettle();
+    expect(find.text('Edit API/reasoning/retry'), findsOneWidget);
+    expect(find.text('Remove provider config'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit provider configuration'), findsOneWidget);
+    expect(find.textContaining('Current origin: https://api.deepseek.com'), findsOneWidget);
+    expect(find.textContaining('默认权限预设'), findsNothing);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-config-close')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-delete-provider')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm removing the model provider'), findsOneWidget);
+    expect(
+      find.textContaining('credentials are not deleted and stored credentials or environment values may remain'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
   });
 }

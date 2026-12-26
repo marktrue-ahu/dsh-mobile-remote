@@ -1,0 +1,427 @@
+{
+  "source": "DSH 0.3.0-rc.4 schemastery 3.20.1 toJSON shape",
+  "deepseek": {
+    "uid": 59,
+    "refs": {
+      "1": {
+        "type": "string",
+        "meta": {
+          "required": true
+        }
+      },
+      "2": {
+        "type": "string",
+        "meta": {}
+      },
+      "4": {
+        "type": "number",
+        "meta": {
+          "min": 1
+        }
+      },
+      "5": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "id": 1,
+          "name": 2,
+          "contextWindow": 4
+        }
+      },
+      "6": {
+        "type": "array",
+        "meta": {
+          "default": []
+        },
+        "inner": 5
+      },
+      "10": {
+        "type": "number",
+        "meta": {
+          "min": 1,
+          "max": 60000,
+          "default": 500
+        }
+      },
+      "14": {
+        "type": "number",
+        "meta": {
+          "min": 1,
+          "max": 60000,
+          "default": 10000
+        }
+      },
+      "18": {
+        "type": "number",
+        "meta": {
+          "min": 0,
+          "max": 1,
+          "default": 0.1
+        }
+      },
+      "19": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "initialDelayMs": 10,
+          "maxDelayMs": 14,
+          "jitterRatio": 18
+        }
+      },
+      "21": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "normal"
+      },
+      "26": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 0,
+          "max": 10,
+          "default": 5
+        }
+      },
+      "27": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 21,
+          "maxRetries": 26,
+          "backoff": 19
+        }
+      },
+      "29": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "always"
+      },
+      "30": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 29,
+          "backoff": 19
+        }
+      },
+      "31": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          27,
+          30
+        ]
+      },
+      "32": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          34,
+          36,
+          38,
+          40
+        ]
+      },
+      "34": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "off"
+      },
+      "36": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "low"
+      },
+      "38": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "high"
+      },
+      "40": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max"
+      },
+      "56": {
+        "type": "string",
+        "meta": {}
+      },
+      "58": {
+        "type": "string",
+        "meta": {
+          "role": "credential-ref"
+        }
+      },
+      "59": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "baseURL": 56,
+          "apiKeyEnv": 58,
+          "models": 6,
+          "reasoningEffort": 32,
+          "retryPolicy": 31
+        }
+      }
+    }
+  },
+  "piAi": {
+    "uid": 67,
+    "refs": {
+      "1": {
+        "type": "string",
+        "meta": {
+          "required": true
+        }
+      },
+      "2": {
+        "type": "string",
+        "meta": {}
+      },
+      "4": {
+        "type": "number",
+        "meta": {
+          "min": 1
+        }
+      },
+      "5": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "id": 1,
+          "name": 2,
+          "contextWindow": 4
+        }
+      },
+      "6": {
+        "type": "array",
+        "meta": {
+          "default": []
+        },
+        "inner": 5
+      },
+      "10": {
+        "type": "number",
+        "meta": {
+          "min": 1,
+          "max": 60000,
+          "default": 500
+        }
+      },
+      "14": {
+        "type": "number",
+        "meta": {
+          "min": 1,
+          "max": 60000,
+          "default": 10000
+        }
+      },
+      "18": {
+        "type": "number",
+        "meta": {
+          "min": 0,
+          "max": 1,
+          "default": 0.1
+        }
+      },
+      "19": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "initialDelayMs": 10,
+          "maxDelayMs": 14,
+          "jitterRatio": 18
+        }
+      },
+      "21": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "normal"
+      },
+      "26": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 0,
+          "max": 10,
+          "default": 5
+        }
+      },
+      "27": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 21,
+          "maxRetries": 26,
+          "backoff": 19
+        }
+      },
+      "29": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "always"
+      },
+      "30": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 29,
+          "backoff": 19
+        }
+      },
+      "31": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          27,
+          30
+        ]
+      },
+      "41": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          43,
+          45,
+          47,
+          49,
+          51,
+          53,
+          55
+        ]
+      },
+      "43": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "off"
+      },
+      "45": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "minimal"
+      },
+      "47": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "low"
+      },
+      "49": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "medium"
+      },
+      "51": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "high"
+      },
+      "53": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "xhigh"
+      },
+      "55": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max"
+      },
+      "61": {
+        "type": "string",
+        "meta": {
+          "role": "credential-ref"
+        }
+      },
+      "62": {
+        "type": "string",
+        "meta": {}
+      },
+      "63": {
+        "type": "string",
+        "meta": {}
+      },
+      "64": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "apiKeyEnv": 61,
+          "displayName": 62,
+          "baseURL": 63,
+          "models": 6,
+          "reasoning": 41,
+          "retryPolicy": 31
+        }
+      },
+      "65": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 64,
+        "sKey": 66
+      },
+      "66": {
+        "type": "string",
+        "meta": {}
+      },
+      "67": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "providers": 65
+        }
+      }
+    }
+  }
+}
