@@ -1,7 +1,7 @@
 {
   "source": "DSH 0.3.0-rc.4 schemastery 3.20.1 toJSON shape",
   "deepseek": {
-    "uid": 57,
+    "uid": 59,
     "refs": {
       "1": {
         "type": "string",
@@ -162,24 +162,24 @@
         },
         "value": "max"
       },
-      "54": {
+      "56": {
         "type": "string",
         "meta": {}
       },
-      "56": {
+      "58": {
         "type": "string",
         "meta": {
           "role": "credential-ref"
         }
       },
-      "57": {
+      "59": {
         "type": "object",
         "meta": {
           "default": {}
         },
         "dict": {
-          "baseURL": 54,
-          "apiKeyEnv": 56,
+          "baseURL": 56,
+          "apiKeyEnv": 58,
           "models": 6,
           "reasoningEffort": 32,
           "retryPolicy": 31
@@ -188,7 +188,7 @@
     }
   },
   "piAi": {
-    "uid": 65,
+    "uid": 67,
     "refs": {
       "1": {
         "type": "string",
@@ -320,7 +320,8 @@
           47,
           49,
           51,
-          53
+          53,
+          55
         ]
       },
       "43": {
@@ -365,53 +366,60 @@
         },
         "value": "xhigh"
       },
-      "59": {
+      "55": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max"
+      },
+      "61": {
         "type": "string",
         "meta": {
           "role": "credential-ref"
         }
       },
-      "60": {
-        "type": "string",
-        "meta": {}
-      },
-      "61": {
-        "type": "string",
-        "meta": {}
-      },
       "62": {
+        "type": "string",
+        "meta": {}
+      },
+      "63": {
+        "type": "string",
+        "meta": {}
+      },
+      "64": {
         "type": "object",
         "meta": {
           "default": {}
         },
         "dict": {
-          "apiKeyEnv": 59,
-          "displayName": 60,
-          "baseURL": 61,
+          "apiKeyEnv": 61,
+          "displayName": 62,
+          "baseURL": 63,
           "models": 6,
           "reasoning": 41,
           "retryPolicy": 31
         }
       },
-      "63": {
+      "65": {
         "type": "dict",
         "meta": {
           "default": {}
         },
-        "inner": 62,
-        "sKey": 64
+        "inner": 64,
+        "sKey": 66
       },
-      "64": {
+      "66": {
         "type": "string",
         "meta": {}
       },
-      "65": {
+      "67": {
         "type": "object",
         "meta": {
           "default": {}
         },
         "dict": {
-          "providers": 63
+          "providers": 65
         }
       }
     }

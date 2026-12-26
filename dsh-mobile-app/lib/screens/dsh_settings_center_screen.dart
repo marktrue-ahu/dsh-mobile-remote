@@ -203,6 +203,15 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('base-url-unproven')) {
     return L10n.t('当前无法证明 API 地址可安全修改，保持只读', 'The API base URL cannot be safely changed; read-only');
   }
+  if (codes.contains('reasoning-current-invalid')) {
+    return L10n.t('当前推理等级值不合法/不在真实 schema 允许范围，推理字段保持只读', 'The current reasoning value is invalid or outside the real schema choices; reasoning stays read-only');
+  }
+  if (codes.contains('retry-current-invalid')) {
+    return L10n.t('当前重试策略值不合法/超出范围，相关重试字段保持只读', 'The current retry value is invalid or out of range; related retry fields stay read-only');
+  }
+  if (codes.contains('settings-unavailable')) {
+    return L10n.t('电脑端设置服务不可用，当前只读', 'The desktop settings service is unavailable; read-only');
+  }
   if (codes.contains('reasoning-unproven')) {
     return L10n.t('无法证明推理等级字段，保持只读', 'Reasoning level cannot be proven; read-only');
   }
@@ -245,7 +254,7 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('default-endpoint-unavailable')) {
     return L10n.t('目录未声明受信任的默认端点，不能安全添加', 'The directory declares no trusted default endpoint; it cannot be added safely');
   }
-  if (codes.contains('mode-change-unsupported') || codes.contains('mode-change-unsupported')) {
+  if (codes.contains('mode-change-unsupported')) {
     return L10n.t('当前版本不开放重试模式切换（仅可调整当前分支的已证明字段）', 'Switching retry mode is not supported in this version (only proven fields of the current branch are editable)');
   }
   if (codes.contains('settings-not-writable') || codes.contains('capability-unavailable') || codes.contains('audit-unavailable')) {
@@ -1921,15 +1930,34 @@ class _ModelsSectionState extends State<_ModelsSection> {
             ]),
             if (_addTargets.isNotEmpty) ...[
               const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: OutlinedButton.icon(
-                  key: const ValueKey('dsh-models-add-provider'),
-                  onPressed: _openAddProvider,
-                  icon: const Icon(Icons.add, size: 18),
-                  label: Text(L10n.t('添加模型提供商', 'Add model provider')),
+              if (_addTargets.any(
+                (target) =>
+                    target['canWrite'] == true &&
+                    target['actions'] is List &&
+                    (target['actions'] as List).isNotEmpty,
+              ))
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: OutlinedButton.icon(
+                    key: const ValueKey('dsh-models-add-provider'),
+                    onPressed: _openAddProvider,
+                    icon: const Icon(Icons.add, size: 18),
+                    label: Text(L10n.t('添加模型提供商', 'Add model provider')),
+                  ),
+                )
+              else
+                Text(
+                  key: const ValueKey('dsh-models-add-unavailable'),
+                  L10n.t(
+                    '当前没有可安全添加的模型提供商模板（自定义 provider 添加未开放）。',
+                    'No safely addable model provider templates are available (custom provider add is disabled).',
+                  ),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    height: 1.4,
+                    color: DshColors.ink2(context),
+                  ),
                 ),
-              ),
             ],
             if (dormant.isNotEmpty) ...[
               const SizedBox(height: 8),
@@ -3054,7 +3082,9 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
   late int _policyVersion;
   final _baseURL = TextEditingController();
   final Map<String, TextEditingController> _retryControllers = {};
+  final Set<String> _dirtyRetry = {};
   String? _reasoning;
+  bool _reasoningDirty = false;
   Map<String, dynamic> _cfg = const {};
   bool _busy = false;
   bool _unknown = false;
@@ -3072,36 +3102,48 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
     _readConfig(resetDraft: true);
   }
 
-  /// 重新读取目标配置；冲突/未知重载时保留用户已输入的 baseURL/推理/重试草稿（不重建覆盖）。
+  /// 重新读取目标配置；冲突/未知重载只保留用户实际修改过的草稿字段，
+  /// 未修改的预填 reasoning/retry 采用最新 view 的基线值（不把旧预填值当草稿提交）。
   void _readConfig({bool resetDraft = false}) {
     final values = _mapOf(_target['values']);
     _cfg = _mapOf(values?['config']) ?? const {};
+    final reasoning = _mapOf(_cfg['reasoning']);
+    final currentReasoning = '${reasoning?['value'] ?? ''}';
+    final baselineReasoning = currentReasoning.isEmpty ? null : currentReasoning;
     if (resetDraft) {
-      final reasoning = _mapOf(_cfg['reasoning']);
-      final currentReasoning = '${reasoning?['value'] ?? ''}';
-      _reasoning = currentReasoning.isEmpty ? null : currentReasoning;
+      _reasoning = baselineReasoning;
+      _reasoningDirty = false;
+    } else if (!_reasoningDirty) {
+      _reasoning = baselineReasoning;
     }
     final retry = _mapOf(_cfg['retry']);
     final retryValues = _mapOf(retry?['values']);
     final editable = retry?['editable'] is List ? (retry!['editable'] as List).whereType<String>() : const <String>[];
+    if (resetDraft) _dirtyRetry.clear();
     final next = <String, TextEditingController>{};
     for (final key in editable) {
       if (key == 'mode') continue;
       final value = retryValues?[key];
+      final text = value == null ? '' : '$value';
       final existing = _retryControllers[key];
       if (!resetDraft && existing != null) {
         next[key] = existing;
+        if (!_dirtyRetry.contains(key)) existing.text = text;
       } else {
         existing?.dispose();
-        next[key] = TextEditingController(text: value == null ? '' : '$value');
+        next[key] = TextEditingController(text: text);
       }
     }
     for (final entry in _retryControllers.entries) {
-      if (!next.containsKey(entry.key)) entry.value.dispose();
+      if (!next.containsKey(entry.key)) {
+        entry.value.dispose();
+        _dirtyRetry.remove(entry.key);
+      }
     }
     _retryControllers
       ..clear()
       ..addAll(next);
+    if (resetDraft) _dirtyRetry.clear();
   }
 
   @override
@@ -3198,10 +3240,21 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
     final baseText = _baseURL.text.trim();
     if (baseText.isNotEmpty) changes['baseURL'] = baseText;
     final reasoning = _mapOf(_cfg['reasoning']);
-    if (reasoning != null) {
+    if (reasoning != null && _reasoningDirty) {
+      if (_reasoning == null) {
+        setState(() => _error = L10n.t('请选择推理等级或撤销修改', 'Choose a reasoning level or cancel the change'));
+        return null;
+      }
+      final choices = reasoning['choices'] is List
+          ? (reasoning['choices'] as List).whereType<String>().toList()
+          : const <String>[];
+      if (!choices.contains(_reasoning)) {
+        setState(() => _error = L10n.t('保留的推理等级已不在最新可选范围，请重新选择', 'The kept reasoning level is no longer in the latest allowed choices; choose again'));
+        return null;
+      }
       final current = '${reasoning['value'] ?? ''}';
       final initial = current.isEmpty ? null : current;
-      if (_reasoning != null && _reasoning != initial) changes['reasoning'] = _reasoning;
+      if (_reasoning != initial) changes['reasoning'] = _reasoning;
     }
     final retry = _mapOf(_cfg['retry']);
     if (retry != null) {
@@ -3209,6 +3262,7 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
       final out = <String, dynamic>{};
       for (final entry in _retryControllers.entries) {
         final key = entry.key;
+        if (!_dirtyRetry.contains(key)) continue;
         final text = entry.value.text.trim();
         final before = retryValues[key];
         final beforeText = before == null ? '' : '$before';
@@ -3429,16 +3483,29 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
                       ),
                     if (reasoning != null) ...[
                       const SizedBox(height: 8),
-                      DropdownButtonFormField<String?>(
-                        key: const ValueKey('dsh-provider-edit-reasoning'),
-                        initialValue: _reasoning,
-                        decoration: InputDecoration(labelText: L10n.t('推理等级（不改请保持）', 'Reasoning level'), isDense: true),
-                        items: [
-                          DropdownMenuItem<String?>(value: null, child: Text(L10n.t('不修改', 'Keep unchanged'))),
-                          for (final choice in reasoningChoices)
-                            DropdownMenuItem<String?>(value: choice, child: Text(choice)),
-                        ],
-                        onChanged: editable ? (value) => setState(() => _reasoning = value) : null,
+                      InputDecorator(
+                        decoration: InputDecoration(
+                          labelText: L10n.t('推理等级（不改请保持）', 'Reasoning level'),
+                          isDense: true,
+                        ),
+                        child: DropdownButtonHideUnderline(
+                          child: DropdownButton<String?>(
+                            key: const ValueKey('dsh-provider-edit-reasoning'),
+                            value: reasoningChoices.contains(_reasoning) ? _reasoning : null,
+                            isExpanded: true,
+                            items: [
+                              DropdownMenuItem<String?>(value: null, child: Text(L10n.t('不修改', 'Keep unchanged'))),
+                              for (final choice in reasoningChoices)
+                                DropdownMenuItem<String?>(value: choice, child: Text(choice)),
+                            ],
+                            onChanged: editable
+                                ? (value) => setState(() {
+                                    _reasoning = value;
+                                    _reasoningDirty = value != null;
+                                  })
+                                : null,
+                          ),
+                        ),
                       ),
                     ],
                     if (retry != null) ...[
@@ -3449,6 +3516,7 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
                           key: ValueKey('dsh-provider-edit-retry-${entry.key}'),
                           controller: entry.value,
                           enabled: editable,
+                          onChanged: (_) => _dirtyRetry.add(entry.key),
                           keyboardType: TextInputType.numberWithOptions(decimal: entry.key == 'jitterRatio'),
                           decoration: InputDecoration(
                             labelText: _modelRetryFieldLabel(entry.key),

@@ -279,7 +279,8 @@ async function withHarness(options = {}, fn) {
 			async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
 			async listConfigurableProviders() {
 				return [
-					{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, defaultBaseURL: "https://api.deepseek.com/anthropic", nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
+					// 真实 DeepSeek 目录注册不传 defaultBaseURL；服务端须使用受信规则内官方默认端点。
+					{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
 					{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/secret-path" },
 					{ provider: "untrusted-shape", displayName: "Untrusted", settingsNs: "llm-pi-ai", settingsPath: ["providers", "untrusted-shape"], declared: false },
 					{ provider: "custom-unknown", displayName: "Custom", settingsNs: "llm-custom", settingsPath: ["providers", "custom-unknown"] },
@@ -1126,7 +1127,7 @@ test("pi-ai 继承目录：models 为空/缺失/仅 modelOverrides 时只读 mod
 	const llm = {
 		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
 		async listConfigurableProviders() {
-			// 这些测试 route 为配置声明的自定义实例（declared:true），非目录内置。
+			// 这些测试 route 为适配器声明的自定义路由（declared:true），非目录内置。
 			return providers.map((provider) => ({ provider, displayName: provider, settingsNs: "llm-pi-ai", settingsPath: ["providers", provider], declared: true }));
 		},
 		async discoverModels() { throw new Error("must not discover"); },
@@ -2193,6 +2194,7 @@ test("C2a GET：真实 schema 的 reasoning/retry 投影（const/union）、动�
 			editable: ["maxRetries", "initialDelayMs", "maxDelayMs", "jitterRatio"],
 			mode: { value: "normal", choices: ["normal", "always"] },
 		});
+		assert.equal(deep.values.config.nativeAuthMayApply, true);
 		const raw = JSON.stringify(ctx);
 		assert.equal(raw.includes("C2A-KEY-REF-SENTINEL"), false);
 		assert.equal(raw.includes("KEEP-BACKOFF"), false);
@@ -2211,6 +2213,11 @@ test("C2a GET：真实 schema 的 reasoning/retry 投影（const/union）、动�
 		assert.ok(opencode.actions.includes("editProvider"));
 		assert.equal(opencode.actions.includes("deleteProvider"), false);
 		assert.equal(opencode.deleteReason, "provider-builtin");
+		assert.deepEqual(opencode.values.config.reasoning, {
+			value: null,
+			choices: ["off", "minimal", "low", "medium", "high", "xhigh", "max"],
+		});
+		assert.equal(opencode.values.config.nativeAuthMayApply, false);
 	});
 });
 
@@ -2477,7 +2484,7 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
 		async listConfigurableProviders() {
 			return [
-				{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, defaultBaseURL: "https://api.deepseek.com/anthropic", nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
+				{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
 				{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/secret-path" },
 				{ provider: "untrusted-shape", displayName: "Untrusted", settingsNs: "llm-pi-ai", settingsPath: ["providers", "untrusted-shape"], declared: false },
 				...extra,
@@ -2489,7 +2496,7 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		rows: [c2aDeepseekRow(), realPiAiRow(), agentRow()],
 		llm: catalogDirectory([
 			{ provider: "catalog-openai", displayName: "Catalog OpenAI", settingsNs: "llm-pi-ai", settingsPath: ["providers", "catalog-openai"], declared: false, defaultBaseURL: "https://api.openai.example/v1", nativeAuth: { env: ["OPENAI_API_KEY"], oauth: false } },
-			{ provider: "declared-gateway", displayName: "Declared Gateway", settingsNs: "llm-pi-ai", settingsPath: ["providers", "declared-gateway"], declared: true, defaultBaseURL: "https://gateway.example/v1", nativeAuth: { env: [], oauth: false } },
+			{ provider: "declared-route", displayName: "Declared Gateway", settingsNs: "llm-pi-ai", settingsPath: ["providers", "declared-route"], declared: true, defaultBaseURL: "https://gateway.example/v1", nativeAuth: { env: [], oauth: false } },
 			{ provider: "no-endpoint", displayName: "No Endpoint", settingsNs: "llm-pi-ai", settingsPath: ["providers", "no-endpoint"], declared: true },
 		]),
 		runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) },
@@ -2573,8 +2580,8 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		assert.equal(cross.body.fieldErrors[0].code, "destination-not-allowed");
 		assert.equal(settings.rows.find((item) => item.ns === "llm-pi-ai").value.providers["catalog-openai"].baseURL, "https://api.openai.example/v1");
 		assert.equal(Object.hasOwn(settings.rows.find((item) => item.ns === "llm-pi-ai").value.providers["catalog-openai"], "apiKeyEnv"), false);
-		// 真实目录 declared:true 模板：新增 → 刷新 → 删除闭环
-		const declared = refreshed.addTargets.find((t) => t.kind === "catalog" && t.providerId === "declared-gateway");
+		// 真实目录 declared:true 适配器声明自定义路由：新增 → 刷新 → 删除闭环
+		const declared = refreshed.addTargets.find((t) => t.kind === "catalog" && t.providerId === "declared-route");
 		assert.equal(declared.canWrite, true);
 		const addDeclaredBody = modelProviderEnvelope(refreshed, declared, REQUEST_ID(535), 6, "addCatalogProvider", { models: [{ id: "gw-1" }] });
 		const prepDeclared = await call("/dsh-settings/dedicated/v1/models/prepare", { body: addDeclaredBody });
@@ -2582,7 +2589,7 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		const doneDeclared = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...addDeclaredBody, ticket: prepDeclared.body.ticket, confirmation: "strong" } });
 		assert.equal(doneDeclared.status, 200, JSON.stringify(doneDeclared.body));
 		const afterAdd = await modelsContext(call);
-		const declaredTarget = afterAdd.targets.find((t) => t.providerId === "declared-gateway");
+		const declaredTarget = afterAdd.targets.find((t) => t.providerId === "declared-route");
 		assert.equal(declaredTarget.canWrite, true);
 		assert.ok(declaredTarget.actions.includes("deleteProvider"), "declared 实例可按证明删除");
 		assert.equal(declaredTarget.deleteReason, undefined);
@@ -2592,7 +2599,7 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		const doneDelete = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...deleteBody, ticket: prepDelete.body.ticket, confirmation: "strong" } });
 		assert.equal(doneDelete.status, 200, JSON.stringify(doneDelete.body));
 		const afterDelete = settings.rows.find((item) => item.ns === "llm-pi-ai");
-		assert.equal(Object.hasOwn(afterDelete.value.providers, "declared-gateway"), false);
+		assert.equal(Object.hasOwn(afterDelete.value.providers, "declared-route"), false);
 		assert.deepEqual(afterDelete.value.providers["catalog-openai"], {
 			baseURL: "https://api.openai.example/v1",
 			models: [{ id: "gpt-x", name: "GPT X" }],
@@ -2600,7 +2607,7 @@ test("C2a 添加：addCustomProvider 关闭只读；目录模板仅受信默认�
 		assert.equal(afterDelete.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
 	});
 
-	// DeepSeek 目录模板：仅默认端点；不接受 baseURL；无 apiKeyEnv
+	// DeepSeek 真实目录（不含 defaultBaseURL）：采用受信规则内官方默认端点；不接受 baseURL；无 apiKeyEnv
 	await withHarness({
 		rows: [{ ...c2aDeepseekRow(), value: {} }, realPiAiRow(), agentRow()],
 		runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) },
@@ -2783,6 +2790,147 @@ test("C2a deleteProvider：仅配置实例、凭据保留；默认缺失/异常/
 		assert.equal(res.body.fieldErrors[0].code, "provider-in-use");
 		assert.equal(settings.mutateCalls.length, 0);
 		void depRows;
+	});
+});
+
+test("C2a 非法当前值门禁：对象/异常字符串/非法数值/超范围/缺失分支/嵌套隐藏不得进入可编辑与 diff；raw 不回显隐藏对象", async () => {
+	const baseRow = c2aDeepseekRow();
+	const mk = (overrides) => c2aDeepseekRow({ value: { ...baseRow.value, ...overrides } });
+	const cases = [
+		{
+			name: "reasoning-object",
+			row: mk({ reasoningEffort: { secret: "KEEP-REASON-OBJ" } }),
+			check: (cfg, raw) => {
+				assert.equal(raw.includes("KEEP-REASON-OBJ"), false);
+				assert.equal(cfg.reasoning, undefined);
+				assert.equal(cfg.reasoningReason, "reasoning-current-invalid");
+			},
+			change: { reasoning: "low" },
+			expected: { field: "reasoning", code: "reasoning-current-invalid" },
+		},
+		{
+			name: "reasoning-illegal-string",
+			row: mk({ reasoningEffort: "BAD-REASON-STRING" }),
+			check: (cfg, raw) => {
+				assert.equal(raw.includes("BAD-REASON-STRING"), false);
+				assert.equal(cfg.reasoning, undefined);
+				assert.equal(cfg.reasoningReason, "reasoning-current-invalid");
+			},
+			change: { reasoning: "low" },
+			expected: { field: "reasoning", code: "reasoning-current-invalid" },
+		},
+		{
+			name: "retry-maxRetries-object",
+			row: mk({ retryPolicy: { ...baseRow.value.retryPolicy, maxRetries: { secret: "KEEP-RETRY-OBJ" } } }),
+			check: (cfg, raw) => {
+				assert.equal(raw.includes("KEEP-RETRY-OBJ"), false);
+				assert.equal(cfg.retry.editable.includes("maxRetries"), false);
+				assert.equal(cfg.retry.invalid.includes("maxRetries"), true);
+				assert.equal(Object.hasOwn(cfg.retry.values, "maxRetries"), false);
+			},
+			change: { retry: { maxRetries: 2 } },
+			expected: { field: "retry.maxRetries", code: "retry-current-invalid" },
+		},
+		{
+			name: "retry-maxRetries-string",
+			row: mk({ retryPolicy: { ...baseRow.value.retryPolicy, maxRetries: "5" } }),
+			check: (cfg, raw) => {
+				assert.equal(cfg.retry.editable.includes("maxRetries"), false);
+				assert.equal(cfg.retry.invalid.includes("maxRetries"), true);
+			},
+			change: { retry: { maxRetries: 2 } },
+			expected: { field: "retry.maxRetries", code: "retry-current-invalid" },
+		},
+		{
+			name: "retry-maxRetries-out-of-range",
+			row: mk({ retryPolicy: { ...baseRow.value.retryPolicy, maxRetries: 999 } }),
+			check: (cfg, raw) => {
+				assert.equal(cfg.retry.editable.includes("maxRetries"), false);
+				assert.equal(cfg.retry.invalid.includes("maxRetries"), true);
+				assert.equal(Object.hasOwn(cfg.retry.values, "maxRetries"), false);
+			},
+			change: { retry: { maxRetries: 2 } },
+			expected: { field: "retry.maxRetries", code: "retry-current-invalid" },
+		},
+		{
+			name: "retry-maxRetries-nan",
+			row: mk({ retryPolicy: { ...baseRow.value.retryPolicy, maxRetries: Number.NaN } }),
+			check: (cfg, raw) => {
+				assert.equal(cfg.retry.editable.includes("maxRetries"), false);
+				assert.equal(cfg.retry.invalid.includes("maxRetries"), true);
+				assert.equal(raw.includes("NaN"), false);
+			},
+			change: { retry: { maxRetries: 2 } },
+			expected: { field: "retry.maxRetries", code: "retry-current-invalid" },
+		},
+		{
+			name: "retry-backoff-object",
+			row: mk({ retryPolicy: { ...baseRow.value.retryPolicy, backoff: { initialDelayMs: { nested: "KEEP-NESTED" }, maxDelayMs: 10000, jitterRatio: 0.1 } } }),
+			check: (cfg, raw) => {
+				assert.equal(raw.includes("KEEP-NESTED"), false);
+				assert.equal(cfg.retry.editable.includes("initialDelayMs"), false);
+				assert.equal(cfg.retry.invalid.includes("initialDelayMs"), true);
+			},
+			change: { retry: { initialDelayMs: 600 } },
+			expected: { field: "retry.initialDelayMs", code: "retry-current-invalid" },
+		},
+		{
+			name: "retry-policy-invalid-object",
+			row: mk({ retryPolicy: "KEEP-BAD-RETRY-STRING" }),
+			check: (cfg, raw) => {
+				assert.equal(raw.includes("KEEP-BAD-RETRY-STRING"), false);
+				assert.equal(cfg.retry, undefined);
+				assert.equal(cfg.retryReason, "retry-current-invalid");
+			},
+			change: { retry: { initialDelayMs: 600 } },
+			expected: { field: "retry.initialDelayMs", code: "retry-current-invalid" },
+		},
+	];
+	for (const item of cases) {
+		await withHarness({ rows: [item.row, realPiAiRow(), agentRow()] }, async ({ call, settings }) => {
+			const ctx = await modelsContext(call);
+			const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+			item.check(deep.values.config, JSON.stringify(ctx));
+			const res = await call("/dsh-settings/dedicated/v1/models/prepare", {
+				body: modelProviderEnvelope(ctx, deep, REQUEST_ID(517), 3, "editProvider", { changes: item.change }),
+			});
+			assert.equal(res.status, 422, `${item.name}: ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.error, "validation", item.name);
+			const err = res.body.fieldErrors.find((f) => f.field === item.expected.field);
+			assert.ok(err, `${item.name}: ${JSON.stringify(res.body)}`);
+			assert.equal(err.code, item.expected.code, item.name);
+			assert.equal(Object.hasOwn(res.body, "diff"), false, `${item.name}: 不得产出 diff`);
+			assert.equal(settings.mutateCalls.length, 0, item.name);
+		});
+	}
+	// 嵌套隐藏 schema（backoff 隐藏）：整个 retry 只读；提交 422；不产出 diff
+	const nestedHiddenSchema = cloneJson(REAL_PROVIDER_SCHEMA.deepseek);
+	const nRoot = schemaRootOf(nestedHiddenSchema);
+	const nRetry = schemaNodeOf(nestedHiddenSchema, nRoot.dict.retryPolicy);
+	const nBranch = schemaNodeOf(nestedHiddenSchema, nRetry.list[0]);
+	const bNode = schemaNodeOf(nestedHiddenSchema, nBranch.dict.backoff);
+	bNode.meta = { ...bNode.meta, hidden: true };
+	await withHarness({ rows: [c2aDeepseekRow({ schema: nestedHiddenSchema }), realPiAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.deepEqual(deep.values.config.retry, {
+			values: { mode: "normal", maxRetries: 5 },
+			editable: ["maxRetries"],
+			mode: { value: "normal", choices: ["normal", "always"] },
+		}, "嵌套隐藏 backoff 字段不可编辑/不投影，但仍可写的 maxRetries 保持安全标量");
+		assert.equal(deep.values.config.retryReason, undefined);
+		for (const key of ["initialDelayMs", "maxDelayMs", "jitterRatio"]) {
+			assert.equal(deep.values.config.retry.editable.includes(key), false, key);
+			assert.equal(Object.hasOwn(deep.values.config.retry.values, key), false, key);
+		}
+		const res = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: modelProviderEnvelope(ctx, deep, REQUEST_ID(518), 3, "editProvider", { changes: { retry: { initialDelayMs: 600 } } }),
+		});
+		assert.equal(res.status, 422, JSON.stringify(res.body));
+		assert.equal(res.body.fieldErrors[0].field, "retry.initialDelayMs");
+		assert.equal(res.body.fieldErrors[0].code, "retry-unproven");
+		assert.equal(Object.hasOwn(res.body, "diff"), false);
+		assert.equal(settings.mutateCalls.length, 0);
 	});
 });
 

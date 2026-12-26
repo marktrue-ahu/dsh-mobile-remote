@@ -2372,6 +2372,228 @@ void main() {
     expect(tester.takeException(), isNull);
   });
 
+  Map<String, dynamic> c2aConfigVariant({
+    String reasoning = 'high',
+    List<String> reasoningChoices = const ['off', 'low', 'high', 'max'],
+    int maxRetries = 5,
+    String failureReason = 'current-invalid',
+  }) {
+    final base = c2aConfig();
+    final retry = _asMap(base['retry']);
+    return {
+      ...base,
+      'reasoning': {'value': reasoning, 'choices': reasoningChoices},
+      'retry': {
+        ...retry,
+        'values': {
+          ..._asMap(retry['values']),
+          'maxRetries': maxRetries,
+        },
+      },
+    };
+  }
+
+  testWidgets('C2a 409 只保留用户实际修改字段：未编辑的 reasoning/retry 采用新 view 基线，不把旧预填值当草稿', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfigVariant(reasoning: 'high', maxRetries: 5),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    var conflictOnce = true;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      if (conflictOnce) {
+        conflictOnce = false;
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {
+            'ok': false,
+            'error': 'revision-conflict',
+            'latestRevision': 4,
+            'view': _modelsTarget(
+              revision: 4,
+              targetId: 'tgt-models-4',
+              actions: ['editModels', 'editProvider'],
+              config: c2aConfigVariant(reasoning: 'low', maxRetries: 7),
+            ),
+          },
+        );
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-ONLY-BASE',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['provider-config-changed', 'strong-confirmation'],
+        'diff': [
+          {
+            'kind': 'edit',
+            'field': 'apiBase',
+            'before': 'https://api.deepseek.com',
+            'after': 'https://api.deepseek.com/v2',
+            'sameOrigin': true,
+          },
+        ],
+        'revision': 4,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    // 只编辑 baseURL；不触碰预填的 reasoning/retry
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-edit-baseurl')),
+      'https://api.deepseek.com/v2',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已载入最新版本，草稿值保留'), findsOneWidget);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-baseurl')))
+          .controller!
+          .text,
+      'https://api.deepseek.com/v2',
+    );
+    // 未编辑的 reasoning/retry 更新为最新 view 基线，而不是保留旧预填 high/5 作为草稿
+    expect(
+      tester
+          .widget<DropdownButton<String?>>(
+            find.byKey(const ValueKey('dsh-provider-edit-reasoning')),
+          )
+          .value,
+      'low',
+    );
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-edit-retry-maxRetries')))
+          .controller!
+          .text,
+      '7',
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(2));
+    final changes = _asMap(_asMap(source.prepareBodies[1]['payload'])['changes']);
+    expect(changes, {'baseURL': 'https://api.deepseek.com/v2'},
+        reason: '未编辑的预填 reasoning/retry 不得作为草稿提交');
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-config-close')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 409 已编辑 reasoning 不在新 choices：保留草稿但拒绝提交并提示重选', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfigVariant(
+        reasoning: 'high',
+        reasoningChoices: const ['off', 'low', 'high', 'max'],
+      ),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [target]),
+    );
+    var conflictOnce = true;
+    source.onPrepare = (domain, body) async {
+      if ('${body['action'] ?? ''}' != 'editProvider') return null;
+      if (conflictOnce) {
+        conflictOnce = false;
+        throw ApiException(
+          'revision-conflict',
+          status: 409,
+          code: 'revision-conflict',
+          body: {
+            'ok': false,
+            'error': 'revision-conflict',
+            'latestRevision': 4,
+            'view': _modelsTarget(
+              revision: 4,
+              targetId: 'tgt-models-4',
+              actions: ['editModels', 'editProvider'],
+              config: c2aConfigVariant(
+                reasoning: 'low',
+                reasoningChoices: const ['off', 'low', 'high'],
+              ),
+            ),
+          },
+        );
+      }
+      throw StateError('should not prepare with stale reasoning draft');
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit-provider')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-reasoning')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('max').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已载入最新版本，草稿值保留'), findsOneWidget);
+    // 草稿 max 仍保留，但已不在新 choices；再次保存必须本地拒绝、不调用 prepare
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-edit-save')));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('保留的推理等级已不在最新可选范围，请重新选择'),
+      findsOneWidget,
+    );
+    expect(source.prepareBodies, hasLength(1), reason: '无效 reasoning 草稿不得提交');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C2a 添加按钮：无任何可写模板时隐藏并说明，不提供自定义添加入口', (tester) async {
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        addTargets: [
+          {
+            'kind': 'custom',
+            'providerId': '',
+            'name': 'Custom provider',
+            'canWrite': false,
+            'reason': 'custom-provider-disabled',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true, 'custom': false}},
+            'limits': <String, dynamic>{},
+          },
+          {
+            'kind': 'catalog',
+            'providerId': 'no-endpoint',
+            'name': 'No Endpoint',
+            'canWrite': false,
+            'reason': 'default-endpoint-unavailable',
+            'actions': <String>[],
+            'values': {'config': {'sameOriginOnly': true}},
+            'limits': <String, dynamic>{},
+          },
+        ],
+      ),
+    );
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-models-add-provider')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-models-add-unavailable')), findsOneWidget);
+    expect(
+      find.textContaining('当前没有可安全添加的模型提供商模板'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('C2a 英文/320dp/2.0x/深色：添加/编辑/删除与确认弹层、只读原因均无溢出', (tester) async {
     final target = _modelsTarget(
       actions: ['editModels', 'editProvider', 'deleteProvider'],
