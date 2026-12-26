@@ -1721,6 +1721,82 @@ test("权限候选语义变化（同名变权）：choices/stateDigest 绑定 sa
 	});
 });
 
+test("storedDefaultId 投影门禁：身份不可信/代际歧义/隐藏或非普通 schema/服务 forbidden 均不返回；正向仍显示已存与生效", async () => {
+	const hiddenAgentSchema = schemaEnvelope({ 1: { type: "object", meta: {}, dict: { selectedDefault: 2 } }, 2: { type: "string", meta: { hidden: true } } }, 1);
+	const secretAgentSchema = schemaEnvelope({ 1: { type: "object", meta: {}, dict: { selectedDefault: 2 } }, 2: { type: "string", meta: { role: "secret" } } }, 1);
+	const hiddenPermSchema = schemaEnvelope({ 1: { type: "object", meta: {}, dict: { defaultPreset: 2 } }, 2: { type: "string", meta: { hidden: true } } }, 1);
+	const secretPermSchema = schemaEnvelope({ 1: { type: "object", meta: {}, dict: { defaultPreset: 2 } }, 2: { type: "string", meta: { role: "secret" } } }, 1);
+	const assertNoAgentStoredLeak = async (opts, sentinel, expectedReason) => {
+		await withHarness(opts.harness, async ({ call, settings }) => {
+			if (opts.permissionService) opts.provide?.set("permissionPresets", opts.permissionService);
+			const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+			assert.equal(res.status, 200, JSON.stringify(res.body));
+			const target = res.body.agentDefault;
+			assert.equal(target.canWrite, false, expectedReason);
+			assert.equal(target.reason, expectedReason);
+			assert.equal(target.values.storedDefaultId, null, `${expectedReason}: 不得投影 storedDefaultId`);
+			assert.equal(res.raw.includes(sentinel), false, `${expectedReason}: 原始响应不得出现 stored 哨兵`);
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	};
+	const badAgentEntries = basePatchEntries.map((entry) => entry.id === "agent-preset-registry" ? { ...entry, name: "@evil/agent-preset-registry" } : entry);
+	// Agent 身份不可信
+	await assertNoAgentStoredLeak({ harness: { rows: [deepseekRow(), piAiRow(), agentRow("SENTINEL-agent-identity")], configEditor: configEditorFixture(badAgentEntries) } }, "SENTINEL-agent-identity", "write-identity-unproven");
+	// Agent 代际歧义（双 row）
+	await assertNoAgentStoredLeak({
+		harness: {
+			rows: [deepseekRow(), piAiRow(), agentRow("SENTINEL-agent-generation"), { ...agentRow(), ns: "agent-presets" }],
+			configEditor: configEditorFixture(basePatchEntries),
+		},
+	}, "SENTINEL-agent-generation", "agent-preset-generation-ambiguous");
+	// Agent 隐藏 schema / 非普通 role
+	await assertNoAgentStoredLeak({ harness: { rows: [deepseekRow(), piAiRow(), { ...agentRow("SENTINEL-agent-hidden"), schema: hiddenAgentSchema }] } }, "SENTINEL-agent-hidden", "schema-unverified");
+	await assertNoAgentStoredLeak({ harness: { rows: [deepseekRow(), piAiRow(), { ...agentRow("SENTINEL-agent-secret"), schema: secretAgentSchema }] } }, "SENTINEL-agent-secret", "schema-unverified");
+	// Agent 服务 forbidden
+	await assertNoAgentStoredLeak({
+		harness: {
+			rows: [deepseekRow(), piAiRow(), agentRow("SENTINEL-agent-forbidden")],
+			agentPresets: { async list() { throw Object.assign(new Error("owner only"), { code: "owner-required" }); }, async remoteExportList() { throw Object.assign(new Error("owner only"), { code: "owner-required" }); }, get defaultId() { return "SENTINEL-agent-forbidden"; }, async compositionInventory() { return []; } },
+		},
+	}, "SENTINEL-agent-forbidden", "agent-presets-forbidden");
+	// 权限侧：身份不可信 / 隐藏 / 非普通 schema / forbidden
+	for (const [label, row, configEditor, permissionPresets, reason] of [
+		["permission-identity", permissionRow("SENTINEL-perm-identity"), configEditorFixture(permissionEntries().map((entry) => entry.id === "permission" ? { ...entry, name: "@evil/permission-presets" } : entry)), null, "write-identity-unproven"],
+		["permission-hidden", { ...permissionRow("SENTINEL-perm-hidden"), schema: hiddenPermSchema }, configEditorFixture(permissionEntries()), null, "schema-unverified"],
+		["permission-secret", { ...permissionRow("SENTINEL-perm-secret"), schema: secretPermSchema }, configEditorFixture(permissionEntries()), null, "schema-unverified"],
+		["permission-forbidden", permissionRow("SENTINEL-perm-forbidden"), configEditorFixture(permissionEntries()), { get defaultPreset() { return "workspace-write"; }, async catalog() { throw Object.assign(new Error("x"), { code: "owner-required" }); }, resolve() { return PERMISSION_SPECS["workspace-write"]; } }, "permission-presets-forbidden"],
+	]) {
+		await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), row], configEditor }, async ({ call, settings, provided }) => {
+			provided.set("permissionPresets", permissionPresets ?? permissionService());
+			const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+			const target = res.body.permissionDefault;
+			assert.equal(target.canWrite, false, label);
+			assert.equal(target.reason, reason, label);
+			assert.equal(target.values.storedDefaultId, null, `${label}: 不得投影 storedDefaultId`);
+			assert.equal(res.raw.includes("SENTINEL-perm-"), false, `${label}: 原始响应不得出现 stored 哨兵`);
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	// 正向：身份/代际/普通 schema/服务/形状/一致全部成立且可写时，Agent 与权限均显示已存与生效
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow("custom-review")] }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.agentDefault.canWrite, true);
+		assert.equal(res.body.agentDefault.values.effectiveDefaultId, "custom-review");
+		assert.equal(res.body.agentDefault.values.storedDefaultId, "custom-review");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow("workspace-write")], configEditor: configEditorFixture(permissionEntries()) }, async ({ call, settings, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.permissionDefault.canWrite, true);
+		assert.equal(res.body.permissionDefault.values.effectiveDefaultId, "workspace-write");
+		assert.equal(res.body.permissionDefault.values.storedDefaultId, "workspace-write");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
 test("Creator：仅当 cordis 可用、resolve/mount 与 agents.create 能力齐备时可用；不自动新建/发送", async () => {
 	const entries = configEditorFixture(permissionEntries());
 	const rows = [deepseekRow(), piAiRow(), agentRow(), permissionRow()];

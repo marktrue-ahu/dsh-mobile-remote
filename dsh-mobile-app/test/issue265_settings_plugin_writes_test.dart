@@ -56,6 +56,7 @@ class _FakeActions {
   final entryCalls = <(String, bool, bool?, bool?)>[];
   final bundleCalls = <(String, bool)>[];
   bool overridden = false;
+  Object? toggleEntryError;
   PluginOperation get _running => const PluginOperation(
     opId: 'op-1',
     action: 'toggle',
@@ -87,6 +88,7 @@ class _FakeActions {
     },
     toggleEntry: (id, enabled, {expectedEnabled, confirm}) async {
       entryCalls.add((id, enabled, expectedEnabled, confirm));
+      if (toggleEntryError != null) throw toggleEntryError!;
       return _running;
     },
     restartHost: () async => 'respawn',
@@ -463,6 +465,7 @@ void main() {
     };
     var mode = '503';
     var getCount = 0;
+    var targetLoads = 0;
     final mutates = <Map<String, dynamic>>[];
     final api = Api(
       client: MockClient((request) async {
@@ -506,6 +509,7 @@ void main() {
     for (final item in ['503', 'network']) {
       mode = item;
       getCount = 0;
+      targetLoads = 0;
       mutates.clear();
       await tester.pumpWidget(
         MaterialApp(
@@ -515,7 +519,10 @@ void main() {
             store: store,
             loader: () async => _inventory([_entryPlugin()]),
             officialCardsLoader: () async => _copy(cards),
-            officialTargetsLoader: () async => _copy(targets),
+            officialTargetsLoader: () async {
+              targetLoads += 1;
+              return _copy(targets);
+            },
           ),
         ),
       );
@@ -555,7 +562,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(mutates, hasLength(1), reason: '$item 不自动重试');
       expect(getCount, before, reason: '$item 不重复回读/重试');
-      await tester.tap(find.byKey(const ValueKey('plugin-official-edit-refresh')));
+      if (item == '503') {
+        // 未知后点取消也必须触发父级刷新回读，不丢未决状态
+        await tester.tap(find.byKey(const ValueKey('plugin-official-edit-cancel')));
+      } else {
+        await tester.tap(find.byKey(const ValueKey('plugin-official-edit-refresh')));
+      }
       await tester.pumpAndSettle();
       expect(
         find.byKey(const ValueKey('plugin-official-edit-dialog')),
@@ -564,6 +576,11 @@ void main() {
       expect(
         find.byKey(const ValueKey('plugin-official-card-dialog')),
         findsOneWidget,
+      );
+      expect(
+        targetLoads,
+        greaterThanOrEqualTo(2),
+        reason: '$item 未知取消/刷新后父级必须重新读取目标',
       );
       await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
       await tester.pumpAndSettle();
@@ -710,5 +727,89 @@ void main() {
     );
     expect(banner, findsOneWidget);
     expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('entry 启停新错误码中英文化，状态类错误后自动刷新清单', (tester) async {
+    final fake = _FakeActions()
+      ..toggleEntryError = ApiException(
+        'entry-state-changed',
+        status: 409,
+        code: 'entry-state-changed',
+      );
+    final store = await _store(
+      Api(client: MockClient((_) async => _json({'error': 'not-found'}, status: 404))),
+    );
+    var loads = 0;
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.light(),
+        home: PluginInventoryScreen(
+          store: store,
+          actions: fake.actions,
+          refreshAll: () async {},
+          loader: () async {
+            loads += 1;
+            return _inventory([_entryPlugin()]);
+          },
+          officialCardsLoader: () async => {'ok': true, 'available': true, 'cards': <dynamic>[]},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(loads, 1);
+    await tester.tap(find.text('dsh-entry-a'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DshSwitch));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '停用'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    final message = find.textContaining('条目状态已变化，请刷新清单后重试');
+    await tester.scrollUntilVisible(
+      message,
+      -150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(message, findsOneWidget);
+    expect(find.textContaining('entry-state-changed'), findsNothing);
+    expect(loads, 2, reason: 'entry 状态错误后必须刷新清单');
+    expect(tester.takeException(), isNull);
+
+    const codes = [
+      'entry-bundle-managed',
+      'entry-ambiguous',
+      'entry-identity-mismatch',
+      'entry-state-mismatch',
+      'entry-state-changed',
+      'entry-state-unchanged',
+      'entry-toggle-in-progress',
+      'entry-toggle-unavailable',
+      'confirmation-required',
+      'invalid-entry-id',
+      'invalid-entry-enabled',
+      'invalid-expected-enabled',
+      'invalid-confirm',
+      'invalid-body',
+      'unknown-field',
+      'plugin-entry-not-found',
+    ];
+    final cjk = RegExp(r'[\u4e00-\u9fff]');
+    for (final code in codes) {
+      L10n.lang = 'zh';
+      final zh = pluginOperationErrorText(code);
+      expect(zh, isNotEmpty, reason: code);
+      expect(zh, isNot(code), reason: '$code 必须中文化');
+      L10n.lang = 'en';
+      final en = pluginOperationErrorText(code);
+      expect(en, isNotEmpty, reason: code);
+      expect(en, isNot(code), reason: '$code 必须英文化');
+      expect(cjk.hasMatch(en), isFalse, reason: '$code 英文文案不得含中文');
+      expect(en, isNot(zh), reason: '$code 中英文案不同');
+    }
+    L10n.lang = 'zh';
   });
 }

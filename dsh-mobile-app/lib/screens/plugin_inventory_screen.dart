@@ -242,6 +242,51 @@ String pluginOperationErrorText(String code) {
       'The profile must be stopped first',
     ),
     'bundle-in-use' => L10n.t('插件正在使用中', 'The plugin is in use'),
+    'plugin-entry-not-found' => L10n.t(
+      '配置条目不存在或已移除，请刷新清单',
+      'The configured entry was not found; refresh the list',
+    ),
+    'entry-bundle-managed' => L10n.t(
+      '该配置条目由插件包管理，不能单独启停',
+      'This configured entry is managed by a bundle and cannot be toggled separately',
+    ),
+    'entry-ambiguous' => L10n.t(
+      '条目存在歧义匹配，无法安全启停；请刷新清单',
+      'The entry matches ambiguously and cannot be toggled safely; refresh the list',
+    ),
+    'entry-identity-mismatch' => L10n.t(
+      '条目身份与运行态不一致，已拒绝启停；请刷新清单',
+      'Entry identity no longer matches the runtime; refresh the list',
+    ),
+    'entry-state-mismatch' => L10n.t(
+      '条目运行态与配置状态不一致，已拒绝启停；请刷新清单',
+      'Entry runtime state and configured state differ; refresh the list',
+    ),
+    'entry-state-changed' => L10n.t(
+      '条目状态已变化，请刷新清单后重试',
+      'The entry state changed; refresh the list and try again',
+    ),
+    'entry-state-unchanged' => L10n.t(
+      '条目已是目标状态，无需操作',
+      'The entry is already in the requested state',
+    ),
+    'entry-toggle-in-progress' => L10n.t(
+      '该条目已有启停操作进行中，请等待完成',
+      'A toggle is already running for this entry; wait for it to finish',
+    ),
+    'entry-toggle-unavailable' => L10n.t(
+      '当前电脑端无法单独启停该条目',
+      'This entry cannot be toggled separately on the desktop',
+    ),
+    'confirmation-required' => L10n.t(
+      '需要先确认启用或停用操作',
+      'Confirm the enable or disable action first',
+    ),
+    'invalid-entry-id' => L10n.t('条目 ID 无效', 'Invalid entry ID'),
+    'invalid-entry-enabled' => L10n.t('启停目标状态无效', 'Invalid enable/disable state'),
+    'invalid-expected-enabled' => L10n.t('期望状态参数无效', 'Invalid expected state'),
+    'invalid-confirm' => L10n.t('确认参数无效', 'Invalid confirmation'),
+    'invalid-body' || 'unknown-field' => L10n.t('请求参数无效', 'Invalid request'),
     'plugin-install-failed' ||
     'plugin-update-failed' => L10n.t('操作失败', 'Operation failed'),
     _ => key.isEmpty ? L10n.t('操作失败', 'Operation failed') : key,
@@ -630,6 +675,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                                 onPressed: () async {
                                   final changed = await showDialog<Object?>(
                                     context: dialogContext,
+                                    barrierDismissible: false,
                                     builder: (_) => _OfficialFieldEditDialog(
                                       api: widget.store.api,
                                       target: field,
@@ -998,8 +1044,22 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
       if (!mounted) return;
       final code = e is ApiException ? (e.code ?? '') : '';
       setState(() => _actionError = pluginOperationErrorText(code));
+      if (_entryRefreshErrorCodes.contains(code)) {
+        unawaited(_refresh());
+        unawaited((widget.refreshAll ?? widget.store.refreshAll)());
+      }
     }
   }
+
+  static const _entryRefreshErrorCodes = <String>{
+    'entry-bundle-managed',
+    'entry-ambiguous',
+    'entry-identity-mismatch',
+    'entry-state-mismatch',
+    'entry-state-changed',
+    'entry-toggle-unavailable',
+    'plugin-entry-not-found',
+  };
 
   void _watchOperation(PluginOperation operation) {
     _operationTimer?.cancel();
@@ -2899,7 +2959,9 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
       actions: [
         TextButton(
           key: const ValueKey('plugin-official-edit-cancel'),
-          onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+          onPressed: _busy
+              ? null
+              : () => Navigator.of(context).pop(_unknown ? 'refresh' : false),
           child: Text(L10n.t('取消', 'Cancel')),
         ),
         FilledButton(

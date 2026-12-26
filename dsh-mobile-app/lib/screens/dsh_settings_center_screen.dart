@@ -2141,6 +2141,31 @@ String _permissionApprovalLabel(String raw) => switch (raw) {
   _ => raw,
 };
 
+String _readOnlyAgentReason(Map<String, dynamic>? target) {
+  final reason = '${target?['reason'] ?? ''}';
+  return switch (reason) {
+    'agent-presets-forbidden' =>
+      L10n.t('当前连接无权读取 Agent 预设，当前只读。', 'This connection cannot read Agent presets; read-only.'),
+    'agent-preset-generation-ambiguous' =>
+      L10n.t('电脑端 Agent 预设注册代际不明确，当前只读。', 'The Agent preset generation on the desktop is ambiguous; read-only.'),
+    'write-identity-unproven' =>
+      L10n.t('无法证明默认 Agent 预设的来源与身份，当前只读。', 'The source and identity of the default Agent preset cannot be proven; read-only.'),
+    'schema-unverified' =>
+      L10n.t('默认 Agent 预设 schema 未通过验证，当前只读。', 'The default Agent preset schema could not be verified; read-only.'),
+    'settings-unavailable' =>
+      L10n.t('电脑端设置服务不可用，当前只读。', 'The desktop settings service is unavailable; read-only.'),
+    'settings-not-writable' || 'capability-unavailable' || 'audit-unavailable' =>
+      L10n.t('电脑端暂不可写（只读或审计不可用），当前只读。', 'Writing is unavailable (read-only or audit unavailable).'),
+    'agent-presets-unavailable' =>
+      L10n.t('电脑端 Agent 预设服务不可用，当前只读。', 'The Agent preset service is unavailable; read-only.'),
+    'default-effective-unproven' =>
+      L10n.t('无法证明当前默认 Agent 预设，当前只读。', 'The effective default Agent preset cannot be proven; read-only.'),
+    'default-preset-unavailable' =>
+      L10n.t('默认 Agent 预设不可用，当前只读。', 'The default Agent preset is unavailable; read-only.'),
+    _ => L10n.t('当前无法安全修改默认 Agent 预设，保持只读。', 'The default Agent preset cannot be safely changed; read-only.'),
+  };
+}
+
 String _readOnlyPermissionReason(Map<String, dynamic>? target) {
   final reason = '${target?['reason'] ?? ''}';
   return switch (reason) {
@@ -3536,6 +3561,22 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               ),
             ),
           const SizedBox(height: 6),
+          if (!canSetDefault &&
+              _agentTarget != null &&
+              '${_agentTarget?['reason'] ?? ''}'.isNotEmpty &&
+              '${_agentTarget?['reason'] ?? ''}' != 'read-only-this-version')
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+              child: Text(
+                _readOnlyAgentReason(_agentTarget),
+                key: const ValueKey('dsh-agent-default-readonly'),
+                style: TextStyle(
+                  fontSize: 11.5,
+                  height: 1.4,
+                  color: DshColors.ink2(context),
+                ),
+              ),
+            ),
           if (permissionVisible) _buildPermissionCard(context, permissionTarget),
           if (_data == null && _errorKind != null)
             const SizedBox.shrink()
@@ -3584,7 +3625,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     final canSetPermission = _canSetPermission;
     final effective = _effectivePermissionId();
     final stored = _storedPermissionId();
-    final storedNote = stored != null && stored != effective
+    final storedNote = stored != null
         ? L10n.t(
             '已存：$stored（生效：$effective）',
             'Stored: $stored (effective: $effective)',
