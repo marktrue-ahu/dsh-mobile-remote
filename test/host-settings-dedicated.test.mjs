@@ -1041,8 +1041,38 @@ test("Agent 权限拒绝/当前默认损坏/候选漂移：只读或拒绝，零
 		agentPresets: { async list() { const e = new Error("owner only"); e.code = "owner-required"; throw e; }, async remoteExportList() { const e = new Error("owner only"); e.code = "owner-required"; throw e; }, defaultId: "standard", async compositionInventory() { return []; } },
 	}, async ({ call }) => {
 		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
-		assert.equal(res.status, 403);
-		assert.equal(res.body.error, "agent-presets-forbidden");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "agent-presets-forbidden");
+		assert.equal(res.body.creator.available, false);
+		assert.equal(res.body.creator.reason, "agent-presets-forbidden");
+		assert.equal(res.body.permissionDefault.canWrite, false);
+		assert.equal(res.body.permissionDefault.reason, "permission-presets-unavailable");
+	});
+	// 权限预设可写而 Agent roster 权限拒绝时，权限目标仍独立可写
+	const independentRows = [deepseekRow(), piAiRow(), agentRow("standard", 2), permissionRow()];
+	const independentEditor = configEditorFixture(permissionEntries());
+	const independentPresets = {
+		async list() { throw Object.assign(new Error("owner only"), { code: "owner-required" }); },
+		async remoteExportList() { throw Object.assign(new Error("owner only"), { code: "owner-required" }); },
+		defaultId: "standard",
+		async compositionInventory() { return []; },
+	};
+	await withHarness({ rows: independentRows, configEditor: independentEditor, agentPresets: independentPresets }, async ({ call, settings, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.agentDefault.canWrite, false);
+		assert.equal(res.body.agentDefault.reason, "agent-presets-forbidden");
+		assert.equal(res.body.permissionDefault.canWrite, true);
+		const body = genericBody(res.body, res.body.permissionDefault, 4, REQUEST_ID(215), "setPermissionDefault", { choiceId: "read-only" });
+		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const done = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.equal(settings.mutateCalls[0].ns, "permission");
 	});
 	await withHarness({ rows: [agentRow("broken-one", 2)] }, async ({ call, settings }) => {
 		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
@@ -1248,7 +1278,7 @@ test("Agent 代际/effective 证明：双注册、plain list 回退、selectedDe
 	});
 });
 
-test("Agent 权限分类：owner-only/forbidden/unauthorized/permission-denied/access-denied/not-authorized/401/403 均 403 不降级只读", async () => {
+test("Agent 权限分类：owner-only/forbidden/unauthorized/permission-denied/access-denied/not-authorized/401/403 均只读 agent-presets-forbidden，不降级通用 unavailable", async () => {
 	const variants = [
 		() => Object.assign(new Error("x"), { code: "owner-only" }),
 		() => Object.assign(new Error("x"), { code: "owner-required" }),
@@ -1272,9 +1302,12 @@ test("Agent 权限分类：owner-only/forbidden/unauthorized/permission-denied/a
 				async compositionInventory() { return []; },
 			});
 			const res = await call("/dsh-settings/dedicated/v1/agent-presets");
-			assert.equal(res.status, 403, `${String(make())} → ${JSON.stringify(res.body)}`);
-			assert.equal(res.body.error, "agent-presets-forbidden");
-			assert.equal(res.body.agentDefault, undefined, "权限错误不得降级 200 只读目标");
+			assert.equal(res.status, 200, `${String(make())} → ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.agentDefault.canWrite, false);
+			assert.equal(res.body.agentDefault.reason, "agent-presets-forbidden", "权限错误必须保留明确 forbidden 只读原因，不降级通用 unavailable/unsupported");
+			assert.equal(Object.hasOwn(res.body.agentDefault, "targetId"), false);
+			assert.equal(res.body.creator.available, false);
+			assert.equal(res.body.creator.reason, "agent-presets-forbidden");
 		}
 		assert.equal(settings.mutateCalls.length, 0);
 	});
@@ -1461,7 +1494,16 @@ const permissionRow = (stored, revision = 4) => ({
 	secrets: [],
 });
 const permissionEntries = () => [...basePatchEntries, { id: "permission", name: "@deepseek-ai/dsh-permission-presets" }];
+const PERMISSION_SPECS = {
+	"read-only": { sandbox: "read-only", approval: "ask", name: "只读", description: "只读沙箱" },
+	"workspace-write": { sandbox: "workspace-write", approval: "ask", name: "工作区写入" },
+	"danger-full-access": { sandbox: "danger-full-access", approval: "never", name: "完全访问" },
+};
 const permissionService = (overrides = {}) => ({
+	get defaultPreset() {
+		if (Object.hasOwn(overrides, "getter")) return overrides.getter;
+		return overrides.catalog?.defaultPreset ?? "workspace-write";
+	},
 	async catalog() {
 		return overrides.catalog ?? {
 			defaultOptions: [
@@ -1473,7 +1515,12 @@ const permissionService = (overrides = {}) => ({
 			options: [],
 		};
 	},
-	defaultSettings() { return overrides.settings ?? { defaultPreset: "workspace-write" }; },
+	resolve(name) {
+		if (overrides.resolve) return overrides.resolve(name);
+		const spec = PERMISSION_SPECS[name];
+		if (!spec) throw new Error(`unknown preset ${name}`);
+		return spec;
+	},
 });
 const genericBody = (eyebrow, target, revision, requestId, action, payload) => ({
 	targetId: target.targetId,
@@ -1492,6 +1539,7 @@ test("permission.defaultPreset：独立目标/动作/审计；value:{} + 服务�
 	}, async ({ call, settings, provided, profileDir }) => {
 		const effective = () => settings.rows.find((r) => r.ns === "permission")?.value?.defaultPreset ?? "workspace-write";
 		provided.set("permissionPresets", {
+			get defaultPreset() { return effective(); },
 			async catalog() {
 				return {
 					defaultOptions: [
@@ -1503,7 +1551,11 @@ test("permission.defaultPreset：独立目标/动作/审计；value:{} + 服务�
 					options: [],
 				};
 			},
-			defaultSettings() { return { defaultPreset: effective() }; },
+			resolve(name) {
+				const spec = PERMISSION_SPECS[name];
+				if (!spec) throw new Error(`unknown preset ${name}`);
+				return spec;
+			},
 		});
 		const ctx = await agentContext(call);
 		assert.equal(ctx.agentDefault.canWrite, true);
@@ -1513,7 +1565,16 @@ test("permission.defaultPreset：独立目标/动作/审计；value:{} + 服务�
 		assert.equal(ctx.permissionDefault.revision, 4);
 		assert.equal(ctx.permissionDefault.actions[0], "setPermissionDefault");
 		assert.equal(ctx.permissionDefault.values.defaultId, "workspace-write");
+		assert.equal(ctx.permissionDefault.values.effectiveDefaultId, "workspace-write");
+		assert.equal(ctx.permissionDefault.values.storedDefaultId, null);
 		assert.deepEqual(ctx.permissionDefault.choices.map((c) => c.choiceId), ["read-only", "workspace-write", "danger-full-access"]);
+		assert.deepEqual(ctx.permissionDefault.choices.map((c) => [c.sandbox, c.approval]), [
+			["read-only", "ask"],
+			["workspace-write", "ask"],
+			["danger-full-access", "never"],
+		]);
+		assert.equal(ctx.agentDefault.values.effectiveDefaultId, "standard");
+		assert.equal(ctx.agentDefault.values.storedDefaultId, null);
 		assert.equal(ctx.creator.available, false);
 		// 跨动作/跨目标：权限 target 用 setAgentDefault，或 Agent target 用 setPermissionDefault，均拒绝零写
 		const cross1 = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", {
@@ -1542,7 +1603,14 @@ test("permission.defaultPreset：独立目标/动作/审计；value:{} + 服务�
 		const body = genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(204), "setPermissionDefault", { choiceId: "danger-full-access" });
 		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
 		assert.equal(prep.status, 200, JSON.stringify(prep.body));
-		assert.deepEqual(prep.body.diff, [{ kind: "edit", field: "defaultPreset", before: "workspace-write", after: "danger-full-access" }]);
+		assert.deepEqual(prep.body.diff, [{
+			kind: "edit",
+			field: "defaultPreset",
+			before: "workspace-write",
+			after: "danger-full-access",
+			beforeEffect: { sandbox: "workspace-write", approval: "ask" },
+			afterEffect: { sandbox: "danger-full-access", approval: "never" },
+		}]);
 		assert.equal(settings.mutateCalls.length, 0);
 		const done = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(done.status, 200, JSON.stringify(done.body));
@@ -1578,13 +1646,16 @@ test("permission.defaultPreset 负例：显式不一致/非字符串/服务畸�
 			assert.equal(settings.mutateCalls.length, 0);
 		});
 	}
-	// 服务 catalog/defaultSettings 不一致、duplicate/空选项、defaultPreset 非法 → permission-presets-unavailable
+	// 公开 getter 与 catalog().defaultPreset 不一致/缺 getter/缺 resolve/duplicate/空选项/非法 defaultPreset → unavailable
 	const badServices = [
-		permissionService({ settings: { defaultPreset: "read-only" } }),
-		{ async catalog() { return { defaultOptions: [], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
-		{ async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }, { value: "workspace-write", name: "dup" }], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
-		{ async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
-		{ async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "custom" }; }, defaultSettings() { return { defaultPreset: "custom" }; } },
+		permissionService({ getter: "read-only" }),
+		{ async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }], defaultPreset: "workspace-write" }; }, resolve() { return PERMISSION_SPECS["workspace-write"]; } },
+		{ get defaultPreset() { return "workspace-write"; }, async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }], defaultPreset: "workspace-write" }; } },
+		{ get defaultPreset() { return "workspace-write"; }, async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }], defaultPreset: "workspace-write" }; }, resolve() { return { sandbox: "workspace-write" }; } },
+		{ get defaultPreset() { return "workspace-write"; }, async catalog() { return { defaultOptions: [], defaultPreset: "workspace-write" }; }, resolve() { return PERMISSION_SPECS["workspace-write"]; } },
+		{ get defaultPreset() { return "workspace-write"; }, async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }, { value: "workspace-write", name: "dup" }], defaultPreset: "workspace-write" }; }, resolve() { return PERMISSION_SPECS["workspace-write"]; } },
+		{ get defaultPreset() { return "workspace-write"; }, async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "workspace-write" }; }, resolve() { return PERMISSION_SPECS["read-only"]; } },
+		{ get defaultPreset() { return "custom"; }, async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "custom" }; }, resolve() { return PERMISSION_SPECS["read-only"]; } },
 	];
 	for (const service of badServices) {
 		await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: entry }, async ({ call, settings, provided }) => {
@@ -1599,7 +1670,7 @@ test("permission.defaultPreset 负例：显式不一致/非字符串/服务畸�
 	}
 	// 权限错误只读，不使整个 Agent 默认 GET 403；agent 仍可写
 	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: entry }, async ({ call, provided }) => {
-		provided.set("permissionPresets", { async catalog() { throw Object.assign(new Error("x"), { code: "owner-required" }); }, defaultSettings() { return { defaultPreset: "workspace-write" }; } });
+		provided.set("permissionPresets", { get defaultPreset() { return "workspace-write"; }, async catalog() { throw Object.assign(new Error("x"), { code: "owner-required" }); }, resolve() { return PERMISSION_SPECS["workspace-write"]; } });
 		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
 		assert.equal(res.status, 200, JSON.stringify(res.body));
 		assert.equal(res.body.permissionDefault.reason, "permission-presets-forbidden");
@@ -1617,6 +1688,36 @@ test("permission.defaultPreset 负例：显式不一致/非字符串/服务畸�
 		provided.set("permissionPresets", permissionService());
 		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
 		assert.equal(res.body.permissionDefault.reason, "schema-unverified");
+	});
+});
+
+test("权限候选语义变化（同名变权）：choices/stateDigest 绑定 sandbox/approval，旧目标 409 target-changed 零写", async () => {
+	let approval = "ask";
+	const specs = {
+		"workspace-write": { sandbox: "workspace-write", approval: "ask", name: "工作区写入" },
+		"read-only": { sandbox: "read-only", approval: "never", name: "只读" },
+	};
+	const service = {
+		get defaultPreset() { return "workspace-write"; },
+		async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "工作区写入" }, { value: "read-only", name: "只读" }], defaultPreset: "workspace-write" }; },
+		resolve(name) { const base = specs[name]; return { ...base, approval: name === "workspace-write" ? approval : base.approval }; },
+	};
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: configEditorFixture(permissionEntries()) }, async ({ call, settings, provided }) => {
+		provided.set("permissionPresets", service);
+		const ctx = await agentContext(call);
+		assert.equal(ctx.permissionDefault.canWrite, true);
+		assert.deepEqual(ctx.permissionDefault.choices.find((c) => c.choiceId === "workspace-write"), {
+			choiceId: "workspace-write", label: "工作区写入", sandbox: "workspace-write", approval: "ask", disabled: false,
+		});
+		approval = "never";
+		const body = genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(210), "setPermissionDefault", { choiceId: "read-only" });
+		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
+		assert.equal(prep.status, 409, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "target-changed");
+		const fresh = await agentContext(call);
+		assert.equal(fresh.permissionDefault.canWrite, true);
+		assert.equal(fresh.permissionDefault.choices.find((c) => c.choiceId === "workspace-write").approval, "never");
+		assert.equal(settings.mutateCalls.length, 0);
 	});
 });
 
@@ -1847,20 +1948,25 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 		name: entry.id === "web-search-deepseek" ? "@evil/fake-web-search" : entry.name,
 		source: entry.id === "action-cards" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
 	})));
-	await withHarness({ rows: officialRows(), configEditor: badEditor, startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] }, async ({ call }) => {
+	const leakRows = officialRows().map((row) => row.ns === "web-search-deepseek"
+		? { ...row, value: { ...row.value, model: "SENTINEL-model-LEAK-123" } }
+		: row);
+	await withHarness({ rows: leakRows, configEditor: badEditor, startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] }, async ({ call }) => {
 		const ctx = await officialContext(call);
 		for (const t of ctx.targets.filter((x) => x.cardId === "web-search")) {
 			assert.equal(t.canWrite, false);
 			assert.equal(t.reason, "write-identity-unproven");
 			assert.equal(Object.hasOwn(t, "targetId"), false);
+			assert.equal(t.value, null, "身份未证明时不得投影当前值");
 		}
+		assert.equal(ctx.raw.includes("SENTINEL-model-LEAK-123"), false, "只读未证明目标不得泄漏当前值");
 		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 4);
 	});
 	// 坏当前值/隐藏字段/缺行 → 分别只读
 	const hiddenWebSchema = webSearchSchema();
 	hiddenWebSchema.refs[2].meta = { hidden: true };
 	const badRows = officialRows().map((row) => {
-		if (row.ns === "web-search-deepseek") return { ...row, schema: hiddenWebSchema, value: { ...row.value, model: "bad model/../x" } };
+		if (row.ns === "web-search-deepseek") return { ...row, schema: hiddenWebSchema, value: { ...row.value, model: "SENTINEL-hidden-LEAK-456" } };
 		if (row.ns === "subagent") return { ...row, value: { maxDepth: "not-number", maxActiveSubagents: 8 } };
 		return row;
 	}).filter((row) => row.ns !== "agent-loop");
@@ -1872,6 +1978,8 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 		const ctx = await officialContext(call);
 		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
 		assert.equal(byId["web-search:model"].reason, "schema-unverified");
+		assert.equal(byId["web-search:model"].value, null, "schema 未证明时不得投影当前值");
+		assert.equal(ctx.raw.includes("SENTINEL-hidden-LEAK-456"), false, "隐藏 schema 目标不得泄漏当前值");
 		assert.equal(byId["web-search:maxTokens"].canWrite, true);
 		assert.equal(byId["subagent:maxDepth"].reason, "field-unavailable");
 		assert.equal(byId["subagent:maxActiveSubagents"].canWrite, true);
@@ -1905,6 +2013,12 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 		const missing = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: { targetId: "not-a-token-000000", epoch: ctx.epoch, policyVersion: DEDICATED_SETTINGS_POLICY_VERSION, expectedRevision: 7, requestId: REQUEST_ID(351), action: "setOfficialCardField", payload: { value: 1 } } });
 		assert.equal(missing.status, 409);
 		assert.equal(missing.body.error, "target-changed");
+		const modelTarget = ctx.targets.find((t) => t.fieldId === "web-search:model");
+		for (const badModel of ["https://evil.example/model", "org/../escape", "a..b"]) {
+			const bad = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, modelTarget, modelTarget.revision, REQUEST_ID(354), "setOfficialCardField", { value: badModel }) });
+			assert.equal(bad.status, 422, badModel);
+			assert.equal(bad.body.fieldErrors[0].code, "invalid-value", badModel);
+		}
 		const target = ctx.targets.find((t) => t.fieldId === "web-search:maxTokens");
 		const wrongAction = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, target.revision, REQUEST_ID(352), "setAgentDefault", { value: 1 }) });
 		assert.equal(wrongAction.status, 400);

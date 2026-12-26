@@ -390,6 +390,7 @@ Future<void> showNewSessionSheet(
   AppStore store,
   Future<void> Function(String sessionId) onCreated, {
   String? initialPreset,
+  Future<bool> Function()? beforeCreate,
 }) async {
   String? pendingMode = initialPreset;
   String? pendingDir;
@@ -429,6 +430,22 @@ Future<void> showNewSessionSheet(
   Future<void> doCreate() async {
     if (creating) return;
     creating = true;
+    if (beforeCreate != null) {
+      final ready = await beforeCreate();
+      if (!ready) {
+        creating = false;
+        if (context.mounted) {
+          showToastAt(
+            ScaffoldMessenger.of(context),
+            L10n.t(
+              'Creator 当前不可用（cordis 预设或新建会话能力未通过复核），请关闭后刷新重试。',
+              'Creator is currently unavailable (cordis preset or new-session capability not re-proven); close, refresh and try again.',
+            ),
+          );
+        }
+        return;
+      }
+    }
     final preset = pendingMode ?? store.catalog?.defaults['agentPreset'] ?? 'standard';
     final name = switch (preset) {
       'standard' => L10n.t('标准模式', 'Standard'),

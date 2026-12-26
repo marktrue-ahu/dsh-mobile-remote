@@ -8,6 +8,7 @@ import 'dart:math';
 import 'package:flutter/material.dart';
 
 import '../api.dart';
+import '../dedicated_outcome.dart';
 import '../l10n.dart';
 import '../plugin_inventory.dart';
 import '../store.dart';
@@ -32,7 +33,12 @@ class PluginInventoryActions {
   final Future<PluginOperation> Function(String name) uninstall;
   final Future<PluginOperation> Function(String name, bool enabled) toggle;
   /// #265 C1：单 entry 启停（旧宿主/旧注入为 null → 独立 entry 保持只读）。
-  final Future<PluginOperation> Function(String entryId, bool enabled)?
+  final Future<PluginOperation> Function(
+    String entryId,
+    bool enabled, {
+    bool? expectedEnabled,
+    bool? confirm,
+  })?
   toggleEntry;
   final Future<String> Function() restartHost;
   final Future<PluginOperation> Function(String opId) poll;
@@ -95,7 +101,13 @@ class PluginInventoryActions {
     upgrade: api.pluginUpgrade,
     uninstall: api.pluginUninstall,
     toggle: api.pluginToggle,
-    toggleEntry: api.pluginEntryToggle,
+    toggleEntry: (entryId, enabled, {expectedEnabled, confirm}) =>
+        api.pluginEntryToggle(
+          entryId,
+          enabled,
+          expectedEnabled: expectedEnabled,
+          confirm: confirm == true,
+        ),
     restartHost: api.pluginRestartHost,
     poll: api.pluginOperation,
     cancel: api.pluginCancelOperation,
@@ -288,6 +300,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   /// #263 A1：官方插件配置卡片（只读摘要；独立加载/失败，不阻塞插件清单）。
   Map<String, dynamic>? _officialCards;
   Map<String, dynamic>? _officialTargets;
+  String? _officialTargetsAuthError;
   String? _officialCardsError;
   bool _officialCardsLoading = true;
 
@@ -319,12 +332,12 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     });
     try {
       final data = await (widget.officialCardsLoader ?? widget.store.api.dshSettingsPluginCards)();
-      Map<String, dynamic>? targets;
-      targets = await _fetchOfficialTargets();
+      final targets = await _fetchOfficialTargets();
       if (!mounted) return;
       setState(() {
         _officialCards = data;
-        _officialTargets = targets;
+        _officialTargets = targets.data;
+        _officialTargetsAuthError = targets.authKind;
         _officialCardsLoading = false;
       });
     } catch (e) {
@@ -335,6 +348,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
         if (kind == 'auth' || kind == 'forbidden') {
           _officialCards = null;
           _officialTargets = null;
+          _officialTargetsAuthError = null;
         }
         _officialCardsError = kind;
         _officialCardsLoading = false;
@@ -342,21 +356,26 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     }
   }
 
-  Future<Map<String, dynamic>?> _fetchOfficialTargets() async {
-    if (widget.officialTargetsLoader != null) {
+  Future<({Map<String, dynamic>? data, String? authKind})>
+  _fetchOfficialTargets() async {
+    Future<({Map<String, dynamic>? data, String? authKind})> fetch(
+      Future<Map<String, dynamic>> Function() loader,
+    ) async {
       try {
-        return await widget.officialTargetsLoader!();
-      } catch (_) {
-        return null;
+        return (data: await loader(), authKind: null);
+      } catch (e) {
+        if (e is ApiException && (e.status == 401 || e.status == 403)) {
+          return (data: null, authKind: e.status == 401 ? 'auth' : 'forbidden');
+        }
+        return (data: null, authKind: null);
       }
     }
-    // 注入 officialCardsLoader 的旧测试/自定义源未提供目标加载器时保持只读摘要。
-    if (widget.officialCardsLoader != null) return null;
-    try {
-      return await widget.store.api.dshSettingsDedicatedOfficialCards();
-    } catch (_) {
-      return null;
+    if (widget.officialTargetsLoader != null) {
+      return fetch(widget.officialTargetsLoader!);
     }
+    // 注入 officialCardsLoader 的旧测试/自定义源未提供目标加载器时保持只读摘要。
+    if (widget.officialCardsLoader != null) return (data: null, authKind: null);
+    return fetch(widget.store.api.dshSettingsDedicatedOfficialCards);
   }
 
   Future<void> _refresh() async {
@@ -502,8 +521,11 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   Future<void> _showOfficialCard(Map<String, dynamic> card) async {
     if (!mounted) return;
     Map<String, dynamic>? targets = _officialTargets;
+    String? targetsAuthError = _officialTargetsAuthError;
     if (targets == null) {
-      targets = await _fetchOfficialTargets();
+      final fetched = await _fetchOfficialTargets();
+      targets = fetched.data;
+      targetsAuthError = fetched.authKind;
     }
     if (!mounted) return;
     final cardId = '${card['id'] ?? ''}';
@@ -541,10 +563,20 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                   const SizedBox(height: 10),
                   if (fields.isEmpty)
                     Text(
-                      L10n.t(
-                        '只读摘要：当前没有可证明安全的可写字段；其余配置请在电脑端 DSH 设置中修改。',
-                        'Read-only summary: no safely provable writable fields are available; change other settings in DSH settings on the computer.',
-                      ),
+                      targetsAuthError == 'auth'
+                          ? L10n.t(
+                              '读取安全字段失败：专用写入口鉴权失败（401），请重新扫码连接后再试。',
+                              'Could not read safe fields: dedicated write endpoint authentication failed (401); reconnect from the QR code.',
+                            )
+                          : targetsAuthError == 'forbidden'
+                              ? L10n.t(
+                                  '读取安全字段失败：当前连接无权使用专用写入口（403），请检查权限后再试。',
+                                  'Could not read safe fields: this connection cannot use the dedicated write endpoint (403); check permissions.',
+                                )
+                              : L10n.t(
+                                  '只读摘要：当前没有可证明安全的可写字段；其余配置请在电脑端 DSH 设置中修改。',
+                                  'Read-only summary: no safely provable writable fields are available; change other settings in DSH settings on the computer.',
+                                ),
                       style: TextStyle(
                         fontSize: 12,
                         height: 1.45,
@@ -596,7 +628,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                                   'plugin-official-field-$cardId-${field['key']}',
                                 ),
                                 onPressed: () async {
-                                  final changed = await showDialog<bool>(
+                                  final changed = await showDialog<Object?>(
                                     context: dialogContext,
                                     builder: (_) => _OfficialFieldEditDialog(
                                       api: widget.store.api,
@@ -605,12 +637,20 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                                       policyVersion: policyVersion,
                                     ),
                                   );
-                                  if (changed != true || !mounted) return;
+                                  if ((changed != true && changed != 'refresh') || !mounted) {
+                                    return;
+                                  }
                                   final fresh = await _fetchOfficialTargets();
                                   if (!mounted) return;
-                                  setState(() => _officialTargets = fresh);
+                                  setState(() {
+                                    _officialTargets = fresh.data;
+                                    _officialTargetsAuthError = fresh.authKind;
+                                  });
                                   if (dialogContext.mounted) {
-                                    setDialogState(() => targets = fresh);
+                                    setDialogState(() {
+                                      targets = fresh.data;
+                                      targetsAuthError = fresh.authKind;
+                                    });
                                   }
                                   unawaited(_loadOfficialCards());
                                 },
@@ -876,7 +916,25 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
         });
         return;
       }
-      await _runAction(() => toggleEntry(plugin.id, enabled));
+      final ok = await _confirm(
+        title: enabled
+            ? L10n.t('启用配置条目？', 'Enable configured entry?')
+            : L10n.t('停用配置条目？', 'Disable configured entry?'),
+        body: L10n.t(
+          '将按当前版本与运行态校验后由宿主应用；停用后该条目功能停止，状态变化需刷新核对。',
+          'The host rechecks revision and runtime state before applying; disabling stops this entry. Refresh to verify the resulting state.',
+        ),
+        confirmLabel: enabled ? L10n.t('启用', 'Enable') : L10n.t('停用', 'Disable'),
+      );
+      if (!ok) return;
+      await _runAction(
+        () => toggleEntry(
+          plugin.id,
+          enabled,
+          expectedEnabled: plugin.enabled,
+          confirm: true,
+        ),
+      );
       return;
     }
     await _runAction(() => _actions.toggle(plugin.name, enabled));
@@ -1592,6 +1650,12 @@ class _OperationResultBanner extends StatelessWidget {
     if (operation.wasCancelled) {
       return L10n.t('已取消，未留下半安装', 'Cancelled; no partial installation remains');
     }
+    if (operation.overridden) {
+      return L10n.t(
+        '已保存但被更高优先级覆盖，未生效',
+        'Saved but overridden by a higher-priority setting; not applied',
+      );
+    }
     if (operation.succeeded) {
       final version = operation.version.isEmpty ? '' : ' v${operation.version}';
       final base = switch (operation.action) {
@@ -1658,11 +1722,14 @@ class _OperationResultBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final ok = operation.succeeded;
+    final overridden = operation.overridden;
     final color = ok
         ? (operation.restartRequired
               ? DshColors.warn(context)
               : DshColors.ok(context))
-        : DshColors.danger(context);
+        : overridden
+            ? DshColors.warn(context)
+            : DshColors.danger(context);
     return Container(
       margin: const EdgeInsets.only(top: 10),
       padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
@@ -1678,7 +1745,9 @@ class _OperationResultBanner extends StatelessWidget {
                 ? (operation.restartRequired
                       ? Icons.info_outline
                       : Icons.check_circle_outline)
-                : Icons.error_outline,
+                : overridden
+                    ? Icons.info_outline
+                    : Icons.error_outline,
             size: 17,
             color: color,
           ),
@@ -2560,21 +2629,16 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
 
   void _handleError(Object error, {required bool mutating}) {
     if (!mounted) return;
+    final unknown = dedicatedUnknownOutcome(error, mutating: mutating);
     var message = L10n.t('保存失败，请稍后重试', 'Save failed; try again later');
-    var unknown = false;
-    if (error is ApiException) {
+    if (unknown) {
+      message = L10n.t(
+        '保存结果未知，请关闭并刷新核对；不会自动重试。',
+        'Save outcome is unknown; close and refresh to verify. It will not retry automatically.',
+      );
+    } else if (error is ApiException) {
       final code = error.code ?? '';
-      if (mutating &&
-          (error.status == 500 ||
-              error.status == 502 ||
-              error.status == 504 ||
-              error.status == 200)) {
-        unknown = true;
-        message = L10n.t(
-          '保存结果未知，请关闭并刷新核对；不会自动重试。',
-          'Save outcome is unknown; close and refresh to verify. It will not retry automatically.',
-        );
-      } else if (code == 'validation') {
+      if (code == 'validation') {
         message = _validationText(error.body?['fieldErrors']);
       } else if (code == 'confirmation-required' || code == 'ticket-expired') {
         message = L10n.t('确认已失效，请重新确认。', 'Confirmation expired; confirm again.');
@@ -2739,7 +2803,21 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
         return;
       }
       _handleError(e, mutating: true);
+      if (_unknown) {
+        // 未知结果：主动回读目标（不重试），保留冻结态由用户刷新核对。
+        try {
+          await widget.api.dshSettingsDedicatedOfficialCards();
+        } catch (_) {}
+      }
     }
+  }
+
+  Future<void> _refreshAfterUnknown() async {
+    if (_busy) return;
+    try {
+      await widget.api.dshSettingsDedicatedOfficialCards();
+    } catch (_) {}
+    if (mounted) Navigator.of(context).pop('refresh');
   }
 
   @override
@@ -2799,10 +2877,20 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
               const SizedBox(height: 6),
               Text(
                 L10n.t(
-                  '结果未知时不会自动重试；请关闭弹层并刷新官方卡片。',
-                  'Unknown outcomes are never retried automatically; close and refresh the official card.',
+                  '结果未知时不会自动重试；请刷新核对官方卡片。',
+                  'Unknown outcomes are never retried automatically; refresh to verify the official card.',
                 ),
                 style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+              ),
+              const SizedBox(height: 4),
+              Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('plugin-official-edit-refresh'),
+                  onPressed: _busy ? null : _refreshAfterUnknown,
+                  icon: const Icon(Icons.refresh, size: 16),
+                  label: Text(L10n.t('刷新状态', 'Refresh status')),
+                ),
               ),
             ],
           ],
@@ -2862,6 +2950,7 @@ class _HostContextCard extends StatelessWidget {
         border: Border.all(color: DshColors.line(context)),
       ),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Container(
             width: 36,
@@ -2899,31 +2988,32 @@ class _HostContextCard extends StatelessWidget {
                     color: DshColors.ink3(context),
                   ),
                 ),
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 5,
+                  runSpacing: 2,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Container(
+                      width: 7,
+                      height: 7,
+                      decoration: BoxDecoration(
+                        color: stateColor,
+                        shape: BoxShape.circle,
+                      ),
+                    ),
+                    Text(
+                      stateText,
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w600,
+                        color: stateColor,
+                      ),
+                    ),
+                  ],
+                ),
               ],
             ),
-          ),
-          const SizedBox(width: 8),
-          Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Container(
-                width: 7,
-                height: 7,
-                decoration: BoxDecoration(
-                  color: stateColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 5),
-              Text(
-                stateText,
-                style: TextStyle(
-                  fontSize: 11.5,
-                  fontWeight: FontWeight.w600,
-                  color: stateColor,
-                ),
-              ),
-            ],
           ),
         ],
       ),
@@ -2941,13 +3031,16 @@ class _SectionTitle extends StatelessWidget {
     return Padding(
       padding: const EdgeInsets.only(bottom: 4),
       child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Text(
-            title,
-            style: TextStyle(
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-              color: DshColors.ink2(context),
+          Flexible(
+            child: Text(
+              title,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: DshColors.ink2(context),
+              ),
             ),
           ),
           const SizedBox(width: 6),

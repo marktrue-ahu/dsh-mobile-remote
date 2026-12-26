@@ -18,6 +18,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../api.dart';
+import '../dedicated_outcome.dart';
 import '../host_settings_v2.dart';
 import '../l10n.dart';
 import '../models.dart';
@@ -188,26 +189,6 @@ String _dedicatedValidationText(Object? fieldErrors) {
     '输入内容不符合要求，请检查后重试',
     'Some fields are invalid; check and try again',
   );
-}
-
-bool _dedicatedUnknownOutcome(Object error, {required bool mutating}) {
-  if (!mutating) return false;
-  if (error is ApiException) {
-    if (error.code == 'outcome-unknown' || error.body?['result'] == 'unknown') {
-      return true;
-    }
-    // mutate 已发出：500/502/504 与 HTTP 200 畸形/非对象体均不能证明未写入 → 按未知处理；
-    // 503 capability-unavailable/audit-unavailable（无 result=unknown/applied）保留已知失败语义。
-    return error.status == 500 ||
-        error.status == 502 ||
-        error.status == 504 ||
-        error.status == 200;
-  }
-  // 提交已发出后网络中断/超时：结果未知，不能当失败重试。
-  return error is SocketException ||
-      error is TimeoutException ||
-      error is HttpException ||
-      error is ClientException;
 }
 
 String _dedicatedErrorText(Object error) {
@@ -2144,6 +2125,22 @@ class _ModelDraft {
   }
 }
 
+String _permissionSandboxLabel(String raw) => switch (raw) {
+  'read-only' => L10n.t('只读', 'Read-only'),
+  'workspace-write' => L10n.t('工作区写入', 'Workspace write'),
+  'danger-full-access' => L10n.t('完全访问', 'Full access'),
+  '' => L10n.t('未知', 'Unknown'),
+  _ => raw,
+};
+
+String _permissionApprovalLabel(String raw) => switch (raw) {
+  'ask' => L10n.t('每次询问', 'Ask'),
+  'never' => L10n.t('不询问', 'Never'),
+  'on-request' => L10n.t('按请求', 'On request'),
+  '' => L10n.t('未知', 'Unknown'),
+  _ => raw,
+};
+
 String _readOnlyPermissionReason(Map<String, dynamic>? target) {
   final reason = '${target?['reason'] ?? ''}';
   return switch (reason) {
@@ -2160,6 +2157,8 @@ String _readOnlyPermissionReason(Map<String, dynamic>? target) {
     _ => L10n.t('当前无法安全修改默认权限预设，保持只读。', 'The permission default cannot be safely changed; read-only.'),
   };
 }
+
+String _permissionColon() => L10n.lang == 'en' ? ': ' : '：';
 
 String _dedicatedDiffLine(Object? raw) {
   final item = _mapOf(raw);
@@ -2178,11 +2177,23 @@ String _dedicatedDiffLine(Object? raw) {
         : L10n.t('删除模型：$id（$name）', 'Remove model: $id ($name)');
   }
   if (kind == 'edit' && item.containsKey('field')) {
+    if (item['field'] == 'defaultPreset') {
+      String effect(Object? raw) {
+        final map = _mapOf(raw);
+        final sandbox = _permissionSandboxLabel('${map?['sandbox'] ?? ''}');
+        final approval = _permissionApprovalLabel('${map?['approval'] ?? ''}');
+        final colon = _permissionColon();
+        return '${L10n.t('沙箱', 'Sandbox')}$colon$sandbox / ${L10n.t('审批', 'Approval')}$colon$approval';
+      }
+      final colon = _permissionColon();
+      return L10n.t(
+        '默认权限预设$colon${item['before'] ?? '—'}（${effect(item['beforeEffect'])}） → ${item['after'] ?? '—'}（${effect(item['afterEffect'])}）',
+        'Default permission preset$colon${item['before'] ?? '—'} (${effect(item['beforeEffect'])}) → ${item['after'] ?? '—'} (${effect(item['afterEffect'])})',
+      );
+    }
     final fieldLabel = item['field'] == 'selectedDefault'
         ? L10n.t('默认预设', 'Default preset')
-        : item['field'] == 'defaultPreset'
-            ? L10n.t('默认权限预设', 'Default permission preset')
-            : '${item['field']}';
+        : '${item['field']}';
     return L10n.t(
       '$fieldLabel：${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
       '$fieldLabel: ${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
@@ -2298,7 +2309,7 @@ class _DedicatedConfirmDialog extends StatelessWidget {
 class _DedicatedMessageBanner extends StatelessWidget {
   final String text;
   final bool error;
-  const _DedicatedMessageBanner({required this.text, this.error = false});
+  const _DedicatedMessageBanner({super.key, required this.text, this.error = false});
 
   @override
   Widget build(BuildContext context) {
@@ -2469,7 +2480,7 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
   }
 
   Future<void> _handleError(Object error, {required bool mutating}) async {
-    if (_dedicatedUnknownOutcome(error, mutating: mutating)) {
+    if (dedicatedUnknownOutcome(error, mutating: mutating)) {
       if (!mounted) return;
       setState(() {
         _busy = false;
@@ -2853,6 +2864,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
   bool _loading = true;
   String? _staleKind;
   Map<String, dynamic>? _dedicated;
+  String? _dedicatedErrorKind;
   bool _busy = false;
   bool _unknown = false;
   String? _actionError;
@@ -2866,13 +2878,19 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     unawaited(_load());
   }
 
-  Future<Map<String, dynamic>?> _fetchDedicated() async {
+  Future<({Map<String, dynamic>? data, String? authKind})>
+  _fetchDedicated() async {
     final source = widget.source;
-    if (source is! DshSettingsDedicatedSource) return null;
+    if (source is! DshSettingsDedicatedSource) {
+      return (data: null, authKind: null);
+    }
     try {
-      return await source.fetchDedicatedAgentPresets();
-    } catch (_) {
-      return null;
+      return (data: await source.fetchDedicatedAgentPresets(), authKind: null);
+    } catch (e) {
+      if (e is ApiException && (e.status == 401 || e.status == 403)) {
+        return (data: null, authKind: _dshErrorKind(e));
+      }
+      return (data: null, authKind: null);
     }
   }
 
@@ -2883,31 +2901,34 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       _staleKind = null;
     });
     final dedicatedFuture = _fetchDedicated();
+    Map<String, dynamic>? rosterData;
+    String? rosterKind;
     try {
-      final data = await widget.source.fetchAgentPresets();
-      final dedicated = await dedicatedFuture;
-      if (!mounted) return;
-      setState(() {
-        _data = data;
-        _dedicated = dedicated;
-        _errorKind = null;
-        _loading = false;
-      });
+      rosterData = await widget.source.fetchAgentPresets();
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        final kind = _dshErrorKind(e);
-        _loading = false;
-        _dedicated = null;
-        if (_data == null || _dshClearsSnapshot(kind)) {
+      rosterKind = _dshErrorKind(e);
+    }
+    final dedicated = await dedicatedFuture;
+    if (!mounted) return;
+    setState(() {
+      _dedicated = dedicated.data;
+      _dedicatedErrorKind = dedicated.authKind;
+      _loading = false;
+      if (rosterData != null) {
+        _data = rosterData;
+        _errorKind = null;
+        _staleKind = null;
+      } else if (rosterKind != null) {
+        _dedicated = dedicated.data;
+        if (_data == null || _dshClearsSnapshot(rosterKind)) {
           _data = null;
-          _errorKind = kind;
+          _errorKind = rosterKind;
           _staleKind = null;
         } else {
-          _staleKind = kind;
+          _staleKind = rosterKind;
         }
-      });
-    }
+      }
+    });
   }
 
   Map<String, dynamic>? get _agentTarget => _mapOf(_dedicated?['agentDefault']);
@@ -2958,7 +2979,15 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
 
   String _effectivePermissionId() {
     final targetValues = _mapOf(_permissionTarget?['values']);
+    final effective = '${targetValues?['effectiveDefaultId'] ?? ''}';
+    if (effective.isNotEmpty) return effective;
     return '${targetValues?['defaultId'] ?? ''}';
+  }
+
+  String? _storedPermissionId() {
+    final targetValues = _mapOf(_permissionTarget?['values']);
+    final stored = targetValues?['storedDefaultId'];
+    return stored is String && stored.isNotEmpty ? stored : null;
   }
 
   bool _permissionChoiceAvailable(String id) {
@@ -2996,7 +3025,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     required bool mutating,
     bool permission = false,
   }) async {
-    if (_dedicatedUnknownOutcome(error, mutating: mutating)) {
+    if (dedicatedUnknownOutcome(error, mutating: mutating)) {
       if (!mounted) return;
       setState(() {
         _busy = false;
@@ -3297,6 +3326,22 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
 
   Future<void> _openCreatorDraft() async {
     if (!_creatorAvailable || _busy) return;
+    // 打开草稿前复核 cordis 能力；若已不可用则刷新只读状态，不打开草稿。
+    final refreshed = await _fetchDedicated();
+    if (!mounted) return;
+    setState(() {
+      _dedicated = refreshed.data;
+      _dedicatedErrorKind = refreshed.authKind;
+    });
+    if (!_creatorAvailable) {
+      setState(() {
+        _actionError = L10n.t(
+          'Creator 当前不可用（cordis 预设或新建会话能力未通过复核），请刷新后再试。',
+          'Creator is currently unavailable (cordis preset or new-session capability not re-proven); refresh and try again.',
+        );
+      });
+      return;
+    }
     await showNewSessionSheet(
       context,
       widget.store,
@@ -3306,6 +3351,16 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         await openChat(context, widget.store, id);
       },
       initialPreset: 'cordis',
+      beforeCreate: () async {
+        final refreshed = await _fetchDedicated();
+        if (mounted) {
+          setState(() {
+            _dedicated = refreshed.data;
+            _dedicatedErrorKind = refreshed.authKind;
+          });
+        }
+        return mounted && _creatorAvailable;
+      },
     );
   }
 
@@ -3323,8 +3378,15 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
 
   @override
   Widget build(BuildContext context) {
-    if (_loading && _data == null) return const Center(child: CircularProgressIndicator(strokeWidth: 2));
-    if (_errorKind != null && _data == null) {
+    final permissionTarget = _permissionTarget;
+    final permissionVisible = _dedicated != null &&
+        permissionTarget != null &&
+        '${permissionTarget['reason'] ?? ''}' != 'read-only-this-version';
+    final dedicatedAuthError = _dedicatedErrorKind;
+    if (_loading && _data == null && !permissionVisible) {
+      return const Center(child: CircularProgressIndicator(strokeWidth: 2));
+    }
+    if (_errorKind != null && _data == null && !permissionVisible && dedicatedAuthError == null) {
       return _CenterError(
         key: const ValueKey('dsh-agent-error'),
         title: _dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑的 DSH 版本不支持 Agent 预设', 'This DSH version does not support Agent presets')),
@@ -3347,7 +3409,6 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     final canRetryPermission =
         pendingPermission != null && _permissionChoiceAvailable(pendingPermission);
     final creatorAvailable = _creatorAvailable;
-    final permissionTarget = _permissionTarget;
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
@@ -3365,6 +3426,30 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               key: const ValueKey('dsh-agent-stale'),
               text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
+            ),
+          ],
+          if (dedicatedAuthError != null) ...[
+            const SizedBox(height: 8),
+            _DedicatedMessageBanner(
+              key: const ValueKey('dsh-agent-dedicated-auth'),
+              error: true,
+              text: dedicatedAuthError == 'auth'
+                  ? L10n.t(
+                      '专用写入口鉴权失败（401），请重新扫码连接后再试；当前不显示写入控件。',
+                      'Dedicated write endpoint authentication failed (401); reconnect from the QR code. Write controls are hidden.',
+                    )
+                  : L10n.t(
+                      '专用写入口无权限（403），请检查当前连接权限；当前不显示写入控件。',
+                      'This connection is not allowed to use the dedicated write endpoint (403); write controls are hidden.',
+                    ),
+            ),
+          ],
+          if (_data == null && _errorKind != null) ...[
+            const SizedBox(height: 8),
+            _DedicatedMessageBanner(
+              key: const ValueKey('dsh-agent-roster-error'),
+              error: true,
+              text: '${_dshErrorTitle(_errorKind!, unsupported: L10n.t('当前电脑的 DSH 版本不支持 Agent 预设', 'This DSH version does not support Agent presets'))}：${_dshErrorHint(_errorKind!)}',
             ),
           ],
           if (data['truncated'] == true) ...[
@@ -3451,7 +3536,10 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               ),
             ),
           const SizedBox(height: 6),
-          if (!available) ...[
+          if (permissionVisible) _buildPermissionCard(context, permissionTarget),
+          if (_data == null && _errorKind != null)
+            const SizedBox.shrink()
+          else if (!available) ...[
             const SizedBox(height: 24),
             _CenterEmpty(
               key: const ValueKey('dsh-agent-unavailable'),
@@ -3468,95 +3556,6 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               hint: L10n.t('请在电脑端检查预设配置。', 'Check the preset configuration on the computer.'),
             ),
           ] else ...[
-            if (_dedicated != null &&
-                permissionTarget != null &&
-                '${permissionTarget['reason'] ?? ''}' != 'read-only-this-version') ...[
-              _GroupTitle(L10n.t('默认权限预设', 'Default permission preset')),
-              _CenterCard(
-                key: const ValueKey('dsh-permission-default-card'),
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          L10n.t(
-                            '当前：${_effectivePermissionId().isEmpty ? '未知' : _effectivePermissionId()}',
-                            'Current: ${_effectivePermissionId().isEmpty ? 'unknown' : _effectivePermissionId()}',
-                          ),
-                          style: const TextStyle(
-                            fontSize: 13,
-                            fontWeight: FontWeight.w600,
-                          ),
-                        ),
-                        const SizedBox(height: 2),
-                        Text(
-                          L10n.t(
-                            '权限默认预设与 Agent 默认预设分开确认、校验版本并记录修改；仅影响之后新建的会话。',
-                            'The permission default is confirmed, revision-checked, and audited separately from the agent default; it affects new sessions only.',
-                          ),
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            height: 1.4,
-                            color: DshColors.ink2(context),
-                          ),
-                        ),
-                        if (!canSetPermission) ...[
-                          const SizedBox(height: 4),
-                          Text(
-                            _readOnlyPermissionReason(permissionTarget),
-                            key: const ValueKey(
-                              'dsh-permission-default-readonly',
-                            ),
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              color: DshColors.ink2(context),
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  if (canSetPermission)
-                    for (final choice in _permissionChoices())
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
-                        child: Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                '${choice['label'] ?? choice['choiceId']}',
-                                style: const TextStyle(fontSize: 13),
-                              ),
-                            ),
-                            OutlinedButton(
-                              key: ValueKey(
-                                'dsh-permission-set-${choice['choiceId']}',
-                              ),
-                              onPressed: _busy ||
-                                      _unknown ||
-                                      !_permissionChoiceAvailable(
-                                        '${choice['choiceId'] ?? ''}',
-                                      )
-                                  ? null
-                                  : () => _setPermissionDefault(
-                                      '${choice['choiceId'] ?? ''}',
-                                    ),
-                              child: Text(
-                                '${choice['choiceId']}' ==
-                                        _effectivePermissionId()
-                                    ? L10n.t('当前默认', 'Current default')
-                                    : L10n.t('设为默认', 'Set default'),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                ],
-              ),
-              const SizedBox(height: 8),
-            ],
             if (builtin.isNotEmpty) ...[
               _GroupTitle(L10n.t('内置', 'Built-in')),
               for (final preset in builtin) _buildPresetCard(context, preset, canRead),
@@ -3575,6 +3574,136 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           ),
         ],
       ),
+    );
+  }
+
+  Widget _buildPermissionCard(
+    BuildContext context,
+    Map<String, dynamic> permissionTarget,
+  ) {
+    final canSetPermission = _canSetPermission;
+    final effective = _effectivePermissionId();
+    final stored = _storedPermissionId();
+    final storedNote = stored != null && stored != effective
+        ? L10n.t(
+            '已存：$stored（生效：$effective）',
+            'Stored: $stored (effective: $effective)',
+          )
+        : '';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _GroupTitle(L10n.t('默认权限预设', 'Default permission preset')),
+        _CenterCard(
+          key: const ValueKey('dsh-permission-default-card'),
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    L10n.t(
+                      '当前生效：${effective.isEmpty ? '未知' : effective}',
+                      'Current effective: ${effective.isEmpty ? 'unknown' : effective}',
+                    ),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (storedNote.isNotEmpty) ...[
+                    const SizedBox(height: 2),
+                    Text(
+                      storedNote,
+                      key: const ValueKey('dsh-permission-stored-vs-effective'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: DshColors.ink2(context),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 2),
+                  Text(
+                    L10n.t(
+                      '权限默认预设与 Agent 默认预设分开确认、校验版本并记录修改；仅影响之后新建的会话。',
+                      'The permission default is confirmed, revision-checked, and audited separately from the agent default; it affects new sessions only.',
+                    ),
+                    style: TextStyle(
+                      fontSize: 11.5,
+                      height: 1.4,
+                      color: DshColors.ink2(context),
+                    ),
+                  ),
+                  if (!canSetPermission) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      _readOnlyPermissionReason(permissionTarget),
+                      key: const ValueKey('dsh-permission-default-readonly'),
+                      style: TextStyle(
+                        fontSize: 11.5,
+                        color: DshColors.ink2(context),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            if (canSetPermission)
+              for (final choice in _permissionChoices())
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        '${choice['label'] ?? choice['choiceId']}',
+                        style: const TextStyle(fontSize: 13),
+                      ),
+                      const SizedBox(height: 1),
+                      Text(
+                        '${L10n.t('沙箱', 'Sandbox')}${_permissionColon()}${_permissionSandboxLabel('${choice['sandbox'] ?? ''}')} · ${L10n.t('审批', 'Approval')}${_permissionColon()}${_permissionApprovalLabel('${choice['approval'] ?? ''}')}',
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: DshColors.ink2(context),
+                        ),
+                      ),
+                      if ('${choice['description'] ?? ''}'.isNotEmpty)
+                        Text(
+                          '${choice['description']}',
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: DshColors.ink3(context),
+                          ),
+                        ),
+                      const SizedBox(height: 4),
+                      OutlinedButton(
+                        key: ValueKey(
+                          'dsh-permission-set-${choice['choiceId']}',
+                        ),
+                        onPressed: _busy ||
+                                _unknown ||
+                                !_permissionChoiceAvailable(
+                                  '${choice['choiceId'] ?? ''}',
+                                )
+                            ? null
+                            : () => _setPermissionDefault(
+                                '${choice['choiceId'] ?? ''}',
+                              ),
+                        child: Text(
+                          '${choice['choiceId']}' == effective
+                              ? L10n.t('当前默认', 'Current default')
+                              : L10n.t('设为默认', 'Set default'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+          ],
+        ),
+        const SizedBox(height: 8),
+      ],
     );
   }
 

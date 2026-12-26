@@ -2179,10 +2179,18 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   }
 
   /// #265 C1：启用/停用单个插件 entry（仅宿主 pluginManager 可证明时可用）。
-  Future<PluginOperation> pluginEntryToggle(String entryId, bool enabled) async {
+  /// 必须显式 confirm:true，并携带 expectedEnabled（状态漂移拒绝）。
+  Future<PluginOperation> pluginEntryToggle(
+    String entryId,
+    bool enabled, {
+    bool? expectedEnabled,
+    bool confirm = false,
+  }) async {
     final data = await postJson('/api/plugin-inventory/entry-toggle', {
       'entryId': entryId,
       'enabled': enabled,
+      if (expectedEnabled != null) 'expectedEnabled': expectedEnabled,
+      if (confirm) 'confirm': true,
     }, timeout: const Duration(seconds: 30));
     return PluginOperation.fromJson(data['operation']);
   }

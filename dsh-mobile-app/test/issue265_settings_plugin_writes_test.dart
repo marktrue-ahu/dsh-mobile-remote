@@ -53,8 +53,9 @@ PluginInfo _entryPlugin() => const PluginInfo(
 );
 
 class _FakeActions {
-  final entryCalls = <(String, bool)>[];
+  final entryCalls = <(String, bool, bool?, bool?)>[];
   final bundleCalls = <(String, bool)>[];
+  bool overridden = false;
   PluginOperation get _running => const PluginOperation(
     opId: 'op-1',
     action: 'toggle',
@@ -63,14 +64,14 @@ class _FakeActions {
     status: 'running',
     steps: [PluginOperationStep(key: 'save', state: 'running')],
   );
-  PluginOperation get _done => const PluginOperation(
+  PluginOperation get _done => PluginOperation(
     opId: 'op-1',
     action: 'toggle',
     name: 'dsh-entry-a',
     targetVersion: 'off',
-    status: 'succeeded',
-    restartRequired: true,
-    steps: [
+    status: overridden ? 'overridden' : 'succeeded',
+    restartRequired: !overridden,
+    steps: const [
       PluginOperationStep(key: 'save', state: 'done'),
       PluginOperationStep(key: 'apply', state: 'done'),
     ],
@@ -84,8 +85,8 @@ class _FakeActions {
       bundleCalls.add((name, enabled));
       return _running;
     },
-    toggleEntry: (id, enabled) async {
-      entryCalls.add((id, enabled));
+    toggleEntry: (id, enabled, {expectedEnabled, confirm}) async {
+      entryCalls.add((id, enabled, expectedEnabled, confirm));
       return _running;
     },
     restartHost: () async => 'respawn',
@@ -385,15 +386,38 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('切换后由宿主事务生效'), findsOneWidget);
     await tester.tap(find.byType(DshSwitch));
+    await tester.pumpAndSettle();
+    expect(find.text('停用配置条目？'), findsOneWidget);
+    expect(find.textContaining('停用后该条目功能停止'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '停用'));
     await tester.pump();
     await tester.pump(const Duration(milliseconds: 200));
     expect(fake.entryCalls, hasLength(1));
     expect(fake.entryCalls.single.$1, 'entry-a');
     expect(fake.entryCalls.single.$2, isFalse);
+    expect(fake.entryCalls.single.$3, isTrue, reason: 'expectedEnabled 必须为当前状态');
+    expect(fake.entryCalls.single.$4, isTrue, reason: '必须显式确认');
     expect(fake.bundleCalls, isEmpty);
     await tester.pump(const Duration(seconds: 1));
     await tester.pumpAndSettle();
     expect(find.textContaining('已停用 dsh-entry-a'), findsOneWidget);
+    // 宿主覆盖（overridden）：不得报成功/无需重启，显示“已保存但被覆盖未生效”
+    fake.overridden = true;
+    await tester.tap(find.text('dsh-entry-a'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DshSwitch));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, '停用'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('已保存但被更高优先级覆盖，未生效'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('已停用 dsh-entry-a'), findsNothing);
+    expect(find.textContaining('需要重启电脑端宿主后生效'), findsNothing);
 
     // 第三方插件设置入口复用 HostSettingsV2Screen（不新增导航框架）
     final thirdParty = find.byKey(const ValueKey('plugin-third-party-settings'));
@@ -403,6 +427,288 @@ void main() {
     expect(find.byType(HostSettingsV2Screen), findsOneWidget);
     Navigator.of(tester.element(find.byType(HostSettingsV2Screen))).pop();
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('官方卡片未知结果：503 outcome-unknown 与网络异常均冻结、回读、禁用保存且不自动重试', (tester) async {
+    final cards = <String, dynamic>{
+      'ok': true,
+      'available': true,
+      'cards': [
+        {'id': 'web-search', 'title': '网页搜索与获取', 'description': 'x', 'state': 'configured'},
+      ],
+    };
+    final targets = <String, dynamic>{
+      'ok': true,
+      'protocol': 1,
+      'epoch': 'e1',
+      'policyVersion': 1,
+      'targets': [
+        {
+          'cardId': 'web-search',
+          'fieldId': 'web-search:model',
+          'key': 'model',
+          'label': '搜索模型',
+          'labelEn': 'Search model',
+          'kind': 'string',
+          'value': 'deepseek-chat',
+          'canWrite': true,
+          'targetId': 'tgt-model-7',
+          'revision': 7,
+          'actions': ['setOfficialCardField'],
+          'limits': <String, dynamic>{},
+        },
+      ],
+    };
+    var mode = '503';
+    var getCount = 0;
+    final mutates = <Map<String, dynamic>>[];
+    final api = Api(
+      client: MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/official-cards/prepare')) {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          return _json({
+            'ok': true,
+            'protocol': 1,
+            'requestId': body['requestId'],
+            'ticket': 'TICKET-X',
+            'expiresAt': '2026-01-01T00:00:00.000Z',
+            'requiredConfirmation': 'strong',
+            'confirmationRequired': true,
+            'riskReasons': ['official-card-changed', 'strong-confirmation'],
+            'revision': 7,
+          });
+        }
+        if (path.endsWith('/official-cards/mutate')) {
+          mutates.add(jsonDecode(request.body) as Map<String, dynamic>);
+          if (mode == 'network') throw http.ClientException('connection closed');
+          return _json({
+            'ok': false,
+            'protocol': 1,
+            'error': 'outcome-unknown',
+            'result': 'unknown',
+            'requestId': 'x',
+            'refreshRequired': true,
+          }, status: 503);
+        }
+        if (path.endsWith('/official-cards')) {
+          getCount += 1;
+          return _json(_copy(targets));
+        }
+        return _json({'error': 'not-found'}, status: 404);
+      }),
+    );
+    final store = await _store(api);
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    for (final item in ['503', 'network']) {
+      mode = item;
+      getCount = 0;
+      mutates.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          key: UniqueKey(),
+          theme: DshTheme.light(),
+          home: PluginInventoryScreen(
+            store: store,
+            loader: () async => _inventory([_entryPlugin()]),
+            officialCardsLoader: () async => _copy(cards),
+            officialTargetsLoader: () async => _copy(targets),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final webCard = find.byKey(const ValueKey('plugin-official-card-web-search'));
+      await tester.ensureVisible(webCard);
+      await tester.tap(webCard);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plugin-official-field-web-search-model')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('plugin-official-edit-value')),
+        'new-model-$item',
+      );
+      await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
+      await tester.pumpAndSettle();
+      expect(mutates, hasLength(1), reason: '$item mutate count');
+      expect(find.textContaining('保存结果未知'), findsOneWidget, reason: item);
+      final save = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('plugin-official-edit-save')),
+      );
+      expect(save.onPressed, isNull, reason: '$item 未知必须冻结保存');
+      expect(
+        getCount,
+        greaterThanOrEqualTo(1),
+        reason: '$item 未知后必须回读官方卡片目标',
+      );
+      expect(
+        find.byKey(const ValueKey('plugin-official-edit-refresh')),
+        findsOneWidget,
+        reason: '$item 提供刷新状态',
+      );
+      final before = getCount;
+      await tester.pump(const Duration(seconds: 1));
+      await tester.pumpAndSettle();
+      expect(mutates, hasLength(1), reason: '$item 不自动重试');
+      expect(getCount, before, reason: '$item 不重复回读/重试');
+      await tester.tap(find.byKey(const ValueKey('plugin-official-edit-refresh')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('plugin-official-edit-dialog')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const ValueKey('plugin-official-card-dialog')),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    }
+  });
+
+  testWidgets('官方卡片目标 403：显式无权限提示，不吞成只读摘要', (tester) async {
+    final store = await _store(Api(client: MockClient((_) async => _json({'error': 'x'}, status: 404))));
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.light(),
+        home: PluginInventoryScreen(
+          store: store,
+          loader: () async => _inventory([_entryPlugin()]),
+          officialCardsLoader: () async => {
+            'ok': true,
+            'available': true,
+            'cards': [
+              {'id': 'web-search', 'title': '网页搜索与获取', 'description': 'x', 'state': 'configured'},
+            ],
+          },
+          officialTargetsLoader: () async =>
+              throw ApiException('forbidden', status: 403, code: 'forbidden'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final webCard = find.byKey(const ValueKey('plugin-official-card-web-search'));
+    await tester.ensureVisible(webCard);
+    await tester.tap(webCard);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('当前连接无权使用专用写入口（403）'), findsOneWidget);
+    expect(find.textContaining('只读摘要：当前没有可证明安全的可写字段'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('官方卡片编辑与 entry 启停英文/320dp/2.0x/深色：弹层与确认无溢出', (tester) async {
+    final fake = _FakeActions();
+    final store = await _store(
+      Api(client: MockClient((_) async => _json({'error': 'not-found'}, status: 404))),
+    );
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    final cards = <String, dynamic>{
+      'ok': true,
+      'available': true,
+      'cards': [
+        {'id': 'web-search', 'title': 'web', 'description': 'x', 'state': 'configured'},
+      ],
+    };
+    final targets = <String, dynamic>{
+      'ok': true,
+      'protocol': 1,
+      'epoch': 'e1',
+      'policyVersion': 1,
+      'targets': [
+        {
+          'cardId': 'web-search',
+          'fieldId': 'web-search:model',
+          'key': 'model',
+          'label': '搜索模型',
+          'labelEn': 'Search model',
+          'kind': 'string',
+          'value': 'deepseek-chat',
+          'canWrite': true,
+          'targetId': 'tgt-model-7',
+          'revision': 7,
+          'actions': ['setOfficialCardField'],
+          'limits': <String, dynamic>{},
+        },
+      ],
+    };
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.dark(),
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.0),
+          ),
+          child: PluginInventoryScreen(
+            store: store,
+            actions: fake.actions,
+            refreshAll: () async {},
+            loader: () async => _inventory([_entryPlugin()]),
+            officialCardsLoader: () async => _copy(cards),
+            officialTargetsLoader: () async => _copy(targets),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final webCard = find.byKey(const ValueKey('plugin-official-card-web-search'));
+    await tester.scrollUntilVisible(
+      webCard,
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(webCard);
+    await tester.pumpAndSettle();
+    expect(find.text('Edit'), findsOneWidget);
+    expect(find.textContaining('Search model'), findsWidgets);
+    await tester.tap(
+      find.byKey(const ValueKey('plugin-official-field-web-search-model')),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Edit Search model'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-cancel')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+    await tester.pumpAndSettle();
+    // entry 启停确认弹层（英文/320dp/2.0x）
+    final entryRow = find.text('dsh-entry-a');
+    await tester.scrollUntilVisible(
+      entryRow,
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(entryRow);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(DshSwitch));
+    await tester.pumpAndSettle();
+    expect(find.text('Disable configured entry?'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, 'Disable'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    final banner = find.textContaining('Disabled dsh-entry-a');
+    await tester.scrollUntilVisible(
+      banner,
+      -300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(banner, findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

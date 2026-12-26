@@ -419,67 +419,211 @@ test("卸载/启停的客户端权限原因与半卸载：清单 management 字�
 	} finally { h.clean(); }
 });
 
-test("entry 级启停：listPlugins 证明可写独立 entry；setPluginEnabled 透传重启；只读/当前/未知/旧宿主拒绝", async () => {
+test("entry 级启停：GET/POST 同一授权条件、严格请求/确认/期望状态/在途拒绝；overridden/未知枚举不报成功（含 bundle toggle）", async () => {
 	const calls = [];
 	const runtimeEntries = [
 		{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, fiberPhase: "active" },
 		{ entryId: "entry-locked", moduleName: "dsh-locked-entry", enabled: true, fiberPhase: "active" },
 		{ entryId: "entry-own", moduleName: "@marktrue/dsh-mobile-remote", enabled: true, fiberPhase: "active" },
+		{ entryId: "entry-mismatch", moduleName: "dsh-runtime-name", enabled: true, fiberPhase: "active" },
+		{ entryId: "entry-drift", moduleName: "dsh-drift", enabled: true, fiberPhase: "active" },
+		{ entryId: "entry-nopatch", moduleName: "dsh-nopatch", enabled: true, fiberPhase: "active" },
 	];
+	const pluginRows = [
+		{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, patchId: "patch-a" },
+		{ entryId: "entry-locked", moduleName: "dsh-locked-entry", enabled: true, patchId: "patch-l", readOnlyReason: "management-required" },
+		{ entryId: "entry-own", moduleName: "@marktrue/dsh-mobile-remote", enabled: true, patchId: "patch-o", readOnlyReason: "management-required" },
+		{ entryId: "entry-mismatch", moduleName: "dsh-manager-name", enabled: true, patchId: "patch-m" },
+		{ entryId: "entry-drift", moduleName: "dsh-drift", enabled: false, patchId: "patch-d" },
+		{ entryId: "entry-nopatch", moduleName: "dsh-nopatch", enabled: true },
+	];
+	let bundles = [];
+	let application = "restart-required";
+	let hold = null;
 	const manager = {
-		async listBundles() { return []; },
-		async listPlugins() {
-			return [
-				{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, patchId: "patch-a" },
-				{ entryId: "entry-locked", moduleName: "dsh-locked-entry", enabled: true, patchId: "patch-l", readOnlyReason: "management-required" },
-				{ entryId: "entry-own", moduleName: "@marktrue/dsh-mobile-remote", enabled: true, patchId: "patch-o", readOnlyReason: "management-required" },
-			];
-		},
+		async listBundles() { return bundles; },
+		async listPlugins() { return pluginRows.map((row) => ({ ...row })); },
 		async setPluginEnabled(entryId, enabled) {
 			calls.push({ entryId, enabled });
-			return { application: "restart-required", changed: true, stage: "enable", target: entryId, enabled };
+			if (hold) await hold;
+			const runtime = runtimeEntries.find((entry) => entry.entryId === entryId);
+			const row = pluginRows.find((entry) => entry.entryId === entryId);
+			if (runtime) runtime.enabled = enabled;
+			if (row) row.enabled = enabled;
+			if (application === "failed") return { application: "failed", changed: false, error: { code: "operation-error" }, stage: "enable", target: entryId, enabled };
+			if (application === "cancelled") return { application: "cancelled", changed: false, stage: "enable", target: entryId, enabled };
+			return { application, changed: true, stage: "enable", target: entryId, enabled };
 		},
 	};
 	const h = await createHarness({ pluginManager: manager, pluginInventory: { async list() { return { entries: runtimeEntries }; } } });
+	const postEntry = (body) => call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body });
 	try {
 		const listed = await call(h.route, "/m/api/plugin-inventory");
-		const a = listed.body.plugins.find((p) => p.id === "entry-a");
-		assert.equal(a.independent, true);
-		assert.equal(a.management.readOnly, false);
-		assert.equal(a.management.canToggle, true);
-		assert.equal(a.management.toggleReasonCode, "");
-		assert.equal(listed.body.plugins.find((p) => p.id === "entry-locked").management.canToggle, false);
-		assert.equal(listed.body.plugins.find((p) => p.id === "entry-own").management.canToggle, false);
-		const disable = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: false } });
+		const byId = Object.fromEntries(listed.body.plugins.map((p) => [p.id, p]));
+		assert.equal(byId["entry-a"].independent, true);
+		assert.equal(byId["entry-a"].management.readOnly, false);
+		assert.equal(byId["entry-a"].management.canToggle, true);
+		assert.equal(byId["entry-a"].management.toggleReasonCode, "");
+		assert.equal(byId["entry-locked"].management.canToggle, false);
+		assert.equal(byId["entry-locked"].management.toggleReasonCode, "management-required");
+		assert.equal(byId["entry-own"].management.canToggle, false);
+		assert.equal(byId["entry-own"].management.toggleReasonCode, "management-required");
+		assert.equal(byId["entry-mismatch"].management.canToggle, false);
+		assert.equal(byId["entry-mismatch"].management.toggleReasonCode, "entry-identity-mismatch");
+		assert.equal(byId["entry-drift"].management.canToggle, false);
+		assert.equal(byId["entry-drift"].management.toggleReasonCode, "entry-state-mismatch");
+		assert.equal(byId["entry-nopatch"].management.canToggle, false);
+		assert.equal(byId["entry-nopatch"].management.toggleReasonCode, "entry-toggle-unavailable");
+		// 严格请求体：缺确认/未知键/非法类型均 400 零调用
+		const noConfirm = await postEntry({ entryId: "entry-a", enabled: false });
+		assert.equal(noConfirm.status, 400);
+		assert.equal(noConfirm.body.error, "confirmation-required");
+		const unknownKey = await postEntry({ entryId: "entry-a", enabled: false, confirm: true, extra: 1 });
+		assert.equal(unknownKey.status, 400);
+		assert.equal(unknownKey.body.error, "unknown-field");
+		const badExpected = await postEntry({ entryId: "entry-a", enabled: false, confirm: true, expectedEnabled: "true" });
+		assert.equal(badExpected.status, 400);
+		assert.equal(badExpected.body.error, "invalid-expected-enabled");
+		const badConfirm = await postEntry({ entryId: "entry-a", enabled: false, confirm: "yes" });
+		assert.equal(badConfirm.status, 400);
+		assert.equal(badConfirm.body.error, "invalid-confirm");
+		const badId = await postEntry({ entryId: "../evil", enabled: true, confirm: true });
+		assert.equal(badId.status, 400);
+		assert.equal(badId.body.error, "invalid-entry-id");
+		const badEnabled = await postEntry({ entryId: "entry-a", enabled: "yes", confirm: true });
+		assert.equal(badEnabled.status, 400);
+		assert.equal(badEnabled.body.error, "invalid-entry-enabled");
+		// 期望状态漂移/同态/只读/身份/缺 patch 均拒绝零调用
+		const drift = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(drift.status, 409);
+		assert.equal(drift.body.error, "entry-state-changed");
+		const unchanged = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: true, confirm: true });
+		assert.equal(unchanged.status, 409);
+		assert.equal(unchanged.body.error, "entry-state-unchanged");
+		for (const [entryId, code] of [
+			["entry-locked", "management-required"],
+			["entry-own", "management-required"],
+			["entry-mismatch", "entry-identity-mismatch"],
+			["entry-drift", "entry-state-mismatch"],
+			["entry-nopatch", "entry-toggle-unavailable"],
+		]) {
+			const res = await postEntry({ entryId, enabled: false, confirm: true });
+			assert.equal(res.status, 409, entryId);
+			assert.equal(res.body.error, code, entryId);
+		}
+		const missing = await postEntry({ entryId: "no-such-entry", enabled: true, confirm: true });
+		assert.equal(missing.status, 404);
+		assert.equal(missing.body.error, "plugin-entry-not-found");
+		assert.equal(calls.length, 0);
+		// 正常停用（显式确认 + expectedEnabled）
+		const disable = await postEntry({ entryId: "entry-a", enabled: false, expectedEnabled: true, confirm: true });
 		assert.equal(disable.status, 200, JSON.stringify(disable.body));
 		const done = await waitOp(h.route, disable.body.operation.opId);
 		assert.equal(done.action, "toggle");
 		assert.equal(done.status, "succeeded");
 		assert.equal(done.restartRequired, true);
 		assert.deepEqual(calls, [{ entryId: "entry-a", enabled: false }]);
-		const locked = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-locked", enabled: false } });
-		assert.equal(locked.status, 409);
-		assert.equal(locked.body.error, "management-required");
-		const own = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-own", enabled: false } });
-		assert.equal(own.status, 409);
-		assert.equal(own.body.error, "management-required");
-		const missing = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "no-such-entry", enabled: true } });
-		assert.equal(missing.status, 404);
-		assert.equal(missing.body.error, "plugin-entry-not-found");
-		const badId = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "../evil", enabled: true } });
-		assert.equal(badId.status, 400);
-		assert.equal(badId.body.error, "invalid-entry-id");
-		const badEnabled = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: "yes" } });
-		assert.equal(badEnabled.status, 400);
-		assert.equal(badEnabled.body.error, "invalid-entry-enabled");
+		// 被 bundle 覆盖 → 拒绝（不因 runtime 仍存在而放行）
+		bundles = [{ name: "bundle-x", rows: [{ entryId: "entry-a", moduleName: "dsh-a" }] }];
+		const covered = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(covered.status, 409);
+		assert.equal(covered.body.error, "entry-bundle-managed");
+		bundles = [];
+		// 歧义（manager 重复 row / runtime 重复 entryId）：GET 只读原因与 POST 拒绝一致
+		pluginRows.push({ entryId: "entry-a", moduleName: "dsh-a", enabled: false, patchId: "patch-a2" });
+		const listedDupManager = await call(h.route, "/m/api/plugin-inventory");
+		const dupManagerRow = listedDupManager.body.plugins.find((p) => p.id === "entry-a");
+		assert.equal(dupManagerRow.management.canToggle, false);
+		assert.equal(dupManagerRow.management.toggleReasonCode, "entry-ambiguous");
+		const ambiguous = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(ambiguous.status, 409);
+		assert.equal(ambiguous.body.error, "entry-ambiguous");
+		pluginRows.pop();
+		runtimeEntries.push({ entryId: "entry-a", moduleName: "dsh-a", enabled: false, fiberPhase: "active" });
+		const listedDupRuntime = await call(h.route, "/m/api/plugin-inventory");
+		for (const row of listedDupRuntime.body.plugins.filter((p) => p.id === "entry-a")) {
+			assert.equal(row.management.canToggle, false, "runtime 重复 entryId 不得签发可写");
+			assert.equal(row.management.toggleReasonCode, "entry-ambiguous");
+		}
+		const ambiguousRuntime = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(ambiguousRuntime.status, 409);
+		assert.equal(ambiguousRuntime.body.error, "entry-ambiguous");
+		runtimeEntries.pop();
+		// 运行态与 manager 状态漂移 → 拒绝
+		runtimeEntries[0].enabled = true;
+		const runtimeDrift = await postEntry({ entryId: "entry-a", enabled: false, expectedEnabled: true, confirm: true });
+		assert.equal(runtimeDrift.status, 409);
+		assert.equal(runtimeDrift.body.error, "entry-state-mismatch");
+		runtimeEntries[0].enabled = false;
+		// 同 entry 在途拒绝
+		let release;
+		hold = new Promise((resolve) => { release = resolve; });
+		const first = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(first.status, 200, JSON.stringify(first.body));
+		const second = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(second.status, 409);
+		assert.equal(second.body.error, "entry-toggle-in-progress");
+		release();
+		hold = null;
+		const firstDone = await waitOp(h.route, first.body.operation.opId);
+		assert.equal(firstDone.status, "succeeded");
+		// 宿主 overridden：不得报成功/无需重启；未知枚举不得默认成功
+		application = "overridden";
+		const overriddenReq = await postEntry({ entryId: "entry-a", enabled: false, expectedEnabled: true, confirm: true });
+		assert.equal(overriddenReq.status, 200);
+		const overridden = await waitOp(h.route, overriddenReq.body.operation.opId);
+		assert.equal(overridden.status, "overridden");
+		assert.notEqual(overridden.status, "succeeded");
+		assert.equal(overridden.restartRequired, false);
+		assert.equal(overridden.outcomeUnknown, false);
+		const overriddenAgain = await postEntry({ entryId: "entry-a", enabled: false, expectedEnabled: false, confirm: true });
+		assert.equal(overriddenAgain.status, 409, "overridden 不改运行态");
+		application = "weird-future";
+		const unknownReq = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		assert.equal(unknownReq.status, 200);
+		const unknown = await waitOp(h.route, unknownReq.body.operation.opId);
+		assert.equal(unknown.status, "failed");
+		assert.notEqual(unknown.status, "succeeded");
+		assert.equal(unknown.errorCode, "unknown-application");
+		assert.equal(unknown.outcomeUnknown, true);
+		application = "cancelled";
+		const cancelledReq = await postEntry({ entryId: "entry-a", enabled: false, expectedEnabled: true, confirm: true });
+		const cancelled = await waitOp(h.route, cancelledReq.body.operation.opId);
+		assert.equal(cancelled.status, "cancelled");
+		assert.equal(cancelled.cancelled, true);
+		application = "failed";
+		const failedReq = await postEntry({ entryId: "entry-a", enabled: true, expectedEnabled: false, confirm: true });
+		const failed = await waitOp(h.route, failedReq.body.operation.opId);
+		assert.equal(failed.status, "failed");
+		assert.equal(failed.unchanged, true);
 		const get = await call(h.route, "/m/api/plugin-inventory/entry-toggle");
 		assert.equal(get.status, 405);
-		assert.equal(calls.length, 1);
 	} finally { h.clean(); }
+	// bundle toggle 同样区分 overridden / 未知枚举
+	const bundleApps = [];
+	const bundleHarness = await createHarness({
+		pluginManager: {
+			async listBundles() { return [bundle("dsh-toggle")]; },
+			async setBundleEnabled(name, enabled) {
+				return { application: bundleApps.shift(), changed: true, stage: "enable", target: name, enabled };
+			},
+		},
+		pluginInventory: { async list() { return { entries: [] }; } },
+	});
+	try {
+		for (const [applicationName, expectedStatus] of [["overridden", "overridden"], ["weird-future", "failed"], ["applied", "succeeded"]]) {
+			bundleApps.push(applicationName);
+			const res = await call(bundleHarness.route, "/m/api/plugin-inventory/toggle", { method: "POST", body: { name: "dsh-toggle", enabled: false } });
+			assert.equal(res.status, 200);
+			const op = await waitOp(bundleHarness.route, res.body.operation.opId);
+			assert.equal(op.status, expectedStatus, applicationName);
+			assert.equal(op.restartRequired, false, applicationName);
+		}
+	} finally { bundleHarness.clean(); }
 	// 旧宿主无 setPluginEnabled/listPlugins：独立 entry 保持只读说明，路由 409
 	const hOld = await createHarness({
 		pluginManager: { async listBundles() { return []; } },
-		pluginInventory: { async list() { return { entries: runtimeEntries }; } },
+		pluginInventory: { async list() { return { entries: [{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, fiberPhase: "active" }] }; } },
 	});
 	try {
 		const listed = await call(hOld.route, "/m/api/plugin-inventory");
@@ -487,7 +631,7 @@ test("entry 级启停：listPlugins 证明可写独立 entry；setPluginEnabled 
 		assert.equal(a.management.canToggle, false);
 		assert.equal(a.management.readOnly, true);
 		assert.equal(a.management.toggleReasonCode, "entry-managed-desktop");
-		const res = await call(hOld.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: false } });
+		const res = await call(hOld.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: false, confirm: true } });
 		assert.equal(res.status, 409);
 		assert.equal(res.body.error, "plugin-manager-unavailable");
 	} finally { hOld.clean(); }
