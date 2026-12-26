@@ -25,6 +25,7 @@ test.before(async () => {
 test.after(async () => { await rm(baseHome, { recursive: true, force: true }); });
 
 const REAL_PROVIDER_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-provider-schema.json", import.meta.url), "utf8"));
+const REAL_WEB_SEARCH_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-web-search-deepseek-schema.json", import.meta.url), "utf8")).schema;
 const TOKEN = "1234567890123456";
 const CONFIG = {
 	path: "/m", authToken: TOKEN, cookieName: "dsh_mobile_token", trustedHosts: [],
@@ -3697,18 +3698,35 @@ test("C2b 传输/协议边界：credential 路由 POST/鉴权/非 JSON/重复键
 });
 
 // ── #267 C2b 复核：受控内置共享 / 绑定占用 / 风险票 / 严格回读 / 预检无审计 / normalise ──
-const webSearchCredentialSchema = () => schemaEnvelope({
-	1: { type: "object", meta: {}, dict: { apiKeyEnv: 2, model: 3 } },
-	2: { type: "string", meta: { role: "credential-ref" } },
-	3: { type: "string", meta: {} },
-}, 1);
-const webSearchRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", ns = "web-search-deepseek", hidden = false, schema = null } = {}) => ({
+const webSearchRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", ns = "web-search-deepseek", schema = null } = {}) => ({
 	ns,
 	revision: 1,
-	schema: schema ?? webSearchCredentialSchema(),
-	value: { apiKeyEnv, model: "deepseek-chat" },
+	// 默认使用真实 DSH 0.3.0-rc.4 web-search-deepseek Config.toJSON 与真实默认值（baseURL/apiVersion 等）；
+	// 负例可显式覆盖 schema（隐藏引用/未知容器等）。
+	schema: schema ?? REAL_WEB_SEARCH_SCHEMA,
+	value: {
+		apiKeyEnv,
+		baseURL: "https://api.deepseek.com/anthropic/v1",
+		model: "deepseek-v4-flash",
+		apiVersion: "2023-06-01",
+		maxTokens: 4096,
+		maxUses: 5,
+	},
 	base: {}, user: {}, secrets: [],
-	...(hidden ? {} : {}),
+});
+const realWebSearchRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", baseURL = "https://api.deepseek.com/anthropic/v1", apiVersion = "2023-06-01" } = {}) => ({
+	ns: "web-search-deepseek",
+	revision: 1,
+	schema: REAL_WEB_SEARCH_SCHEMA,
+	value: {
+		apiKeyEnv,
+		baseURL,
+		model: "deepseek-v4-flash",
+		apiVersion,
+		maxTokens: 4096,
+		maxUses: 5,
+	},
+	base: {}, user: {}, secrets: [],
 });
 const trustedCredentialEntries = () => [
 	...basePatchEntries,
@@ -4051,5 +4069,45 @@ test("C2b 受控共享：reader 跳过/完整投影下仍以 schema 全量发现
 		assert.equal(pre.status, 200, JSON.stringify(pre.body));
 		assert.equal(pre.body.sharedBuiltinConsumers, 1);
 		assert.ok(pre.body.riskReasons.includes("shared-builtin-credential"));
+	});
+});
+
+test("C2b 真实 web-search-deepseek Config.toJSON + 默认值（reader 投影不完整）不导致全局只读：DeepSeek 可写带共享警告、pi-ai 可绑定/写", async () => {
+	const credentials = fakeCredentials();
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), realWebSearchRow(), agentRow()],
+		configEditor: trustedCredentialConfigEditor(),
+		credentials,
+	}, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true, "真实 web-search 行 reader 不完整时仍按 schema 发现受控共享");
+		assert.equal(deep.key.sharedBuiltinConsumers, 1);
+		assert.deepEqual(deep.key.sharedBuiltinKinds, ["web-search-deepseek"]);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.canBind, true);
+		assert.equal(pi.key.canSet, false);
+		const deepPre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(772), "setKey", {}));
+		assert.equal(deepPre.status, 200, JSON.stringify(deepPre.body));
+		assert.deepEqual(deepPre.body.riskReasons, ["credential-replaced", "shared-builtin-credential"]);
+		const deepDone = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(772), "setKey", { value: "REAL-WEB-DEEPSEEK-KEY" }), deepPre.body.ticket);
+		assert.equal(deepDone.status, 200, JSON.stringify(deepDone.body));
+		assert.equal(deepDone.body.configured, true);
+		// pi-ai 缺省 apiKeyEnv：绑定在真实 web-search 行存在（不完整投影）下仍可完成
+		const bindBody = modelProviderEnvelope(ctx, pi, REQUEST_ID(773), 5, "bindCredentialRef", {});
+		const bindPre = await call("/dsh-settings/dedicated/v1/models/prepare", { body: bindBody });
+		assert.equal(bindPre.status, 200, JSON.stringify(bindPre.body));
+		const bindDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...bindBody, ticket: bindPre.body.ticket, confirmation: "strong" } });
+		assert.equal(bindDone.status, 200, JSON.stringify(bindDone.body));
+		assert.equal(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers["opencode-go"].apiKeyEnv, "OPENCODE_GO_API_KEY");
+		const after = await modelsContext(call);
+		const piAfter = after.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(piAfter.key.canSet, true);
+		assert.equal(piAfter.key.sharedBuiltinConsumers, undefined, "派生 ref 未被 web-search 共享，不应误报共享");
+		const piPre = await keyPreflight(call, modelKeyBody(after, piAfter, REQUEST_ID(774), "setKey", {}));
+		assert.equal(piPre.status, 200, JSON.stringify(piPre.body));
+		const piDone = await keyCommit(call, modelKeyBody(after, piAfter, REQUEST_ID(774), "setKey", { value: "REAL-WEB-OPENCODE-KEY" }), piPre.body.ticket);
+		assert.equal(piDone.status, 200, JSON.stringify(piDone.body));
+		assert.equal(piDone.body.configured, true);
 	});
 });

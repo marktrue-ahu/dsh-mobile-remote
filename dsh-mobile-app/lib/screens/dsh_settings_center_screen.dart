@@ -4252,6 +4252,7 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
         ? (prepared['riskReasons'] as List).map((e) => '$e').toList()
         : const <String>[];
     final insecureOptIn = risks.contains('insecure-transport');
+    final ambientOverridden = action == 'setKey' && risks.contains('credential-ambient-overridden');
     int submitSharedCount = 0;
     List<String> submitSharedKinds = const [];
     if (prepared['sharedBuiltinConsumers'] is num) {
@@ -4261,10 +4262,16 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
       submitSharedKinds = (prepared['sharedBuiltinKinds'] as List).map((e) => '$e').toList();
     }
     final submitSharedWarning = _sharedCredentialWarning(submitSharedCount, submitSharedKinds);
+    final ambientWarning = ambientOverridden
+        ? L10n.t(
+            '当前已有环境/项目环境（ambient）凭据生效；本次替换将写入受管文件并覆盖该 ambient 来源，之后生效来源变为受管文件，请确认影响。',
+            'An ambient environment/project credential is currently in effect; this replacement writes the managed file and overrides that ambient source, so the effective source becomes the managed file — confirm this impact.',
+          )
+        : '';
     final message = action == 'setKey'
         ? L10n.t(
-            '将把新 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）。${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in），密钥将经该连接发送，请仅在可信网络继续。' : ''}',
-            'The new API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone).${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? ' This connection is an explicitly opted-in insecure LAN transport; the key will be sent over it, so continue only on a trusted network.' : ''}',
+            '将把新 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）。${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${ambientWarning.isEmpty ? '' : ' $ambientWarning'}${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in），密钥将经该连接发送，请仅在可信网络继续。' : ''}',
+            'The new API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone).${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${ambientWarning.isEmpty ? '' : ' $ambientWarning'}${insecureOptIn ? ' This connection is an explicitly opted-in insecure LAN transport; the key will be sent over it, so continue only on a trusted network.' : ''}',
           )
         : L10n.t(
             '将清除电脑端受管凭据文件中的该 API Key。环境/项目环境中的 ambient 凭据不受影响，清除后可能仍回落到已配置状态；请输入框保持为空。${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in）。' : ''}',
@@ -4314,6 +4321,17 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
           await widget.onChanged?.call();
           return;
         }
+        final effectOk = action == 'setKey'
+            ? (effect == 'replaced' || effect == 'overriddenAmbient')
+            : (effect == 'managedRemoved' || effect == 'overrideRemoved');
+        final configuredValue = done['configured'];
+        final configuredOk = configuredValue is bool || configuredValue == null;
+        final fallbackOk = done['fallbackRemaining'] != true || (action == 'unsetKey' && configuredValue == true);
+        if (!effectOk || !configuredOk || !fallbackOk || (configuredValue == null && done['refreshRequired'] != true)) {
+          // 成功响应必须带与 action 匹配的 effect 与合理状态；不一致按未确认/未知处理并冻结/刷新。
+          await _handleUnknown(action);
+          return;
+        }
         String notice;
         if (action == 'setKey') {
           if (configured == true) {
@@ -4331,9 +4349,6 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
           notice = L10n.t('受管 API Key 已清除（未设置）。', 'The managed API key was cleared (unset).');
         } else {
           notice = L10n.t('清除请求已提交，但状态未能确认未设置，请刷新核对来源。', 'The clear request was submitted, but the unset state could not be confirmed; refresh and verify the source.');
-        }
-        if (effect.isNotEmpty) {
-          // effect 仅用于内部语义校验，不下发到 UI 文案。
         }
         setState(() {
           _busy = false;

@@ -1,0 +1,76 @@
+{
+  "source": "DSH 0.3.0-rc.4 @deepseek-ai/dsh-web-search-deepseek Config.toJSON()",
+  "schema": {
+    "uid": 30,
+    "refs": {
+      "7": {
+        "type": "string",
+        "meta": {
+          "role": "secret",
+          "volatile": true
+        }
+      },
+      "11": {
+        "type": "string",
+        "meta": {
+          "role": "credential-ref",
+          "default": "DEEPSEEK_API_KEY",
+          "volatile": true
+        }
+      },
+      "13": {
+        "type": "string",
+        "meta": {
+          "volatile": true
+        }
+      },
+      "16": {
+        "type": "string",
+        "meta": {
+          "default": "deepseek-v4-flash",
+          "volatile": true
+        }
+      },
+      "19": {
+        "type": "string",
+        "meta": {
+          "default": "2023-06-01",
+          "volatile": true
+        }
+      },
+      "24": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 4096,
+          "volatile": true
+        }
+      },
+      "29": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 5,
+          "volatile": true
+        }
+      },
+      "30": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "apiKey": 7,
+          "apiKeyEnv": 11,
+          "baseURL": 13,
+          "model": 16,
+          "apiVersion": 19,
+          "maxTokens": 24,
+          "maxUses": 29
+        }
+      }
+    }
+  }
+}

@@ -3146,7 +3146,13 @@ testWidgets('C2b 缺省 apiKeyEnv 绑定流：先配置 CAS 绑定（独立确�
       'confirmationRequired': true,
       'riskReasons': ['credential-ref-bound', 'strong-confirmation'],
       'diff': [
-        {'kind': 'bind-credential-ref', 'provider': 'deepseek-official', 'effect': 'derived'},
+        {
+          'kind': 'bind-credential-ref',
+          'provider': 'deepseek-official',
+          'effect': 'derived',
+          'sharedBuiltinConsumers': 1,
+          'sharedBuiltinKinds': ['web-search-deepseek'],
+        },
       ],
       'revision': 3,
     };
@@ -3185,6 +3191,12 @@ testWidgets('C2b 缺省 apiKeyEnv 绑定流：先配置 CAS 绑定（独立确�
   expect(source.prepareBodies[0]['action'], 'bindCredentialRef');
   expect(_asMap(source.prepareBodies[0]['payload']), isEmpty);
   expect(find.text('确认绑定凭据引用'), findsOneWidget);
+  expect(
+    tester
+        .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+        .data,
+    contains('此密钥被 1 个内置功能共用（DeepSeek 网页搜索）'),
+  );
   await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
   await tester.pumpAndSettle();
   expect(source.mutateBodies, hasLength(1));
@@ -3389,7 +3401,7 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
       'expiresAt': '2026-01-01T00:00:00.000Z',
       'requiredConfirmation': 'strong',
       'confirmationRequired': true,
-      'riskReasons': ['credential-replaced', 'shared-builtin-credential', 'insecure-transport'],
+      'riskReasons': ['credential-replaced', 'credential-ambient-overridden', 'shared-builtin-credential', 'insecure-transport'],
       'action': body['action'],
       'sharedBuiltinConsumers': 1,
       'sharedBuiltinKinds': ['web-search-deepseek'],
@@ -3450,6 +3462,12 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
           .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
           .data,
       contains('changing or clearing it will affect all of them'),
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('An ambient environment/project credential is currently in effect'),
     );
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
@@ -3651,6 +3669,136 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
           .text,
       isEmpty,
     );
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C2b ambient 覆盖确认说明；成功响应 action→effect 不符按未确认未知冻结', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    source.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-AMBIENT',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced', 'credential-ambient-overridden'],
+          'action': 'setKey',
+          'credential': {'state': 'configured', 'effect': 'replaced'},
+        };
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'replaced',
+        'overriddenAmbient': true,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'AMBIENT-NEW-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认替换模型 API Key'), findsOneWidget);
+    final ambientDialog = tester
+        .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+        .data;
+    expect(ambientDialog, contains('当前已有环境/项目环境（ambient）凭据生效'));
+    expect(ambientDialog, contains('覆盖该 ambient 来源'));
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已覆盖 ambient 来源'), findsOneWidget);
+
+    // 成功响应 effect 与 action 不匹配（setKey 却 managedRemoved）→ 未确认冻结，不显示成功
+    final badTarget = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final badSource = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [badTarget],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    badSource.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-BAD-EFFECT',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced'],
+          'action': 'setKey',
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'managedRemoved',
+      };
+    };
+    await _pumpCenter(tester, badSource);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-EFFECT-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('操作结果未确认（未知/非 applied）'), findsOneWidget);
+    expect(find.textContaining('API Key 已替换（已设置）'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .enabled,
+      false,
+      reason: 'effect 不符按未知冻结',
+    );
+    final badCalls = badSource.credentialCalls;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(badSource.credentialCalls, badCalls, reason: '不自动重试');
     expect(tester.takeException(), isNull);
   });
 
