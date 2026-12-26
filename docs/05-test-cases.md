@@ -627,3 +627,27 @@
 | 英文 320dp/2.0x/深色模型行 | 同文件：`L10n.lang='en'` + 320×640 + 2.0x + 深色，provider 含 configured/unknown，断言 `API key configured`/`API key status unknown`、无中文、无溢出（`_CenterRow` trailing Flexible）；滚动到行后断言。 |
 | 账户 401 刷新 | 同文件：401 刷新清空旧资料并显示重新扫码态，无 stale/假重试；既有 403 清除/5xx 保留用例保持。 |
 | 真机边界 | 无真机/真实宿主/真实键盘/TalkBack/系统字体；D01–D12/S/K 真机项仍未验证，无截图，不伪造通过。 |
+
+### 6.16 #264 A2 模型列表编辑与 Agent 默认预设专用页安全写入
+
+| 项目 | 证据 |
+|---|---|
+| 宿主目标证明/只读降级 | `test/host-settings-dedicated.test.mjs`：GET 显式 token 401 / POST 405 / no-store；deepseek-official 与 pi-ai 目标可写且无 baseURL/apiKeyEnv/ref/哨兵/隐藏兄弟泄漏；未知 provider `provider-not-supported`、模型形状非法 `models-unavailable`、包名不符 `write-identity-unproven`、目录畸形/缺失 503、审计不可用/设置不可写 `audit-unavailable`/`settings-not-writable`、Agent 缺服务/损坏默认只读；均无 `targetId`/`revision` 与 `key.canSet/canUnset=false`。 |
+| 模型列表写闭环/隐藏兄弟 | 同文件：prepare 不调用 mutate/不写审计；弱确认 403 零写；强确认 mutate 按路径 ops 改显示名、删除、末尾追加；断言未整对象覆盖 models、未知字段（contextWindow/inputModalities/compat/unknownSibling/customFlag）与 baseURL/apiKeyEnv/retryPolicy 保留；pi-ai 路径限定 `providers.<route>.models`、其它 provider 字段与同 provider 其它字段不动；无差异/重复/超长/未知键/重排/客户端 ns/path/ref/ops 拒绝。 |
+| Agent 默认预设 | 同文件：仅 `agent-preset-registry.selectedDefault` 写、强确认 CAS；候选仅安全 id、broken disabled、当前默认/未知选项/同值拒绝；`permissionDefault`/`creator` 只读占位；冲突候选漂移锁内 `target-changed` 零写；审计 source=mobileDedicated 且不记预设值。 |
+| 票据/并发/CAS/未知/审计 | 同文件：跨目标/篡改 targetId/epoch/policy/revision/票据篡改/弱确认/票过期/已消费票换 requestId/同 ID 重放/同 ID 不同意图均零额外写；目录抛错/删除、身份包漂移、revision 漂移、同 revision 并发仅一成功、宿主 CAS 冲突 409+latest view；unknown 503 不重试、回读原状态、同 requestId 仅回放；审计条数/字段模板/不含值或 ID/名/哨兵、公开原因码。 |
+| 旧路由/通用旁路回归 | 同文件：`/llm-providers` POST、`/llm-providers/probe`、`/defaults` 仍 409 `dedicated-write-disabled` 且零 discover/凭据/settings 写；`/host-settings/v2/prepare` 对 `llm-deepseek`/`llm-pi-ai`/`agent-preset-registry` 仍非 200；专用 credential/discover 子路径不存在且零出站；`test/host-settings-write.test.mjs`/`host-settings-v2.test.mjs`/`host-settings-center` 既有全量保持通过。 |
+| App 写流程/冲突/未知/只读 | `dsh-mobile-app/test/issue264_settings_dedicated_test.dart`：模型编辑弹层改/删/加、请求体字段与 UUID/一次 prepare 一次强确认 mutate/刷新；取消与本地重复/空 ID 校验零请求；409 保留草稿并应用最新 view/revision 后新 ID 新票重试；票过期保留草稿、重新保存重新 prepare/确认；unknown 冻结保存、回读目标、不自动重试、刷新状态返回列表；Agent 仅合法非当前候选显示设为默认、确认后刷新默认、冲突保留所选并可重试、unknown 同样冻结/回读/不重试、损坏只读；旧源/404/不可写保持 A1 只读无编辑控件。 |
+| 响应式/英文/真机边界 | 同文件：`L10n.lang='en'` + 320×640 + TextScaler 2.0 + 深色下模型弹层/确认框与 Agent 确认无溢出、无中文；`issue263_dsh_settings_center_test.dart` 全套 A1 回归保持通过。无真机/真实宿主/真实键盘/TalkBack/系统字体与落盘截图；真实 DSH 宿主端到端及 `settings.describe` 真实 schema/PatchIndex 形态未执行（以受控 fixture/Widget 测试覆盖）。 |
+
+
+### 6.17 #264 A2 审查修复回归
+
+| 复核项 | 证据 |
+|---|---|
+| pi-ai 继承目录 P1 | `test/host-settings-dedicated.test.mjs`：已配置 provider `models:[]`、缺 models、仅 `modelOverrides` → `canWrite:false`/`reason:models-inherited`/无 targetId/revision/actions、`values.models:[]`；显式非空 models 仍可写；伪造 targetId prepare 409 零写。 |
+| 模型 schema 子路径 | 同文件：`models.*`/`models.*.id`/`models.*.name` 的 hidden/secret/credential-ref/未知角色/非 string/非 object 变体 → `schema-unverified`、不投影、无句柄；当前值 name 为数字/null/对象/空串/空白 → `models-unavailable` 且不投影；正常 schema 仍可写。 |
+| Agent 代际/有效默认/权限 | 同文件：fixture 采用真实 describe 形态（仅 volatile `selectedDefault`、无 `default`）；新装 `value:{}` + 服务默认 standard → canWrite:true 的 GET→prepare→mutate 回归；`value:{selectedDefault:"custom-review"}` 与服务有效默认 standard 不一致 → `default-effective-unproven` 只读零写；旧 `agent-presets` entry 或 settings 行与 registry 共存 → `agent-preset-generation-ambiguous` 只读；仅 list 回退 → `agent-presets-unavailable`；prepare 后锁内新增旧 entry → mutate 409 `target-changed` 零写；owner-only/owner-required/ForbiddenError/unauthorized/permission-denied/access-denied/access/denied/permission/denied/嵌套 cause/401/403 均 403 `agent-presets-forbidden` 不降级 200 只读。 |
+| 重放/审计/上限/缓存 | 同文件：成功/409/503 unknown 重放 `protocol:1`、无 `contractVersion`、`refreshRequired:true` 且不重复写；pi-ai 落盘与查询 DTO 审计字段为 `providers.*.models.*(.name)` 且不含真实 route；100→100 替换 200 ops 成功（`maxOps=256`）；真实 `/catalog` GET 15s 缓存路径断言模型改名与 Agent 默认修改后无需 `refresh=1` 即读到新值；在途旧 `/catalog` 读（模型改名前的旧名）经清缓存 generation 不得回填，下一次无 refresh 读取得到新名。 |
+| App 未知分类/清除显示名 | `dsh-mobile-app/test/issue264_settings_dedicated_test.dart`：mutate 500/502/504/HTTP200 畸形体 → 冻结回读不自动重试；503 capability → 已知失败、保留草稿可重试；清除显示名确认 diff/提示明确恢复继承/默认且提交 payload 不含 name；既有 10 项 + 英文 320dp/2.0x/深色与 issue263 回归保持通过。 |
+| 文档/注释 | 用户手册模型/Agent 段落与文件头/分区注释更新为“按证明可写/只读”；docs/03 §6.45.1、§6.41 注、docs/05 §6.17、docs/02 同步；未改 docs/adr/CONTEXT/docs/agents/docs/design/历史/版本/CHANGELOG。 |

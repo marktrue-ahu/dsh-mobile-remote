@@ -1,11 +1,13 @@
-// #263 A1：DSH 设置中心（只读壳 + 5 个分区 + Plugins 独立入口）。
+// #263 A1 + #264 A2：DSH 设置中心（5 个分区 + Plugins 独立入口；账户/通用/远程只读，模型列表与 Agent 默认按证明安全写入）。
 //
 // 信息架构对齐 DSH Web：账户 / 通用设置 / 模型 / Agent 预设 / 远程连接；Plugins 从
 // AppBar 图标、通用设置行与现有 Drawer 进入同一页，不占第 6 个顶部标签。
-// 本切片只读：不提供模型/预设/官方插件配置写入；通用 schema 编辑器降级到
-// 「通用设置 → 高级」，保留既有审计/修改记录与安全语义。
+// #264 A2 起：模型列表（显示名/删除/末尾追加）与 Agent 默认预设按服务端证明走专用
+// prepare/确认/mutate 安全写入；baseURL、密钥、添加/删除提供商、发现、permission 默认、
+// Creator、官方插件卡片写入仍只读/电脑端；通用 schema 编辑器仍降级到「通用设置 → 高级」。
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 
 import 'package:http/http.dart' show ClientException;
 
@@ -55,7 +57,23 @@ abstract class DshSettingsCenterDataSource {
   Future<Catalog> fetchCatalog();
 }
 
-class ApiDshSettingsCenterDataSource implements DshSettingsCenterDataSource {
+/// #264 A2：专用页面安全写入数据源（独立接口，旧只读 fake 不实现即自动降级只读）。
+abstract class DshSettingsDedicatedSource
+    implements DshSettingsCenterDataSource {
+  Future<Map<String, dynamic>> fetchDedicatedModels();
+  Future<Map<String, dynamic>> fetchDedicatedAgentPresets();
+  Future<Map<String, dynamic>> prepareDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  );
+  Future<Map<String, dynamic>> mutateDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  );
+}
+
+class ApiDshSettingsCenterDataSource
+    implements DshSettingsCenterDataSource, DshSettingsDedicatedSource {
   final Api api;
   const ApiDshSettingsCenterDataSource(this.api);
 
@@ -78,6 +96,178 @@ class ApiDshSettingsCenterDataSource implements DshSettingsCenterDataSource {
   Future<List<Map<String, dynamic>>> fetchProviders() => api.llmProviders();
   @override
   Future<Catalog> fetchCatalog() => api.catalog();
+  @override
+  Future<Map<String, dynamic>> fetchDedicatedModels() =>
+      api.dshSettingsDedicatedModels();
+  @override
+  Future<Map<String, dynamic>> fetchDedicatedAgentPresets() =>
+      api.dshSettingsDedicatedAgentPresets();
+  @override
+  Future<Map<String, dynamic>> prepareDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  ) => api.dshSettingsDedicatedPrepare(domain, body);
+  @override
+  Future<Map<String, dynamic>> mutateDedicated(
+    String domain,
+    Map<String, dynamic> body,
+  ) => api.dshSettingsDedicatedMutate(domain, body);
+}
+
+String _newDshRequestId() {
+  final rnd = Random.secure();
+  final bytes = List<int>.generate(16, (_) => rnd.nextInt(256));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  String hex(int from, int to) => bytes
+      .sublist(from, to)
+      .map((b) => b.toRadixString(16).padLeft(2, '0'))
+      .join();
+  return '${hex(0, 4)}-${hex(4, 6)}-${hex(6, 8)}-${hex(8, 10)}-${hex(10, 16)}';
+}
+
+bool _dedicatedTargetReady(Map<String, dynamic>? target, String action) {
+  if (target == null) return false;
+  final actions = target['actions'];
+  final targetId = '${target['targetId'] ?? ''}';
+  final revision = target['revision'];
+  return target['canWrite'] == true &&
+      targetId.isNotEmpty &&
+      revision is int &&
+      revision >= 0 &&
+      actions is List &&
+      actions.contains(action);
+}
+
+String _dedicatedValidationText(Object? fieldErrors) {
+  if (fieldErrors is! List || fieldErrors.isEmpty) {
+    return L10n.t(
+      '输入内容不符合要求，请检查后重试',
+      'Some fields are invalid; check and try again',
+    );
+  }
+  final codes = <String>{};
+  for (final item in fieldErrors) {
+    if (item is Map) {
+      final code = '${item['code'] ?? ''}';
+      if (code.isNotEmpty) codes.add(code);
+    }
+  }
+  if (codes.contains('no-changes')) {
+    return L10n.t('没有需要保存的修改', 'No changes to save');
+  }
+  if (codes.contains('order-unsupported')) {
+    return L10n.t(
+      '暂不支持调整模型顺序；可修改显示名、添加或删除模型',
+      'Changing model order is not supported; edit names, add or remove models instead',
+    );
+  }
+  if (codes.contains('duplicate-id')) {
+    return L10n.t('模型 ID 不能重复', 'Model IDs must be unique');
+  }
+  if (codes.contains('too-long')) {
+    return L10n.t('模型 ID 或显示名过长', 'A model ID or display name is too long');
+  }
+  if (codes.contains('too-many-ops')) {
+    return L10n.t('一次修改的模型项过多，请分批保存', 'Too many model changes at once; save in smaller batches');
+  }
+  if (codes.contains('disabled')) {
+    return L10n.t('该选项当前不可用', 'This choice is currently unavailable');
+  }
+  if (codes.contains('not-in-enum')) {
+    return L10n.t(
+      '该选项不在可选列表中，请刷新后重试',
+      'This choice is not available; refresh and try again',
+    );
+  }
+  return L10n.t(
+    '输入内容不符合要求，请检查后重试',
+    'Some fields are invalid; check and try again',
+  );
+}
+
+bool _dedicatedUnknownOutcome(Object error, {required bool mutating}) {
+  if (!mutating) return false;
+  if (error is ApiException) {
+    if (error.code == 'outcome-unknown' || error.body?['result'] == 'unknown') {
+      return true;
+    }
+    // mutate 已发出：500/502/504 与 HTTP 200 畸形/非对象体均不能证明未写入 → 按未知处理；
+    // 503 capability-unavailable/audit-unavailable（无 result=unknown/applied）保留已知失败语义。
+    return error.status == 500 ||
+        error.status == 502 ||
+        error.status == 504 ||
+        error.status == 200;
+  }
+  // 提交已发出后网络中断/超时：结果未知，不能当失败重试。
+  return error is SocketException ||
+      error is TimeoutException ||
+      error is HttpException ||
+      error is ClientException;
+}
+
+String _dedicatedErrorText(Object error) {
+  if (error is ApiException) {
+    final code = error.code ?? '';
+    if (code == 'confirmation-required' || code == 'ticket-expired') {
+      return L10n.t(
+        '确认已过期或已失效，请重新确认',
+        'Confirmation expired or is no longer valid; confirm again',
+      );
+    }
+    if (code == 'revision-conflict' ||
+        code == 'target-changed' ||
+        code == 'epoch-changed' ||
+        code == 'schema-changed') {
+      return L10n.t(
+        '配置已在电脑端或其他设备上变化，草稿已保留；请核对最新内容后重试',
+        'Configuration changed elsewhere; your draft is kept — review the latest state and try again',
+      );
+    }
+    if (code == 'rate-limited') {
+      return L10n.t('请求过于频繁，请稍后重试', 'Too many requests; try again later');
+    }
+    if (code == 'auth-required' || error.status == 401) {
+      return L10n.t(
+        '访问口令未通过验证，请重新扫码连接',
+        'Authentication failed; reconnect from the QR code',
+      );
+    }
+    if (error.status == 403) {
+      return L10n.t('当前连接无权执行此修改', 'This connection cannot make this change');
+    }
+    if (error.status == 404 || error.status == 405) {
+      return L10n.t(
+        '当前电脑的 DSH 版本不支持此操作',
+        'This DSH version does not support this action',
+      );
+    }
+    if (code == 'validation') {
+      return _dedicatedValidationText(error.body?['fieldErrors']);
+    }
+    if (error.status == 503) {
+      return L10n.t(
+        '电脑端暂时无法保存，请稍后重试',
+        'The computer cannot save right now; try again later',
+      );
+    }
+  }
+  if (error is TimeoutException)
+    return L10n.t('请求超时，请重试', 'Request timed out; try again');
+  if (error is SocketException || error is ClientException) {
+    return L10n.t(
+      '无法连接电脑端，请检查网络后重试',
+      'Cannot reach the computer; check the connection and try again',
+    );
+  }
+  return L10n.t('保存失败，请稍后重试', 'Save failed; try again later');
+}
+
+Map<String, dynamic>? _mapOf(Object? value) {
+  if (value is Map) {
+    return value.map((key, val) => MapEntry('$key', val));
+  }
+  return null;
 }
 
 String _targetComputerName(AppStore store) {
@@ -1359,7 +1549,7 @@ class _RemoteSectionState extends State<_RemoteSection> {
   }
 }
 
-// ── 模型（只读） ─────────────────────────────────────────────────────────────
+// ── 模型（只读 + 按证明编辑模型列表） ─────────────────────────────────────────
 String _safeBaseUrl(Object? raw) {
   final text = raw is String ? raw.trim() : '';
   if (text.isEmpty) return '';
@@ -1421,6 +1611,23 @@ class _ModelsSectionState extends State<_ModelsSection> {
   bool _dormantExpanded = false;
   int _loadGeneration = 0;
   String? _fatalCatalogKind;
+  Map<String, Map<String, dynamic>> _dedicatedTargets = const {};
+  String? _dedicatedEpoch;
+  int? _dedicatedPolicyVersion;
+
+  bool get _hasWritableModel => _dedicatedTargets.values.any(
+    (target) => _dedicatedTargetReady(target, 'editModels'),
+  );
+
+  Future<Map<String, dynamic>?> _fetchDedicated() async {
+    final source = widget.source;
+    if (source is! DshSettingsDedicatedSource) return null;
+    try {
+      return await source.fetchDedicatedModels();
+    } catch (_) {
+      return null;
+    }
+  }
 
   @override
   void initState() {
@@ -1437,6 +1644,29 @@ class _ModelsSectionState extends State<_ModelsSection> {
       _catalogStaleKind = null;
       _fatalCatalogKind = null;
     });
+    // 专用写目标（只读发现）异步加载；失败/旧宿主时保持只读，不阻塞 provider 列表。
+    unawaited(() async {
+      final dedicated = await _fetchDedicated();
+      if (!mounted || gen != _loadGeneration) return;
+      final targets = <String, Map<String, dynamic>>{};
+      final rawTargets = dedicated?['targets'];
+      if (rawTargets is List) {
+        for (final item in rawTargets) {
+          final map = _mapOf(item);
+          final providerId = '${map?['providerId'] ?? ''}';
+          if (map != null && providerId.isNotEmpty) targets[providerId] = map;
+        }
+      }
+      setState(() {
+        _dedicatedTargets = targets;
+        _dedicatedEpoch = dedicated?['epoch'] is String
+            ? dedicated!['epoch'] as String
+            : null;
+        _dedicatedPolicyVersion = dedicated?['policyVersion'] is int
+            ? dedicated!['policyVersion'] as int
+            : null;
+      });
+    }());
     // catalog 异步加载/刷新，不阻塞 provider 列表首次显示与刷新。
     unawaited(() async {
       try {
@@ -1536,7 +1766,9 @@ class _ModelsSectionState extends State<_ModelsSection> {
         children: [
           _PageHeading(
             title: L10n.t('模型', 'Models'),
-            description: L10n.t('查看当前电脑的模型提供商配置。当前版本暂不支持在手机上修改。', 'View model provider configuration on this computer. Editing on this phone is not supported in this version.'),
+            description: _hasWritableModel
+                ? L10n.t('查看当前电脑的模型提供商配置；可在手机上编辑支持修改的模型列表。', 'View model provider configuration on this computer; supported model lists can be edited on this phone.')
+                : L10n.t('查看当前电脑的模型提供商配置。当前版本暂不支持在手机上修改。', 'View model provider configuration on this computer. Editing on this phone is not supported in this version.'),
           ),
           if (_staleKind != null) ...[
             const SizedBox(height: 8),
@@ -1548,9 +1780,15 @@ class _ModelsSectionState extends State<_ModelsSection> {
           ],
           const SizedBox(height: 10),
           _CenterBanner(
-            text: L10n.t('修改模型配置需在电脑端操作，或等待后续版本提供手机端编辑。密钥仅显示是否已配置，不显示值、长度或引用名。', 'Change model settings on the computer, or wait for a later version. Keys only show configured status; values, length and references are never shown.'),
-            icon: Icons.desktop_windows_outlined,
-            action: _Pill(L10n.t('只读', 'Read-only')),
+            text: _hasWritableModel
+                ? L10n.t('模型列表可在手机上编辑（新增、删除、修改显示名）。API 地址、密钥、添加/删除提供商、获取模型与重试策略请在电脑端操作；密钥仅显示是否已配置。', 'Model lists can be edited on this phone (add, remove, change display names). API addresses, keys, adding/removing providers, model discovery and retry policies stay on the computer; keys only show configured status.')
+                : L10n.t('修改模型配置需在电脑端操作，或等待后续版本提供手机端编辑。密钥仅显示是否已配置，不显示值、长度或引用名。', 'Change model settings on the computer, or wait for a later version. Keys only show configured status; values, length and references are never shown.'),
+            icon: _hasWritableModel ? Icons.edit_outlined : Icons.desktop_windows_outlined,
+            action: _Pill(
+              _hasWritableModel
+                  ? L10n.t('部分可编辑', 'Editable')
+                  : L10n.t('只读', 'Read-only'),
+            ),
           ),
           if (all.isEmpty) ...[
             const SizedBox(height: 24),
@@ -1631,7 +1869,9 @@ class _ModelsSectionState extends State<_ModelsSection> {
           ],
           const SizedBox(height: 14),
           Text(
-            L10n.t('只读：添加或修改提供商、密钥、模型与重试策略请在电脑端完成。', 'Read-only: add or change providers, keys, models and retry policies on the computer.'),
+            _hasWritableModel
+                ? L10n.t('模型列表编辑使用一次性确认与版本校验；密钥、API 地址、添加/删除提供商、获取模型与重试策略仍只读。', 'Model-list edits use one-time confirmation and revision checks; keys, API addresses, adding/removing providers, discovery and retry policies remain read-only.')
+                : L10n.t('只读：添加或修改提供商、密钥、模型与重试策略请在电脑端完成。', 'Read-only: add or change providers, keys, models and retry policies on the computer.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
@@ -1666,6 +1906,13 @@ class _ModelsSectionState extends State<_ModelsSection> {
           provider: provider,
           catalog: _catalog,
           catalogUnavailable: _catalogUnavailable,
+          dedicatedTarget: _dedicatedTargets[id],
+          dedicatedEpoch: _dedicatedEpoch,
+          dedicatedPolicyVersion: _dedicatedPolicyVersion,
+          dedicatedSource: widget.source is DshSettingsDedicatedSource
+              ? widget.source as DshSettingsDedicatedSource
+              : null,
+          onChanged: _load,
         ),
       )),
     );
@@ -1676,7 +1923,48 @@ class DshModelProviderDetailPage extends StatelessWidget {
   final Map<String, dynamic> provider;
   final Catalog? catalog;
   final bool catalogUnavailable;
-  const DshModelProviderDetailPage({super.key, required this.provider, this.catalog, this.catalogUnavailable = false});
+  final Map<String, dynamic>? dedicatedTarget;
+  final String? dedicatedEpoch;
+  final int? dedicatedPolicyVersion;
+  final DshSettingsDedicatedSource? dedicatedSource;
+  final Future<void> Function()? onChanged;
+  const DshModelProviderDetailPage({
+    super.key,
+    required this.provider,
+    this.catalog,
+    this.catalogUnavailable = false,
+    this.dedicatedTarget,
+    this.dedicatedEpoch,
+    this.dedicatedPolicyVersion,
+    this.dedicatedSource,
+    this.onChanged,
+  });
+
+  Future<void> _openEditSheet(BuildContext context) async {
+    final source = dedicatedSource;
+    final target = dedicatedTarget;
+    if (source == null ||
+        target == null ||
+        dedicatedEpoch == null ||
+        dedicatedPolicyVersion == null)
+      return;
+    final result = await showModalBottomSheet<Object?>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _ModelListEditSheet(
+        source: source,
+        target: target,
+        epoch: dedicatedEpoch!,
+        policyVersion: dedicatedPolicyVersion!,
+      ),
+    );
+    if (!context.mounted) return;
+    if (result == true || result == 'refresh') {
+      await onChanged?.call();
+      if (context.mounted) Navigator.of(context).pop();
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -1684,6 +1972,11 @@ class DshModelProviderDetailPage extends StatelessWidget {
     final name = _providerName(provider);
     final isAccount = _isDeepSeekAccount(provider);
     final baseUrl = _safeBaseUrl(provider['baseURL']);
+    final canEditModels =
+        _dedicatedTargetReady(dedicatedTarget, 'editModels') &&
+        dedicatedSource != null &&
+        (dedicatedEpoch ?? '').isNotEmpty &&
+        dedicatedPolicyVersion != null;
     final fromCatalog = catalog?.models.where((m) => m.provider == id).toList() ?? const <CatalogModel>[];
     final rawCatalog = provider['catalogModels'];
     final fallbackModels = rawCatalog is List ? rawCatalog.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : const <Map<String, dynamic>>[];
@@ -1707,7 +2000,7 @@ class DshModelProviderDetailPage extends StatelessWidget {
             spacing: 6,
             runSpacing: 6,
             children: [
-              _Pill(L10n.t('只读', 'Read-only')),
+              _Pill(canEditModels ? L10n.t('模型列表可编辑', 'Model list editable') : L10n.t('只读', 'Read-only')),
               if (isAccount) _Pill(L10n.t('DeepSeek 账号', 'DeepSeek account')),
               _Pill(
                 isAccount ? L10n.t('由电脑端登录状态决定', 'Set by desktop sign-in') : _keyStatusLabel(provider),
@@ -1719,9 +2012,23 @@ class DshModelProviderDetailPage extends StatelessWidget {
           ),
           const SizedBox(height: 10),
           _CenterBanner(
-            text: L10n.t('只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。', 'Read-only: change model configuration, keys, model lists or retry policies on the computer.'),
-            icon: Icons.desktop_windows_outlined,
+            text: canEditModels
+                ? L10n.t('模型列表可在手机上编辑；API 地址、密钥、添加/删除提供商、获取模型与重试策略请在电脑端操作。', 'Model lists can be edited on this phone; API addresses, keys, adding/removing providers, model discovery and retry policies stay on the computer.')
+                : L10n.t('只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。', 'Read-only: change model configuration, keys, model lists or retry policies on the computer.'),
+            icon: canEditModels ? Icons.edit_outlined : Icons.desktop_windows_outlined,
           ),
+          if (canEditModels) ...[
+            const SizedBox(height: 10),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: OutlinedButton.icon(
+                key: const ValueKey('dsh-models-edit'),
+                onPressed: () => _openEditSheet(context),
+                icon: const Icon(Icons.edit_outlined, size: 18),
+                label: Text(L10n.t('编辑模型列表', 'Edit model list')),
+              ),
+            ),
+          ],
           _GroupTitle(L10n.t('提供商信息', 'Provider')),
           _CenterCard(children: [
             _CenterRow(title: L10n.t('名称', 'Name'), subtitle: name),
@@ -1769,7 +2076,9 @@ class DshModelProviderDetailPage extends StatelessWidget {
           ]),
           const SizedBox(height: 14),
           Text(
-            L10n.t('只读：修改请在电脑端完成。', 'Read-only: make changes on the computer.'),
+            canEditModels
+                ? L10n.t('仅模型列表可编辑（新增、删除、修改显示名）；其他模型配置仍只读。', 'Only the model list is editable (add, remove, change display names); other model settings remain read-only.')
+                : L10n.t('只读：修改请在电脑端完成。', 'Read-only: make changes on the computer.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
@@ -1793,7 +2102,696 @@ class DshModelProviderDetailPage extends StatelessWidget {
   }
 }
 
-// ── Agent 预设（只读） ───────────────────────────────────────────────────────
+// ── #264 A2：模型列表编辑（底部弹层；非新页面/导航） ─────────────────────────
+class _ModelDraft {
+  final bool isNew;
+  final TextEditingController id;
+  final TextEditingController name;
+  _ModelDraft({
+    required String idValue,
+    String nameValue = '',
+    this.isNew = false,
+  }) : id = TextEditingController(text: idValue),
+       name = TextEditingController(text: nameValue);
+  void dispose() {
+    id.dispose();
+    name.dispose();
+  }
+}
+
+String _dedicatedDiffLine(Object? raw) {
+  final item = _mapOf(raw);
+  if (item == null) return '—';
+  final kind = '${item['kind'] ?? ''}';
+  final id = '${item['id'] ?? ''}';
+  final name = '${item['name'] ?? ''}';
+  if (kind == 'add') {
+    return name.isEmpty
+        ? L10n.t('新增模型：$id', 'Add model: $id')
+        : L10n.t('新增模型：$id（$name）', 'Add model: $id ($name)');
+  }
+  if (kind == 'remove') {
+    return name.isEmpty
+        ? L10n.t('删除模型：$id', 'Remove model: $id')
+        : L10n.t('删除模型：$id（$name）', 'Remove model: $id ($name)');
+  }
+  if (kind == 'edit' && item.containsKey('field')) {
+    return L10n.t(
+      '${item['field'] == 'selectedDefault' ? '默认预设' : '${item['field']}'}：${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
+      '${item['field'] == 'selectedDefault' ? 'Default preset' : '${item['field']}'}: ${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
+    );
+  }
+  if (kind == 'edit') {
+    final before = '${item['before'] ?? ''}';
+    final after = '${item['after'] ?? ''}';
+    if (item['inherit'] == true || after.isEmpty) {
+      return L10n.t(
+        '清除显示名：$id（${before.isEmpty ? '未设置' : before} → 恢复继承/默认或留空）',
+        'Clear display name: $id (${before.isEmpty ? 'not set' : before} → inherited/default or unset)',
+      );
+    }
+    return L10n.t(
+      '修改显示名：$id（${before.isEmpty ? '未设置' : before} → $after）',
+      'Change display name: $id (${before.isEmpty ? 'not set' : before} → $after)',
+    );
+  }
+  return '—';
+}
+
+class _DedicatedConfirmDialog extends StatelessWidget {
+  final String title;
+  final Object? diff;
+  final Object? riskReasons;
+  final String confirmLabel;
+  const _DedicatedConfirmDialog({
+    required this.title,
+    required this.diff,
+    required this.riskReasons,
+    required this.confirmLabel,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final diffValue = diff;
+    final lines = diffValue is List
+        ? diffValue.whereType<Object>().map(_dedicatedDiffLine).toList()
+        : const <String>[];
+    final riskValue = riskReasons;
+    final risks = riskValue is List
+        ? riskValue
+              .whereType<Object>()
+              .map((e) => '$e')
+              .where((e) => e.isNotEmpty)
+              .toList()
+        : const <String>[];
+    return AlertDialog(
+      title: Text(title),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            for (final line in lines)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 6),
+                child: Text(
+                  line,
+                  style: TextStyle(
+                    fontSize: 13,
+                    height: 1.4,
+                    color: DshColors.ink(context),
+                  ),
+                ),
+              ),
+            if (lines.isEmpty)
+              Text(
+                L10n.t(
+                  '将提交脱敏变更摘要；请确认后继续。',
+                  'A redacted change summary will be submitted; confirm to continue.',
+                ),
+                style: TextStyle(
+                  fontSize: 13,
+                  height: 1.4,
+                  color: DshColors.ink2(context),
+                ),
+              ),
+            if (risks.isNotEmpty) ...[
+              const SizedBox(height: 4),
+              Text(
+                L10n.t(
+                  '此操作需要显式强确认，保存前会再次校验身份与版本。',
+                  'This action requires explicit strong confirmation; identity and revision are rechecked before saving.',
+                ),
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.4,
+                  color: DshColors.ink2(context),
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('dsh-dedicated-confirm-cancel'),
+          onPressed: () => Navigator.of(context).pop(false),
+          child: Text(L10n.t('取消', 'Cancel')),
+        ),
+        FilledButton(
+          key: const ValueKey('dsh-dedicated-confirm-ok'),
+          onPressed: () => Navigator.of(context).pop(true),
+          child: Text(confirmLabel),
+        ),
+      ],
+    );
+  }
+}
+
+class _DedicatedMessageBanner extends StatelessWidget {
+  final String text;
+  final bool error;
+  const _DedicatedMessageBanner({required this.text, this.error = false});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.fromLTRB(16, 6, 16, 4),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+      decoration: BoxDecoration(
+        color: error
+            ? DshColors.danger(context).withValues(alpha: 0.10)
+            : DshColors.ink2(context).withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        text,
+        style: TextStyle(
+          fontSize: 12.5,
+          height: 1.4,
+          color: error ? DshColors.danger(context) : DshColors.ink2(context),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelListEditSheet extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final Map<String, dynamic> target;
+  final String epoch;
+  final int policyVersion;
+  const _ModelListEditSheet({
+    required this.source,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+  });
+
+  @override
+  State<_ModelListEditSheet> createState() => _ModelListEditSheetState();
+}
+
+class _ModelListEditSheetState extends State<_ModelListEditSheet> {
+  late Map<String, dynamic> _target;
+  late String _epoch;
+  late int _policyVersion;
+  late final List<_ModelDraft> _drafts;
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+
+  String get _providerId => '${widget.target['providerId'] ?? ''}';
+
+  bool get _canWriteTarget =>
+      _dedicatedTargetReady(_target, 'editModels') && _epoch.isNotEmpty;
+
+  @override
+  void initState() {
+    super.initState();
+    _target = Map<String, dynamic>.from(widget.target);
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+    final raw = _target['values'] is Map
+        ? (_target['values'] as Map)['models']
+        : null;
+    _drafts = [];
+    if (raw is List) {
+      for (final item in raw) {
+        final model = _mapOf(item);
+        if (model == null) continue;
+        final id = '${model['id'] ?? ''}';
+        if (id.isEmpty) continue;
+        _drafts.add(
+          _ModelDraft(idValue: id, nameValue: '${model['name'] ?? ''}'),
+        );
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    for (final draft in _drafts) {
+      draft.dispose();
+    }
+    super.dispose();
+  }
+
+  List<Map<String, dynamic>> _desiredModels() {
+    final out = <Map<String, dynamic>>[];
+    for (final draft in _drafts) {
+      final id = draft.id.text.trim();
+      final name = draft.name.text.trim();
+      out.add({'id': id, if (name.isNotEmpty) 'name': name});
+    }
+    return out;
+  }
+
+  String? _validateLocal() {
+    if (_drafts.isEmpty) {
+      return L10n.t('至少保留一个模型', 'Keep at least one model');
+    }
+    if (_drafts.length > 100) {
+      return L10n.t('模型数量不能超过 100 个', 'No more than 100 models');
+    }
+    final idPattern = RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$');
+    final seen = <String>{};
+    for (final draft in _drafts) {
+      final id = draft.id.text.trim();
+      final name = draft.name.text.trim();
+      if (!idPattern.hasMatch(id)) {
+        return L10n.t(
+          '模型 ID 需为 1–120 位字母、数字或 . _ : @ + / -',
+          'Model ID must be 1–120 letters, digits or . _ : @ + / -',
+        );
+      }
+      if (!seen.add(id)) {
+        return L10n.t('模型 ID 不能重复', 'Model IDs must be unique');
+      }
+      if (name.length > 120) {
+        return L10n.t(
+          '显示名不能超过 120 个字符',
+          'Display name must be at most 120 characters',
+        );
+      }
+      if (RegExp(r'[\u0000-\u001f\u007f]').hasMatch(name)) {
+        return L10n.t('显示名包含无效字符', 'Display name contains invalid characters');
+      }
+    }
+    return null;
+  }
+
+  Map<String, dynamic> _envelope(String requestId) => {
+    'targetId': _target['targetId'],
+    'epoch': _epoch,
+    'policyVersion': _policyVersion,
+    'expectedRevision': _target['revision'],
+    'requestId': requestId,
+    'action': 'editModels',
+    'payload': {
+      'changes': {'models': _desiredModels()},
+    },
+  };
+
+  Future<void> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return;
+      final raw = data['targets'];
+      Map<String, dynamic>? found;
+      if (raw is List) {
+        for (final item in raw) {
+          final model = _mapOf(item);
+          if (model != null && '${model['providerId'] ?? ''}' == _providerId) {
+            found = model;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int)
+          _policyVersion = data['policyVersion'] as int;
+        if (found != null) _target = found;
+      });
+    } catch (_) {
+      // 刷新失败保持原目标；用户可关闭后重新进入。
+    }
+  }
+
+  Future<void> _handleError(Object error, {required bool mutating}) async {
+    if (_dedicatedUnknownOutcome(error, mutating: mutating)) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _refreshTarget();
+      return;
+    }
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' ||
+          code == 'target-changed' ||
+          code == 'epoch-changed' ||
+          code == 'schema-changed') {
+        final view = _mapOf(error.body?['view']);
+        if (view != null && _dedicatedTargetReady(view, 'editModels')) {
+          if (mounted) setState(() => _target = view);
+        } else {
+          await _refreshTarget();
+        }
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t(
+            '已载入最新版本，草稿已保留；请核对后重新点击保存并确认。',
+            'Latest revision loaded; your draft is kept — review and tap save again to confirm.',
+          );
+        });
+        return;
+      }
+      if (code == 'confirmation-required' || code == 'ticket-expired') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = L10n.t('请重新点击保存并确认。', 'Tap save again to confirm.');
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  Future<void> _save() async {
+    if (_busy || _unknown) return;
+    if (!_canWriteTarget) {
+      setState(() {
+        _error = L10n.t(
+          '当前提供商配置已变为只读，请关闭后刷新。',
+          'This provider is now read-only; close and refresh.',
+        );
+      });
+      return;
+    }
+    final localError = _validateLocal();
+    if (localError != null) {
+      setState(() {
+        _error = localError;
+        _notice = null;
+      });
+      return;
+    }
+    final body = _envelope(_newDshRequestId());
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.prepareDedicated('models', body);
+    } catch (e) {
+      await _handleError(e, mutating: false);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t(
+          '电脑端返回了无法识别的数据',
+          'The computer returned unrecognized data',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认保存模型列表', 'Confirm model-list changes'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认保存', 'Confirm save'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _error = null;
+        _notice = L10n.t(
+          '已取消确认，未保存任何修改。',
+          'Confirmation cancelled; nothing was saved.',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.mutateDedicated('models', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied' || done['ok'] == true) {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _refreshTarget();
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (mounted) Navigator.of(context).pop(true);
+        return;
+      }
+      await _handleError(e, mutating: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final bottomInset = MediaQuery.viewInsetsOf(context).bottom;
+    final canWrite = _canWriteTarget;
+    final editable = canWrite && !_busy && !_unknown;
+    return Padding(
+      padding: EdgeInsets.only(bottom: bottomInset),
+      child: SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.sizeOf(context).height * 0.88,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        L10n.t('编辑模型列表', 'Edit model list'),
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                          color: DshColors.ink(context),
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      key: const ValueKey('dsh-model-edit-close'),
+                      tooltip: L10n.t('关闭', 'Close'),
+                      onPressed: _busy
+                          ? null
+                          : () =>
+                                Navigator.of(context)
+                                    .pop(_unknown ? 'refresh' : false),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                  ],
+                ),
+              ),
+              if (!canWrite && !_unknown)
+                _DedicatedMessageBanner(
+                  text: L10n.t(
+                    '当前提供商配置已变为只读，请关闭后刷新。',
+                    'This provider is now read-only; close and refresh.',
+                  ),
+                  error: true,
+                ),
+              if (_error != null)
+                _DedicatedMessageBanner(text: _error!, error: true),
+              if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+              if (_unknown)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: OutlinedButton.icon(
+                      key: const ValueKey('dsh-model-edit-refresh'),
+                      onPressed: () async {
+                        await _refreshTarget();
+                        if (context.mounted)
+                          Navigator.of(context).pop('refresh');
+                      },
+                      icon: const Icon(Icons.refresh, size: 18),
+                      label: Text(L10n.t('刷新状态', 'Refresh status')),
+                    ),
+                  ),
+                ),
+              Flexible(
+                child: ListView(
+                  shrinkWrap: true,
+                  padding: const EdgeInsets.fromLTRB(16, 6, 16, 8),
+                  children: [
+                    Text(
+                      L10n.t(
+                        '可修改显示名、添加或删除模型；不支持调整顺序。清除显示名会恢复继承/默认显示名（若没有则留空）；API 地址、密钥与重试策略请在电脑端修改。',
+                        'Edit display names, add or remove models; reordering is not supported. Clearing a display name restores the inherited/default name when present (otherwise unset). Change API addresses, keys and retry policies on the computer.',
+                      ),
+                      style: TextStyle(
+                        fontSize: 12,
+                        height: 1.45,
+                        color: DshColors.ink2(context),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    for (var i = 0; i < _drafts.length; i += 1)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: Container(
+                          padding: const EdgeInsets.fromLTRB(10, 6, 6, 8),
+                          decoration: BoxDecoration(
+                            border: Border.all(color: DshColors.line(context)),
+                            borderRadius: BorderRadius.circular(10),
+                          ),
+                          child: Column(
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      _drafts[i].isNew
+                                          ? L10n.t('新模型', 'New model')
+                                          : L10n.t('模型', 'Model'),
+                                      style: TextStyle(
+                                        fontSize: 12.5,
+                                        fontWeight: FontWeight.w600,
+                                        color: DshColors.ink2(context),
+                                      ),
+                                    ),
+                                  ),
+                                  IconButton(
+                                    key: ValueKey('dsh-model-edit-remove-$i'),
+                                    tooltip: L10n.t('删除模型', 'Remove model'),
+                                    onPressed: editable && _drafts.length > 1
+                                        ? () {
+                                            setState(() {
+                                              _drafts.removeAt(i).dispose();
+                                            });
+                                          }
+                                        : null,
+                                    icon: Icon(
+                                      Icons.delete_outline,
+                                      size: 20,
+                                      color: DshColors.danger(context),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              TextField(
+                                key: ValueKey('dsh-model-edit-id-$i'),
+                                controller: _drafts[i].id,
+                                enabled: editable && _drafts[i].isNew,
+                                readOnly: !_drafts[i].isNew,
+                                decoration: InputDecoration(
+                                  labelText: L10n.t('模型 ID', 'Model ID'),
+                                  isDense: true,
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              TextField(
+                                key: ValueKey('dsh-model-edit-name-$i'),
+                                controller: _drafts[i].name,
+                                enabled: editable,
+                                decoration: InputDecoration(
+                                  labelText: L10n.t(
+                                    '显示名（可选）',
+                                    'Display name (optional)',
+                                  ),
+                                  isDense: true,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: OutlinedButton.icon(
+                        key: const ValueKey('dsh-model-edit-add'),
+                        onPressed: editable && _drafts.length < 100
+                            ? () {
+                                setState(() {
+                                  _drafts.add(
+                                    _ModelDraft(idValue: '', isNew: true),
+                                  );
+                                });
+                              }
+                            : null,
+                        icon: const Icon(Icons.add, size: 18),
+                        label: Text(L10n.t('添加模型', 'Add model')),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 6, 16, 12),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: OutlinedButton(
+                        key: const ValueKey('dsh-model-edit-cancel'),
+                        onPressed: _busy
+                            ? null
+                            : () =>
+                                  Navigator.of(context)
+                                      .pop(_unknown ? 'refresh' : false),
+                        child: Text(L10n.t('取消', 'Cancel')),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: FilledButton(
+                        key: const ValueKey('dsh-model-edit-save'),
+                        onPressed: editable ? _save : null,
+                        child: _busy
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : Text(L10n.t('保存', 'Save')),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+// ── Agent 预设（只读 + 按证明设为默认） ──────────────────────────────────────
 class _AgentPresetsSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
   const _AgentPresetsSection({required this.source});
@@ -1806,11 +2804,27 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
   String? _errorKind;
   bool _loading = true;
   String? _staleKind;
+  Map<String, dynamic>? _dedicated;
+  bool _busy = false;
+  bool _unknown = false;
+  String? _actionError;
+  String? _actionNotice;
+  String? _pendingChoiceId;
 
   @override
   void initState() {
     super.initState();
     unawaited(_load());
+  }
+
+  Future<Map<String, dynamic>?> _fetchDedicated() async {
+    final source = widget.source;
+    if (source is! DshSettingsDedicatedSource) return null;
+    try {
+      return await source.fetchDedicatedAgentPresets();
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> _load() async {
@@ -1819,11 +2833,14 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       _loading = _data == null;
       _staleKind = null;
     });
+    final dedicatedFuture = _fetchDedicated();
     try {
       final data = await widget.source.fetchAgentPresets();
+      final dedicated = await dedicatedFuture;
       if (!mounted) return;
       setState(() {
         _data = data;
+        _dedicated = dedicated;
         _errorKind = null;
         _loading = false;
       });
@@ -1832,6 +2849,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
+        _dedicated = null;
         if (_data == null || _dshClearsSnapshot(kind)) {
           _data = null;
           _errorKind = kind;
@@ -1841,6 +2859,239 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         }
       });
     }
+  }
+
+  Map<String, dynamic>? get _agentTarget => _mapOf(_dedicated?['agentDefault']);
+
+  bool get _canSetDefault {
+    if (widget.source is! DshSettingsDedicatedSource) return false;
+    final epoch = _dedicated?['epoch'];
+    final policy = _dedicated?['policyVersion'];
+    return epoch is String &&
+        epoch.isNotEmpty &&
+        policy is int &&
+        _dedicatedTargetReady(_agentTarget, 'setAgentDefault');
+  }
+
+  List<Map<String, dynamic>> _choices() {
+    final raw = _agentTarget?['choices'];
+    if (raw is! List) return const [];
+    final out = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      final map = _mapOf(item);
+      if (map != null && '${map['choiceId'] ?? ''}'.isNotEmpty) out.add(map);
+    }
+    return out;
+  }
+
+  String _effectiveDefaultId() {
+    final targetValues = _mapOf(_agentTarget?['values']);
+    final fromTarget = '${targetValues?['defaultId'] ?? ''}';
+    if (fromTarget.isNotEmpty) return fromTarget;
+    return '${_data?['defaultId'] ?? ''}';
+  }
+
+  bool _choiceAvailable(String id) {
+    if (!_canSetDefault || id == _effectiveDefaultId()) return false;
+    for (final choice in _choices()) {
+      if ('${choice['choiceId'] ?? ''}' == id)
+        return choice['disabled'] != true;
+    }
+    return false;
+  }
+
+  Future<void> _handleSetDefaultError(
+    Object error, {
+    required bool mutating,
+  }) async {
+    if (_dedicatedUnknownOutcome(error, mutating: mutating)) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _pendingChoiceId = null;
+        _actionError = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+        _actionNotice = null;
+      });
+      await _load();
+      return;
+    }
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' ||
+          code == 'target-changed' ||
+          code == 'epoch-changed' ||
+          code == 'schema-changed') {
+        await _load();
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _actionError = _dedicatedErrorText(error);
+          _actionNotice = L10n.t(
+            '已载入最新版本，已保留选择的预设；请核对后重新确认。',
+            'Latest revision loaded; your selected preset is kept — review and confirm again.',
+          );
+        });
+        return;
+      }
+      if (code == 'confirmation-required' || code == 'ticket-expired') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _actionError = _dedicatedErrorText(error);
+          _actionNotice = L10n.t('请重新确认。', 'Confirm again.');
+        });
+        return;
+      }
+      if (code == 'validation' ||
+          code == 'auth-required' ||
+          error.status == 401 ||
+          error.status == 403 ||
+          error.status == 404 ||
+          error.status == 405) {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _pendingChoiceId = null;
+          _actionError = code == 'validation'
+              ? _dedicatedValidationText(error.body?['fieldErrors'])
+              : _dedicatedErrorText(error);
+          _actionNotice = null;
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _actionError = _dedicatedErrorText(error);
+    });
+  }
+
+  Future<void> _setDefault(String choiceId) async {
+    final source = widget.source;
+    if (source is! DshSettingsDedicatedSource) return;
+    final target = _agentTarget;
+    if (_busy || _unknown || !_canSetDefault || target == null) return;
+    final epoch = '${_dedicated?['epoch'] ?? ''}';
+    final policy = _dedicated?['policyVersion'];
+    if (epoch.isEmpty || policy is! int) return;
+    setState(() {
+      _busy = true;
+      _actionError = null;
+      _actionNotice = null;
+      _pendingChoiceId = choiceId;
+    });
+    final body = <String, dynamic>{
+      'targetId': target['targetId'],
+      'epoch': epoch,
+      'policyVersion': policy,
+      'expectedRevision': target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': 'setAgentDefault',
+      'payload': {'choiceId': choiceId},
+    };
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await source.prepareDedicated('agent-presets', body);
+    } catch (e) {
+      await _handleSetDefaultError(e, mutating: false);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _actionError = L10n.t(
+          '电脑端返回了无法识别的数据',
+          'The computer returned unrecognized data',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认设为默认 Agent 预设', 'Set as default Agent preset'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认', 'Confirm'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _pendingChoiceId = null;
+        _actionError = null;
+        _actionNotice = L10n.t(
+          '已取消确认，默认预设未修改。',
+          'Confirmation cancelled; the default preset was not changed.',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await source.mutateDedicated('agent-presets', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied' || done['ok'] == true) {
+        setState(() {
+          _busy = false;
+          _pendingChoiceId = null;
+          _actionError = null;
+          _actionNotice = L10n.t('默认预设已更新。', 'Default preset updated.');
+        });
+        await _load();
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _pendingChoiceId = null;
+        _actionError = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _load();
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _pendingChoiceId = null;
+          _actionError = null;
+          _actionNotice = L10n.t(
+            '默认预设已更新，但结果记录可能需要核对。',
+            'The default preset was updated; verify the result if needed.',
+          );
+        });
+        await _load();
+        return;
+      }
+      await _handleSetDefaultError(e, mutating: true);
+    }
+  }
+
+  Future<void> _refreshUnknown() async {
+    if (_busy) return;
+    setState(() {
+      _unknown = false;
+      _pendingChoiceId = null;
+      _actionError = null;
+      _actionNotice = null;
+    });
+    await _load();
   }
 
   @override
@@ -1861,6 +3112,9 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     final rows = rawRows is List ? rawRows.whereType<Map>().map((e) => Map<String, dynamic>.from(e)).toList() : const <Map<String, dynamic>>[];
     final builtin = rows.where((p) => p['builtin'] == true).toList();
     final custom = rows.where((p) => p['builtin'] != true).toList();
+    final canSetDefault = _canSetDefault;
+    final pending = _pendingChoiceId;
+    final canRetryPending = pending != null && _choiceAvailable(pending);
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
@@ -1890,9 +3144,39 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           ],
           const SizedBox(height: 10),
           _CenterBanner(
-            text: L10n.t('当前版本暂不支持在手机上修改默认预设；请在电脑端选择。', 'Changing the default preset on the phone is not supported in this version; select it on the computer.'),
-            icon: Icons.desktop_windows_outlined,
+            text: canSetDefault
+                ? L10n.t('可在手机上把已验证的预设设为新会话默认；组合配置与 Creator 仍请在电脑端操作。', 'A validated preset can be set as the default for new sessions on this phone; compositions and Creator stay on the computer.')
+                : L10n.t('当前版本暂不支持在手机上修改默认预设；请在电脑端选择。', 'Changing the default preset on the phone is not supported in this version; select it on the computer.'),
+            icon: canSetDefault ? Icons.radio_button_checked_outlined : Icons.desktop_windows_outlined,
           ),
+          if (_actionError != null) _DedicatedMessageBanner(text: _actionError!, error: true),
+          if (_actionNotice != null) _DedicatedMessageBanner(text: _actionNotice!),
+          if (_unknown)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-agent-refresh-status'),
+                  onPressed: _busy ? null : _refreshUnknown,
+                  icon: const Icon(Icons.refresh, size: 18),
+                  label: Text(L10n.t('刷新状态', 'Refresh status')),
+                ),
+              ),
+            ),
+          if (canRetryPending)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-agent-retry-default'),
+                  onPressed: _busy || _unknown ? null : () => _setDefault(pending),
+                  icon: const Icon(Icons.replay, size: 18),
+                  label: Text(L10n.t('重新确认设为默认', 'Confirm default again')),
+                ),
+              ),
+            ),
           const SizedBox(height: 6),
           if (!available) ...[
             const SizedBox(height: 24),
@@ -1922,7 +3206,9 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           ],
           const SizedBox(height: 14),
           Text(
-            L10n.t('只读：设为默认与组合配置修改请在电脑端完成；手机端仅查看。', 'Read-only: set the default and edit compositions on the computer; this phone only views them.'),
+            canSetDefault
+                ? L10n.t('默认预设仅影响之后新建的会话；组合配置修改与 Creator 请在电脑端操作。', 'The default preset affects newly created sessions only; edit compositions and use Creator on the computer.')
+                : L10n.t('只读：设为默认与组合配置修改请在电脑端完成；手机端仅查看。', 'Read-only: set the default and edit compositions on the computer; this phone only views them.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
         ],
@@ -1930,12 +3216,19 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     );
   }
 
-  Widget _buildPresetCard(BuildContext context, Map<String, dynamic> preset, bool canRead) {
+  Widget _buildPresetCard(
+    BuildContext context,
+    Map<String, dynamic> preset,
+    bool canRead,
+  ) {
     final id = '${preset['id'] ?? ''}';
     final name = '${preset['name'] ?? id}';
     final description = '${preset['description'] ?? ''}';
-    final isDefault = preset['isDefault'] == true;
+    final isDefault =
+        preset['isDefault'] == true ||
+        (_dedicated != null && _effectiveDefaultId() == id);
     final broken = preset['broken'] == true;
+    final canSet = _choiceAvailable(id);
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
       child: _CenterCard(
@@ -1947,36 +3240,66 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
             runSpacing: 4,
             crossAxisAlignment: WrapCrossAlignment.center,
             children: [
-              Text(name, style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: DshColors.ink(context))),
+              Text(
+                name,
+                style: TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: DshColors.ink(context),
+                ),
+              ),
               if (isDefault) _Pill(L10n.t('默认', 'Default'), strong: true),
-              if (broken) _Pill(L10n.t('异常', 'Broken'), color: DshColors.danger(context)),
+              if (broken)
+                _Pill(L10n.t('异常', 'Broken'), color: DshColors.danger(context)),
             ],
           ),
           if (description.isNotEmpty) ...[
             const SizedBox(height: 4),
-            Text(description, style: TextStyle(fontSize: 12, height: 1.4, color: DshColors.ink2(context))),
+            Text(
+              description,
+              style: TextStyle(
+                fontSize: 12,
+                height: 1.4,
+                color: DshColors.ink2(context),
+              ),
+            ),
           ],
           const SizedBox(height: 4),
-          Row(
+          Wrap(
+            spacing: 4,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
             children: [
               if (canRead)
                 TextButton(
                   key: ValueKey('dsh-agent-view-$id'),
-                  onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(
-                    builder: (_) => DshAgentPresetCompositionScreen(
-                      source: widget.source,
-                      presetId: id,
-                      presetName: name,
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => DshAgentPresetCompositionScreen(
+                        source: widget.source,
+                        presetId: id,
+                        presetName: name,
+                      ),
                     ),
-                  )),
+                  ),
                   child: Text(L10n.t('查看配置', 'View composition')),
                 )
               else
-                Expanded(
-                  child: Text(
-                    L10n.t('此电脑不支持查看组合配置', 'Composition viewer is not available on this computer'),
-                    style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                Text(
+                  L10n.t(
+                    '此电脑不支持查看组合配置',
+                    'Composition viewer is not available on this computer',
                   ),
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: DshColors.ink2(context),
+                  ),
+                ),
+              if (canSet)
+                TextButton(
+                  key: ValueKey('dsh-agent-set-default-$id'),
+                  onPressed: _busy || _unknown ? null : () => _setDefault(id),
+                  child: Text(L10n.t('设为默认', 'Set as default')),
                 ),
             ],
           ),
