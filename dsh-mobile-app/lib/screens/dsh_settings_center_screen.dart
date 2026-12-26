@@ -239,6 +239,15 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('provider-not-supported')) {
     return L10n.t('当前提供商不在可信配置策略内，只读', 'This provider is outside the trusted configuration policy; read-only');
   }
+  if (codes.contains('custom-provider-disabled')) {
+    return L10n.t('自定义提供商在当前版本关闭（后续版本再开放）；不写入/不继承密钥', 'Custom providers are disabled in this version (planned for a later release); no key is written or inherited');
+  }
+  if (codes.contains('default-endpoint-unavailable')) {
+    return L10n.t('目录未声明受信任的默认端点，不能安全添加', 'The directory declares no trusted default endpoint; it cannot be added safely');
+  }
+  if (codes.contains('mode-change-unsupported') || codes.contains('mode-change-unsupported')) {
+    return L10n.t('当前版本不开放重试模式切换（仅可调整当前分支的已证明字段）', 'Switching retry mode is not supported in this version (only proven fields of the current branch are editable)');
+  }
   if (codes.contains('settings-not-writable') || codes.contains('capability-unavailable') || codes.contains('audit-unavailable')) {
     return L10n.t('电脑端暂不可写（只读或审计不可用）', 'Writing is unavailable on the computer (read-only or audit unavailable)');
   }
@@ -2345,9 +2354,15 @@ String _dedicatedDiffLine(Object? raw) {
   if (kind == 'add-provider') {
     final apiBase = '${item['apiBase'] ?? ''}';
     final modelCount = item['models'];
+    final nativeNote = item['nativeAuthMayApply'] == true
+        ? L10n.t(
+            '；该 provider 自身声明的原生环境/账号认证如适用将由宿主用于此默认端点',
+            '; the provider\'s own declared native env/account auth, if any, applies at this default endpoint',
+          )
+        : '';
     return L10n.t(
-      '新增模型提供商：${item['provider'] ?? ''}（${item['name'] ?? ''}，API 地址：$apiBase，模型 ${modelCount ?? 0} 个；不复制/继承现有密钥）',
-      'Add model provider: ${item['provider'] ?? ''} (${item['name'] ?? ''}, API base URL: $apiBase, ${modelCount ?? 0} model(s); does not copy or inherit existing keys)',
+      '新增模型提供商：${item['provider'] ?? ''}（${item['name'] ?? ''}，采用目录声明的默认端点：$apiBase，模型 ${modelCount ?? 0} 个；不写入/不复制凭据引用$nativeNote）',
+      'Add model provider: ${item['provider'] ?? ''} (${item['name'] ?? ''}, uses the directory-declared default endpoint: $apiBase, ${modelCount ?? 0} model(s); no credential reference is written or copied$nativeNote)',
     );
   }
   if (kind == 'remove-provider') {
@@ -2717,12 +2732,10 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
         return L10n.t('提供商 ID 需小写字母开头，仅含小写字母、数字和连字符（至多 64 位）', 'Provider ID must start with a lowercase letter and use only lowercase letters, digits and hyphens (max 64)');
       }
     }
-    if (_baseURL.text.trim().isEmpty) {
-      if (custom) return L10n.t('请输入 API 地址', 'Enter the API base URL');
-      final cfg = _mapOf(_mapOf(target['values'])?['config']);
-      if ('${cfg?['defaultApiOrigin'] ?? ''}'.isEmpty) {
-        return L10n.t('请输入 API 地址', 'Enter the API base URL');
-      }
+    if (custom) return L10n.t('自定义提供商在当前版本关闭', 'Custom providers are disabled in this version');
+    final cfg = _mapOf(_mapOf(target['values'])?['config']);
+    if ('${cfg?['defaultApiOrigin'] ?? ''}'.isEmpty) {
+      return L10n.t('目录未声明受信任的默认端点', 'The directory declares no trusted default endpoint');
     }
     if (modelId.isEmpty || !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$').hasMatch(modelId)) {
       return L10n.t('模型 ID 需为 1–120 位字母、数字或 . _ : @ + / -', 'Model ID must be 1–120 letters, digits or . _ : @ + / -');
@@ -2744,19 +2757,15 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
         if (_modelName.text.trim().isNotEmpty) 'name': _modelName.text.trim(),
       },
     ];
-    final baseURL = _baseURL.text.trim();
     if (custom) {
       return {
         'provider': _providerId.text.trim(),
-        'baseURL': baseURL,
+        'baseURL': _baseURL.text.trim(),
         if (_displayName.text.trim().isNotEmpty) 'displayName': _displayName.text.trim(),
         'models': models,
       };
     }
-    return {
-      if (baseURL.isNotEmpty) 'baseURL': baseURL,
-      'models': models,
-    };
+    return {'models': models};
   }
 
   Future<void> _save() async {
@@ -2833,7 +2842,7 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         Navigator.of(context).pop(true);
         return;
       }
@@ -2892,8 +2901,8 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
                   children: [
                     Text(
                       L10n.t(
-                        '仅支持安全子集：目录内置/模板 provider 采用（默认端点或显式非秘密字段），或自定义 provider（公网 HTTPS 地址 + 模型）；不接受 API Key/凭据字段，也不会复制/继承其它提供商的密钥。',
-                        'Safe subset only: built-in/catalog providers (default endpoint or explicit non-secret fields) or a custom provider (public HTTPS URL + models). API key/credential fields are not accepted and existing keys are never copied or inherited.',
+                        '仅支持安全子集：目录模板可按目录声明的受信任默认端点采用（不接受客户端自定义地址）；自定义 provider 在当前版本关闭（后续版本再开放）。不写入/不复制凭据引用，目录 provider 自身声明的原生环境/账号认证如适用仍会用于其默认端点；不接受 API Key/凭据字段。',
+                        'Safe subset only: catalog templates may be adopted at the directory-declared trusted default endpoint (no client-supplied URL); custom providers are disabled in this version. No credential reference is written or copied; a catalog provider\'s own declared native env/account auth may still apply at its default endpoint. API key/credential fields are not accepted.',
                       ),
                       style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(context)),
                     ),
@@ -2923,38 +2932,30 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
                           ),
                     ] else ...[
                       const SizedBox(height: 8),
-                      if ('${target['kind'] ?? ''}' == 'custom') ...[
-                        TextField(
-                          key: const ValueKey('dsh-add-provider-id'),
-                          controller: _providerId,
-                          enabled: !_busy && !_unknown,
-                          decoration: InputDecoration(labelText: L10n.t('提供商 ID（小写字母/数字/连字符）', 'Provider ID (lowercase letters/digits/hyphens)'), isDense: true),
-                        ),
-                        const SizedBox(height: 6),
-                        TextField(
-                          key: const ValueKey('dsh-add-provider-baseurl'),
-                          controller: _baseURL,
-                          enabled: !_busy && !_unknown,
-                          decoration: InputDecoration(labelText: L10n.t('API 地址（HTTPS 公网）', 'API base URL (public HTTPS)'), hintText: 'https://gateway.example/v1', isDense: true),
-                        ),
-                        const SizedBox(height: 6),
-                        TextField(
-                          key: const ValueKey('dsh-add-provider-displayname'),
-                          controller: _displayName,
-                          enabled: !_busy && !_unknown,
-                          decoration: InputDecoration(labelText: L10n.t('显示名（可选）', 'Display name (optional)'), isDense: true),
-                        ),
-                      ] else ...[
-                        TextField(
-                          key: const ValueKey('dsh-add-provider-baseurl'),
-                          controller: _baseURL,
-                          enabled: !_busy && !_unknown,
-                          decoration: InputDecoration(
-                            labelText: L10n.t('API 地址（留空使用默认端点；否则 HTTPS 公网）', 'API base URL (leave blank for default endpoint; otherwise public HTTPS)'),
-                            hintText: '${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? 'https://...'}',
-                            isDense: true,
+                      if ('${target['kind'] ?? ''}' == 'custom')
+                        Text(
+                          L10n.t('自定义提供商在当前版本关闭，仅可按目录默认端点采用模板。', 'Custom providers are disabled; only catalog templates at their default endpoint can be adopted.'),
+                          style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+                        )
+                      else ...[
+                        Text(
+                          L10n.t(
+                            '采用目录声明的默认端点：${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? '—'}',
+                            'Uses the directory-declared default endpoint: ${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? '—'}',
                           ),
+                          key: const ValueKey('dsh-add-provider-default-endpoint'),
+                          style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
                         ),
+                        if (_mapOf(_mapOf(target['values'])?['config'])?['nativeAuthMayApply'] == true) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            L10n.t(
+                              '该目录 provider 声明了原生环境/账号认证：如适用，宿主会在上述默认端点使用它；本操作不写入也不复制凭据引用。',
+                              'This catalog provider declares native env/account auth; if applicable the host uses it at the default endpoint above. This action writes and copies no credential reference.',
+                            ),
+                            style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                          ),
+                        ],
                       ],
                       const SizedBox(height: 6),
                       TextField(
@@ -3054,7 +3055,6 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
   final _baseURL = TextEditingController();
   final Map<String, TextEditingController> _retryControllers = {};
   String? _reasoning;
-  String? _retryMode;
   Map<String, dynamic> _cfg = const {};
   bool _busy = false;
   bool _unknown = false;
@@ -3069,29 +3069,39 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
     _target = Map<String, dynamic>.from(widget.target);
     _epoch = widget.epoch;
     _policyVersion = widget.policyVersion;
-    _readConfig();
+    _readConfig(resetDraft: true);
   }
 
-  void _readConfig() {
+  /// 重新读取目标配置；冲突/未知重载时保留用户已输入的 baseURL/推理/重试草稿（不重建覆盖）。
+  void _readConfig({bool resetDraft = false}) {
     final values = _mapOf(_target['values']);
     _cfg = _mapOf(values?['config']) ?? const {};
-    final reasoning = _mapOf(_cfg['reasoning']);
-    final currentReasoning = '${reasoning?['value'] ?? ''}';
-    _reasoning = currentReasoning.isEmpty ? null : currentReasoning;
+    if (resetDraft) {
+      final reasoning = _mapOf(_cfg['reasoning']);
+      final currentReasoning = '${reasoning?['value'] ?? ''}';
+      _reasoning = currentReasoning.isEmpty ? null : currentReasoning;
+    }
     final retry = _mapOf(_cfg['retry']);
     final retryValues = _mapOf(retry?['values']);
-    final mode = '${retryValues?['mode'] ?? ''}';
-    _retryMode = mode.isEmpty ? null : mode;
-    for (final controller in _retryControllers.values) {
-      controller.dispose();
-    }
-    _retryControllers.clear();
     final editable = retry?['editable'] is List ? (retry!['editable'] as List).whereType<String>() : const <String>[];
+    final next = <String, TextEditingController>{};
     for (final key in editable) {
       if (key == 'mode') continue;
       final value = retryValues?[key];
-      _retryControllers[key] = TextEditingController(text: value == null ? '' : '$value');
+      final existing = _retryControllers[key];
+      if (!resetDraft && existing != null) {
+        next[key] = existing;
+      } else {
+        existing?.dispose();
+        next[key] = TextEditingController(text: value == null ? '' : '$value');
+      }
     }
+    for (final entry in _retryControllers.entries) {
+      if (!next.containsKey(entry.key)) entry.value.dispose();
+    }
+    _retryControllers
+      ..clear()
+      ..addAll(next);
   }
 
   @override
@@ -3124,7 +3134,7 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
         if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
         if (found != null) {
           _target = found;
-          _readConfig();
+          _readConfig(resetDraft: false);
         }
       });
     } catch (_) {
@@ -3152,7 +3162,7 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
           if (mounted) {
             setState(() {
               _target = view;
-              _readConfig();
+              _readConfig(resetDraft: false);
             });
           }
         } else {
@@ -3197,10 +3207,6 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
     if (retry != null) {
       final retryValues = _mapOf(retry['values']) ?? const <String, dynamic>{};
       final out = <String, dynamic>{};
-      final initialMode = '${retryValues['mode'] ?? ''}';
-      if (_retryMode != null && _retryMode != (initialMode.isEmpty ? null : initialMode)) {
-        out['mode'] = _retryMode;
-      }
       for (final entry in _retryControllers.entries) {
         final key = entry.key;
         final text = entry.value.text.trim();
@@ -3300,14 +3306,18 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         Navigator.of(context).pop(true);
         return;
       }
       setState(() {
         _busy = false;
         _unknown = true;
-        _error = L10n.t('保存结果未知，请先刷新核对；不会自动重试。', 'Save outcome is unknown; refresh to verify first. It will not retry automatically.');
+        _error = null;
+        _notice = L10n.t(
+          '保存结果未确认（非 applied），请先刷新核对；不会自动重试。',
+          'Save outcome was not confirmed as applied; refresh to verify first. It will not retry automatically.',
+        );
       });
       await _refreshTarget();
     } catch (e) {
@@ -3330,7 +3340,6 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
     final reasoningChoices = reasoning?['choices'] is List ? (reasoning!['choices'] as List).whereType<String>().toList() : const <String>[];
     final retry = _mapOf(_cfg['retry']);
     final retryValues = _mapOf(retry?['values']) ?? const <String, dynamic>{};
-    final retryEditable = retry?['editable'] is List ? (retry!['editable'] as List).whereType<String>().toList() : const <String>[];
     return Padding(
       padding: EdgeInsets.only(bottom: bottomInset),
       child: SafeArea(
@@ -3434,18 +3443,6 @@ class _ProviderConfigEditSheetState extends State<_ProviderConfigEditSheet> {
                     ],
                     if (retry != null) ...[
                       const SizedBox(height: 8),
-                      if (retryEditable.contains('mode'))
-                        DropdownButtonFormField<String?>(
-                          key: const ValueKey('dsh-provider-edit-retry-mode'),
-                          initialValue: _retryMode,
-                          decoration: InputDecoration(labelText: _modelRetryFieldLabel('mode'), isDense: true),
-                          items: [
-                            DropdownMenuItem<String?>(value: null, child: Text(L10n.t('不修改', 'Keep unchanged'))),
-                            for (final mode in const ['normal', 'always'])
-                              DropdownMenuItem<String?>(value: mode, child: Text(mode)),
-                          ],
-                          onChanged: editable ? (value) => setState(() => _retryMode = value) : null,
-                        ),
                       for (final entry in _retryControllers.entries) ...[
                         const SizedBox(height: 6),
                         TextField(
@@ -3506,10 +3503,17 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
   bool _unknown = false;
   String? _error;
   String? _notice;
+  Map<String, dynamic>? _target;
+  String? _epoch;
+  int? _policyVersion;
 
-  Map<String, dynamic>? get _target => widget.target;
-  String? get _epoch => widget.epoch;
-  int? get _policyVersion => widget.policyVersion;
+  @override
+  void initState() {
+    super.initState();
+    _target = widget.target;
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+  }
 
   bool get _canEditConfig =>
       _target != null &&
@@ -3522,6 +3526,58 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
       '${_epoch ?? ''}'.isNotEmpty &&
       _policyVersion != null &&
       _dedicatedTargetReady(_target, 'deleteProvider');
+
+  /// 409/未知结果后回读专用目标；返回最新目标是否仍存在。保留本地提示由调用方展示。
+  Future<bool> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedModels();
+      if (!mounted) return false;
+      final providerId = '${widget.target?['providerId'] ?? ''}';
+      Map<String, dynamic>? found;
+      final raw = data['targets'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null && '${map['providerId'] ?? ''}' == providerId) {
+            found = map;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        _target = found;
+      });
+      return found != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _handleDeleteError(Object error) async {
+    if (!mounted) return;
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+        final found = await _refreshTarget();
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = _dedicatedErrorText(error);
+          _notice = found
+              ? L10n.t('已载入最新目标，请核对当前状态后重新确认。', 'Latest target loaded; review the current state and confirm again.')
+              : L10n.t('提供商目标已变化或不存在，请返回刷新列表核对。', 'The provider target changed or no longer exists; go back and refresh the list.');
+        });
+        return;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
 
   Future<void> _openEditConfig() async {
     final source = widget.source;
@@ -3571,11 +3627,7 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
     try {
       prepared = await source.prepareDedicated('models', body);
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        _busy = false;
-        _error = _dedicatedErrorText(e);
-      });
+      await _handleDeleteError(e);
       return;
     }
     if (!mounted) return;
@@ -3606,6 +3658,24 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
       return;
     }
     setState(() => _busy = true);
+    Future<void> handleUnknownOutcome() async {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _error = null;
+        _notice = L10n.t('删除结果未确认（未知/非 applied），请先刷新核对；不会自动重试。', 'Removal outcome was not confirmed (unknown / not applied); refresh to verify first. It will not retry automatically.');
+      });
+      final found = await _refreshTarget();
+      if (mounted) {
+        setState(() {
+          _notice = found
+              ? L10n.t('删除结果未确认；已刷新目标，请核对当前状态；不会自动重试。', 'Removal outcome unconfirmed; target refreshed — review the current state. It will not retry automatically.')
+              : L10n.t('删除结果未确认且目标已不在最新列表（可能已删除/变化）；请返回刷新列表核对，不会自动重试。', 'Removal outcome unconfirmed and the target is no longer listed (it may have been removed or changed); go back and refresh. It will not retry automatically.');
+        });
+      }
+      await widget.onChanged?.call();
+    }
     try {
       final done = await source.mutateDedicated('models', {
         ...body,
@@ -3613,35 +3683,24 @@ class _ProviderConfigActionsState extends State<_ProviderConfigActions> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         await widget.onChanged?.call();
         if (mounted) Navigator.of(context).pop();
         return;
       }
-      setState(() {
-        _busy = false;
-        _unknown = true;
-        _notice = L10n.t('删除结果未知，请先刷新核对；不会自动重试。', 'Removal outcome is unknown; refresh to verify first. It will not retry automatically.');
-      });
+      await handleUnknownOutcome();
     } catch (e) {
       if (!mounted) return;
-      if (dedicatedUnknownOutcome(e, mutating: true)) {
-        setState(() {
-          _busy = false;
-          _unknown = true;
-          _notice = L10n.t('删除结果未知，请先刷新核对；不会自动重试。', 'Removal outcome is unknown; refresh to verify first. It will not retry automatically.');
-        });
-        return;
-      }
       if (e is ApiException && e.body?['result'] == 'applied') {
         await widget.onChanged?.call();
         if (mounted) Navigator.of(context).pop();
         return;
       }
-      setState(() {
-        _busy = false;
-        _error = _dedicatedErrorText(e);
-      });
+      if (dedicatedUnknownOutcome(e, mutating: true)) {
+        await handleUnknownOutcome();
+        return;
+      }
+      await _handleDeleteError(e);
     }
   }
 
@@ -3966,7 +4025,7 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         Navigator.of(context).pop(true);
         return;
       }
@@ -4528,7 +4587,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         setState(() {
           _busy = false;
           _pendingChoiceId = null;
@@ -4640,7 +4699,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         'confirmation': 'strong',
       });
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         setState(() {
           _busy = false;
           _pendingPermissionChoiceId = null;
