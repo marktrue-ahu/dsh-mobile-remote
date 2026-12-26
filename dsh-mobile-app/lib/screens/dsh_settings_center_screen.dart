@@ -294,14 +294,14 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('credential-state-unavailable')) {
     return L10n.t('密钥状态尚未读取，请刷新核对', 'Key state has not been read yet; refresh to verify');
   }
+  if (codes.contains('credential-state-unknown')) {
+    return L10n.t('密钥状态未知（电脑端返回的凭据状态不完整/不可信），保持只读', 'The credential state is unknown (incomplete/untrusted status from the computer); read-only');
+  }
   if (codes.contains('insecure-transport')) {
     return L10n.t('当前连接不是回环/HTTPS（LAN 明文）；默认禁止密钥写入，需电脑端显式允许不安全写入 opt-in 并确认风险', 'The current transport is not loopback/HTTPS (plain LAN); key writes are disabled by default and require explicit desktop insecure-write opt-in and risk confirmation');
   }
   if (codes.contains('credential-write-not-enabled')) {
     return L10n.t('当前 provider 未开放 API Key 写入', 'API key writing is not enabled for this provider');
-  }
-  if (codes.contains('invalid-value')) {
-    return L10n.t('密钥值无效（不能为空或仅空白）', 'The key value is invalid (must be non-empty)');
   }
   if (codes.contains('settings-not-writable') || codes.contains('capability-unavailable') || codes.contains('audit-unavailable')) {
     return L10n.t('电脑端暂不可写（只读或审计不可用）', 'Writing is unavailable on the computer (read-only or audit unavailable)');
@@ -314,9 +314,55 @@ String _dedicatedValidationText(Object? fieldErrors) {
 
 String _credentialReasonText(String code) {
   if (code.isEmpty) return '';
+  if (code == 'invalid-value') {
+    return L10n.t(
+      '密钥值无效：仅允许可见 ASCII 字符（不能含内部空白、控制字符或非 ASCII），最长 4096 字符',
+      'The key value is invalid: only visible ASCII characters are allowed (no inner whitespace, control characters or non-ASCII), up to 4096 characters',
+    );
+  }
   return _dedicatedValidationText([
     {'code': code},
   ]);
+}
+
+String _sharedCredentialKindsText(List<String> kinds) {
+  final labels = kinds.map((kind) {
+    switch (kind) {
+      case 'web-search-deepseek':
+        return L10n.t('DeepSeek 网页搜索', 'DeepSeek web search');
+      case 'web-deepseek-api/searchApiKeyEnv':
+        return L10n.t('网页搜索 API（搜索）', 'Web search API (search)');
+      case 'web-deepseek-api/fetchApiKeyEnv':
+        return L10n.t('网页抓取 API（抓取）', 'Web fetch API (fetch)');
+      default:
+        return kind;
+    }
+  }).where((item) => item.isNotEmpty).toList();
+  return labels.join(L10n.t('、', ', '));
+}
+
+String _sharedCredentialWarning(int count, List<String> kinds) {
+  if (count <= 0) return '';
+  final who = _sharedCredentialKindsText(kinds);
+  return L10n.t(
+    '注意：此密钥被 $count 个内置功能共用（$who）；修改或清除将影响全部这些功能。',
+    'Warning: this key is shared by $count built-in feature(s) ($who); changing or clearing it will affect all of them.',
+  );
+}
+
+String _credentialErrorText(Object error) {
+  if (error is ApiException) {
+    final errors = error.body?['fieldErrors'];
+    if (errors is List) {
+      for (final item in errors) {
+        final map = _mapOf(item);
+        if (map != null && '${map['code'] ?? ''}' == 'invalid-value') {
+          return _credentialReasonText('invalid-value');
+        }
+      }
+    }
+  }
+  return _dedicatedErrorText(error);
 }
 
 String _dedicatedErrorText(Object error) {
@@ -345,6 +391,23 @@ String _dedicatedErrorText(Object error) {
         '访问口令未通过验证，请重新扫码连接',
         'Authentication failed; reconnect from the QR code',
       );
+    }
+    if (const {
+      'credential-shared-ref',
+      'credential-shared-unconfirmed',
+      'credential-ref-custom',
+      'credential-provider-unverified',
+      'credential-ref-unproven',
+      'credential-identity-unproven',
+      'credential-ref-missing',
+      'credential-not-managed',
+      'credential-not-writable',
+      'credential-source-unknown',
+      'credential-state-unknown',
+      'credentials-unavailable',
+      'insecure-transport',
+    }.contains(code)) {
+      return _credentialReasonText(code);
     }
     if (error.status == 403) {
       return L10n.t('当前连接无权执行此修改', 'This connection cannot make this change');
@@ -4043,7 +4106,7 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
       if (!mounted) return;
       setState(() {
         _busy = false;
-        _error = _dedicatedErrorText(error);
+        _error = _credentialErrorText(error);
         _notice = found
             ? L10n.t('已载入最新目标；请核对后重新输入密钥并确认（输入框保持为空）。', 'Latest target loaded; review, then re-enter the key and confirm (the input stays empty).')
             : L10n.t('目标已变化或不存在，请返回刷新列表核对。', 'The target changed or no longer exists; go back and refresh the list.');
@@ -4052,7 +4115,7 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
     }
     setState(() {
       _busy = false;
-      _error = _dedicatedErrorText(error);
+      _error = _credentialErrorText(error);
     });
   }
 
@@ -4083,13 +4146,26 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
       return;
     }
     setState(() => _busy = false);
+    int bindSharedCount = 0;
+    List<String> bindSharedKinds = const [];
+    final bindDiff = prepared['diff'];
+    if (bindDiff is List && bindDiff.isNotEmpty) {
+      final firstDiff = _mapOf(bindDiff.first);
+      if (firstDiff?['sharedBuiltinConsumers'] is num) {
+        bindSharedCount = (firstDiff!['sharedBuiltinConsumers'] as num).toInt();
+      }
+      if (firstDiff?['sharedBuiltinKinds'] is List) {
+        bindSharedKinds = (firstDiff!['sharedBuiltinKinds'] as List).map((e) => '$e').toList();
+      }
+    }
+    final bindSharedWarning = _sharedCredentialWarning(bindSharedCount, bindSharedKinds);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (_) => _DedicatedConfirmDialog(
         title: L10n.t('确认绑定凭据引用', 'Confirm binding the credential reference'),
         message: L10n.t(
-          '将把服务端派生的凭据引用写入该目录 provider 的配置（CAS，强确认）；不会显示引用名，也不会在此步写入 API Key。绑定成功后需另行输入并保存密钥。',
-          'The server-derived credential reference will be written to this catalog provider config (CAS, strong confirmation); the reference name is not shown and no API key is written in this step. After binding succeeds, enter and save the key separately.',
+          '将把服务端派生的凭据引用写入该目录 provider 的配置（CAS，强确认）；不会显示引用名，也不会在此步写入 API Key。绑定成功后需另行输入并保存密钥。${bindSharedWarning.isEmpty ? '' : ' $bindSharedWarning'}',
+          'The server-derived credential reference will be written to this catalog provider config (CAS, strong confirmation); the reference name is not shown and no API key is written in this step. After binding succeeds, enter and save the key separately.${bindSharedWarning.isEmpty ? '' : ' $bindSharedWarning'}',
         ),
         diff: prepared['diff'],
         riskReasons: prepared['riskReasons'],
@@ -4176,14 +4252,23 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
         ? (prepared['riskReasons'] as List).map((e) => '$e').toList()
         : const <String>[];
     final insecureOptIn = risks.contains('insecure-transport');
+    int submitSharedCount = 0;
+    List<String> submitSharedKinds = const [];
+    if (prepared['sharedBuiltinConsumers'] is num) {
+      submitSharedCount = (prepared['sharedBuiltinConsumers'] as num).toInt();
+    }
+    if (prepared['sharedBuiltinKinds'] is List) {
+      submitSharedKinds = (prepared['sharedBuiltinKinds'] as List).map((e) => '$e').toList();
+    }
+    final submitSharedWarning = _sharedCredentialWarning(submitSharedCount, submitSharedKinds);
     final message = action == 'setKey'
         ? L10n.t(
-            '将把新 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）。${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in），密钥将经该连接发送，请仅在可信网络继续。' : ''}',
-            'The new API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone).${insecureOptIn ? ' This connection is an explicitly opted-in insecure LAN transport; the key will be sent over it, so continue only on a trusted network.' : ''}',
+            '将把新 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）。${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in），密钥将经该连接发送，请仅在可信网络继续。' : ''}',
+            'The new API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone).${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? ' This connection is an explicitly opted-in insecure LAN transport; the key will be sent over it, so continue only on a trusted network.' : ''}',
           )
         : L10n.t(
-            '将清除电脑端受管凭据文件中的该 API Key。环境/项目环境中的 ambient 凭据不受影响，清除后可能仍回落到已配置状态；请输入框保持为空。${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in）。' : ''}',
-            'The managed credential file entry for this API key will be cleared. Ambient environment/project credentials are unaffected and may remain configured afterwards; the input stays empty.${insecureOptIn ? ' This connection is explicitly opted in to insecure LAN transport.' : ''}',
+            '将清除电脑端受管凭据文件中的该 API Key。环境/项目环境中的 ambient 凭据不受影响，清除后可能仍回落到已配置状态；请输入框保持为空。${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? '当前为显式允许的不安全传输（LAN 明文 opt-in）。' : ''}',
+            'The managed credential file entry for this API key will be cleared. Ambient environment/project credentials are unaffected and may remain configured afterwards; the input stays empty.${submitSharedWarning.isEmpty ? '' : ' $submitSharedWarning'}${insecureOptIn ? ' This connection is explicitly opted in to insecure LAN transport.' : ''}',
           );
     setState(() => _busy = false);
     final confirmed = await showDialog<bool>(
@@ -4218,6 +4303,17 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
       if (done['result'] == 'applied') {
         final configured = done['configured'];
         final effect = '${done['effect'] ?? ''}';
+        if (done['refreshRequired'] == true) {
+          setState(() {
+            _busy = false;
+            _unknown = false;
+            _error = null;
+            _notice = L10n.t('密钥操作已提交并可能已生效，但电脑端状态需刷新核对，当前生效状态未知；已刷新状态，请勿自动重试。', 'The key operation was submitted and may have taken effect, but the state requires refresh verification and the effective state is unknown; state refreshed — do not retry automatically.');
+          });
+          await _refreshTarget();
+          await widget.onChanged?.call();
+          return;
+        }
         String notice;
         if (action == 'setKey') {
           if (configured == true) {
@@ -4320,6 +4416,19 @@ class _ProviderKeyCardState extends State<_ProviderKeyCard> {
                 L10n.t('风险提示：当前为 LAN 明文连接，电脑端已显式开启不安全写入 opt-in；密钥会经该连接发送，请仅在可信网络使用。',
                     'Risk: this is a plain LAN connection with insecure secret writes explicitly opted in on the computer; the key is sent over it, so use only on a trusted network.'),
                 key: const ValueKey('dsh-provider-key-insecure-banner'),
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.danger(context)),
+              ),
+            ],
+            if ((key['sharedBuiltinConsumers'] is num && (key['sharedBuiltinConsumers'] as num) > 0)) ...[
+              const SizedBox(height: 8),
+              Text(
+                _sharedCredentialWarning(
+                  (key['sharedBuiltinConsumers'] as num).toInt(),
+                  key['sharedBuiltinKinds'] is List
+                      ? (key['sharedBuiltinKinds'] as List).map((e) => '$e').toList()
+                      : const <String>[],
+                ),
+                key: const ValueKey('dsh-provider-key-shared-warning'),
                 style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.danger(context)),
               ),
             ],

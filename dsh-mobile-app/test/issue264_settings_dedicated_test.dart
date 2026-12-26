@@ -2853,6 +2853,8 @@ Map<String, dynamic> _keyMap({
   bool canBind = false,
   String? reason,
   String? unsetReason,
+  int sharedBuiltinConsumers = 0,
+  List<String> sharedBuiltinKinds = const [],
 }) => {
   'state': state,
   'canSet': canSet,
@@ -2860,6 +2862,8 @@ Map<String, dynamic> _keyMap({
   if (canBind) 'canBind': canBind,
   if (reason != null) 'reason': reason,
   if (unsetReason != null) 'unsetReason': unsetReason,
+  if (sharedBuiltinConsumers > 0) 'sharedBuiltinConsumers': sharedBuiltinConsumers,
+  if (sharedBuiltinConsumers > 0) 'sharedBuiltinKinds': sharedBuiltinKinds,
 };
 
 testWidgets('C2b DeepSeek API Key：输入初始为空/留空不写、只写替换与独立清除确认、每次清空、状态回读', (tester) async {
@@ -3361,6 +3365,8 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
         canSet: true,
         canUnset: true,
         unsetReason: 'credential-not-managed',
+        sharedBuiltinConsumers: 1,
+        sharedBuiltinKinds: const ['web-search-deepseek'],
       ),
     );
     final source = _FakeDedicatedSource(
@@ -3383,8 +3389,10 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
       'expiresAt': '2026-01-01T00:00:00.000Z',
       'requiredConfirmation': 'strong',
       'confirmationRequired': true,
-      'riskReasons': ['credential-replaced', 'insecure-transport'],
+      'riskReasons': ['credential-replaced', 'shared-builtin-credential', 'insecure-transport'],
       'action': body['action'],
+      'sharedBuiltinConsumers': 1,
+      'sharedBuiltinKinds': ['web-search-deepseek'],
       'credential': {'state': 'configured', 'effect': 'replaced'},
     };
     final store = await _store();
@@ -3414,6 +3422,11 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     expect(find.textContaining('Key state: Configured'), findsOneWidget);
     expect(find.byKey(const ValueKey('dsh-provider-key-insecure-banner')), findsOneWidget);
     expect(find.textContaining('Risk: this is a plain LAN connection'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-provider-key-shared-warning')), findsOneWidget);
+    expect(
+      find.textContaining('this key is shared by 1 built-in feature(s) (DeepSeek web search)'),
+      findsOneWidget,
+    );
     expect(
       tester.widget<TextField>(keyInput).controller!.text,
       isEmpty,
@@ -3432,6 +3445,12 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     await tester.pumpAndSettle();
     expect(find.text('Confirm replacing the model API key'), findsOneWidget);
     expect(find.textContaining('explicitly opted-in insecure LAN transport'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('changing or clearing it will affect all of them'),
+    );
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
     await tester.pumpAndSettle();
@@ -3450,6 +3469,188 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
     await tester.pumpAndSettle();
     expect(find.textContaining('模型'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C2b 共享内置警告/确认；refreshRequired 成功不显示已设置；403 业务码优先；invalid-value 仅密钥上下文', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(
+        state: 'missing',
+        canSet: true,
+        canUnset: false,
+        sharedBuiltinConsumers: 1,
+        sharedBuiltinKinds: const ['web-search-deepseek'],
+      ),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    var writes = 0;
+    source.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-SHARE',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced', 'shared-builtin-credential'],
+          'action': body['action'],
+          'sharedBuiltinConsumers': 1,
+          'sharedBuiltinKinds': ['web-search-deepseek'],
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      writes += 1;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'replaced',
+        'sharedBuiltinConsumers': 1,
+        'sharedBuiltinKinds': ['web-search-deepseek'],
+        'refreshRequired': true,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-provider-key-shared-warning')), findsOneWidget);
+    expect(
+      find.textContaining('此密钥被 1 个内置功能共用（DeepSeek 网页搜索）'),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-key-input')),
+      'SHARED-APP-KEY',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认替换模型 API Key'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('修改或清除将影响全部这些功能'),
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+    expect(
+      find.textContaining('密钥操作已提交并可能已生效，但电脑端状态需刷新核对，当前生效状态未知'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('API Key 已替换（已设置）'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+
+    // 403 业务码先于无权限兜底；invalid-value 仅密钥上下文显示密钥值无效
+    final target2 = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final source2 = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target2],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    var phase = 0;
+    source2.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-PHASE-$phase',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced'],
+          'action': 'setKey',
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      phase += 1;
+      if (phase == 1) {
+        throw ApiException('credential-shared-ref', status: 403, code: 'credential-shared-ref', body: {
+          'ok': false,
+          'error': 'credential-shared-ref',
+        });
+      }
+      throw ApiException('validation', status: 422, code: 'validation', body: {
+        'ok': false,
+        'error': 'validation',
+        'fieldErrors': [
+          {'field': 'key', 'code': 'invalid-value'},
+        ],
+      });
+    };
+    await _pumpCenter(tester, source2);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-403-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('该凭据引用仍被其它配置/功能共享；为避免影响其它用途，拒绝写入或清除'), findsOneWidget);
+    expect(find.textContaining('当前连接无权执行此修改'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-VALUE-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('密钥值无效：仅允许可见 ASCII 字符'), findsOneWidget);
+    expect(find.textContaining('输入内容不符合要求'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
     expect(tester.takeException(), isNull);
   });
 
