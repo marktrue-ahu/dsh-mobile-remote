@@ -61,6 +61,7 @@ HostSettingV2Namespace _ns(
   int overrideCount = 0,
   int deltaCount = 0,
   String readOnlyReason = '',
+  bool builtin = false,
 }) => HostSettingV2Namespace(
   ns: ns,
   title: title.isEmpty ? ns : title,
@@ -69,6 +70,7 @@ HostSettingV2Namespace _ns(
   applies: 'reportedLive',
   editor: editor,
   desktopUi: desktopUi,
+  builtin: builtin,
   pluginId: pluginId,
   writable: writable,
   readOnlyReason: readOnlyReason,
@@ -201,6 +203,7 @@ Future<void> _pump(
   Size size = const Size(390, 844),
   TextScaler scaler = TextScaler.noScaling,
   ThemeData? theme,
+  bool thirdPartyOnly = false,
 }) async {
   await tester.binding.setSurfaceSize(size);
   addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -215,6 +218,7 @@ Future<void> _pump(
           store: store,
           dataSource: fake,
           legacyLoader: legacyLoader,
+          thirdPartyOnly: thirdPartyOnly,
         ),
       ),
     ),
@@ -933,4 +937,27 @@ void main() {
     expect(aliasBad?.deviceAlias, '');
   });
 
+
+
+  testWidgets('C1 第三方插件设置：thirdPartyOnly 仅保留非内置 schema（含 autoGenerate:false）并提示自定义页不渲染', (tester) async {
+    final fake = _FakeV2(
+      namespaces: [
+        _ns('third-party-notes', title: '第三方笔记', autoGenerate: false, pluginId: 'third-party.notes', fieldCount: 1),
+        _ns('third-party-config', title: '第三方配置', autoGenerate: false, pluginId: '@acme/dsh-config', fieldCount: 1),
+        _ns('official-builtin', title: '官方内置', builtin: true, autoGenerate: true, fieldCount: 1),
+        _ns('plugin-market', title: '插件市场', editor: 'dedicated', builtin: true, desktopUi: 'known'),
+        _ns('web-search-deepseek', title: '联网搜索', editor: 'dynamic', desktopUi: 'known', builtin: true),
+      ],
+    );
+    await _pump(tester, fake, thirdPartyOnly: true);
+    expect(find.text('第三方插件设置'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-third-party-hint')), findsOneWidget);
+    expect(find.textContaining('自定义 React 设置页不在手机端渲染'), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-ns-third-party-notes')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-ns-third-party-config')), findsOneWidget);
+    expect(find.byKey(const ValueKey('host-settings-v2-ns-official-builtin')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-ns-plugin-market')), findsNothing);
+    expect(find.byKey(const ValueKey('host-settings-v2-ns-web-search-deepseek')), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 }

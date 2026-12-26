@@ -2178,6 +2178,15 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     return PluginOperation.fromJson(data['operation']);
   }
 
+  /// #265 C1：启用/停用单个插件 entry（仅宿主 pluginManager 可证明时可用）。
+  Future<PluginOperation> pluginEntryToggle(String entryId, bool enabled) async {
+    final data = await postJson('/api/plugin-inventory/entry-toggle', {
+      'entryId': entryId,
+      'enabled': enabled,
+    }, timeout: const Duration(seconds: 30));
+    return PluginOperation.fromJson(data['operation']);
+  }
+
   /// #147：显式确认后重启电脑端宿主（不自动重启）。
   Future<String> pluginRestartHost() async {
     final data = await postJson('/api/plugin-inventory/restart', {
@@ -2237,9 +2246,13 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   Future<Map<String, dynamic>> dshSettingsDedicatedModels() =>
       getJson('/api/dsh-settings/dedicated/v1/models');
 
-  /// Agent 预设默认目标证明（permissionDefault / Creator 本版本保持只读）。
+  /// Agent 预设默认/权限默认目标证明与 Creator 能力（各自独立目标/动作）。
   Future<Map<String, dynamic>> dshSettingsDedicatedAgentPresets() =>
       getJson('/api/dsh-settings/dedicated/v1/agent-presets');
+
+  /// 官方插件卡片安全字段目标证明（仅 trust policy 已登记标量字段；逐字段写）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedOfficialCards() =>
+      getJson('/api/dsh-settings/dedicated/v1/official-cards');
 
   /// 专用写预检（仅返回票据/差异/风险；不写宿主）。
   Future<Map<String, dynamic>> dshSettingsDedicatedPrepare(

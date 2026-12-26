@@ -1,10 +1,12 @@
-// #263 A1 + #264 A2：DSH 设置中心（5 个分区 + Plugins 独立入口；账户/通用/远程只读，模型列表与 Agent 默认按证明安全写入）。
+// #263 A1 + #264 A2 + #265 C1：DSH 设置中心（5 个分区 + Plugins 独立入口；账户/远程只读，
+// 模型列表、Agent 默认、权限默认、官方卡片安全字段与第三方 schema 字段按证明安全写入）。
 //
 // 信息架构对齐 DSH Web：账户 / 通用设置 / 模型 / Agent 预设 / 远程连接；Plugins 从
 // AppBar 图标、通用设置行与现有 Drawer 进入同一页，不占第 6 个顶部标签。
-// #264 A2 起：模型列表（显示名/删除/末尾追加）与 Agent 默认预设按服务端证明走专用
-// prepare/确认/mutate 安全写入；baseURL、密钥、添加/删除提供商、发现、permission 默认、
-// Creator、官方插件卡片写入仍只读/电脑端；通用 schema 编辑器仍降级到「通用设置 → 高级」。
+// 专用写：模型列表（显示名/删除/末尾追加）、Agent 默认、权限默认（独立目标/动作/审计）
+// 与官方卡片安全字段走 prepare/确认/mutate 共享安全内核；Creator 仅按能力打开新会话草稿。
+// baseURL、密钥、添加/删除提供商、发现、任意 ref、组合编辑仍只读/电脑端；
+// 第三方 schema 字段复用「通用设置 → 高级」与 Plugins 的第三方插件设置入口（不渲染 React 页）。
 import 'dart:async';
 import 'dart:io';
 import 'dart:math';
@@ -21,9 +23,11 @@ import '../l10n.dart';
 import '../models.dart';
 import '../store.dart';
 import '../theme.dart';
+import 'chat_screen.dart';
 import 'host_settings_audit_screen.dart';
 import 'host_settings_v2_screen.dart';
 import 'plugin_inventory_screen.dart';
+import 'sheets.dart';
 
 enum DshSettingsSection { account, general, models, agentPresets, remote }
 
@@ -676,7 +680,7 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
           onOpenPlugins: _openPlugins,
         ),
       DshSettingsSection.models => _ModelsSection(source: _source, store: widget.store),
-      DshSettingsSection.agentPresets => _AgentPresetsSection(source: _source),
+      DshSettingsSection.agentPresets => _AgentPresetsSection(source: _source, store: widget.store),
       DshSettingsSection.remote => _RemoteSection(source: _source),
     };
   }
@@ -1218,6 +1222,15 @@ class _GeneralSectionState extends State<_GeneralSection> {
     ));
   }
 
+  void _openThirdPartyEditor() {
+    Navigator.of(context).push(MaterialPageRoute<void>(
+      builder: (_) => HostSettingsV2Screen(
+        store: widget.store,
+        thirdPartyOnly: true,
+      ),
+    ));
+  }
+
   void _openAudit() {
     Navigator.of(context).push(MaterialPageRoute<void>(
       builder: (_) => HostSettingsAuditScreen(
@@ -1311,13 +1324,25 @@ class _GeneralSectionState extends State<_GeneralSection> {
               key: const ValueKey('dsh-settings-general-plugins'),
               leading: Icons.extension_outlined,
               title: L10n.t('插件', 'Plugins'),
-              subtitle: L10n.t('官方插件配置为只读摘要；可管理已安装/实验性插件、安装更新与启停', 'Official plugin cards are read-only summaries; manage installed/experimental plugins, install/update and enablement'),
+              subtitle: L10n.t('官方插件安全字段可按证明修改；可管理已安装/实验性插件、安装更新与启停', 'Safe official plugin fields are editable when proven; manage installed/experimental plugins, install/update and enablement'),
               trailing: _Pill(L10n.t('管理', 'Manage')),
               onTap: widget.onOpenPlugins,
             ),
           ]),
           _GroupTitle(L10n.t('高级', 'Advanced')),
           _CenterCard(children: [
+            _CenterRow(
+              key: const ValueKey('dsh-settings-third-party-schema'),
+              leading: Icons.extension_outlined,
+              title: L10n.t('第三方插件设置', 'Third-party plugin settings'),
+              subtitle: L10n.t(
+                '编辑第三方插件 schema 字段（含 autoGenerate:false）；自定义 React 页面请在电脑端使用',
+                'Edit third-party plugin schema fields (including autoGenerate:false); use custom React pages on the computer',
+              ),
+              trailing: _Pill(L10n.t('插件', 'Plugins')),
+              onTap: _openThirdPartyEditor,
+            ),
+            Divider(height: 1, color: DshColors.line(context)),
             _CenterRow(
               key: const ValueKey('dsh-settings-advanced-editor'),
               leading: Icons.tune_outlined,
@@ -2119,6 +2144,23 @@ class _ModelDraft {
   }
 }
 
+String _readOnlyPermissionReason(Map<String, dynamic>? target) {
+  final reason = '${target?['reason'] ?? ''}';
+  return switch (reason) {
+    'permission-presets-unavailable' =>
+      L10n.t('电脑端权限预设服务不可用，当前只读。', 'Permission preset service is unavailable; read-only.'),
+    'permission-presets-forbidden' =>
+      L10n.t('当前连接无权读取权限预设，当前只读。', 'This connection cannot read permission presets; read-only.'),
+    'default-effective-unproven' =>
+      L10n.t('无法证明当前默认权限预设，当前只读。', 'The effective permission default cannot be proven; read-only.'),
+    'default-preset-unavailable' =>
+      L10n.t('默认权限预设不可用，当前只读。', 'The default permission preset is unavailable; read-only.'),
+    'settings-not-writable' || 'capability-unavailable' || 'audit-unavailable' =>
+      L10n.t('电脑端暂不可写（只读或审计不可用），当前只读。', 'Writing is unavailable (read-only or audit unavailable).'),
+    _ => L10n.t('当前无法安全修改默认权限预设，保持只读。', 'The permission default cannot be safely changed; read-only.'),
+  };
+}
+
 String _dedicatedDiffLine(Object? raw) {
   final item = _mapOf(raw);
   if (item == null) return '—';
@@ -2136,9 +2178,14 @@ String _dedicatedDiffLine(Object? raw) {
         : L10n.t('删除模型：$id（$name）', 'Remove model: $id ($name)');
   }
   if (kind == 'edit' && item.containsKey('field')) {
+    final fieldLabel = item['field'] == 'selectedDefault'
+        ? L10n.t('默认预设', 'Default preset')
+        : item['field'] == 'defaultPreset'
+            ? L10n.t('默认权限预设', 'Default permission preset')
+            : '${item['field']}';
     return L10n.t(
-      '${item['field'] == 'selectedDefault' ? '默认预设' : '${item['field']}'}：${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
-      '${item['field'] == 'selectedDefault' ? 'Default preset' : '${item['field']}'}: ${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
+      '$fieldLabel：${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
+      '$fieldLabel: ${item['before'] ?? '—'} → ${item['after'] ?? '—'}',
     );
   }
   if (kind == 'edit') {
@@ -2794,7 +2841,8 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
 // ── Agent 预设（只读 + 按证明设为默认） ──────────────────────────────────────
 class _AgentPresetsSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
-  const _AgentPresetsSection({required this.source});
+  final AppStore store;
+  const _AgentPresetsSection({required this.source, required this.store});
   @override
   State<_AgentPresetsSection> createState() => _AgentPresetsSectionState();
 }
@@ -2810,6 +2858,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
   String? _actionError;
   String? _actionNotice;
   String? _pendingChoiceId;
+  String? _pendingPermissionChoiceId;
 
   @override
   void initState() {
@@ -2862,6 +2911,8 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
   }
 
   Map<String, dynamic>? get _agentTarget => _mapOf(_dedicated?['agentDefault']);
+  Map<String, dynamic>? get _permissionTarget =>
+      _mapOf(_dedicated?['permissionDefault']);
 
   bool get _canSetDefault {
     if (widget.source is! DshSettingsDedicatedSource) return false;
@@ -2884,6 +2935,46 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     return out;
   }
 
+  bool get _canSetPermission {
+    if (widget.source is! DshSettingsDedicatedSource) return false;
+    final epoch = _dedicated?['epoch'];
+    final policy = _dedicated?['policyVersion'];
+    return epoch is String &&
+        epoch.isNotEmpty &&
+        policy is int &&
+        _dedicatedTargetReady(_permissionTarget, 'setPermissionDefault');
+  }
+
+  List<Map<String, dynamic>> _permissionChoices() {
+    final raw = _permissionTarget?['choices'];
+    if (raw is! List) return const [];
+    final out = <Map<String, dynamic>>[];
+    for (final item in raw) {
+      final map = _mapOf(item);
+      if (map != null && '${map['choiceId'] ?? ''}'.isNotEmpty) out.add(map);
+    }
+    return out;
+  }
+
+  String _effectivePermissionId() {
+    final targetValues = _mapOf(_permissionTarget?['values']);
+    return '${targetValues?['defaultId'] ?? ''}';
+  }
+
+  bool _permissionChoiceAvailable(String id) {
+    if (!_canSetPermission || id == _effectivePermissionId()) return false;
+    for (final choice in _permissionChoices()) {
+      if ('${choice['choiceId'] ?? ''}' == id) return choice['disabled'] != true;
+    }
+    return false;
+  }
+
+  bool get _creatorAvailable {
+    final creator = _mapOf(_dedicated?['creator']);
+    return creator?['available'] == true &&
+        '${creator?['presetId'] ?? ''}' == 'cordis';
+  }
+
   String _effectiveDefaultId() {
     final targetValues = _mapOf(_agentTarget?['values']);
     final fromTarget = '${targetValues?['defaultId'] ?? ''}';
@@ -2903,6 +2994,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
   Future<void> _handleSetDefaultError(
     Object error, {
     required bool mutating,
+    bool permission = false,
   }) async {
     if (_dedicatedUnknownOutcome(error, mutating: mutating)) {
       if (!mounted) return;
@@ -2910,6 +3002,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         _busy = false;
         _unknown = true;
         _pendingChoiceId = null;
+        _pendingPermissionChoiceId = null;
         _actionError = L10n.t(
           '保存结果未知，请先刷新核对；不会自动重试。',
           'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
@@ -2955,7 +3048,11 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
         if (!mounted) return;
         setState(() {
           _busy = false;
-          _pendingChoiceId = null;
+          if (permission) {
+            _pendingPermissionChoiceId = null;
+          } else {
+            _pendingChoiceId = null;
+          }
           _actionError = code == 'validation'
               ? _dedicatedValidationText(error.body?['fieldErrors'])
               : _dedicatedErrorText(error);
@@ -3083,11 +3180,141 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     }
   }
 
+  Future<void> _setPermissionDefault(String choiceId) async {
+    final source = widget.source;
+    if (source is! DshSettingsDedicatedSource) return;
+    final target = _permissionTarget;
+    if (_busy || _unknown || !_canSetPermission || target == null) return;
+    final epoch = '${_dedicated?['epoch'] ?? ''}';
+    final policy = _dedicated?['policyVersion'];
+    if (epoch.isEmpty || policy is! int) return;
+    setState(() {
+      _busy = true;
+      _actionError = null;
+      _actionNotice = null;
+      _pendingPermissionChoiceId = choiceId;
+    });
+    final body = <String, dynamic>{
+      'targetId': target['targetId'],
+      'epoch': epoch,
+      'policyVersion': policy,
+      'expectedRevision': target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': 'setPermissionDefault',
+      'payload': {'choiceId': choiceId},
+    };
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await source.prepareDedicated('agent-presets', body);
+    } catch (e) {
+      await _handleSetDefaultError(e, mutating: false, permission: true);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _actionError = L10n.t(
+          '电脑端返回了无法识别的数据',
+          'The computer returned unrecognized data',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认设为默认权限预设', 'Set as default permission preset'),
+        diff: prepared['diff'],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认', 'Confirm'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() {
+        _busy = false;
+        _pendingPermissionChoiceId = null;
+        _actionError = null;
+        _actionNotice = L10n.t(
+          '已取消确认，默认权限预设未修改。',
+          'Confirmation cancelled; the default permission preset was not changed.',
+        );
+      });
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await source.mutateDedicated('agent-presets', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied' || done['ok'] == true) {
+        setState(() {
+          _busy = false;
+          _pendingPermissionChoiceId = null;
+          _actionError = null;
+          _actionNotice = L10n.t(
+            '默认权限预设已更新。',
+            'Default permission preset updated.',
+          );
+        });
+        await _load();
+        return;
+      }
+      setState(() {
+        _busy = false;
+        _unknown = true;
+        _pendingPermissionChoiceId = null;
+        _actionError = L10n.t(
+          '保存结果未知，请先刷新核对；不会自动重试。',
+          'Save outcome is unknown; refresh to verify first. It will not retry automatically.',
+        );
+      });
+      await _load();
+    } catch (e) {
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _pendingPermissionChoiceId = null;
+          _actionError = null;
+          _actionNotice = L10n.t(
+            '默认权限预设已更新，但结果记录可能需要核对。',
+            'The default permission preset was updated; verify the result if needed.',
+          );
+        });
+        await _load();
+        return;
+      }
+      await _handleSetDefaultError(e, mutating: true, permission: true);
+    }
+  }
+
+  Future<void> _openCreatorDraft() async {
+    if (!_creatorAvailable || _busy) return;
+    await showNewSessionSheet(
+      context,
+      widget.store,
+      (id) async {
+        widget.store.refreshSessions();
+        if (!mounted) return;
+        await openChat(context, widget.store, id);
+      },
+      initialPreset: 'cordis',
+    );
+  }
+
   Future<void> _refreshUnknown() async {
     if (_busy) return;
     setState(() {
       _unknown = false;
       _pendingChoiceId = null;
+      _pendingPermissionChoiceId = null;
       _actionError = null;
       _actionNotice = null;
     });
@@ -3115,6 +3342,12 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
     final canSetDefault = _canSetDefault;
     final pending = _pendingChoiceId;
     final canRetryPending = pending != null && _choiceAvailable(pending);
+    final canSetPermission = _canSetPermission;
+    final pendingPermission = _pendingPermissionChoiceId;
+    final canRetryPermission =
+        pendingPermission != null && _permissionChoiceAvailable(pendingPermission);
+    final creatorAvailable = _creatorAvailable;
+    final permissionTarget = _permissionTarget;
     return RefreshIndicator(
       onRefresh: _load,
       child: ListView(
@@ -3144,11 +3377,31 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           ],
           const SizedBox(height: 10),
           _CenterBanner(
-            text: canSetDefault
-                ? L10n.t('可在手机上把已验证的预设设为新会话默认；组合配置与 Creator 仍请在电脑端操作。', 'A validated preset can be set as the default for new sessions on this phone; compositions and Creator stay on the computer.')
+            text: canSetDefault || canSetPermission || creatorAvailable
+                ? L10n.t('可在手机上按证明设置默认 Agent 预设或默认权限预设；Creator 仅新建会话草稿，不自动发送、不改默认；组合配置请在电脑端操作。', 'Set the default agent preset or default permission preset on this phone when proven; Creator only opens a new-session draft and never sends automatically or changes defaults; edit compositions on the computer.')
                 : L10n.t('当前版本暂不支持在手机上修改默认预设；请在电脑端选择。', 'Changing the default preset on the phone is not supported in this version; select it on the computer.'),
-            icon: canSetDefault ? Icons.radio_button_checked_outlined : Icons.desktop_windows_outlined,
+            icon: canSetDefault || canSetPermission
+                ? Icons.radio_button_checked_outlined
+                : Icons.desktop_windows_outlined,
           ),
+          if (creatorAvailable)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-agent-creator-draft'),
+                  onPressed: _busy || _unknown ? null : _openCreatorDraft,
+                  icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                  label: Text(
+                    L10n.t(
+                      '用 Creator 新建会话草稿',
+                      'New Creator session draft',
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_actionError != null) _DedicatedMessageBanner(text: _actionError!, error: true),
           if (_actionNotice != null) _DedicatedMessageBanner(text: _actionNotice!),
           if (_unknown)
@@ -3177,6 +3430,26 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
                 ),
               ),
             ),
+          if (canRetryPermission)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: OutlinedButton.icon(
+                  key: const ValueKey('dsh-permission-retry-default'),
+                  onPressed: _busy || _unknown
+                      ? null
+                      : () => _setPermissionDefault(pendingPermission),
+                  icon: const Icon(Icons.replay, size: 18),
+                  label: Text(
+                    L10n.t(
+                      '重新确认默认权限预设',
+                      'Confirm permission default again',
+                    ),
+                  ),
+                ),
+              ),
+            ),
           const SizedBox(height: 6),
           if (!available) ...[
             const SizedBox(height: 24),
@@ -3195,6 +3468,95 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               hint: L10n.t('请在电脑端检查预设配置。', 'Check the preset configuration on the computer.'),
             ),
           ] else ...[
+            if (_dedicated != null &&
+                permissionTarget != null &&
+                '${permissionTarget['reason'] ?? ''}' != 'read-only-this-version') ...[
+              _GroupTitle(L10n.t('默认权限预设', 'Default permission preset')),
+              _CenterCard(
+                key: const ValueKey('dsh-permission-default-card'),
+                children: [
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 10, 12, 6),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          L10n.t(
+                            '当前：${_effectivePermissionId().isEmpty ? '未知' : _effectivePermissionId()}',
+                            'Current: ${_effectivePermissionId().isEmpty ? 'unknown' : _effectivePermissionId()}',
+                          ),
+                          style: const TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          L10n.t(
+                            '权限默认预设与 Agent 默认预设分开确认、校验版本并记录修改；仅影响之后新建的会话。',
+                            'The permission default is confirmed, revision-checked, and audited separately from the agent default; it affects new sessions only.',
+                          ),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            height: 1.4,
+                            color: DshColors.ink2(context),
+                          ),
+                        ),
+                        if (!canSetPermission) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            _readOnlyPermissionReason(permissionTarget),
+                            key: const ValueKey(
+                              'dsh-permission-default-readonly',
+                            ),
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              color: DshColors.ink2(context),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (canSetPermission)
+                    for (final choice in _permissionChoices())
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                '${choice['label'] ?? choice['choiceId']}',
+                                style: const TextStyle(fontSize: 13),
+                              ),
+                            ),
+                            OutlinedButton(
+                              key: ValueKey(
+                                'dsh-permission-set-${choice['choiceId']}',
+                              ),
+                              onPressed: _busy ||
+                                      _unknown ||
+                                      !_permissionChoiceAvailable(
+                                        '${choice['choiceId'] ?? ''}',
+                                      )
+                                  ? null
+                                  : () => _setPermissionDefault(
+                                      '${choice['choiceId'] ?? ''}',
+                                    ),
+                              child: Text(
+                                '${choice['choiceId']}' ==
+                                        _effectivePermissionId()
+                                    ? L10n.t('当前默认', 'Current default')
+                                    : L10n.t('设为默认', 'Set default'),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
             if (builtin.isNotEmpty) ...[
               _GroupTitle(L10n.t('内置', 'Built-in')),
               for (final preset in builtin) _buildPresetCard(context, preset, canRead),
@@ -3206,8 +3568,8 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
           ],
           const SizedBox(height: 14),
           Text(
-            canSetDefault
-                ? L10n.t('默认预设仅影响之后新建的会话；组合配置修改与 Creator 请在电脑端操作。', 'The default preset affects newly created sessions only; edit compositions and use Creator on the computer.')
+            canSetDefault || canSetPermission || creatorAvailable
+                ? L10n.t('默认预设仅影响之后新建的会话；Creator 草稿不会自动发送或改默认；组合配置修改请在电脑端操作。', 'Defaults affect newly created sessions only; a Creator draft never sends automatically or changes defaults; edit compositions on the computer.')
                 : L10n.t('只读：设为默认与组合配置修改请在电脑端完成；手机端仅查看。', 'Read-only: set the default and edit compositions on the computer; this phone only views them.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),

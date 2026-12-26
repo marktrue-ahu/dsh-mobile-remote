@@ -1,4 +1,4 @@
-// #264 A2（#259 最小协议）：模型列表编辑 + Agent 默认预设专用页安全写入。
+// #264 A2（#259 最小协议）+ #265 C1：模型列表编辑、Agent/权限默认预设、Creator 与官方卡片安全字段。
 // 覆盖：目标证明/只读降级、路径定点 ops 保留隐藏兄弟/未知属性、票据/强确认/CAS、
 // 目录/身份/版本漂移、409 保留、unknown 不重试、审计 source=mobileDedicated 仅元数据、
 // 旧路由与通用旁路继续拒绝，以及不泄漏 baseURL/apiKeyEnv/密钥哨兵。
@@ -572,7 +572,7 @@ test("pi-ai 模型编辑：路径 providers.<route>.models 定点写，保留同
 	});
 });
 
-test("Agent 默认预设：仅已证明 selectedDefault；强确认 CAS；权限/Creator 保持只读；损坏/同值/未知选项拒绝", async () => {
+test("Agent 默认预设：仅已证明 selectedDefault；强确认 CAS；无权限服务时权限/Creator 只读；损坏/同值/未知选项拒绝", async () => {
 	await withHarness({}, async ({ call, settings, profileDir }) => {
 		const ctx = await agentContext(call);
 		assert.equal(ctx.agentDefault.canWrite, true);
@@ -583,10 +583,12 @@ test("Agent 默认预设：仅已证明 selectedDefault；强确认 CAS；权限
 			{ choiceId: "custom-review", label: "自定义审查", disabled: false },
 			{ choiceId: "broken-one", label: "损坏预设", disabled: true },
 		]);
-		assert.equal(ctx.permissionDefault.available, false);
-		assert.equal(ctx.permissionDefault.readOnly, true);
+		assert.equal(ctx.permissionDefault.canWrite, false);
+		assert.equal(ctx.permissionDefault.reason, "permission-presets-unavailable");
+		assert.deepEqual(ctx.permissionDefault.actions, []);
+		assert.equal(Object.hasOwn(ctx.permissionDefault, "targetId"), false);
 		assert.equal(ctx.creator.available, false);
-		assert.equal(ctx.creator.readOnly, true);
+		assert.equal(ctx.creator.reason, "cordis-unavailable");
 		const body = agentBody(ctx.agentDefault, 2, REQUEST_ID(30), "custom-review");
 		body.epoch = ctx.epoch;
 		// 同值无差异拒绝
@@ -1440,5 +1442,474 @@ test("catalog 清缓存 generation：在途旧读（模型改名前的 catalog�
 		const flash = next.body.models.find((m) => m.provider === "deepseek-official" && m.id === "deepseek-flash");
 		assert.ok(flash, JSON.stringify(next.body));
 		assert.equal(flash.name, "竞态新名");
+	});
+});
+
+
+// ── #265 C1：permission.defaultPreset / Creator / 官方卡片安全字段 ─────────────
+const permissionSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: { defaultPreset: 2 } },
+	2: { type: "string", meta: {} },
+}, 1);
+const permissionRow = (stored, revision = 4) => ({
+	ns: "permission",
+	revision,
+	schema: permissionSchema(),
+	value: stored === undefined ? {} : { defaultPreset: stored },
+	base: {},
+	user: {},
+	secrets: [],
+});
+const permissionEntries = () => [...basePatchEntries, { id: "permission", name: "@deepseek-ai/dsh-permission-presets" }];
+const permissionService = (overrides = {}) => ({
+	async catalog() {
+		return overrides.catalog ?? {
+			defaultOptions: [
+				{ value: "read-only", name: "只读" },
+				{ value: "workspace-write", name: "工作区写入" },
+				{ value: "danger-full-access", name: "完全访问" },
+			],
+			defaultPreset: "workspace-write",
+			options: [],
+		};
+	},
+	defaultSettings() { return overrides.settings ?? { defaultPreset: "workspace-write" }; },
+});
+const genericBody = (eyebrow, target, revision, requestId, action, payload) => ({
+	targetId: target.targetId,
+	epoch: eyebrow.epoch,
+	policyVersion: DEDICATED_SETTINGS_POLICY_VERSION,
+	expectedRevision: revision,
+	requestId,
+	action,
+	payload,
+});
+
+test("permission.defaultPreset：独立目标/动作/审计；value:{} + 服务有效默认可写；不一致只读；跨动作拒绝", async () => {
+	await withHarness({
+		rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()],
+		configEditor: configEditorFixture(permissionEntries()),
+	}, async ({ call, settings, provided, profileDir }) => {
+		const effective = () => settings.rows.find((r) => r.ns === "permission")?.value?.defaultPreset ?? "workspace-write";
+		provided.set("permissionPresets", {
+			async catalog() {
+				return {
+					defaultOptions: [
+						{ value: "read-only", name: "只读" },
+						{ value: "workspace-write", name: "工作区写入" },
+						{ value: "danger-full-access", name: "完全访问" },
+					],
+					defaultPreset: effective(),
+					options: [],
+				};
+			},
+			defaultSettings() { return { defaultPreset: effective() }; },
+		});
+		const ctx = await agentContext(call);
+		assert.equal(ctx.agentDefault.canWrite, true);
+		assert.equal(ctx.permissionDefault.canWrite, true);
+		assert.equal(typeof ctx.permissionDefault.targetId, "string");
+		assert.notEqual(ctx.permissionDefault.targetId, ctx.agentDefault.targetId, "两种默认必须是独立目标");
+		assert.equal(ctx.permissionDefault.revision, 4);
+		assert.equal(ctx.permissionDefault.actions[0], "setPermissionDefault");
+		assert.equal(ctx.permissionDefault.values.defaultId, "workspace-write");
+		assert.deepEqual(ctx.permissionDefault.choices.map((c) => c.choiceId), ["read-only", "workspace-write", "danger-full-access"]);
+		assert.equal(ctx.creator.available, false);
+		// 跨动作/跨目标：权限 target 用 setAgentDefault，或 Agent target 用 setPermissionDefault，均拒绝零写
+		const cross1 = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", {
+			body: genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(200), "setAgentDefault", { choiceId: "read-only" }),
+		});
+		assert.equal(cross1.status, 409, JSON.stringify(cross1.body));
+		assert.equal(cross1.body.error, "target-changed");
+		const cross2 = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", {
+			body: genericBody(ctx, ctx.agentDefault, 2, REQUEST_ID(201), "setPermissionDefault", { choiceId: "read-only" }),
+		});
+		assert.equal(cross2.status, 409, JSON.stringify(cross2.body));
+		assert.equal(cross2.body.error, "target-changed");
+		assert.equal(settings.mutateCalls.length, 0);
+		// 同值/未知选项拒绝
+		const same = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", {
+			body: genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(202), "setPermissionDefault", { choiceId: "workspace-write" }),
+		});
+		assert.equal(same.status, 422);
+		assert.equal(same.body.fieldErrors[0].code, "no-changes");
+		const unknown = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", {
+			body: genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(203), "setPermissionDefault", { choiceId: "auto" }),
+		});
+		assert.equal(unknown.status, 422);
+		assert.equal(unknown.body.fieldErrors[0].code, "not-in-enum");
+		// 正常 prepare → 强确认 mutate；只写 permission ns 的 defaultPreset；agent 默认不动
+		const body = genericBody(ctx, ctx.permissionDefault, 4, REQUEST_ID(204), "setPermissionDefault", { choiceId: "danger-full-access" });
+		const prep = await call("/dsh-settings/dedicated/v1/agent-presets/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.deepEqual(prep.body.diff, [{ kind: "edit", field: "defaultPreset", before: "workspace-write", after: "danger-full-access" }]);
+		assert.equal(settings.mutateCalls.length, 0);
+		const done = await call("/dsh-settings/dedicated/v1/agent-presets/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.view.values.defaultId, "danger-full-access");
+		assert.equal(settings.mutateCalls.length, 1);
+		assert.equal(settings.mutateCalls[0].ns, "permission");
+		assert.deepEqual(settings.mutateCalls[0].ops, [{ op: "set", path: ["defaultPreset"], value: "danger-full-access" }]);
+		assert.deepEqual(settings.rows.find((r) => r.ns === "permission").value, { defaultPreset: "danger-full-access" });
+		assert.deepEqual(settings.rows.find((r) => r.ns === "agent-preset-registry").value, {});
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 1);
+		assert.equal(audit[0].source, "mobileDedicated");
+		assert.equal(audit[0].ns, "permission");
+		assert.equal(JSON.stringify(audit[0]).includes("danger-full-access"), false, "审计不得落值");
+		assert.equal(JSON.stringify(audit[0]).includes("defaultPreset"), true);
+	});
+});
+
+test("permission.defaultPreset 负例：显式不一致/非字符串/服务畸形/权限错误/缺 entry/隐藏 schema 均只读零写", async () => {
+	const entry = configEditorFixture(permissionEntries());
+	const cases = [
+		["mismatch", permissionRow("read-only"), permissionService(), "default-effective-unproven"],
+		["non-string stored", { ...permissionRow(), value: { defaultPreset: 7 } }, permissionService(), "schema-unverified"],
+	];
+	for (const [name, row, service, reason] of cases) {
+		await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), row], configEditor: entry }, async ({ call, settings, provided }) => {
+			provided.set("permissionPresets", service);
+			const ctx = await agentContext(call);
+			assert.equal(ctx.permissionDefault.canWrite, false, name);
+			assert.equal(ctx.permissionDefault.reason, reason, name);
+			assert.equal(Object.hasOwn(ctx.permissionDefault, "targetId"), false, name);
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	// 服务 catalog/defaultSettings 不一致、duplicate/空选项、defaultPreset 非法 → permission-presets-unavailable
+	const badServices = [
+		permissionService({ settings: { defaultPreset: "read-only" } }),
+		{ async catalog() { return { defaultOptions: [], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
+		{ async catalog() { return { defaultOptions: [{ value: "workspace-write", name: "W" }, { value: "workspace-write", name: "dup" }], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
+		{ async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "workspace-write" }; }, defaultSettings() { return { defaultPreset: "workspace-write" }; } },
+		{ async catalog() { return { defaultOptions: [{ value: "read-only", name: "R" }], defaultPreset: "custom" }; }, defaultSettings() { return { defaultPreset: "custom" }; } },
+	];
+	for (const service of badServices) {
+		await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: entry }, async ({ call, settings, provided }) => {
+			provided.set("permissionPresets", service);
+			const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+			assert.equal(res.status, 200);
+			assert.equal(res.body.permissionDefault.canWrite, false);
+			assert.equal(res.body.permissionDefault.reason, "permission-presets-unavailable");
+			assert.equal(Object.hasOwn(res.body.permissionDefault, "targetId"), false);
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	// 权限错误只读，不使整个 Agent 默认 GET 403；agent 仍可写
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: entry }, async ({ call, provided }) => {
+		provided.set("permissionPresets", { async catalog() { throw Object.assign(new Error("x"), { code: "owner-required" }); }, defaultSettings() { return { defaultPreset: "workspace-write" }; } });
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.equal(res.body.permissionDefault.reason, "permission-presets-forbidden");
+		assert.equal(res.body.agentDefault.canWrite, true);
+	});
+	// 缺 permission entry → write-identity-unproven；隐藏 defaultPreset → schema-unverified；显式可写 selectedDefault 不受影响
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow()], configEditor: configEditorFixture(basePatchEntries) }, async ({ call, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.body.permissionDefault.reason, "write-identity-unproven");
+	});
+	const hiddenSchema = permissionSchema();
+	hiddenSchema.refs[2].meta = { hidden: true };
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow(), permissionRow(undefined, 4)].map((r) => r.ns === "permission" ? { ...r, schema: hiddenSchema } : r), configEditor: entry }, async ({ call, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.body.permissionDefault.reason, "schema-unverified");
+	});
+});
+
+test("Creator：仅当 cordis 可用、resolve/mount 与 agents.create 能力齐备时可用；不自动新建/发送", async () => {
+	const entries = configEditorFixture(permissionEntries());
+	const rows = [deepseekRow(), piAiRow(), agentRow(), permissionRow()];
+	const cordisRows = [
+		{ id: "standard", name: "标准模式", description: "默认" },
+		{ id: "cordis", name: "创造模式", description: "Creator" },
+		{ id: "broken-one", name: "损坏", broken: "failed" },
+	];
+	const makePresets = ({ rows: presetRows = cordisRows, withMount = true } = {}) => ({
+		async remoteExportList() { return { presets: presetRows.map((p) => ({ ...p, isDefault: p.id === "standard" })) }; },
+		get defaultId() { return "standard"; },
+		async list() { return presetRows.map((p) => ({ ...p })); },
+		async compositionInventory() { return []; },
+		async resolve(id) { return { id }; },
+		...(withMount ? { async mount() {} } : {}),
+	});
+	const writeCalls = [];
+	await withHarness({ rows, configEditor: entries, agentPresets: makePresets() }, async ({ call, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		provided.set("agents", { create(payload) { writeCalls.push(["create", payload]); }, list() { return []; } });
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.status, 200);
+		assert.equal(res.body.creator.available, true);
+		assert.equal(res.body.creator.presetId, "cordis");
+		assert.equal(writeCalls.length, 0, "Creator GET 不得自动创建会话或发送");
+	});
+	await withHarness({ rows, configEditor: entries, agentPresets: makePresets({ withMount: false }) }, async ({ call, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		provided.set("agents", { create() {}, list() { return []; } });
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.body.creator.available, false);
+		assert.equal(res.body.creator.reason, "new-session-unavailable");
+	});
+	await withHarness({ rows, configEditor: entries, agentPresets: makePresets({ rows: [{ id: "standard", name: "标准" }, { id: "cordis", name: "创造", broken: "invalid" }] }) }, async ({ call, provided }) => {
+		provided.set("permissionPresets", permissionService());
+		provided.set("agents", { create() {}, list() { return []; } });
+		const res = await call("/dsh-settings/dedicated/v1/agent-presets");
+		assert.equal(res.body.creator.available, false);
+		assert.equal(res.body.creator.reason, "cordis-unavailable");
+	});
+});
+
+// 官方卡片：真实可信 policy + PatchIndex/Package 证明；跨 bundle source 分别建层
+const layeredEditor = (entries) => {
+	const groups = new Map();
+	for (const entry of entries) {
+		if (!groups.has(entry.source)) groups.set(entry.source, []);
+		groups.get(entry.source).push(entry);
+	}
+	const layers = [];
+	const index = new Map();
+	let offset = 0;
+	for (const [source, list] of groups) {
+		layers.push({ packageName: source, patches: [{ insert: list.map(({ id, name }) => ({ id, name })) }] });
+		for (const entry of list) index.set(entry.id, offset);
+		offset += 1;
+	}
+	return {
+		entries: () => entries.map((entry) => ({ options: { id: entry.id, name: entry.name } })),
+		load: () => ({
+			profile: { layers },
+			index: { entry: (id) => index.has(id) ? { type: "embedded", index: index.get(id), key: "insert" } : { type: "file" } },
+		}),
+		configuration: () => [],
+	};
+};
+const officialEntries = () => [
+	...basePatchEntries,
+	{ id: "permission", name: "@deepseek-ai/dsh-permission-presets" },
+	{ id: "subagent", name: "@deepseek-ai/dsh-subagent" },
+	{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" },
+	{ id: "agent-loop", name: "@deepseek-ai/dsh-agent-loop" },
+	{ id: "action-cards", name: "@deepseek-ai/dsh-action-cards" },
+];
+const officialEditor = () => layeredEditor(officialEntries().map((entry) => ({
+	...entry,
+	source: entry.id === "action-cards" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
+})));
+const subagentSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: { maxDepth: 2, maxActiveSubagents: 3 } },
+	2: { type: "number", meta: {} },
+	3: { type: "number", meta: {} },
+}, 1);
+const webSearchSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: { model: 2, maxTokens: 3, baseURL: 4, apiKey: 5 } },
+	2: { type: "string", meta: {} },
+	3: { type: "number", meta: {} },
+	4: { type: "string", meta: {} },
+	5: { type: "string", meta: { role: "secret" } },
+}, 1);
+const agentLoopSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: { maxParallelToolCalls: 2 } },
+	2: { type: "number", meta: {} },
+}, 1);
+const actionCardsSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: { enabled: 2 } },
+	2: { type: "boolean", meta: {} },
+}, 1);
+const officialRows = () => [
+	deepseekRow(), piAiRow(), agentRow(), permissionRow(),
+	{ ns: "subagent", revision: 6, schema: subagentSchema(), value: { maxDepth: 1, maxActiveSubagents: 8 }, base: {}, user: {}, secrets: [] },
+	{ ns: "web-search-deepseek", revision: 7, schema: webSearchSchema(), value: { model: "deepseek-chat", maxTokens: 4096, baseURL: "https://secret.example/path", apiKey: "SECRET-SENTINEL" }, base: {}, user: {}, secrets: [] },
+	{ ns: "agent-loop", revision: 8, schema: agentLoopSchema(), value: { maxParallelToolCalls: 4 }, base: {}, user: {}, secrets: [] },
+	{ ns: "action-cards", revision: 9, schema: actionCardsSchema(), value: { enabled: true }, base: {}, user: {}, secrets: [] },
+];
+const officialContext = async (call) => {
+	const res = await call("/dsh-settings/dedicated/v1/official-cards");
+	assert.equal(res.status, 200, JSON.stringify(res.body));
+	return { ...res.body, raw: res.raw };
+};
+
+test("官方插件卡片安全字段：复用 trusted policy 逐字段证明/强确认/审计；跨字段/ns 分开写；无 secret/ref 泄漏", async () => {
+	const hOpts = {
+		rows: officialRows(),
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"],
+	};
+	await withHarness(hOpts, async ({ call, settings, profileDir }) => {
+		const ctx = await officialContext(call);
+		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
+		assert.deepEqual(Object.keys(byId).sort(), [
+			"action-cards:enabled", "agent-loop:maxParallelToolCalls", "subagent:maxActiveSubagents", "subagent:maxDepth", "web-search:maxTokens", "web-search:model",
+		]);
+		for (const [fieldId, value] of [["subagent:maxDepth", 1], ["subagent:maxActiveSubagents", 8], ["web-search:model", "deepseek-chat"], ["web-search:maxTokens", 4096], ["agent-loop:maxParallelToolCalls", 4], ["action-cards:enabled", true]]) {
+			const t = byId[fieldId];
+			assert.equal(t.canWrite, true, fieldId);
+			assert.equal(t.value, value, fieldId);
+			assert.equal(t.actions[0], "setOfficialCardField");
+			assert.equal(typeof t.targetId, "string");
+		}
+		assert.equal(ctx.raw.includes("SECRET-SENTINEL"), false);
+		assert.equal(ctx.raw.includes("secret.example"), false);
+		assert.equal(ctx.raw.includes("web-search-deepseek"), false, "目标 DTO 不暴露内部 ns");
+		assert.equal(ctx.raw.includes("subagent"), true, "仅 cardId 字段");
+		// 跨字段/跨 ns 分开写：web model + maxTokens 各一次请求；subagent 一次；action-cards 一次
+		const writes = [
+			["web-search:model", 7, "deepseek-reasoner", "web-search-deepseek", ["model"], "model", "deepseek-chat", "deepseek-reasoner"],
+			["web-search:maxTokens", 8, 8192, "web-search-deepseek", ["maxTokens"], "maxTokens", 4096, 8192],
+			["subagent:maxDepth", 6, 3, "subagent", ["maxDepth"], "maxDepth", 1, 3],
+			["subagent:maxActiveSubagents", 7, 6, "subagent", ["maxActiveSubagents"], "maxActiveSubagents", 8, 6],
+			["agent-loop:maxParallelToolCalls", 8, 6, "agent-loop", ["maxParallelToolCalls"], "maxParallelToolCalls", 4, 6],
+			["action-cards:enabled", 9, false, "action-cards", ["enabled"], "enabled", true, false],
+		];
+		let n = 300;
+		for (const [fieldId, revision, value, ns, path, key, before, after] of writes) {
+			const fresh = await officialContext(call);
+			const target = fresh.targets.find((t) => t.fieldId === fieldId);
+			assert.equal(target.revision, revision, `${fieldId} revision`);
+			assert.equal(target.value, before, `${fieldId} current`);
+			const body = genericBody(fresh, target, target.revision, REQUEST_ID(n++), "setOfficialCardField", { value });
+			const prep = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body });
+			assert.equal(prep.status, 200, `${fieldId}: ${JSON.stringify(prep.body)}`);
+			assert.equal(prep.body.requiredConfirmation, "strong");
+			assert.equal(prep.body.confirmationRequired, true);
+			assert.ok(prep.body.riskReasons.includes("official-card-changed"));
+			assert.deepEqual(prep.body.diff, [{ kind: "edit", cardId: fieldId.split(":")[0], field: key, before, after }]);
+			const done = await call("/dsh-settings/dedicated/v1/official-cards/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			assert.equal(done.status, 200, `${fieldId}: ${JSON.stringify(done.body)}`);
+			assert.equal(done.body.result, "applied");
+			const callInfo = settings.mutateCalls.at(-1);
+			assert.equal(callInfo.ns, ns);
+			assert.deepEqual(callInfo.ops, [{ op: "set", path, value }]);
+			const updated = settings.rows.find((r) => r.ns === ns).value;
+			assert.equal(updated[key], value);
+			if (ns === "web-search-deepseek") {
+				assert.equal(updated.baseURL, "https://secret.example/path", "隐藏/未登记兄弟保持不变");
+				assert.equal(updated.apiKey, "SECRET-SENTINEL");
+			}
+		}
+		// 弱确认、错型、越界、同值、篡改目标均拒绝零额外写
+		const beforeCalls = settings.mutateCalls.length;
+		const freshCtx = await officialContext(call);
+		const t2 = freshCtx.targets.find((x) => x.fieldId === "web-search:maxTokens");
+		const weakBody = genericBody(freshCtx, t2, t2.revision, REQUEST_ID(340), "setOfficialCardField", { value: 9000 });
+		const prep = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: weakBody });
+		assert.equal(prep.status, 200);
+		const weak = await call("/dsh-settings/dedicated/v1/official-cards/mutate", { body: { ...weakBody, ticket: prep.body.ticket, confirmation: "review" } });
+		assert.equal(weak.status, 403);
+		assert.equal(weak.body.error, "confirmation-required");
+		const badType = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(freshCtx, t2, t2.revision, REQUEST_ID(341), "setOfficialCardField", { value: "9000" }) });
+		assert.equal(badType.status, 422);
+		assert.equal(badType.body.fieldErrors[0].code, "invalid-type");
+		const depthTarget = freshCtx.targets.find((x) => x.fieldId === "subagent:maxDepth");
+		const range = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(freshCtx, depthTarget, depthTarget.revision, REQUEST_ID(343), "setOfficialCardField", { value: 65 }) });
+		assert.equal(range.status, 422);
+		assert.equal(range.body.fieldErrors[0].code, "out-of-range");
+		const same = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(freshCtx, depthTarget, depthTarget.revision, REQUEST_ID(344), "setOfficialCardField", { value: 3 }) });
+		assert.equal(same.status, 422);
+		assert.equal(same.body.fieldErrors[0].code, "no-changes");
+		assert.equal(settings.mutateCalls.length, beforeCalls);
+		// 审计：每条只含静态路径模板与 source=mobileDedicated，不含值/secret/URL
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, writes.length + 1, "含一次弱确认拒绝审计");
+		for (const record of audit) {
+			assert.equal(record.source, "mobileDedicated");
+			assert.equal(JSON.stringify(record).includes("SECRET-SENTINEL"), false);
+			assert.equal(JSON.stringify(record).includes("secret.example"), false);
+			assert.equal(JSON.stringify(record).includes("deepseek-reasoner"), false);
+		}
+		const successAudit = audit.filter((r) => r.result === "applied");
+		assert.deepEqual(successAudit.map((r) => r.ns).sort(), ["action-cards", "agent-loop", "subagent", "subagent", "web-search-deepseek", "web-search-deepseek"]);
+		assert.ok(successAudit.some((r) => r.ns === "web-search-deepseek" && JSON.stringify(r.fields).includes("model")));
+		assert.ok(successAudit.some((r) => r.ns === "subagent" && JSON.stringify(r.fields).includes("maxDepth")));
+	});
+});
+
+test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/越权字段 → 只读或拒绝零写", async () => {
+	// action-cards 来源 bundle 未启动 → 该项只读 write-identity-unproven，其余仍可写
+	await withHarness({
+		rows: officialRows(),
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base"],
+	}, async ({ call, settings }) => {
+		const ctx = await officialContext(call);
+		const action = ctx.targets.find((t) => t.fieldId === "action-cards:enabled");
+		assert.equal(action.canWrite, false);
+		assert.equal(action.reason, "write-identity-unproven");
+		assert.equal(Object.hasOwn(action, "targetId"), false);
+		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 5);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 包名不符 → 对应字段全部只读 write-identity-unproven
+	const badEditor = layeredEditor(officialEntries().map((entry) => ({
+		...entry,
+		name: entry.id === "web-search-deepseek" ? "@evil/fake-web-search" : entry.name,
+		source: entry.id === "action-cards" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
+	})));
+	await withHarness({ rows: officialRows(), configEditor: badEditor, startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"] }, async ({ call }) => {
+		const ctx = await officialContext(call);
+		for (const t of ctx.targets.filter((x) => x.cardId === "web-search")) {
+			assert.equal(t.canWrite, false);
+			assert.equal(t.reason, "write-identity-unproven");
+			assert.equal(Object.hasOwn(t, "targetId"), false);
+		}
+		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 4);
+	});
+	// 坏当前值/隐藏字段/缺行 → 分别只读
+	const hiddenWebSchema = webSearchSchema();
+	hiddenWebSchema.refs[2].meta = { hidden: true };
+	const badRows = officialRows().map((row) => {
+		if (row.ns === "web-search-deepseek") return { ...row, schema: hiddenWebSchema, value: { ...row.value, model: "bad model/../x" } };
+		if (row.ns === "subagent") return { ...row, value: { maxDepth: "not-number", maxActiveSubagents: 8 } };
+		return row;
+	}).filter((row) => row.ns !== "agent-loop");
+	await withHarness({
+		rows: badRows,
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"],
+	}, async ({ call }) => {
+		const ctx = await officialContext(call);
+		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
+		assert.equal(byId["web-search:model"].reason, "schema-unverified");
+		assert.equal(byId["web-search:maxTokens"].canWrite, true);
+		assert.equal(byId["subagent:maxDepth"].reason, "field-unavailable");
+		assert.equal(byId["subagent:maxActiveSubagents"].canWrite, true);
+		assert.equal(byId["agent-loop:maxParallelToolCalls"].reason, "settings-unavailable");
+		assert.equal(byId["action-cards:enabled"].canWrite, true);
+	});
+	// 未落盘/不可写 gate → 全部只读 settings-not-writable；旧/越权动作/字段名不存在
+	await withHarness({
+		rows: officialRows(),
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"],
+		writable: false,
+	}, async ({ call }) => {
+		const ctx = await officialContext(call);
+		for (const t of ctx.targets) {
+			assert.equal(t.canWrite, false);
+			assert.equal(t.reason, "settings-not-writable");
+			assert.equal(Object.hasOwn(t, "targetId"), false);
+		}
+		const blockedWrite = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: { targetId: "not-a-token-000000", epoch: ctx.epoch, policyVersion: DEDICATED_SETTINGS_POLICY_VERSION, expectedRevision: 7, requestId: REQUEST_ID(350), action: "setOfficialCardField", payload: { value: 1 } } });
+		assert.equal(blockedWrite.status, 503);
+		assert.equal(blockedWrite.body.error, "capability-unavailable");
+	});
+	// 可写 gate 但目标不存在 → 409 target-changed 零写；错动作/跨字段 target 均拒绝
+	await withHarness({
+		rows: officialRows(),
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"],
+	}, async ({ call, settings }) => {
+		const ctx = await officialContext(call);
+		const missing = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: { targetId: "not-a-token-000000", epoch: ctx.epoch, policyVersion: DEDICATED_SETTINGS_POLICY_VERSION, expectedRevision: 7, requestId: REQUEST_ID(351), action: "setOfficialCardField", payload: { value: 1 } } });
+		assert.equal(missing.status, 409);
+		assert.equal(missing.body.error, "target-changed");
+		const target = ctx.targets.find((t) => t.fieldId === "web-search:maxTokens");
+		const wrongAction = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, target.revision, REQUEST_ID(352), "setAgentDefault", { value: 1 }) });
+		assert.equal(wrongAction.status, 400);
+		const wrongPayload = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, target.revision, REQUEST_ID(353), "setOfficialCardField", { choiceId: "read-only" }) });
+		assert.equal(wrongPayload.status, 400);
+		assert.equal(settings.mutateCalls.length, 0);
 	});
 });

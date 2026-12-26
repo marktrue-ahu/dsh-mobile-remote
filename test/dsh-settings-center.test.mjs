@@ -273,7 +273,7 @@ test("A1 官方插件卡片：只读摘要/密钥仅状态、顺序固定；无 
     const res = await call(h.route, "/m/api/dsh-settings/plugin-cards");
     assert.equal(res.status, 200);
     assert.equal(res.body.available, true);
-    assert.deepEqual(res.body.cards.map((c) => c.id), ["subagent", "web-search", "agent-loop", "shell", "session-log"]);
+    assert.deepEqual(res.body.cards.map((c) => c.id), ["subagent", "web-search", "agent-loop", "shell", "session-log", "action-cards"]);
     const byId = Object.fromEntries(res.body.cards.map((c) => [c.id, c]));
     assert.equal(byId["web-search"].state, "configured");
     assert.equal(byId["web-search"].keyStatus, "configured");

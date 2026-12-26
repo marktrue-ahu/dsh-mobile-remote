@@ -388,9 +388,10 @@ void _showDangerConfirm(BuildContext context, AppStore store) {
 Future<void> showNewSessionSheet(
   BuildContext context,
   AppStore store,
-  Future<void> Function(String sessionId) onCreated,
-) async {
-  String? pendingMode;
+  Future<void> Function(String sessionId) onCreated, {
+  String? initialPreset,
+}) async {
+  String? pendingMode = initialPreset;
   String? pendingDir;
   final modelDraft = NewSessionModelDraft();
   // issue #6 / #201：本次会话的权限预设草稿（默认跟随设置页的默认预设）。

@@ -1330,3 +1330,32 @@ test("路由：旧 /host-settings 仍返回白名单投影（固定兼容），�
 		assert.equal(post.status, 405);
 	} finally { h.clean(); }
 });
+
+test("C1 builtin 标记：已知内置/专用/桌面或 @deepseek-ai 包名为内置；第三方 schema/autoGenerate:false 为非内置", () => {
+	const snapshot = {
+		entries: [
+			{ options: { id: "third-party-notes", name: "@acme/dsh-notes" } },
+			{ options: { id: "custom-notes", name: "notes-plugin" } },
+			{ options: { id: "action-cards", name: "@deepseek-ai/dsh-action-cards" } },
+			{ options: { id: "llm-pi-ai", name: "@deepseek-ai/dsh-llm-pi-ai" } },
+		],
+	};
+	const settings = makeSettings([
+		row({ ns: "third-party-notes" }),
+		row({ ns: "custom-notes", autoGenerate: false }),
+		row({ ns: "action-cards", autoGenerate: false }),
+		row({ ns: "llm-pi-ai" }),
+		row({ ns: "plugin-market" }),
+	]);
+	const listed = reader().namespaces(settings, { writeSnapshot: snapshot });
+	assert.equal(listed.status, 200);
+	const builtin = Object.fromEntries(listed.body.items.map((item) => [item.ns, item.builtin]));
+	assert.equal(builtin["third-party-notes"], false);
+	assert.equal(builtin["custom-notes"], false);
+	assert.equal(builtin["action-cards"], true, "@deepseek-ai 官方包视为内置");
+	assert.equal(builtin["llm-pi-ai"], true);
+	assert.equal(builtin["plugin-market"], true);
+	const view = reader().describe(settings, { ns: "third-party-notes", writeSnapshot: snapshot });
+	assert.equal(view.status, 200);
+	assert.equal(view.body.view.builtin, false);
+});

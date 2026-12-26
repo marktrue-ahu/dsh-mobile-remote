@@ -418,3 +418,77 @@ test("卸载/启停的客户端权限原因与半卸载：清单 management 字�
 		assert.equal(locked.management.toggleReasonCode, "management-required");
 	} finally { h.clean(); }
 });
+
+test("entry 级启停：listPlugins 证明可写独立 entry；setPluginEnabled 透传重启；只读/当前/未知/旧宿主拒绝", async () => {
+	const calls = [];
+	const runtimeEntries = [
+		{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, fiberPhase: "active" },
+		{ entryId: "entry-locked", moduleName: "dsh-locked-entry", enabled: true, fiberPhase: "active" },
+		{ entryId: "entry-own", moduleName: "@marktrue/dsh-mobile-remote", enabled: true, fiberPhase: "active" },
+	];
+	const manager = {
+		async listBundles() { return []; },
+		async listPlugins() {
+			return [
+				{ entryId: "entry-a", moduleName: "dsh-a", enabled: true, patchId: "patch-a" },
+				{ entryId: "entry-locked", moduleName: "dsh-locked-entry", enabled: true, patchId: "patch-l", readOnlyReason: "management-required" },
+				{ entryId: "entry-own", moduleName: "@marktrue/dsh-mobile-remote", enabled: true, patchId: "patch-o", readOnlyReason: "management-required" },
+			];
+		},
+		async setPluginEnabled(entryId, enabled) {
+			calls.push({ entryId, enabled });
+			return { application: "restart-required", changed: true, stage: "enable", target: entryId, enabled };
+		},
+	};
+	const h = await createHarness({ pluginManager: manager, pluginInventory: { async list() { return { entries: runtimeEntries }; } } });
+	try {
+		const listed = await call(h.route, "/m/api/plugin-inventory");
+		const a = listed.body.plugins.find((p) => p.id === "entry-a");
+		assert.equal(a.independent, true);
+		assert.equal(a.management.readOnly, false);
+		assert.equal(a.management.canToggle, true);
+		assert.equal(a.management.toggleReasonCode, "");
+		assert.equal(listed.body.plugins.find((p) => p.id === "entry-locked").management.canToggle, false);
+		assert.equal(listed.body.plugins.find((p) => p.id === "entry-own").management.canToggle, false);
+		const disable = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: false } });
+		assert.equal(disable.status, 200, JSON.stringify(disable.body));
+		const done = await waitOp(h.route, disable.body.operation.opId);
+		assert.equal(done.action, "toggle");
+		assert.equal(done.status, "succeeded");
+		assert.equal(done.restartRequired, true);
+		assert.deepEqual(calls, [{ entryId: "entry-a", enabled: false }]);
+		const locked = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-locked", enabled: false } });
+		assert.equal(locked.status, 409);
+		assert.equal(locked.body.error, "management-required");
+		const own = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-own", enabled: false } });
+		assert.equal(own.status, 409);
+		assert.equal(own.body.error, "management-required");
+		const missing = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "no-such-entry", enabled: true } });
+		assert.equal(missing.status, 404);
+		assert.equal(missing.body.error, "plugin-entry-not-found");
+		const badId = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "../evil", enabled: true } });
+		assert.equal(badId.status, 400);
+		assert.equal(badId.body.error, "invalid-entry-id");
+		const badEnabled = await call(h.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: "yes" } });
+		assert.equal(badEnabled.status, 400);
+		assert.equal(badEnabled.body.error, "invalid-entry-enabled");
+		const get = await call(h.route, "/m/api/plugin-inventory/entry-toggle");
+		assert.equal(get.status, 405);
+		assert.equal(calls.length, 1);
+	} finally { h.clean(); }
+	// 旧宿主无 setPluginEnabled/listPlugins：独立 entry 保持只读说明，路由 409
+	const hOld = await createHarness({
+		pluginManager: { async listBundles() { return []; } },
+		pluginInventory: { async list() { return { entries: runtimeEntries }; } },
+	});
+	try {
+		const listed = await call(hOld.route, "/m/api/plugin-inventory");
+		const a = listed.body.plugins.find((p) => p.id === "entry-a");
+		assert.equal(a.management.canToggle, false);
+		assert.equal(a.management.readOnly, true);
+		assert.equal(a.management.toggleReasonCode, "entry-managed-desktop");
+		const res = await call(hOld.route, "/m/api/plugin-inventory/entry-toggle", { method: "POST", body: { entryId: "entry-a", enabled: false } });
+		assert.equal(res.status, 409);
+		assert.equal(res.body.error, "plugin-manager-unavailable");
+	} finally { hOld.clean(); }
+});
