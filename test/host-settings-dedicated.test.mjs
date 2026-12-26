@@ -400,7 +400,7 @@ test("专用 GET：显式 token/限流/no-store；目标证明表只开放可信
 		const byProvider = Object.fromEntries(res.body.targets.map((t) => [t.providerId, t]));
 		const deepseek = byProvider["deepseek-official"];
 		assert.equal(deepseek.canWrite, true);
-		assert.deepEqual(deepseek.actions, ["editModels"]);
+		assert.deepEqual(deepseek.actions, ["editModels", "editProvider"]);
 		assert.equal(typeof deepseek.targetId, "string");
 		assert.equal(deepseek.revision, 3);
 		assert.deepEqual(deepseek.values.models, [
@@ -2100,6 +2100,542 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 		assert.equal(wrongAction.status, 400);
 		const wrongPayload = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, target.revision, REQUEST_ID(353), "setOfficialCardField", { choiceId: "read-only" }) });
 		assert.equal(wrongPayload.status, 400);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+
+// ── #266 C2a：provider 配置补全（baseURL / reasoning+retry / add / delete） ──
+const c2aModelSchema = () => schemaEnvelope({
+	1: { type: "object", meta: {}, dict: {
+		baseURL: 2,
+		apiKeyEnv: 3,
+		models: 4,
+		reasoningEffort: 5,
+		retryPolicy: 6,
+		hiddenSibling: 13,
+	} },
+	2: { type: "string", meta: {} },
+	3: { type: "string", meta: { role: "credential-ref" } },
+	4: { type: "array", meta: {}, inner: 7 },
+	5: { type: "string", meta: {} },
+	6: { type: "object", meta: {}, dict: { mode: 10, maxRetries: 11, backoff: 12, hiddenSibling: 13 } },
+	7: { type: "object", meta: {}, dict: { id: 8, name: 9 } },
+	8: { type: "string", meta: {} },
+	9: { type: "string", meta: {} },
+	10: { type: "string", meta: {} },
+	11: { type: "number", meta: {} },
+	12: { type: "object", meta: {}, dict: { initialDelayMs: 14, maxDelayMs: 15, jitterRatio: 16, hiddenSibling: 13 } },
+	13: { type: "string", meta: {} },
+	14: { type: "number", meta: {} },
+	15: { type: "number", meta: {} },
+	16: { type: "number", meta: {} },
+}, 1);
+const c2aDeepseekRow = (overrides = {}) => ({
+	...deepseekRow(),
+	schema: c2aModelSchema(),
+	value: {
+		baseURL: "https://api.deepseek.com/anthropic",
+		apiKeyEnv: "C2A-KEY-REF-SENTINEL",
+		reasoningEffort: "high",
+		retryPolicy: {
+			mode: "normal",
+			maxRetries: 5,
+			backoff: { initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0.1, hiddenSibling: "KEEP-BACKOFF" },
+			hiddenSibling: "KEEP-RETRY",
+		},
+		models: [
+			{ id: "deepseek-flash", name: "旧显示名", unknownSibling: "KEEP-MODEL" },
+			{ id: "deepseek-v4-pro", unknownSibling: "KEEP-MODEL-2" },
+		],
+	},
+	...overrides,
+});
+const providerBody = (ctx, target, requestId, revision, action, payload) => ({
+	targetId: target.targetId,
+	epoch: ctx.epoch,
+	policyVersion: DEDICATED_SETTINGS_POLICY_VERSION,
+	expectedRevision: revision,
+	requestId,
+	action,
+	payload,
+});
+const piPrivateRow = () => ({
+	...piAiRow(),
+	value: {
+		providers: {
+			...piAiRow().value.providers,
+			"custom-del": {
+				apiKeyEnv: "CUSTOM-DEL-KEY-REF-SENTINEL",
+				baseURL: "https://custom.example/v1",
+				models: [{ id: "cd-1", name: "CD 1", hiddenProp: "KEEP-CD" }],
+				hiddenProfile: "KEEP-PROFILE",
+			},
+		},
+	},
+});
+const customLlmDirectory = (extra = []) => ({
+	async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
+	async listConfigurableProviders() {
+		return [
+			{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [] },
+			{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"] },
+			{ provider: "untrusted-shape", displayName: "Untrusted", settingsNs: "llm-pi-ai", settingsPath: ["providers", "untrusted-shape"] },
+			...extra,
+		];
+	},
+	async discoverModels() { throw new Error("discover must not be called"); },
+});
+
+test("C2a GET：provider 配置投影（baseOrigin/reasoning/retry）、action 与 addTargets；不泄漏隐藏兄弟/密钥/旧路径", async () => {
+	await withHarness({ rows: [c2aDeepseekRow(), piAiRow(), agentRow()] }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.deepEqual(deep.actions, ["editModels", "editProvider"]);
+		assert.equal(deep.deleteReason, "provider-builtin");
+		assert.equal(deep.values.config.apiBaseOrigin, "https://api.deepseek.com");
+		assert.equal(deep.values.config.apiBaseEditable, true);
+		assert.equal(deep.values.config.sameOriginOnly, true);
+		assert.deepEqual(deep.values.config.reasoning, { value: "high", choices: ["off", "low", "high", "max"] });
+		assert.deepEqual(deep.values.config.retry, {
+			values: { mode: "normal", maxRetries: 5, initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0.1 },
+			editable: ["mode", "maxRetries", "initialDelayMs", "maxDelayMs", "jitterRatio"],
+		});
+		const raw = JSON.stringify(ctx);
+		assert.equal(raw.includes("C2A-KEY-REF-SENTINEL"), false);
+		assert.equal(raw.includes("KEEP-BACKOFF"), false);
+		assert.equal(raw.includes("KEEP-RETRY"), false);
+		assert.equal(raw.includes("KEEP-MODEL"), false);
+		assert.equal(raw.includes("apiKeyEnv"), false);
+		const customAdd = ctx.addTargets.find((t) => t.kind === "custom");
+		assert.ok(customAdd, "应提供自定义 provider 添加模板");
+		assert.equal(customAdd.canWrite, true);
+		assert.equal(customAdd.providerId, "");
+		assert.deepEqual(customAdd.actions, ["addCustomProvider"]);
+		assert.equal(typeof customAdd.targetId, "string");
+		const opencode = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.ok(opencode.actions.includes("editProvider"));
+		assert.equal(opencode.actions.includes("deleteProvider"), false);
+		assert.equal(opencode.deleteReason, "provider-builtin");
+	});
+});
+
+test("C2a editProvider：同源 baseURL 与 reasoning/retry 定点写保留隐藏兄弟/未知属性；异源与不安全 URL 拒绝零写", async () => {
+	await withHarness({ rows: [c2aDeepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const changes = {
+			baseURL: "https://api.deepseek.com/anthropic/v2",
+			reasoning: "max",
+			retry: { mode: "always", maxRetries: 3, initialDelayMs: 600, maxDelayMs: 12000, jitterRatio: 0.2 },
+		};
+		const body = providerBody(ctx, deep, REQUEST_ID(501), 3, "editProvider", { changes });
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.deepEqual(prep.body.diff.map((d) => d.field), ["apiBase", "reasoning", "retry.mode", "retry.maxRetries", "retry.initialDelayMs", "retry.maxDelayMs", "retry.jitterRatio"]);
+		assert.equal(prep.body.diff[0].before, "https://api.deepseek.com");
+		assert.equal(prep.body.diff[0].after, "https://api.deepseek.com/anthropic/v2");
+		assert.equal(prep.body.diff[0].sameOrigin, true);
+		assert.equal(settings.mutateCalls.length, 0, "prepare 不写");
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		const row = settings.rows.find((item) => item.ns === "llm-deepseek");
+		assert.equal(row.value.baseURL, "https://api.deepseek.com/anthropic/v2");
+		assert.equal(row.value.reasoningEffort, "max");
+		assert.equal(row.value.apiKeyEnv, "C2A-KEY-REF-SENTINEL", "不得改/删既有密钥引用");
+		assert.deepEqual(row.value.retryPolicy, {
+			mode: "always",
+			maxRetries: 3,
+			backoff: { initialDelayMs: 600, maxDelayMs: 12000, jitterRatio: 0.2, hiddenSibling: "KEEP-BACKOFF" },
+			hiddenSibling: "KEEP-RETRY",
+		}, "未知兄弟字段必须保留");
+		assert.equal(row.value.hiddenSibling, undefined);
+		assert.deepEqual(row.value.models, [
+			{ id: "deepseek-flash", name: "旧显示名", unknownSibling: "KEEP-MODEL" },
+			{ id: "deepseek-v4-pro", unknownSibling: "KEEP-MODEL-2" },
+		]);
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 1);
+		assert.equal(audit[0].source, "mobileDedicated");
+		assert.equal(audit[0].result, "applied");
+		const templates = audit[0].fields.map((f) => `${f.pathTemplate}:${f.action}`);
+		assert.ok(templates.includes("baseURL:set"));
+		assert.ok(templates.includes("reasoningEffort:set"));
+		assert.ok(templates.includes("retryPolicy.mode:set"));
+		assert.ok(templates.includes("retryPolicy.backoff.jitterRatio:set"));
+		const auditRaw = JSON.stringify(audit[0]);
+		assert.equal(auditRaw.includes("C2A-KEY-REF-SENTINEL"), false);
+		assert.equal(auditRaw.includes("api.deepseek.com"), false);
+		assert.equal(auditRaw.includes("KEEP-BACKOFF"), false);
+		// 同一 requestId 重放：返回审计摘要，不再调用宿主写
+		const replay = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(replay.status, 200, JSON.stringify(replay.body));
+		assert.equal(replay.body.result, "applied");
+		assert.equal(settings.mutateCalls.length, 1);
+	});
+
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const opencode = ctx.targets.find((t) => t.providerId === "opencode-go");
+		const same = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, opencode, REQUEST_ID(502), 5, "editProvider", { changes: { baseURL: "https://pi.example/v2" } }),
+		});
+		assert.equal(same.status, 200, JSON.stringify(same.body));
+		assert.equal(same.raw.includes("secret-path"), false, "prepare 差异不得回显旧路径");
+		const sameBody = providerBody(ctx, opencode, REQUEST_ID(502), 5, "editProvider", { changes: { baseURL: "https://pi.example/v2" } });
+		const sameDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...sameBody, ticket: same.body.ticket, confirmation: "strong" } });
+		assert.equal(sameDone.status, 200, JSON.stringify(sameDone.body));
+		const row = settings.rows.find((item) => item.ns === "llm-pi-ai");
+		assert.equal(row.value.providers["opencode-go"].baseURL, "https://pi.example/v2");
+		assert.equal(row.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
+		assert.equal(row.value.providers["opencode-go"].models[0].hiddenProp, "PI-KEEP");
+		assert.equal(row.value.providers["untrusted-shape"].models, "not-array", "兄弟 provider 原样保留");
+		// 异源改动：即使有强确认/合法票也拒绝，且不转发既有密钥
+		const ctx2 = await modelsContext(call);
+		const target2 = ctx2.targets.find((t) => t.providerId === "opencode-go");
+		const cross = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(503), 6, "editProvider", { changes: { baseURL: "https://evil.example/v2" } }),
+		});
+		assert.equal(cross.status, 422, JSON.stringify(cross.body));
+		assert.equal(cross.body.error, "validation");
+		assert.equal(cross.body.fieldErrors[0].field, "baseURL");
+		assert.equal(cross.body.fieldErrors[0].code, "destination-not-allowed");
+		assert.equal(settings.rows.find((item) => item.ns === "llm-pi-ai").value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
+		assert.equal(settings.mutateCalls.length, 1, "异源拒绝零写");
+		// 不安全 URL / 类型 / 范围 / 未知键拒绝
+		for (const bad of [
+			"http://pi.example/v2",
+			"https://user:pass@pi.example/v2",
+			"https://pi.example/v2?x=1",
+			"https://pi.example/v2#frag",
+			"https://127.0.0.1/v2",
+			"https://localhost/v2",
+			"https://169.254.169.254/latest",
+			"https://pi.example/../v2",
+			"https://pi.example/u@v2",
+			"https://localhost./v2",
+			"https://metadata.google.internal./x",
+		]) {
+			const res = await call("/dsh-settings/dedicated/v1/models/prepare", {
+				body: providerBody(ctx2, target2, REQUEST_ID(504), 6, "editProvider", { changes: { baseURL: bad } }),
+			});
+			assert.equal(res.status, 422, `${bad} → ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.error, "validation", bad);
+		}
+		const typeBad = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(505), 6, "editProvider", { changes: { baseURL: 123 } }),
+		});
+		assert.equal(typeBad.status, 422);
+		const retryRange = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(506), 6, "editProvider", { changes: { retry: { maxRetries: 999 } } }),
+		});
+		assert.equal(retryRange.status, 422);
+		assert.equal(retryRange.body.fieldErrors[0].code, "out-of-range");
+		const reasoningBad = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(507), 6, "editProvider", { changes: { reasoning: "ultra" } }),
+		});
+		assert.equal(reasoningBad.status, 422);
+		const unknownPayloadKey = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(508), 6, "editProvider", { changes: { baseURL: "https://pi.example/v3", apiKeyEnv: "EVIL" } }),
+		});
+		assert.equal(unknownPayloadKey.status, 400, "未知字段/凭据字段 malformed");
+		const unknownRetry = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx2, target2, REQUEST_ID(509), 6, "editProvider", { changes: { retry: { unknownKey: 1 } } }),
+		});
+		assert.equal(unknownRetry.status, 400);
+		assert.equal(settings.mutateCalls.length, 1);
+	});
+});
+
+test("C2a editProvider：隐藏/非普通 schema 字段只读且拒绝；CAS 冲突/重放沿用安全内核", async () => {
+	const base = c2aModelSchema();
+	// 隐藏 reasoning 与 retry.maxRetries、secret retry.mode
+	const hiddenSchema = schemaEnvelope({
+		...base.refs,
+		5: { type: "string", meta: { hidden: true } },
+		11: { type: "number", meta: { hidden: true } },
+		10: { type: "string", meta: { role: "secret" } },
+	}, 1);
+	await withHarness({ rows: [c2aDeepseekRow({ schema: hiddenSchema }), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.values.config.reasoning, undefined);
+		// retry.mode 为 secret role、maxRetries 为 hidden：均不投影/不可写；其它已证明 backoff 字段仍可编辑
+		assert.deepEqual(deep.values.config.retry, {
+			values: { initialDelayMs: 500, maxDelayMs: 10000, jitterRatio: 0.1 },
+			editable: ["initialDelayMs", "maxDelayMs", "jitterRatio"],
+		});
+		const body = providerBody(ctx, deep, REQUEST_ID(520), 3, "editProvider", { changes: { reasoning: "low", retry: { mode: "always" } } });
+		const res = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(res.status, 422, JSON.stringify(res.body));
+		assert.deepEqual(res.body.fieldErrors.map((f) => `${f.field}:${f.code}`).sort(), ["reasoning:reasoning-unproven", "retry.mode:retry-unproven"]);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// CAS 冲突：prepare 后 row 外部改 revision → mutate 409 revision-conflict + latest view 零写
+	await withHarness({ rows: [c2aDeepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const body = providerBody(ctx, deep, REQUEST_ID(521), 3, "editProvider", { changes: { reasoning: "low" } });
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200);
+		settings.rows.find((row) => row.ns === "llm-deepseek").revision += 1;
+		const res = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 409, JSON.stringify(res.body));
+		assert.equal(res.body.error, "revision-conflict");
+		assert.equal(res.body.latestRevision, 4);
+		assert.equal(res.body.view.canWrite, true);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+test("C2a addCustomProvider：安全 route id/HTTPS 公网 baseURL/无密钥转发/不继承密钥/保留兄弟；负例零写", async () => {
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const custom = ctx.addTargets.find((t) => t.kind === "custom");
+		const body = providerBody(ctx, custom, REQUEST_ID(530), 5, "addCustomProvider", {
+			provider: "my-proxy",
+			baseURL: "https://gateway.example/v1",
+			displayName: "My Proxy",
+			models: [{ id: "m1", name: "M1" }],
+		});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(prep.body.diff[0].kind, "add-provider");
+		assert.equal(prep.body.diff[0].credentialsCopied, false);
+		assert.equal(settings.mutateCalls.length, 0);
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const row = settings.rows.find((item) => item.ns === "llm-pi-ai");
+		assert.deepEqual(row.value.providers["my-proxy"], {
+			baseURL: "https://gateway.example/v1",
+			displayName: "My Proxy",
+			models: [{ id: "m1", name: "M1" }],
+		});
+		assert.equal(Object.hasOwn(row.value.providers["my-proxy"], "apiKeyEnv"), false, "不得写入/继承密钥引用");
+		assert.equal(row.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
+		assert.equal(row.value.providers["untrusted-shape"].models, "not-array");
+		assert.equal(done.raw.includes("OPENCODE_KEY_REF_SENTINEL"), false);
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 1);
+		assert.equal(audit[0].result, "applied");
+		assert.ok(audit[0].fields.some((f) => f.pathTemplate === "providers.*" && f.action === "set"));
+		assert.equal(JSON.stringify(audit[0]).includes("gateway.example"), false);
+		assert.equal(JSON.stringify(audit[0]).includes("OPENCODE_KEY_REF_SENTINEL"), false);
+		// 新 provider 在 GET 可见且可删除（自定义实例非内置）
+		const ctx2 = await modelsContext(call);
+		const added = ctx2.targets.find((t) => t.providerId === "my-proxy");
+		assert.equal(added.canWrite, true);
+		assert.ok(added.actions.includes("editModels"));
+		assert.ok(added.actions.includes("editProvider"));
+		assert.ok(added.actions.includes("deleteProvider"));
+
+		const freshCustom = ctx2.addTargets.find((t) => t.kind === "custom");
+		const basePayload = { provider: "proxy-2", baseURL: "https://gateway2.example/v1", models: [{ id: "p2" }] };
+		const negatives = [
+			[providerBody(ctx2, freshCustom, REQUEST_ID(531), row.revision, "addCustomProvider", { ...basePayload, apiKeyEnv: "EVIL" }), 400],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(532), row.revision, "addCustomProvider", { ...basePayload, provider: "Bad_ID" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(533), row.revision, "addCustomProvider", { ...basePayload, provider: "opencode-go" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(534), row.revision, "addCustomProvider", { ...basePayload, provider: "my-proxy" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(535), row.revision, "addCustomProvider", { ...basePayload, baseURL: "http://gateway2.example/v1" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(536), row.revision, "addCustomProvider", { ...basePayload, baseURL: "https://localhost/v1" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(537), row.revision, "addCustomProvider", { ...basePayload, baseURL: "https://user:pass@gateway2.example/v1" }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(538), row.revision, "addCustomProvider", { provider: "proxy-2", baseURL: "https://gateway2.example/v1", models: [] }), 422],
+			[providerBody(ctx2, freshCustom, REQUEST_ID(539), row.revision, "addCustomProvider", { provider: "proxy-2", baseURL: "https://gateway2.example/v1", models: [{ id: "p2", unknown: 1 }] }), 422],
+		];
+		for (const [badBody, expected] of negatives) {
+			const res = await call("/dsh-settings/dedicated/v1/models/prepare", { body: badBody });
+			assert.equal(res.status, expected, JSON.stringify(badBody.payload) + " → " + JSON.stringify(res.body));
+		}
+		assert.equal(settings.mutateCalls.length, 1, "负例零写");
+		assert.equal(Object.hasOwn(settings.rows.find((item) => item.ns === "llm-pi-ai").value.providers, "proxy-2"), false);
+	});
+});
+
+test("C2a addCatalogProvider：目录模板默认端点/显式非秘密字段、无密钥继承；未配置 provider 才开放", async () => {
+	// DeepSeek 目录模板（空配置采用默认端点，models 显式给出）
+	await withHarness({ rows: [{ ...c2aDeepseekRow(), value: {} }, piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		assert.equal(ctx.targets.some((t) => t.providerId === "deepseek-official"), false, "未配置目录 provider 只出现在 addTargets");
+		const catalog = ctx.addTargets.find((t) => t.kind === "catalog" && t.providerId === "deepseek-official");
+		assert.ok(catalog);
+		assert.equal(catalog.canWrite, true);
+		assert.equal(catalog.values.config.defaultApiOrigin, "https://api.deepseek.com");
+		const body = providerBody(ctx, catalog, REQUEST_ID(540), 3, "addCatalogProvider", { models: [{ id: "deepseek-chat", name: "DeepSeek Chat" }] });
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.equal(prep.body.diff[0].defaultEndpoint, true);
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const row = settings.rows.find((item) => item.ns === "llm-deepseek");
+		assert.deepEqual(row.value, {
+			baseURL: "https://api.deepseek.com/anthropic",
+			models: [{ id: "deepseek-chat", name: "DeepSeek Chat" }],
+		});
+		assert.equal(Object.hasOwn(row.value, "apiKeyEnv"), false);
+	});
+	// pi-ai 目录未配置模板：显式 baseURL + models；缺 baseURL 拒绝；保留兄弟配置
+	const template = { provider: "router-catalog", displayName: "Router Catalog", settingsNs: "llm-pi-ai", settingsPath: ["providers", "router-catalog"] };
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()], llm: customLlmDirectory([template]) }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const catalog = ctx.addTargets.find((t) => t.kind === "catalog" && t.providerId === "router-catalog");
+		assert.ok(catalog, "未配置 pi-ai 目录 provider 应提供添加模板");
+		assert.equal(catalog.canWrite, true);
+		const missing = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, catalog, REQUEST_ID(541), 5, "addCatalogProvider", { models: [{ id: "r1" }] }),
+		});
+		assert.equal(missing.status, 422);
+		assert.equal(missing.body.fieldErrors[0].field, "baseURL");
+		const body = providerBody(ctx, catalog, REQUEST_ID(542), 5, "addCatalogProvider", { baseURL: "https://router.example/v1", models: [{ id: "r1" }] });
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const row = settings.rows.find((item) => item.ns === "llm-pi-ai");
+		assert.deepEqual(row.value.providers["router-catalog"], { baseURL: "https://router.example/v1", models: [{ id: "r1" }] });
+		assert.equal(Object.hasOwn(row.value.providers["router-catalog"], "apiKeyEnv"), false);
+		assert.equal(row.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
+		assert.equal(row.value.providers["untrusted-shape"].models, "not-array");
+		// 已配置后模板不再开放；对旧模板 token 再 prepare 必须 409 target-changed
+		const after = await modelsContext(call);
+		assert.equal(after.addTargets.some((t) => t.kind === "catalog" && t.providerId === "router-catalog"), false);
+		const stale = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, catalog, REQUEST_ID(543), 5, "addCatalogProvider", { baseURL: "https://router.example/v2", models: [{ id: "r2" }] }),
+		});
+		assert.equal(stale.status, 409, JSON.stringify(stale.body));
+		assert.equal(stale.body.error, "target-changed");
+		assert.equal(settings.mutateCalls.length, 1);
+	});
+});
+
+test("C2a deleteProvider：仅配置实例移除、不触碰凭据/兄弟；内置/默认/依赖/默认可证明性拒绝；锁内漂移拒绝", async () => {
+	// 自定义实例可删：凭据引用保留在其它配置/不调用凭据服务，diff 明确 credentialsRetained
+	await withHarness({
+		rows: [deepseekRow(), piPrivateRow(), agentRow()],
+		runtime: { getDefaultModelProvider: async () => null },
+	}, async ({ call, settings, provided, profileDir }) => {
+		const credentialCalls = [];
+		provided.set("credentials", {
+			async set(...args) { credentialCalls.push(["set", args]); throw new Error("must not call"); },
+			async unset(...args) { credentialCalls.push(["unset", args]); throw new Error("must not call"); },
+			async describe() { return { configured: true }; },
+		});
+		const ctx = await modelsContext(call);
+		const custom = ctx.targets.find((t) => t.providerId === "custom-del");
+		assert.ok(custom, "已配置但不在目录的 pi-ai provider 应合成目标");
+		assert.equal(custom.canWrite, true);
+		assert.ok(custom.actions.includes("deleteProvider"));
+		assert.equal(custom.deleteReason, undefined);
+		const builtin = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(builtin.actions.includes("deleteProvider"), false);
+		assert.equal(builtin.deleteReason, "provider-builtin");
+		const builtinAttempt = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, builtin, REQUEST_ID(550), 5, "deleteProvider", {}),
+		});
+		assert.equal(builtinAttempt.status, 422, JSON.stringify(builtinAttempt.body));
+		assert.equal(builtinAttempt.body.fieldErrors[0].code, "provider-builtin");
+		const body = providerBody(ctx, custom, REQUEST_ID(551), 5, "deleteProvider", {});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		assert.deepEqual(prep.body.diff, [{ kind: "remove-provider", provider: "custom-del", name: "custom-del", credentialsRetained: true }]);
+		assert.equal(prep.raw.includes("CUSTOM-DEL-KEY-REF-SENTINEL"), false);
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const row = settings.rows.find((item) => item.ns === "llm-pi-ai");
+		assert.equal(Object.hasOwn(row.value.providers, "custom-del"), false);
+		assert.equal(row.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_KEY_REF_SENTINEL");
+		assert.equal(row.value.providers["opencode-go"].baseURL, "https://pi.example/secret-path");
+		assert.equal(row.value.providers["untrusted-shape"].models, "not-array");
+		assert.deepEqual(credentialCalls, [], "删除不得触碰凭据服务");
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 1);
+		assert.ok(audit[0].fields.some((f) => f.pathTemplate === "providers.*" && f.action === "unset"));
+		assert.equal(JSON.stringify(audit[0]).includes("CUSTOM-DEL-KEY-REF-SENTINEL"), false);
+	});
+	// 默认 provider 与默认不可证明拒绝
+	let defaultProvider = "custom-del";
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], runtime: { getDefaultModelProvider: async () => defaultProvider } }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const custom = ctx.targets.find((t) => t.providerId === "custom-del");
+		const isDefault = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, custom, REQUEST_ID(552), 5, "deleteProvider", {}),
+		});
+		assert.equal(isDefault.status, 422);
+		assert.equal(isDefault.body.fieldErrors[0].code, "provider-default");
+		defaultProvider = undefined;
+		const unknown = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, custom, REQUEST_ID(553), 5, "deleteProvider", {}),
+		});
+		assert.equal(unknown.status, 422);
+		assert.equal(unknown.body.fieldErrors[0].code, "default-provider-unproven");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 依赖引用拒绝
+	const depRow = {
+		ns: "agent-loop",
+		revision: 1,
+		schema: schemaEnvelope({ 1: { type: "object", meta: {}, dict: { defaultProvider: 2 } }, 2: { type: "string", meta: {} } }, 1),
+		value: { defaultProvider: "custom-del" },
+		base: {}, user: {}, secrets: [],
+	};
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), depRow, agentRow()], runtime: { getDefaultModelProvider: async () => null } }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const custom = ctx.targets.find((t) => t.providerId === "custom-del");
+		assert.equal(custom.deleteReason, "provider-in-use");
+		assert.equal(custom.actions.includes("deleteProvider"), false);
+		const res = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, custom, REQUEST_ID(554), 5, "deleteProvider", {}),
+		});
+		assert.equal(res.status, 422);
+		assert.equal(res.body.fieldErrors[0].code, "provider-in-use");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 锁内漂移：prepare 后默认 provider 改变 → mutate 拒绝零写
+	let driftDefault = null;
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], runtime: { getDefaultModelProvider: async () => driftDefault } }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const custom = ctx.targets.find((t) => t.providerId === "custom-del");
+		const body = providerBody(ctx, custom, REQUEST_ID(555), 5, "deleteProvider", {});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		driftDefault = "custom-del";
+		const res = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 422, JSON.stringify(res.body));
+		assert.equal(res.body.error, "validation");
+		assert.equal(res.body.fieldErrors[0].code, "provider-default");
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.ok(settings.rows.find((item) => item.ns === "llm-pi-ai").value.providers["custom-del"]);
+	});
+});
+
+test("C2a 协议边界：跨 action/target 拒绝、未知字段/旧路由/通用旁路继续关闭、零凭据/出站", async () => {
+	await withHarness({ rows: [deepseekRow(), piAiRow(), agentRow()] }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const custom = ctx.addTargets.find((t) => t.kind === "custom");
+		const cross = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, deep, REQUEST_ID(560), 3, "addCustomProvider", { provider: "x", baseURL: "https://x.example", models: [{ id: "x" }] }),
+		});
+		assert.equal(cross.status, 409);
+		assert.equal(cross.body.error, "target-changed");
+		const cross2 = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, custom, REQUEST_ID(561), 5, "editModels", { changes: { models: [{ id: "m1" }] } }),
+		});
+		assert.equal(cross2.status, 409);
+		assert.equal(cross2.body.error, "target-changed");
+		const unknownAction = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: providerBody(ctx, deep, REQUEST_ID(562), 3, "setBaseURLDirect", { baseURL: "https://api.deepseek.com" }),
+		});
+		assert.equal(unknownAction.status, 400);
+		const oldPost = await call("/llm-providers", { method: "POST", body: { provider: "x" } });
+		assert.equal(oldPost.status, 409);
+		assert.equal(oldPost.body.error ?? oldPost.body?.code, "dedicated-write-disabled");
+		const probe = await call("/llm-providers/probe", { method: "POST", body: {} });
+		assert.equal(probe.status, 409);
+		const defaults = await call("/defaults", { method: "POST", body: {} });
+		assert.equal(defaults.status, 409);
+		const v2 = await call("/host-settings/v2/prepare", { body: { ns: "llm-deepseek" } });
+		assert.notEqual(v2.status, 200);
 		assert.equal(settings.mutateCalls.length, 0);
 	});
 });
