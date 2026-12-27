@@ -67,6 +67,7 @@ abstract class DshSettingsDedicatedSource
     implements DshSettingsCenterDataSource {
   Future<Map<String, dynamic>> fetchDedicatedModels();
   Future<Map<String, dynamic>> fetchDedicatedAgentPresets();
+  Future<Map<String, dynamic>> fetchDedicatedOfficialCards();
   Future<Map<String, dynamic>> prepareDedicated(
     String domain,
     Map<String, dynamic> body,
@@ -108,6 +109,9 @@ class ApiDshSettingsCenterDataSource
   @override
   Future<Map<String, dynamic>> fetchDedicatedAgentPresets() =>
       api.dshSettingsDedicatedAgentPresets();
+  @override
+  Future<Map<String, dynamic>> fetchDedicatedOfficialCards() =>
+      api.dshSettingsDedicatedOfficialCards();
   @override
   Future<Map<String, dynamic>> prepareDedicated(
     String domain,
@@ -850,11 +854,24 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
           source: _source,
           store: widget.store,
           onOpenPlugins: _openPlugins,
+          onOpenPermission: _openPermissionFromGeneral,
         ),
       DshSettingsSection.models => _ModelsSection(source: _source, store: widget.store),
-      DshSettingsSection.agentPresets => _AgentPresetsSection(source: _source, store: widget.store),
+      DshSettingsSection.agentPresets => _AgentPresetsSection(source: _source, store: widget.store, permissionKey: _permissionCardKey),
       DshSettingsSection.remote => _RemoteSection(source: _source),
     };
+  }
+
+  final GlobalKey _permissionCardKey = GlobalKey();
+
+  void _openPermissionFromGeneral() {
+    _select(DshSettingsSection.agentPresets);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final ctx = _permissionCardKey.currentContext;
+      if (ctx != null) {
+        Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 200), alignment: 0.12);
+      }
+    });
   }
 
   void _select(DshSettingsSection section) {
@@ -1341,7 +1358,8 @@ class _GeneralSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
   final AppStore store;
   final VoidCallback onOpenPlugins;
-  const _GeneralSection({required this.source, required this.store, required this.onOpenPlugins});
+  final VoidCallback onOpenPermission;
+  const _GeneralSection({required this.source, required this.store, required this.onOpenPlugins, required this.onOpenPermission});
   @override
   State<_GeneralSection> createState() => _GeneralSectionState();
 }
@@ -1351,6 +1369,9 @@ class _GeneralSectionState extends State<_GeneralSection> {
   String? _errorKind;
   bool _loading = true;
   String? _staleKind;
+  Map<String, Map<String, dynamic>> _writeTargets = const {};
+  String? _writeEpoch;
+  int? _writePolicyVersion;
 
   @override
   void initState() {
@@ -1364,6 +1385,32 @@ class _GeneralSectionState extends State<_GeneralSection> {
       _loading = _data == null;
       _staleKind = null;
     });
+    Map<String, dynamic>? official;
+    if (widget.source is DshSettingsDedicatedSource) {
+      try {
+        official = await (widget.source as DshSettingsDedicatedSource).fetchDedicatedOfficialCards();
+      } catch (_) {
+        official = null;
+      }
+    }
+    Map<String, Map<String, dynamic>> targets = const {};
+    String? epoch;
+    int? policy;
+    if (official != null) {
+      final raw = official['targets'];
+      if (raw is List) {
+        final map = <String, Map<String, dynamic>>{};
+        for (final item in raw) {
+          final target = _mapOf(item);
+          if (target != null && '${target['fieldId'] ?? ''}'.isNotEmpty) {
+            map['${target['fieldId']}'] = target;
+          }
+        }
+        targets = map;
+      }
+      if (official['epoch'] is String) epoch = official['epoch'] as String;
+      if (official['policyVersion'] is int) policy = official['policyVersion'] as int;
+    }
     try {
       final data = await widget.source.fetchGeneral(locale: L10n.lang);
       if (!mounted) return;
@@ -1371,12 +1418,18 @@ class _GeneralSectionState extends State<_GeneralSection> {
         _data = data;
         _errorKind = null;
         _loading = false;
+        _writeTargets = targets;
+        _writeEpoch = epoch;
+        _writePolicyVersion = policy;
       });
     } catch (e) {
       if (!mounted) return;
       setState(() {
         final kind = _dshErrorKind(e);
         _loading = false;
+        _writeTargets = targets;
+        _writeEpoch = epoch;
+        _writePolicyVersion = policy;
         if (_data == null || _dshClearsSnapshot(kind)) {
           _data = null;
           _errorKind = kind;
@@ -1387,6 +1440,53 @@ class _GeneralSectionState extends State<_GeneralSection> {
       });
     }
   }
+
+  Map<String, dynamic>? _writeTargetForRow(String rowId) {
+    final fieldId = rowId == 'code-work-view'
+        ? 'general:code-work-view'
+        : rowId == 'session-log-upload'
+            ? 'session-log:enabled'
+            : '';
+    if (fieldId.isEmpty) return null;
+    return _writeTargets[fieldId];
+  }
+
+  bool _writeTargetReady(Map<String, dynamic>? target) =>
+      target != null &&
+      target['canWrite'] == true &&
+      '${target['targetId'] ?? ''}'.isNotEmpty &&
+      _writeEpoch != null &&
+      _writePolicyVersion != null &&
+      target['actions'] is List &&
+      (target['actions'] as List).contains('setOfficialCardField');
+
+  Future<void> _openGeneralBoolEdit(String rowId, Map<String, dynamic> target, String title) async {
+    final source = widget.source;
+    if (source is! DshSettingsDedicatedSource) return;
+    final changed = await showModalBottomSheet<bool>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _GeneralBoolEditSheet(
+        source: source,
+        target: target,
+        epoch: _writeEpoch!,
+        policyVersion: _writePolicyVersion!,
+        title: title,
+      ),
+    );
+    if (!mounted) return;
+    if (changed == true) await _load();
+  }
+
+  String _generalReasonText(String code) => switch (code) {
+        'write-identity-unproven' => L10n.t('无法证明可信来源，保持只读', 'Trusted source is not proven; read-only'),
+        'schema-unverified' => L10n.t('字段类型/来源未证明，保持只读', 'Field schema is not proven; read-only'),
+        'field-unavailable' => L10n.t('当前值不可用，保持只读', 'Current value is unavailable; read-only'),
+        'settings-unavailable' => L10n.t('电脑端配置暂不可用，保持只读', 'Desktop setting is unavailable; read-only'),
+        'settings-not-writable' || 'capability-unavailable' || 'audit-unavailable' => L10n.t('电脑端暂不可写，保持只读', 'Writing is currently unavailable; read-only'),
+        _ => L10n.t('当前无法安全修改，保持只读', 'Cannot be safely changed; read-only'),
+      };
 
   void _openAdvancedEditor() {
     Navigator.of(context).push(MaterialPageRoute<void>(
@@ -1463,7 +1563,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
           ],
           const SizedBox(height: 10),
           _CenterBanner(
-            text: L10n.t('本机外观、语言、通知、用量与 App 更新在 App 设置中管理；此处为电脑端 DSH 偏好（只读）。', 'This app\'s appearance, language, notifications, usage and updates live in App settings; these are read-only DSH preferences on the computer.'),
+            text: L10n.t('本机外观、语言、通知、用量与 App 更新在 App 设置中管理；此处为电脑端 DSH 偏好，仅已证明的少量宿主行可按确认修改，其余只读。', 'This app\'s appearance, language, notifications, usage and updates live in App settings; these are DSH preferences on the computer — only a few proven host rows can be changed with confirmation, the rest are read-only.'),
             icon: Icons.lock_outline,
           ),
           if (rows.isEmpty) ...[
@@ -1548,20 +1648,44 @@ class _GeneralSectionState extends State<_GeneralSection> {
     final title = '${row['title'] ?? ''}';
     final id = '${row['id'] ?? ''}';
     final available = status == 'available' && value != null && '$value'.trim().isNotEmpty;
+    if (id == 'default-permission') {
+      return _CenterRow(
+        key: const ValueKey('dsh-general-row-default-permission'),
+        title: title,
+        subtitle: available
+            ? '$value'
+            : status == 'desktop-only'
+                ? L10n.t('请在电脑端查看或修改', 'View or change this on the computer')
+                : L10n.t('当前不可用', 'Unavailable now'),
+        trailing: _Pill(L10n.t('查看', 'View')),
+        onTap: widget.onOpenPermission,
+      );
+    }
+    final target = _writeTargetForRow(id);
+    final writable = available && _writeTargetReady(target);
+    final reason = '${target?['reason'] ?? ''}';
+    final subtitle = available
+        ? (writable
+            ? '$value'
+            : reason.isEmpty
+                ? '$value'
+                : '$value · ${_generalReasonText(reason)}')
+        : status == 'desktop-only'
+            ? L10n.t('请在电脑端查看或修改', 'View or change this on the computer')
+            : L10n.t('当前不可用', 'Unavailable now');
     final trailing = status == 'desktop-only'
         ? _Pill(L10n.t('电脑端操作', 'On computer'))
         : status == 'unavailable'
             ? _Pill('—')
-            : _Pill(L10n.t('只读', 'Read-only'));
+            : writable
+                ? _Pill(L10n.t('可修改', 'Editable'))
+                : _Pill(L10n.t('只读', 'Read-only'));
     return _CenterRow(
       key: ValueKey('dsh-general-row-$id'),
       title: title,
-      subtitle: available
-          ? '$value'
-          : status == 'desktop-only'
-              ? L10n.t('请在电脑端查看或修改', 'View or change this on the computer')
-              : L10n.t('当前不可用', 'Unavailable now'),
+      subtitle: subtitle,
       trailing: trailing,
+      onTap: writable ? () => _openGeneralBoolEdit(id, target!, title) : null,
     );
   }
 }
@@ -5037,10 +5161,272 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
 }
 
 // ── Agent 预设（只读 + 按证明设为默认） ──────────────────────────────────────
+class _GeneralBoolEditSheet extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final Map<String, dynamic> target;
+  final String epoch;
+  final int policyVersion;
+  final String title;
+  const _GeneralBoolEditSheet({
+    required this.source,
+    required this.target,
+    required this.epoch,
+    required this.policyVersion,
+    required this.title,
+  });
+
+  @override
+  State<_GeneralBoolEditSheet> createState() => _GeneralBoolEditSheetState();
+}
+
+class _GeneralBoolEditSheetState extends State<_GeneralBoolEditSheet> {
+  late Map<String, dynamic> _target;
+  late String _epoch;
+  late int _policyVersion;
+  late bool _value;
+  bool _busy = false;
+  bool _unknown = false;
+  String? _error;
+  String? _notice;
+
+  String get _fieldId => '${_target['fieldId'] ?? ''}';
+
+  @override
+  void initState() {
+    super.initState();
+    _target = Map<String, dynamic>.from(widget.target);
+    _epoch = widget.epoch;
+    _policyVersion = widget.policyVersion;
+    _value = _target['value'] == true;
+  }
+
+  Future<bool> _refreshTarget() async {
+    try {
+      final data = await widget.source.fetchDedicatedOfficialCards();
+      if (!mounted) return false;
+      Map<String, dynamic>? found;
+      final raw = data['targets'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map != null && '${map['fieldId'] ?? ''}' == _fieldId) {
+            found = map;
+            break;
+          }
+        }
+      }
+      setState(() {
+        if (data['epoch'] is String) _epoch = data['epoch'] as String;
+        if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
+        if (found != null) _target = found;
+      });
+      return found != null;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<void> _handleError(Object error, {bool mutating = false}) async {
+    if (!mounted) return;
+    if (error is ApiException && (error.code == 'validation')) {
+      setState(() {
+        _busy = false;
+        _error = _dedicatedValidationText(error.body?['fieldErrors']);
+      });
+      return;
+    }
+    if (error is ApiException) {
+      final code = error.code ?? '';
+      if (code == 'revision-conflict' || code == 'target-changed' || code == 'epoch-changed' || code == 'schema-changed') {
+        final found = await _refreshTarget();
+        if (!mounted) return;
+        setState(() {
+          _busy = false;
+          _error = found
+              ? L10n.t('设置已变化，已刷新最新值与版本；请核对后重新确认。', 'The setting changed; latest value and revision loaded — review and confirm again.')
+              : L10n.t('目标已变化或不存在，请关闭并刷新后重试。', 'The target changed or no longer exists; close and refresh before retrying.');
+        });
+        return;
+      }
+    }
+    if (mutating && dedicatedUnknownOutcome(error, mutating: true)) {
+      await _freezeUnknown();
+      return;
+    }
+    setState(() {
+      _busy = false;
+      _error = _dedicatedErrorText(error);
+    });
+  }
+
+  Future<void> _freezeUnknown() async {
+    if (!mounted) return;
+    setState(() {
+      _busy = false;
+      _unknown = true;
+      _error = L10n.t('保存结果未知，请关闭并刷新核对；不会自动重试。', 'Save outcome is unknown; close and refresh to verify. It will not retry automatically.');
+    });
+    await _refreshTarget();
+  }
+
+  Future<void> _save() async {
+    if (_busy || _unknown || _target['canWrite'] != true) return;
+    if (_value == (_target['value'] == true)) {
+      setState(() => _error = L10n.t('没有需要保存的变化', 'There are no changes to save'));
+      return;
+    }
+    final body = <String, dynamic>{
+      'targetId': _target['targetId'],
+      'epoch': _epoch,
+      'policyVersion': _policyVersion,
+      'expectedRevision': _target['revision'],
+      'requestId': _newDshRequestId(),
+      'action': 'setOfficialCardField',
+      'payload': {'value': _value},
+    };
+    setState(() {
+      _busy = true;
+      _error = null;
+      _notice = null;
+    });
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.prepareDedicated('official-cards', body);
+    } catch (e) {
+      await _handleError(e);
+      return;
+    }
+    if (!mounted) return;
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      setState(() {
+        _busy = false;
+        _error = L10n.t('电脑端返回了无法识别的数据', 'The computer returned unrecognized data');
+      });
+      return;
+    }
+    setState(() => _busy = false);
+    final before = _target['value'] == true;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('dsh-general-confirm-dialog'),
+        title: Text(
+          L10n.t('确认修改通用设置', 'Confirm general setting change'),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        content: Text(
+          L10n.t(
+            '${
+              widget.title
+            }：${before ? '已开启' : '已关闭'} → ${_value ? '已开启' : '已关闭'}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。',
+            '${
+              widget.title
+            }: ${before ? 'Enabled' : 'Disabled'} → ${_value ? 'Enabled' : 'Disabled'}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.',
+          ),
+          style: const TextStyle(fontSize: 13, height: 1.45),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('dsh-general-confirm-cancel'),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(L10n.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            key: const ValueKey('dsh-general-confirm-ok'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(L10n.t('确认', 'Confirm')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      setState(() => _busy = false);
+      return;
+    }
+    setState(() => _busy = true);
+    try {
+      final done = await widget.source.mutateDedicated('official-cards', {
+        ...body,
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      await _freezeUnknown();
+    } catch (e) {
+      if (!mounted) return;
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        Navigator.of(context).pop(true);
+        return;
+      }
+      await _handleError(e, mutating: true);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final canWrite = _target['canWrite'] == true;
+    final reason = '${_target['reason'] ?? ''}';
+    return Padding(
+      padding: EdgeInsets.fromLTRB(16, 16, 16, 16 + MediaQuery.viewInsetsOf(context).bottom),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(widget.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+          const SizedBox(height: 8),
+          if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
+          if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+          SwitchListTile(
+            key: const ValueKey('dsh-general-edit-switch'),
+            contentPadding: EdgeInsets.zero,
+            title: Text(L10n.t('启用', 'Enabled')),
+            value: _value,
+            onChanged: (_busy || _unknown || !canWrite) ? null : (value) => setState(() => _value = value),
+          ),
+          if (!canWrite && reason.isNotEmpty)
+            Text(
+              L10n.t('当前只读：$reason', 'Read-only: $reason'),
+              style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+            ),
+          const SizedBox(height: 8),
+          Text(
+            L10n.t('保存前会显示差异并强确认；结果未知时冻结保存，不自动重试。', 'A diff and strong confirmation are shown before saving; unknown outcomes freeze saving and never retry automatically.'),
+            style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+          ),
+          const SizedBox(height: 12),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                key: const ValueKey('dsh-general-edit-cancel'),
+                onPressed: _busy ? null : () => Navigator.of(context).pop(false),
+                child: Text(L10n.t('取消', 'Cancel')),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                key: const ValueKey('dsh-general-edit-save'),
+                onPressed: (_busy || _unknown || !canWrite || _value == (_target['value'] == true)) ? null : _save,
+                child: Text(L10n.t('保存并确认', 'Save and confirm')),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _AgentPresetsSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
   final AppStore store;
-  const _AgentPresetsSection({required this.source, required this.store});
+  final GlobalKey? permissionKey;
+  const _AgentPresetsSection({required this.source, required this.store, this.permissionKey});
   @override
   State<_AgentPresetsSection> createState() => _AgentPresetsSectionState();
 }
@@ -5797,7 +6183,9 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         _GroupTitle(L10n.t('默认权限预设', 'Default permission preset')),
-        _CenterCard(
+        KeyedSubtree(
+          key: widget.permissionKey,
+          child: _CenterCard(
           key: const ValueKey('dsh-permission-default-card'),
           children: [
             Padding(
@@ -5904,6 +6292,7 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
                   ),
                 ),
           ],
+        ),
         ),
         const SizedBox(height: 8),
       ],

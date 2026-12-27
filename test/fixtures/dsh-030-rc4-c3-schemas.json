@@ -1,0 +1,199 @@
+{
+  "source": "DSH 0.3.0-rc.4 Config.toJSON() / static Config (bash-local/pwsh-local reused by bash-sandbox/pwsh-sandbox)",
+  "uiSettings": {
+    "uid": 4,
+    "refs": {
+      "3": {
+        "type": "boolean",
+        "meta": {
+          "default": true,
+          "volatile": true
+        }
+      },
+      "4": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "enabled": 3
+        }
+      }
+    }
+  },
+  "sessionLog": {
+    "uid": 60,
+    "refs": {
+      "47": {
+        "type": "boolean",
+        "meta": {
+          "default": true,
+          "volatile": true
+        }
+      },
+      "51": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 8388608
+        }
+      },
+      "55": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "max": 2147483647
+        }
+      },
+      "59": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "max": 2147483647
+        }
+      },
+      "60": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "enabled": 47,
+          "maxBytes": 51,
+          "environmentQueryTimeoutMillis": 55,
+          "environmentQueryMaxOutputBytes": 59
+        }
+      }
+    }
+  },
+  "bashSandbox": {
+    "uid": 78,
+    "refs": {
+      "62": {
+        "type": "string",
+        "meta": {
+          "volatile": true
+        }
+      },
+      "65": {
+        "type": "number",
+        "meta": {
+          "default": 120000,
+          "volatile": true
+        }
+      },
+      "68": {
+        "type": "number",
+        "meta": {
+          "default": 600000,
+          "volatile": true
+        }
+      },
+      "71": {
+        "type": "number",
+        "meta": {
+          "default": 64000,
+          "volatile": true
+        }
+      },
+      "74": {
+        "type": "number",
+        "meta": {
+          "default": 67108864,
+          "volatile": true
+        }
+      },
+      "77": {
+        "type": "number",
+        "meta": {
+          "default": 3000,
+          "volatile": true
+        }
+      },
+      "78": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "cwd": 62,
+          "timeoutMs": 65,
+          "maxTimeoutMs": 68,
+          "maxOutputBytes": 71,
+          "maxSpillBytes": 74,
+          "graceMs": 77
+        }
+      }
+    }
+  },
+  "pwshSandbox": {
+    "uid": 98,
+    "refs": {
+      "80": {
+        "type": "string",
+        "meta": {
+          "volatile": true
+        }
+      },
+      "83": {
+        "type": "number",
+        "meta": {
+          "default": 120000,
+          "volatile": true
+        }
+      },
+      "86": {
+        "type": "number",
+        "meta": {
+          "default": 600000,
+          "volatile": true
+        }
+      },
+      "89": {
+        "type": "number",
+        "meta": {
+          "default": 64000,
+          "volatile": true
+        }
+      },
+      "92": {
+        "type": "number",
+        "meta": {
+          "default": 67108864,
+          "volatile": true
+        }
+      },
+      "95": {
+        "type": "number",
+        "meta": {
+          "default": 3000,
+          "volatile": true
+        }
+      },
+      "97": {
+        "type": "string",
+        "meta": {
+          "volatile": true
+        }
+      },
+      "98": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "cwd": 80,
+          "timeoutMs": 83,
+          "maxTimeoutMs": 86,
+          "maxOutputBytes": 89,
+          "maxSpillBytes": 92,
+          "graceMs": 95,
+          "pwshPath": 97
+        }
+      }
+    }
+  }
+}
