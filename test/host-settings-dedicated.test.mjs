@@ -25,6 +25,7 @@ test.before(async () => {
 test.after(async () => { await rm(baseHome, { recursive: true, force: true }); });
 
 const REAL_PROVIDER_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-provider-schema.json", import.meta.url), "utf8"));
+const REAL_WEB_SEARCH_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-web-search-deepseek-schema.json", import.meta.url), "utf8")).schema;
 const TOKEN = "1234567890123456";
 const CONFIG = {
 	path: "/m", authToken: TOKEN, cookieName: "dsh_mobile_token", trustedHosts: [],
@@ -263,6 +264,7 @@ async function withHarness(options = {}, fn) {
 	const provided = new Map();
 	const effectDisposers = [];
 	provided.set("settings", settings);
+	if (options.credentials !== undefined) provided.set("credentials", options.credentials);
 	if (options.profileContext !== false) {
 		provided.set("profileContext", {
 			name: "web",
@@ -321,9 +323,11 @@ async function withHarness(options = {}, fn) {
 	apply(ctx, CONFIG, runtime);
 	const dispose = () => { for (const d of effectDisposers.splice(0).reverse()) { try { d(); } catch { /* ignore */ } } };
 	const route = routes.find((r) => r.path === "/m/api").handler;
-	const call = async (path, { method, headers = {}, body, rawBody } = {}) => {
+	const call = async (path, { method, headers = {}, body, rawBody, remoteAddress, tls } = {}) => {
 		if (method === undefined) method = body !== undefined || rawBody !== undefined ? "POST" : "GET";
 		const req = new FakeRequest(`/m/api${path}`, method, headers);
+		if (remoteAddress !== undefined) req.socket.remoteAddress = remoteAddress;
+		if (tls === true) req.socket.encrypted = true;
 		const res = new FakeResponse();
 		const finished = new Promise((resolve) => res.once("finish", resolve));
 		route(req, res);
@@ -412,7 +416,7 @@ test("专用 GET：显式 token/限流/no-store；目标证明表只开放可信
 		]);
 		assert.equal(deepseek.key.canSet, false);
 		assert.equal(deepseek.key.canUnset, false);
-		assert.equal(deepseek.key.reason, "credential-write-not-enabled");
+		assert.equal(deepseek.key.reason, "credential-ref-custom", "自定义 apiKeyEnv 的 key 只读并说明");
 		const piAi = byProvider["opencode-go"];
 		assert.equal(piAi.canWrite, true);
 		assert.equal(piAi.revision, 5);
@@ -2119,6 +2123,64 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 });
 
 
+// ── #267 C2b：模型 API Key 测试夹具 ──
+function fakeCredentials({ refs = {}, onSet = null, onUnset = null } = {}) {
+	const store = new Map(Object.entries(refs).map(([key, value]) => [key, { ...value }]));
+	const calls = [];
+	const describeCalls = [];
+	const service = {
+		calls,
+		describeCalls,
+		store,
+		onSet,
+		onUnset,
+		async describe(ref) {
+			const key = String(ref);
+			describeCalls.push(key);
+			if (service.describeError) throw new Error("describe failed");
+			const record = store.get(key);
+			if (!record) return { configured: false, writable: true };
+			return {
+				configured: record.configured !== false,
+				...(record.source ? { source: record.source } : {}),
+				writable: record.writable !== false,
+			};
+		},
+		async set(ref, value) {
+			const key = String(ref);
+			calls.push({ op: "set", ref: key });
+			if (service.setError) throw new Error("set failed");
+			if (typeof value !== "string" || value.length === 0) throw new Error("empty");
+			store.set(key, { configured: true, source: "file", writable: true });
+			if (typeof service.onSet === "function") await service.onSet(key, value);
+		},
+		async unset(ref) {
+			const key = String(ref);
+			calls.push({ op: "unset", ref: key });
+			if (service.unsetError) throw new Error("unset failed");
+			if (typeof service.onUnset === "function") {
+				await service.onUnset(key, store);
+				return;
+			}
+			const record = store.get(key);
+			if (record && record.source === "file") store.delete(key);
+		},
+	};
+	return service;
+}
+const modelKeyBody = (ctx, target, requestId, action, payload = {}, extra = {}) => ({
+	targetId: target.targetId,
+	epoch: ctx.epoch,
+	policyVersion: DEDICATED_SETTINGS_POLICY_VERSION,
+	expectedRevision: target.revision,
+	requestId,
+	action,
+	payload,
+	...extra,
+});
+const keyPreflight = (call, body, options = {}) => call("/dsh-settings/dedicated/v1/models/credential", { body, ...options });
+const keyCommit = (call, body, ticket, confirmation = "strong", options = {}) => call("/dsh-settings/dedicated/v1/models/credential", { body: { ...body, ticket, confirmation }, ...options });
+
 // ── #266 C2a（复核修复）：真实 schema/目录默认端点/关闭自定义/动作解耦/默认与依赖证明 ──
 const cloneJson = (value) => JSON.parse(JSON.stringify(value));
 const schemaRootOf = (schema) => schema.refs[schema.uid];
@@ -3053,5 +3115,999 @@ test("C2a 协议/审计边界：跨 action、未知 action、旧路由/通用旁
 		const last = audit.at(-1);
 		assert.equal(last.reasonCode, "epoch-changed");
 		assert.deepEqual(last.fields, [{ pathTemplate: "providers.*", action: "unset" }]);
+	});
+});
+
+// ── #267 C2b：模型 API Key（安全传输/映射/共享引用/受管来源/回读；自定义 provider 保持关闭） ──
+const keyDeepseekRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", ...overrides } = {}) => {
+	const base = c2aDeepseekRow();
+	const value = { ...base.value };
+	if (apiKeyEnv === null) delete value.apiKeyEnv;
+	else value.apiKeyEnv = apiKeyEnv;
+	return { ...base, value, ...overrides };
+};
+const keyPiAiRow = ({ apiKeyEnv = "OPENCODE_GO_API_KEY", baseURL = "https://pi.example/v1", ...overrides } = {}) => {
+	const base = realPiAiRow();
+	return {
+		...base,
+		value: {
+			providers: {
+				"opencode-go": {
+					...(apiKeyEnv === null ? {} : { apiKeyEnv }),
+					baseURL,
+					models: [{ id: "hy4", name: "Hy4", contextWindow: 128000 }],
+				},
+			},
+		},
+		...overrides,
+	};
+};
+
+test("C2b DeepSeek 官方 key：默认 ref 只写替换/清除；无配置 CAS；ambient 不可 unset/回落/自定义 ref 只读", async () => {
+	const credentials = fakeCredentials();
+	let capturedSet = null;
+	credentials.onSet = async (ref, value) => { capturedSet = { ref, value }; };
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.values.config.apiBaseOrigin, "https://api.deepseek.com");
+		assert.equal(deep.key.state, "missing");
+		assert.equal(deep.key.canSet, true);
+		assert.equal(deep.key.canUnset, false);
+		const ctxRaw = JSON.stringify(ctx);
+		assert.equal(ctxRaw.includes("DEEPSEEK_API_KEY"), false, "GET 不回显凭据 ref");
+		assert.equal(ctxRaw.includes("OPENCODE_GO_API_KEY"), false);
+		assert.equal(ctxRaw.includes("C2A-KEY-REF-SENTINEL"), false);
+		const preflight = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(700), "setKey", {}));
+		assert.equal(preflight.status, 200, JSON.stringify(preflight.body));
+		assert.equal(preflight.body.requiredConfirmation, "strong");
+		assert.deepEqual(preflight.body.riskReasons, ["credential-replaced"]);
+		assert.deepEqual(preflight.body.credential, { state: "missing", effect: "replaced" });
+		assert.equal(preflight.raw.includes("DEEPSEEK_API_KEY"), false);
+		assert.equal(credentials.calls.length, 0, "预检不得调用凭据服务写");
+		assert.equal(settings.mutateCalls.length, 0);
+		const finalBody = modelKeyBody(ctx, deep, REQUEST_ID(700), "setKey", { value: "NEW-KEY-SENTINEL-700" });
+		const done = await keyCommit(call, finalBody, preflight.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.configured, true);
+		assert.equal(done.body.effect, "replaced");
+		assert.deepEqual(credentials.calls, [{ op: "set", ref: "DEEPSEEK_API_KEY" }]);
+		assert.deepEqual(capturedSet, { ref: "DEEPSEEK_API_KEY", value: "NEW-KEY-SENTINEL-700" });
+		assert.equal(settings.mutateCalls.length, 0, "官方 key 写不调用 settings.mutate/CAS");
+		const doneRaw = JSON.stringify(done.body);
+		assert.equal(doneRaw.includes("NEW-KEY-SENTINEL-700"), false);
+		assert.equal(doneRaw.includes("DEEPSEEK_API_KEY"), false);
+		assert.equal(doneRaw.includes("masked"), false);
+		const replay = await keyCommit(call, finalBody, preflight.body.ticket);
+		assert.equal(replay.status, 200, JSON.stringify(replay.body));
+		assert.equal(replay.body.result, "applied");
+		assert.equal(replay.body.configured, true);
+		assert.equal(replay.body.effect, "replaced");
+		assert.equal(credentials.calls.length, 1, "同 requestId 重放不得二次写");
+		const after = await modelsContext(call);
+		const deepAfter = after.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deepAfter.key.state, "configured");
+		assert.equal(deepAfter.key.canSet, true);
+		assert.equal(deepAfter.key.canUnset, true);
+		assert.equal(JSON.stringify(after).includes("NEW-KEY-SENTINEL-700"), false);
+		const audit = await readAudit(profileDir);
+		const appliedAudit = audit.find((item) => item.result === "applied");
+		assert.ok(appliedAudit);
+		assert.equal(appliedAudit.source, "mobileDedicated");
+		assert.ok(appliedAudit.fields.some((f) => f.pathTemplate === "apiKeyEnv" && f.action === "set"));
+		const auditRaw = JSON.stringify(appliedAudit);
+		assert.equal(auditRaw.includes("NEW-KEY-SENTINEL-700"), false);
+		assert.equal(auditRaw.includes("DEEPSEEK_API_KEY"), false);
+		// 清除受管 file
+		const unsetPre = await keyPreflight(call, modelKeyBody(after, deepAfter, REQUEST_ID(701), "unsetKey", {}));
+		assert.equal(unsetPre.status, 200, JSON.stringify(unsetPre.body));
+		assert.deepEqual(unsetPre.body.riskReasons, ["credential-removed"]);
+		const unsetDone = await keyCommit(call, modelKeyBody(after, deepAfter, REQUEST_ID(701), "unsetKey", {}), unsetPre.body.ticket);
+		assert.equal(unsetDone.status, 200, JSON.stringify(unsetDone.body));
+		assert.equal(unsetDone.body.result, "applied");
+		assert.equal(unsetDone.body.configured, false);
+		assert.equal(unsetDone.body.effect, "managedRemoved");
+		assert.equal(unsetDone.body.fallbackRemaining, undefined);
+		assert.deepEqual(credentials.calls.map((c) => c.op), ["set", "unset"]);
+		assert.equal(unsetDone.raw.includes("DEEPSEEK_API_KEY"), false);
+	});
+	// 默认 apiKeyEnv 缺省（DeepSeek 默认 DEEPSEEK_API_KEY）可写；用户自定义 ref 只读
+	await withHarness({ rows: [keyDeepseekRow({ apiKeyEnv: null }), keyPiAiRow(), agentRow()], credentials: fakeCredentials() }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true);
+		assert.equal(deep.key.canUnset, false);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(702), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+	});
+	await withHarness({ rows: [keyDeepseekRow({ apiKeyEnv: "CUSTOM_REF_SENTINEL" }), keyPiAiRow(), agentRow()], credentials: fakeCredentials() }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.canUnset, false);
+		assert.equal(deep.key.reason, "credential-ref-custom");
+		assert.equal(JSON.stringify(ctx).includes("CUSTOM_REF_SENTINEL"), false);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(703), "setKey", {}));
+		assert.equal(pre.status, 403, JSON.stringify(pre.body));
+		assert.equal(pre.body.error, "credential-ref-custom");
+	});
+	// env ambient：不可 unset；set 覆盖 ambient 需风险提示并可回读 overriddenAmbient
+	const envCreds = fakeCredentials({ refs: { DEEPSEEK_API_KEY: { configured: true, source: "env", writable: true } } });
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: envCreds }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.state, "configured");
+		assert.equal(deep.key.canSet, true);
+		assert.equal(deep.key.canUnset, false);
+		assert.equal(deep.key.unsetReason, "credential-not-managed");
+		const unset = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(704), "unsetKey", {}));
+		assert.equal(unset.status, 403, JSON.stringify(unset.body));
+		assert.equal(unset.body.error, "credential-not-managed");
+		assert.equal(envCreds.calls.length, 0);
+		const setPre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(705), "setKey", {}));
+		assert.equal(setPre.status, 200, JSON.stringify(setPre.body));
+		assert.deepEqual(setPre.body.riskReasons, ["credential-replaced", "credential-ambient-overridden"]);
+		const setDone = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(705), "setKey", { value: "OVERRIDE-SENTINEL" }), setPre.body.ticket);
+		assert.equal(setDone.status, 200, JSON.stringify(setDone.body));
+		assert.equal(setDone.body.overriddenAmbient, true);
+		assert.equal(JSON.stringify(setDone.body).includes("OVERRIDE-SENTINEL"), false);
+		assert.equal(envCreds.calls.length, 1);
+	});
+	// 清除受管 file 后仍有 ambient 回落：configured=true + fallbackRemaining
+	const fallbackCreds = fakeCredentials({
+		refs: { DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } },
+		onUnset: async (ref, store) => { store.set(ref, { configured: true, source: "env", writable: true }); },
+	});
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: fallbackCreds }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canUnset, true);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(706), "unsetKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(706), "unsetKey", {}), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.configured, true);
+		assert.equal(done.body.fallbackRemaining, true);
+		assert.equal(done.body.effect, "managedRemoved");
+		assert.equal(done.raw.includes("DEEPSEEK_API_KEY"), false);
+		const after = await modelsContext(call);
+		const afterDeep = after.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(afterDeep.key.state, "configured");
+		assert.equal(afterDeep.key.canUnset, false);
+		assert.equal(afterDeep.key.unsetReason, "credential-not-managed");
+	});
+});
+
+test("C2b pi-ai 目录 provider：派生 ref 只写；缺省 apiKeyEnv 先经配置 CAS 绑定（ref 不来自客户端/不回显），绑定前不得写 key；自定义/非目录只读", async () => {
+	// 已有派生 ref：set/unset 只动凭据，不改配置
+	const credsExisting = fakeCredentials({ refs: { OPENCODE_GO_API_KEY: { configured: true, source: "file", writable: true } } });
+	let piCaptured = null;
+	credsExisting.onSet = async (ref, value) => { piCaptured = { ref, value }; };
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsExisting }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.state, "configured");
+		assert.equal(pi.key.canSet, true);
+		assert.equal(pi.key.canUnset, true);
+		assert.equal(JSON.stringify(ctx).includes("OPENCODE_GO_API_KEY"), false, "GET 不回显派生 ref");
+		const setPre = await keyPreflight(call, modelKeyBody(ctx, pi, REQUEST_ID(710), "setKey", {}));
+		assert.equal(setPre.status, 200, JSON.stringify(setPre.body));
+		const setDone = await keyCommit(call, modelKeyBody(ctx, pi, REQUEST_ID(710), "setKey", { value: "PI-NEW-KEY-710" }), setPre.body.ticket);
+		assert.equal(setDone.status, 200, JSON.stringify(setDone.body));
+		assert.equal(setDone.body.configured, true);
+		assert.equal(setDone.body.effect, "replaced");
+		assert.deepEqual(piCaptured, { ref: "OPENCODE_GO_API_KEY", value: "PI-NEW-KEY-710" });
+		assert.equal(settings.mutateCalls.length, 0, "已有 apiKeyEnv 时 setKey 不写配置");
+		assert.equal(JSON.stringify(setDone.body).includes("OPENCODE_GO_API_KEY"), false);
+		assert.equal(JSON.stringify(setDone.body).includes("PI-NEW-KEY-710"), false);
+		const unsetPre = await keyPreflight(call, modelKeyBody(ctx, pi, REQUEST_ID(711), "unsetKey", {}));
+		assert.equal(unsetPre.status, 200, JSON.stringify(unsetPre.body));
+		const unsetDone = await keyCommit(call, modelKeyBody(ctx, pi, REQUEST_ID(711), "unsetKey", {}), unsetPre.body.ticket);
+		assert.equal(unsetDone.status, 200, JSON.stringify(unsetDone.body));
+		assert.equal(unsetDone.body.configured, false);
+		assert.equal(unsetDone.body.effect, "managedRemoved");
+		assert.deepEqual(credsExisting.calls.map((c) => `${c.op}:${c.ref}`), ["set:OPENCODE_GO_API_KEY", "unset:OPENCODE_GO_API_KEY"]);
+		assert.equal(settings.mutateCalls.length, 0);
+		const audit = await readAudit(profileDir);
+		assert.ok(audit.filter((a) => a.result === "applied").every((a) => a.fields.some((f) => f.pathTemplate === "providers.*.apiKeyEnv")));
+		assert.equal(JSON.stringify(audit).includes("OPENCODE_GO_API_KEY"), false);
+		assert.equal(JSON.stringify(audit).includes("PI-NEW-KEY-710"), false);
+	});
+
+	// 缺省 apiKeyEnv：setKey 被拒；bindCredentialRef 走配置 CAS 绑定派生 ref；随后才可写 key
+	const credsBind = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), agentRow()], credentials: credsBind }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.canSet, false);
+		assert.equal(pi.key.canBind, true);
+		assert.equal(pi.key.reason, "credential-ref-missing");
+		assert.ok(pi.actions.includes("bindCredentialRef"));
+		assert.equal(Object.hasOwn(pi.values.config, "apiKeyEnv"), false);
+		const rawCtx = JSON.stringify(ctx);
+		assert.equal(rawCtx.includes("OPENCODE_GO_API_KEY"), false, "绑定前 GET 不回显派生 ref");
+		const blocked = await keyPreflight(call, modelKeyBody(ctx, pi, REQUEST_ID(712), "setKey", {}));
+		assert.equal(blocked.status, 422, JSON.stringify(blocked.body));
+		assert.equal(blocked.body.error, "validation");
+		assert.equal(blocked.body.fieldErrors[0].code, "credential-ref-missing");
+		assert.equal(credsBind.calls.length, 0, "未绑定 apiKeyEnv 不得继续写 key");
+		const bindBody = modelProviderEnvelope(ctx, pi, REQUEST_ID(713), 5, "bindCredentialRef", {});
+		const bindPre = await call("/dsh-settings/dedicated/v1/models/prepare", { body: bindBody });
+		assert.equal(bindPre.status, 200, JSON.stringify(bindPre.body));
+		assert.deepEqual(bindPre.body.diff, [{ kind: "bind-credential-ref", provider: "opencode-go", effect: "derived" }]);
+		assert.equal(bindPre.raw.includes("OPENCODE_GO_API_KEY"), false, "绑定预检不回显 ref");
+		const bindDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...bindBody, ticket: bindPre.body.ticket, confirmation: "strong" } });
+		assert.equal(bindDone.status, 200, JSON.stringify(bindDone.body));
+		const row = settings.rows.find((r) => r.ns === "llm-pi-ai");
+		assert.equal(row.value.providers["opencode-go"].apiKeyEnv, "OPENCODE_GO_API_KEY");
+		assert.equal(settings.mutateCalls.length, 1, "绑定必须走配置 CAS mutate");
+		assert.equal(credsBind.calls.length, 0, "配置绑定阶段不写 key");
+		assert.equal(bindDone.raw.includes("OPENCODE_GO_API_KEY"), false, "绑定结果不回显 ref");
+		const audit = await readAudit(profileDir);
+		const bindAudit = audit.find((a) => a.result === "applied");
+		assert.ok(bindAudit.fields.some((f) => f.pathTemplate === "providers.*.apiKeyEnv" && f.action === "set"));
+		const afterBind = await modelsContext(call);
+		const piAfter = afterBind.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(piAfter.key.canSet, true);
+		assert.equal(piAfter.key.reason, undefined);
+		assert.equal(JSON.stringify(afterBind).includes("OPENCODE_GO_API_KEY"), false);
+		const setPre = await keyPreflight(call, modelKeyBody(afterBind, piAfter, REQUEST_ID(714), "setKey", {}));
+		assert.equal(setPre.status, 200, JSON.stringify(setPre.body));
+		const setDone = await keyCommit(call, modelKeyBody(afterBind, piAfter, REQUEST_ID(714), "setKey", { value: "PI-BOUND-KEY-714" }), setPre.body.ticket);
+		assert.equal(setDone.status, 200, JSON.stringify(setDone.body));
+		assert.deepEqual(credsBind.calls, [{ op: "set", ref: "OPENCODE_GO_API_KEY" }]);
+		assert.equal(settings.mutateCalls.length, 1, "setKey 不再改配置");
+	});
+	// 绑定失败（CAS 冲突）不得继续写 key
+	const credsBindFail = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), agentRow()], credentials: credsBindFail }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		const bindBody = modelProviderEnvelope(ctx, pi, REQUEST_ID(715), 5, "bindCredentialRef", {});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: bindBody });
+		assert.equal(prep.status, 200);
+		settings.rows.find((r) => r.ns === "llm-pi-ai").revision += 1;
+		const res = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...bindBody, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 409, JSON.stringify(res.body));
+		assert.equal(res.body.error, "revision-conflict");
+		assert.equal(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers["opencode-go"].apiKeyEnv, undefined);
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.equal(credsBindFail.calls.length, 0);
+	});
+	// 自定义 ref / 非目录 / declared:true 路由：key 只读并说明，不能借 bind 写任意 ref
+	for (const scenario of [
+		{ name: "custom-ref", options: { rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: "CUSTOM_PI_REF" }), agentRow()], credentials: fakeCredentials() }, provider: "opencode-go", reason: "credential-ref-custom" },
+		{ name: "synthetic", options: { rows: [keyDeepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials() }, provider: "custom-del", reason: "credential-provider-unverified" },
+	]) {
+		await withHarness(scenario.options, async ({ call, settings }) => {
+			const ctx = await modelsContext(call);
+			const target = ctx.targets.find((t) => t.providerId === scenario.provider);
+			assert.ok(target, scenario.name);
+			assert.equal(target.key.canSet, false, scenario.name);
+			assert.equal(target.key.canUnset, false, scenario.name);
+			assert.equal(target.key.reason, scenario.reason, scenario.name);
+			const setPre = await keyPreflight(call, modelKeyBody(ctx, target, REQUEST_ID(716), "setKey", {}));
+			assert.equal(setPre.status, 403, `${scenario.name}: ${JSON.stringify(setPre.body)}`);
+			assert.equal(setPre.body.error, scenario.reason, scenario.name);
+			assert.equal(settings.mutateCalls.length, 0, scenario.name);
+		});
+	}
+	// declared:true 目录路由（适配器声明自定义路由）不具备官方 key 映射证明
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()],
+		llm: {
+			async listProviders() { return []; },
+			async listConfigurableProviders() {
+				return [
+					{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
+					{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: true, defaultBaseURL: "https://pi.example/v1" },
+				];
+			},
+			async discoverModels() { throw new Error("must not discover"); },
+		},
+		credentials: fakeCredentials(),
+	}, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.canSet, false);
+		assert.equal(pi.key.reason, "credential-provider-unverified");
+	});
+});
+
+const webRefRow = (ref = "DEEPSEEK_API_KEY") => ({
+	ns: "web-deepseek-api",
+	revision: 1,
+	schema: schemaEnvelope({
+		1: { type: "object", meta: {}, dict: { searchApiKeyEnv: 2 } },
+		2: { type: "string", meta: { role: "credential-ref" } },
+	}, 1),
+	value: { searchApiKeyEnv: ref },
+	base: {}, user: {}, secrets: [],
+});
+
+test("C2b 密钥映射安全：共享引用/扫描失败/凭据服务缺失或异常/不可写/未知来源均 fail-closed 零写", async () => {
+	// 共享引用：其它 settings 行（Web Search）引用同一 DEEPSEEK_API_KEY → set/unset 都拒绝
+	const sharedCreds = fakeCredentials({ refs: { DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } } });
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), webRefRow(), agentRow()], credentials: sharedCreds }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.canUnset, false);
+		assert.equal(deep.key.reason, "credential-shared-ref");
+		assert.equal(JSON.stringify(ctx).includes("DEEPSEEK_API_KEY"), false);
+		const setPre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(720), "setKey", {}));
+		assert.equal(setPre.status, 403, JSON.stringify(setPre.body));
+		assert.equal(setPre.body.error, "credential-shared-ref");
+		const unsetPre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(721), "unsetKey", {}));
+		assert.equal(unsetPre.status, 403, JSON.stringify(unsetPre.body));
+		assert.equal(unsetPre.body.error, "credential-shared-ref");
+		assert.equal(sharedCreds.calls.length, 0);
+	});
+	// 扫描不可证明（credential-ref 值为对象）→ shared-unconfirmed fail-closed；raw 不回显对象
+	const badScanRow = {
+		...webRefRow(),
+		value: { searchApiKeyEnv: { secret: "KEEP-SCAN-OBJ" } },
+	};
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), badScanRow, agentRow()], credentials: fakeCredentials() }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.reason, "credential-shared-unconfirmed");
+		assert.equal(JSON.stringify(ctx).includes("KEEP-SCAN-OBJ"), false);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(722), "setKey", {}));
+		assert.equal(pre.status, 403, JSON.stringify(pre.body));
+		assert.equal(pre.body.error, "credential-shared-unconfirmed");
+	});
+	// 凭据服务缺失
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()] }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.reason, "credentials-unavailable");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(723), "setKey", {}));
+		assert.equal(pre.status, 503, JSON.stringify(pre.body));
+		assert.equal(pre.body.error, "capability-unavailable");
+	});
+	// describe 异常
+	const throwing = fakeCredentials();
+	throwing.describeError = true;
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: throwing }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.state, "unknown");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.reason, "credentials-unavailable");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(724), "setKey", {}));
+		assert.equal(pre.status, 503, JSON.stringify(pre.body));
+	});
+	// writable=false / 未知 source
+	for (const [name, record, reason] of [
+		["not-writable", { configured: true, source: "file", writable: false }, "credential-not-writable"],
+		["unknown-source", { configured: true, source: "vault", writable: true }, "credential-source-unknown"],
+	]) {
+		const creds = fakeCredentials({ refs: { DEEPSEEK_API_KEY: record } });
+		await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: creds }, async ({ call }) => {
+			const ctx = await modelsContext(call);
+			const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+			assert.equal(deep.key.canSet, false, name);
+			assert.equal(deep.key.canUnset, false, name);
+			assert.equal(deep.key.reason, reason, name);
+			const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(725), "setKey", {}));
+			assert.equal(pre.status, 403, `${name}: ${JSON.stringify(pre.body)}`);
+			assert.equal(pre.body.error, reason, name);
+			assert.equal(creds.calls.length, 0, name);
+		});
+	}
+});
+
+test("C2b 目标漂移/票/确认/请求防重/未知结果：只能一次 credentials 写，unknown 不重试，审计仅元数据", async () => {
+	// 预检后配置 revision 漂移 → 提交 409 revision-conflict 零写
+	const credsDrift = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsDrift }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(730), "setKey", {}));
+		assert.equal(pre.status, 200);
+		settings.rows.find((r) => r.ns === "llm-deepseek").revision += 1;
+		const res = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(730), "setKey", { value: "DRIFT-SECRET" }), pre.body.ticket);
+		assert.equal(res.status, 409, JSON.stringify(res.body));
+		assert.equal(res.body.error, "revision-conflict");
+		assert.ok(res.body.view);
+		assert.equal(credsDrift.calls.length, 0);
+		assert.equal(JSON.stringify(res.body).includes("DRIFT-SECRET"), false);
+		assert.equal(JSON.stringify(res.body).includes("DEEPSEEK_API_KEY"), false);
+	});
+	// 预检后 apiKeyEnv 被改成自定义 ref → 提交 409 target-changed 零写
+	const credsMapDrift = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsMapDrift }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(731), "setKey", {}));
+		assert.equal(pre.status, 200);
+		settings.rows.find((r) => r.ns === "llm-deepseek").value.apiKeyEnv = "CHANGED_REF";
+		const res = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(731), "setKey", { value: "DRIFT2-SECRET" }), pre.body.ticket);
+		assert.equal(res.status, 409, JSON.stringify(res.body));
+		assert.equal(res.body.error, "target-changed");
+		assert.equal(credsMapDrift.calls.length, 0);
+	});
+	// 预检不得携带密钥值/票；final 仅强确认；票单次；过期拒绝
+	const credsTicket = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsTicket }, async ({ call, advanceClock }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const earlyValue = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(732), "setKey", { value: "EARLY-SECRET" }));
+		assert.equal(earlyValue.status, 400, "预检携带 value 必须 malformed");
+		assert.equal(JSON.stringify(earlyValue.body).includes("EARLY-SECRET"), false);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(733), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		const review = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(733), "setKey", { value: "REVIEW-SECRET" }), pre.body.ticket, "review");
+		assert.equal(review.status, 403, JSON.stringify(review.body));
+		assert.equal(review.body.error, "confirmation-required");
+		assert.equal(credsTicket.calls.length, 0);
+		const wrongTicket = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(733), "setKey", { value: "REVIEW-SECRET" }), "wrong-ticket-token");
+		assert.equal(wrongTicket.status, 403, JSON.stringify(wrongTicket.body));
+		assert.equal(wrongTicket.body.error, "confirmation-required");
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(733), "setKey", { value: "REVIEW-SECRET" }), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(credsTicket.calls.length, 1);
+	});
+	// 票单次使用；过期拒绝（独立 harness 避免 5 次/分钟写限流）
+	const credsExpire = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsExpire }, async ({ call, advanceClock }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const preA = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(734), "setKey", {}));
+		assert.equal(preA.status, 200, JSON.stringify(preA.body));
+		await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(734), "setKey", { value: "TICKET-ONCE-SECRET" }), preA.body.ticket);
+		assert.equal(credsExpire.calls.length, 1);
+		const reusedTicket = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(7341), "setKey", { value: "REUSE-TICKET-SECRET" }), preA.body.ticket);
+		assert.equal(reusedTicket.status, 403, JSON.stringify(reusedTicket.body));
+		assert.equal(reusedTicket.body.error, "confirmation-required");
+		assert.equal(credsExpire.calls.length, 1);
+		const preExpired = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(735), "unsetKey", {}));
+		assert.equal(preExpired.status, 200, JSON.stringify(preExpired.body));
+		advanceClock(61_000);
+		const expired = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(735), "unsetKey", {}), preExpired.body.ticket);
+		assert.equal(expired.status, 409, JSON.stringify(expired.body));
+		assert.equal(expired.body.error, "ticket-expired");
+		assert.equal(credsExpire.calls.length, 1);
+	});
+	// 同 requestId 不同 value 复用 → request-reused；同 value 重放回到摘要；未知结果不自动重试
+	const credsReq = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsReq }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const preA = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(736), "setKey", {}));
+		const finalA = modelKeyBody(ctx, deep, REQUEST_ID(736), "setKey", { value: "REQ-A-SECRET" });
+		const doneA = await keyCommit(call, finalA, preA.body.ticket);
+		assert.equal(doneA.status, 200, JSON.stringify(doneA.body));
+		const preB = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(737), "setKey", {}));
+		const diffValue = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(736), "setKey", { value: "REQ-B-SECRET" }), preB.body.ticket);
+		assert.equal(diffValue.status, 409, JSON.stringify(diffValue.body));
+		assert.equal(diffValue.body.error, "request-reused");
+		assert.equal(credsReq.calls.length, 1);
+		const replay = await keyCommit(call, finalA, preA.body.ticket);
+		assert.equal(replay.status, 200, JSON.stringify(replay.body));
+		assert.equal(replay.body.result, "applied");
+		assert.equal(credsReq.calls.length, 1);
+		assert.equal(JSON.stringify(replay.body).includes("REQ-A-SECRET"), false);
+	});
+	const credsUnknown = fakeCredentials();
+	credsUnknown.setError = true;
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsUnknown }, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(738), "setKey", {}));
+		const body = modelKeyBody(ctx, deep, REQUEST_ID(738), "setKey", { value: "UNKNOWN-SECRET-738" });
+		const res = await keyCommit(call, body, pre.body.ticket);
+		assert.equal(res.status, 503, JSON.stringify(res.body));
+		assert.equal(res.body.error, "outcome-unknown");
+		assert.equal(res.body.result, "unknown");
+		assert.equal(credsUnknown.calls.length, 1);
+		const replay = await keyCommit(call, body, pre.body.ticket);
+		assert.equal(replay.status, 503, JSON.stringify(replay.body));
+		assert.equal(replay.body.error, "outcome-unknown");
+		assert.equal(credsUnknown.calls.length, 1, "unknown 重放不得二次调用 credentials.set");
+		assert.equal(JSON.stringify(res.body).includes("UNKNOWN-SECRET-738"), false);
+		const audit = await readAudit(profileDir);
+		assert.ok(audit.some((a) => a.result === "unknown" && a.reasonCode === "host-error"));
+		assert.equal(JSON.stringify(audit).includes("UNKNOWN-SECRET-738"), false);
+	});
+});
+
+test("C2b 安全传输门禁/能力：LAN 明文默认拒绝，仅既有限显式 opt-in 可写并带风险确认；响应与审计无密钥/ref/摘要", async () => {
+	const credsLan = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsLan }, async ({ call }) => {
+		const ctxRes = await call("/dsh-settings/dedicated/v1/models", { remoteAddress: "192.168.50.20" });
+		assert.equal(ctxRes.status, 200);
+		const ctx = ctxRes.body;
+		assert.deepEqual(ctx.credentialWrite, { available: false, reason: "insecure-transport", optedIn: false, secureTransport: false, transport: "insecure" });
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.reason, "insecure-transport");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(740), "setKey", {}), { remoteAddress: "192.168.50.20" });
+		assert.equal(pre.status, 403, JSON.stringify(pre.body));
+		assert.equal(pre.body.error, "insecure-transport");
+		assert.equal(credsLan.calls.length, 0);
+	});
+	const credsOptIn = fakeCredentials();
+	let optValue = null;
+	credsOptIn.onSet = async (_ref, value) => { optValue = value; };
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()],
+		credentials: credsOptIn,
+		runtime: { allowInsecureSecretWrites: true },
+	}, async ({ call, profileDir }) => {
+		const ctxRes = await call("/dsh-settings/dedicated/v1/models", { remoteAddress: "192.168.50.20" });
+		assert.equal(ctxRes.status, 200);
+		const ctx = ctxRes.body;
+		assert.deepEqual(ctx.credentialWrite, { available: true, reason: "", optedIn: true, secureTransport: false, transport: "insecure-opt-in" });
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(741), "setKey", {}), { remoteAddress: "192.168.50.20" });
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		assert.deepEqual(pre.body.riskReasons, ["credential-replaced", "insecure-transport"]);
+		const body = modelKeyBody(ctx, deep, REQUEST_ID(741), "setKey", { value: "OPTIN-SECRET-741" });
+		const done = await keyCommit(call, body, pre.body.ticket, "strong", { remoteAddress: "192.168.50.20" });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(optValue, "OPTIN-SECRET-741");
+		const raw = JSON.stringify(done.body);
+		assert.equal(raw.includes("OPTIN-SECRET-741"), false);
+		assert.equal(raw.includes("DEEPSEEK_API_KEY"), false);
+		assert.equal(raw.includes("masked"), false);
+		assert.equal(raw.includes("sha256"), false);
+		const audit = await readAudit(profileDir);
+		const rawAudit = JSON.stringify(audit);
+		assert.equal(rawAudit.includes("OPTIN-SECRET-741"), false);
+		assert.equal(rawAudit.includes("DEEPSEEK_API_KEY"), false);
+	});
+});
+
+test("C2b 传输/协议边界：credential 路由 POST/鉴权/非 JSON/重复键/限流；旧路由与通用旁路继续拒绝；自定义 provider 仍关闭", async () => {
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: fakeCredentials() }, async ({ call, settings }) => {
+		const wrongMethod = await call("/dsh-settings/dedicated/v1/models/credential", { method: "GET" });
+		assert.equal(wrongMethod.status, 405);
+		const noToken = await call("/dsh-settings/dedicated/v1/models/credential", { method: "POST", headers: { "x-mobile-token": "wrong" }, body: {} });
+		assert.equal(noToken.status, 401);
+		const nonJson = await call("/dsh-settings/dedicated/v1/models/credential", { method: "POST", headers: { "content-type": "text/plain" }, body: "{}" });
+		assert.equal(nonJson.status, 415);
+		const duplicate = await call("/dsh-settings/dedicated/v1/models/credential", { method: "POST", rawBody: '{"action":"unsetKey","action":"setKey"}' });
+		assert.equal(duplicate.status, 400);
+		const oldPost = await call("/llm-providers", { method: "POST", body: { provider: "x" } });
+		assert.equal(oldPost.status, 409);
+		const oldProbe = await call("/llm-providers/probe", { method: "POST", body: {} });
+		assert.equal(oldProbe.status, 409);
+		const defaults = await call("/defaults", { method: "POST", body: {} });
+		assert.equal(defaults.status, 409);
+		const generic = await call("/host-settings/v2/prepare", { body: { ns: "llm-deepseek", expectedRevision: 3, ops: [{ op: "set", path: ["apiKeyEnv"], value: "X" }] } });
+		assert.notEqual(generic.status, 200);
+		const genericCredential = await call("/host-settings/v2/credential", { body: { epoch: "e", policyVersion: 1, requestId: REQUEST_ID(750), ns: "llm-deepseek", expectedRevision: 3, channel: "credential", slot: { op: "set", fieldId: "x" } } });
+		assert.notEqual(genericCredential.status, 200, "通用 credential 路由仍拒绝模型专页 ns/未登记映射");
+		// 自定义 provider 仍关闭：addTargets custom 只读且 action 被解析层拒绝
+		const ctx = await modelsContext(call);
+		const custom = ctx.addTargets.find((t) => t.kind === "custom");
+		assert.equal(custom.canWrite, false);
+		assert.equal(custom.reason, "custom-provider-disabled");
+		const forged = await call("/dsh-settings/dedicated/v1/models/prepare", {
+			body: modelProviderEnvelope(ctx, { targetId: "forged-token-1234567890" }, REQUEST_ID(751), 3, "addCustomProvider", { provider: "x", baseURL: "https://x.example", models: [{ id: "m1" }] }),
+		});
+		assert.equal(forged.status, 400);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});
+
+// ── #267 C2b 复核：受控内置共享 / 绑定占用 / 风险票 / 严格回读 / 预检无审计 / normalise ──
+const webSearchRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", ns = "web-search-deepseek", schema = null } = {}) => ({
+	ns,
+	revision: 1,
+	// 默认使用真实 DSH 0.3.0-rc.4 web-search-deepseek Config.toJSON 与真实默认值（baseURL/apiVersion 等）；
+	// 负例可显式覆盖 schema（隐藏引用/未知容器等）。
+	schema: schema ?? REAL_WEB_SEARCH_SCHEMA,
+	value: {
+		apiKeyEnv,
+		baseURL: "https://api.deepseek.com/anthropic/v1",
+		model: "deepseek-v4-flash",
+		apiVersion: "2023-06-01",
+		maxTokens: 4096,
+		maxUses: 5,
+	},
+	base: {}, user: {}, secrets: [],
+});
+const realWebSearchRow = ({ apiKeyEnv = "DEEPSEEK_API_KEY", baseURL = "https://api.deepseek.com/anthropic/v1", apiVersion = "2023-06-01" } = {}) => ({
+	ns: "web-search-deepseek",
+	revision: 1,
+	schema: REAL_WEB_SEARCH_SCHEMA,
+	value: {
+		apiKeyEnv,
+		baseURL,
+		model: "deepseek-v4-flash",
+		apiVersion,
+		maxTokens: 4096,
+		maxUses: 5,
+	},
+	base: {}, user: {}, secrets: [],
+});
+const trustedCredentialEntries = () => [
+	...basePatchEntries,
+	{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" },
+	{ id: "web-deepseek-api", name: "@deepseek-ai/dsh-web-deepseek-api" },
+];
+const trustedCredentialConfigEditor = () => configEditorFixture(trustedCredentialEntries());
+
+test("C2b 受控共享：真实 web-search-deepseek 消费 DEEPSEEK_API_KEY 时官方 Key 可写并带共享警告；未知/隐藏/重复/不完整共享仍 fail-closed", async () => {
+	const credentials = fakeCredentials();
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow(), webSearchRow(), agentRow()],
+		configEditor: trustedCredentialConfigEditor(),
+		credentials,
+	}, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true, "受控内置共享不再恒只读");
+		assert.equal(deep.key.sharedBuiltinConsumers, 1);
+		assert.deepEqual(deep.key.sharedBuiltinKinds, ["web-search-deepseek"]);
+		assert.equal(deep.key.canUnset, false);
+		assert.equal(JSON.stringify(ctx).includes("DEEPSEEK_API_KEY"), false, "共享元数据不含 ref");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(760), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		assert.equal(pre.body.sharedBuiltinConsumers, 1);
+		assert.deepEqual(pre.body.sharedBuiltinKinds, ["web-search-deepseek"]);
+		assert.deepEqual(pre.body.riskReasons, ["credential-replaced", "shared-builtin-credential"]);
+		assert.equal(pre.raw.includes("DEEPSEEK_API_KEY"), false);
+		// 预检拒绝不写审计（另一个 harness：未知消费者）
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(760), "setKey", { value: "SHARED-KEY-SECRET-760" }), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.configured, true);
+		assert.equal(done.body.sharedBuiltinConsumers, 1);
+		assert.deepEqual(done.body.sharedBuiltinKinds, ["web-search-deepseek"]);
+		assert.equal(done.raw.includes("DEEPSEEK_API_KEY"), false);
+		assert.equal(done.raw.includes("SHARED-KEY-SECRET-760"), false);
+		assert.equal(credentials.calls.length, 1);
+		assert.equal(credentials.calls[0].op, "set");
+		// 清除共享受管 file 同样需要共享警告/风险；只移除受管 file
+		const after = await modelsContext(call);
+		const deepAfter = after.targets.find((t) => t.providerId === "deepseek-official");
+		const unsetPre = await keyPreflight(call, modelKeyBody(after, deepAfter, REQUEST_ID(761), "unsetKey", {}));
+		assert.equal(unsetPre.status, 200, JSON.stringify(unsetPre.body));
+		assert.deepEqual(unsetPre.body.riskReasons, ["credential-removed", "shared-builtin-credential"]);
+		const unsetDone = await keyCommit(call, modelKeyBody(after, deepAfter, REQUEST_ID(761), "unsetKey", {}), unsetPre.body.ticket);
+		assert.equal(unsetDone.status, 200, JSON.stringify(unsetDone.body));
+		assert.equal(unsetDone.body.configured, false);
+		assert.equal(credentials.calls.length, 2);
+		const audit = await readAudit(profileDir);
+		assert.equal(JSON.stringify(audit).includes("DEEPSEEK_API_KEY"), false);
+		assert.equal(JSON.stringify(audit).includes("SHARED-KEY-SECRET-760"), false);
+	});
+	// 未知自定义消费者共享：拒绝
+	const unknownConsumer = {
+		ns: "custom-consumer",
+		revision: 1,
+		schema: schemaEnvelope({ 1: { type: "object", meta: {}, dict: { key: 2 } }, 2: { type: "string", meta: { role: "credential-ref" } } }, 1),
+		value: { key: "DEEPSEEK_API_KEY" },
+		base: {}, user: {}, secrets: [],
+	};
+	const credsUnknown = fakeCredentials();
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow(), webSearchRow(), unknownConsumer, agentRow()],
+		configEditor: trustedCredentialConfigEditor(),
+		credentials: credsUnknown,
+	}, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.canUnset, false);
+		assert.equal(deep.key.reason, "credential-shared-ref");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(762), "setKey", {}));
+		assert.equal(pre.status, 403, JSON.stringify(pre.body));
+		assert.equal(pre.body.error, "credential-shared-ref");
+		assert.equal(credsUnknown.calls.length, 0);
+		assert.equal(JSON.stringify(ctx).includes("DEEPSEEK_API_KEY"), false);
+		const audit = await readAudit(profileDir);
+		assert.equal(audit.length, 0, "无票预检拒绝不得写审计");
+	});
+	// 受控官方行但无信任证明（缺 configEditor 条目）：拒绝
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), webSearchRow(), agentRow()], credentials: fakeCredentials() }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, false);
+		assert.equal(deep.key.reason, "credential-shared-ref");
+	});
+	// 重复 ns、隐藏引用、未知容器、非法 credential 值：fail-closed
+	const badCases = [
+		["duplicate-ns", [keyDeepseekRow(), keyPiAiRow(), webSearchRow(), webSearchRow({ ns: "web-search-deepseek" }), agentRow()]],
+		["hidden-ref", [keyDeepseekRow(), keyPiAiRow(), webSearchRow({ hidden: true, schema: schemaEnvelope({ 1: { type: "object", meta: {}, dict: { apiKeyEnv: 2, model: 3 } }, 2: { type: "string", meta: { role: "credential-ref", hidden: true } }, 3: { type: "string", meta: {} } }, 1) }), agentRow()]],
+		["unknown-container", [keyDeepseekRow(), keyPiAiRow(), webSearchRow({ schema: schemaEnvelope({ 1: { type: "object", meta: {}, dict: { apiKeyEnv: 2, model: 3 } }, 2: { type: "weird", meta: {}, inner: 2 }, 3: { type: "string", meta: {} } }, 1) }), agentRow()]],
+		["invalid-ref-value", [keyDeepseekRow(), keyPiAiRow(), webSearchRow({ apiKeyEnv: { secret: "KEEP-REF-OBJ" } }), agentRow()]],
+	];
+	for (const [name, rows] of badCases) {
+		const creds = fakeCredentials();
+		await withHarness({ rows, configEditor: trustedCredentialConfigEditor(), credentials: creds }, async ({ call, profileDir }) => {
+			const ctx = await modelsContext(call);
+			const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+			assert.equal(deep.key.canSet, false, name);
+			assert.equal(deep.key.reason, "credential-shared-unconfirmed", name);
+			assert.equal(JSON.stringify(ctx).includes("KEEP-REF-OBJ"), false, name);
+			const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(763), "setKey", {}));
+			assert.equal(pre.status, 403, `${name}: ${JSON.stringify(pre.body)}`);
+			assert.equal(pre.body.error, "credential-shared-unconfirmed", name);
+			assert.equal(creds.calls.length, 0, name);
+			const audit = await readAudit(profileDir);
+			assert.equal(audit.length, 0, `${name}: 预检拒绝不得写审计`);
+		});
+	}
+});
+
+test("C2b 绑定占用：bindCredentialRef 在 prepare 与锁内 mutate 均先扫描派生 ref 占用，未知/自定义占用零配置写", async () => {
+	const creds = fakeCredentials();
+	const consumer = {
+		ns: "custom-consumer",
+		revision: 1,
+		schema: schemaEnvelope({ 1: { type: "object", meta: {}, dict: { key: 2 } }, 2: { type: "string", meta: { role: "credential-ref" } } }, 1),
+		value: { key: "OPENCODE_GO_API_KEY" },
+		base: {}, user: {}, secrets: [],
+	};
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), consumer, agentRow()], credentials: creds }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.canBind, true);
+		const body = modelProviderEnvelope(ctx, pi, REQUEST_ID(770), 5, "bindCredentialRef", {});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 403, JSON.stringify(prep.body));
+		assert.equal(prep.body.error, "credential-shared-ref");
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.equal(creds.calls.length, 0);
+		assert.equal((await readAudit(profileDir)).length, 0, "prepare 拒绝不写审计");
+	});
+	// prepare 通过后、锁内 mutate 前新增占用 → 锁内重扫拒绝并审计
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), agentRow()], credentials: creds }, async ({ call, settings, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		const body = modelProviderEnvelope(ctx, pi, REQUEST_ID(771), 5, "bindCredentialRef", {});
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		settings.rows.push(consumer);
+		const res = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(res.status, 403, JSON.stringify(res.body));
+		assert.equal(res.body.error, "credential-shared-ref");
+		assert.equal(settings.mutateCalls.length, 0);
+		assert.equal(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers["opencode-go"].apiKeyEnv, undefined);
+		const audit = await readAudit(profileDir);
+		assert.ok(audit.some((a) => a.result === "rejected" && a.reasonCode === "credential-shared-ref"));
+		assert.equal(creds.calls.length, 0);
+	});
+});
+
+test("C2b 风险票与严格回读：来源/共享/传输风险变化使票失效；configured 非布尔/未知来源/describe 异常/malformed 不当 ambient 或成功；normalizeApiKey 规则", async () => {
+	// 来源变化 missing→ambient 使票失效（重新确认后可用）
+	const credsRisk = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsRisk, runtime: { allowInsecureSecretWrites: true } }, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(780), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		// 预检后 ambient 环境出现（missing → env），风险从普通替换变为覆盖 ambient
+		credsRisk.store.set("DEEPSEEK_API_KEY", { configured: true, source: "env", writable: true });
+		const stale = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(780), "setKey", { value: "RISK-CHANGE-SECRET" }), pre.body.ticket);
+		assert.equal(stale.status, 403, JSON.stringify(stale.body));
+		assert.equal(stale.body.error, "confirmation-required");
+		assert.equal(credsRisk.calls.length, 0, "风险变化后旧票不得写");
+		const rePre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(781), "setKey", {}));
+		assert.equal(rePre.status, 200, JSON.stringify(rePre.body));
+		assert.ok(rePre.body.riskReasons.includes("credential-ambient-overridden"));
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(781), "setKey", { value: "RISK-CHANGE-SECRET" }), rePre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.overriddenAmbient, true);
+		assert.equal(credsRisk.calls.length, 1);
+		const audit = await readAudit(profileDir);
+		assert.ok(audit.some((a) => a.result === "rejected" && a.reasonCode === "confirmation-required"));
+	});
+	// 共享警告变化（无共享 → 受控共享）使旧票失效
+	const credsShareRisk = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], configEditor: trustedCredentialConfigEditor(), credentials: credsShareRisk }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(782), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		settings.rows.push(webSearchRow());
+		const stale = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(782), "setKey", { value: "SHARE-RISK-SECRET" }), pre.body.ticket);
+		assert.equal(stale.status, 403, JSON.stringify(stale.body));
+		assert.equal(stale.body.error, "confirmation-required");
+		assert.equal(credsShareRisk.calls.length, 0);
+	});
+	// malformed describe（configured 缺失/非布尔）→ GET unknown/不可写；预检 503 credential-state-unknown 且无审计
+	for (const malformed of [
+		{ writable: true },
+		{ configured: "true", writable: true },
+		{ configured: null, writable: true },
+	]) {
+		const creds = fakeCredentials();
+		creds.describe = async () => malformed;
+		await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: creds }, async ({ call, profileDir }) => {
+			const ctx = await modelsContext(call);
+			const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+			assert.equal(deep.key.state, "unknown");
+			assert.equal(deep.key.canSet, false);
+			assert.equal(deep.key.canUnset, false);
+			assert.equal(deep.key.reason, "credential-state-unknown");
+			const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(783), "setKey", {}));
+			assert.equal(pre.status, 503, JSON.stringify(pre.body));
+			assert.equal(pre.body.error, "credential-state-unknown");
+			assert.equal((await readAudit(profileDir)).length, 0);
+		});
+	}
+	// 写后 describe 抛错 / 未知来源：applied + configured null + refreshRequired，不断言 ambient
+	const credsAfterThrow = fakeCredentials();
+	let afterWriteThrow = false;
+	credsAfterThrow.onSet = async () => { afterWriteThrow = true; };
+	const originalDescribe = credsAfterThrow.describe.bind(credsAfterThrow);
+	credsAfterThrow.describe = async (ref) => {
+		if (afterWriteThrow) throw new Error("after failed");
+		return originalDescribe(ref);
+	};
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsAfterThrow }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(784), "setKey", {}));
+		assert.equal(pre.status, 200);
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(784), "setKey", { value: "AFTER-THROW-SECRET" }), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.configured, null);
+		assert.equal(done.body.refreshRequired, true);
+		assert.equal(done.body.fallbackRemaining, undefined);
+		assert.equal(done.raw.includes("AFTER-THROW-SECRET"), false);
+	});
+	const credsAfterUnknownSource = fakeCredentials({ refs: { DEEPSEEK_API_KEY: { configured: true, source: "file", writable: true } }, onUnset: async (ref, store) => { store.set(ref, { configured: true, source: "vault", writable: true }); } });
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsAfterUnknownSource }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(785), "unsetKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(785), "unsetKey", {}), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.configured, null, "未知来源不当作已知已配置");
+		assert.equal(done.body.refreshRequired, true);
+		assert.equal(done.body.fallbackRemaining, undefined, "未知来源不得断言 ambient 回落");
+	});
+	// 映射漂移（写后 apiKeyEnv 被改）→ refreshRequired
+	const credsMapping = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsMapping }, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(786), "setKey", {}));
+		assert.equal(pre.status, 200);
+		credsMapping.onSet = async () => { settings.rows.find((r) => r.ns === "llm-deepseek").value.apiKeyEnv = "OTHER_REF"; };
+		const done = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(786), "setKey", { value: "MAP-DRIFT-SECRET" }), pre.body.ticket);
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.refreshRequired, true);
+		assert.equal(done.body.configured, true);
+	});
+	// 传输风险变化（loopback → 显式 opt-in LAN）使票失效
+	const credsTransport = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsTransport, runtime: { allowInsecureSecretWrites: true } }, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(787), "setKey", {}));
+		assert.equal(pre.status, 200);
+		const stale = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(787), "setKey", { value: "TRANSPORT-RISK-SECRET" }), pre.body.ticket, "strong", { remoteAddress: "192.168.50.20" });
+		assert.equal(stale.status, 403, JSON.stringify(stale.body));
+		assert.equal(stale.body.error, "confirmation-required");
+		assert.equal(credsTransport.calls.length, 0);
+	});
+	// normalizeApiKey：外围空白 trim 后存储
+	const credsNorm = fakeCredentials();
+	let capturedNorm = null;
+	credsNorm.onSet = async (_ref, value) => { capturedNorm = value; };
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsNorm }, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(788), "setKey", {}));
+		assert.equal(pre.status, 200);
+		const good = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(788), "setKey", { value: "  NORMAL-KEY-788  " }), pre.body.ticket);
+		assert.equal(good.status, 200, JSON.stringify(good.body));
+		assert.equal(capturedNorm, "NORMAL-KEY-788", "外围空白对齐 normalizeApiKey trim");
+		const auditRaw = JSON.stringify(await readAudit(profileDir));
+		assert.equal(auditRaw.includes("NORMAL-KEY-788"), false);
+	});
+	// 非法字符/控制/非 ASCII/超长拒绝（校验在票前，带占位票即可；每来源限流 5 次/分钟，本 harness 仅 4 次）
+	const credsNormBad = fakeCredentials();
+	await withHarness({ rows: [keyDeepseekRow(), keyPiAiRow(), agentRow()], credentials: credsNormBad }, async ({ call, profileDir }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		let rid = 789;
+		for (const [name, value] of [
+			["inner-space", "KEY WITH SPACE"],
+			["control", "KEY\u0001CTL\tTAB"],
+			["non-ascii", "KEY-密钥"],
+			["too-long", `K${"A".repeat(4096)}`],
+		]) {
+			const bad = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(rid), "setKey", { value }), "placeholder-ticket");
+			assert.equal(bad.status, 422, `${name}: ${JSON.stringify(bad.body)}`);
+			assert.equal(bad.body.error, "validation", name);
+			assert.equal(bad.body.fieldErrors[0].code, "invalid-value", name);
+			assert.equal(bad.raw.includes("KEY WITH SPACE"), false, name);
+			assert.equal(bad.raw.includes("密钥"), false, name);
+			rid += 1;
+		}
+		assert.equal(credsNormBad.calls.length, 0, "非法密钥值零写");
+		const auditRaw = JSON.stringify(await readAudit(profileDir));
+		assert.equal(auditRaw.includes("KEY WITH SPACE"), false);
+		assert.equal(auditRaw.includes("密钥"), false);
+	});
+});
+
+test("C2b 受控共享：reader 跳过/完整投影下仍以 schema 全量发现共享（不能忽略 schema 发现）", async () => {
+	const credentials = fakeCredentials();
+	const llm = {
+		async listProviders() { return [{ id: "deepseek-official", name: "DeepSeek API" }]; },
+		async listConfigurableProviders() {
+			return [
+				{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
+				{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/v1" },
+				// 该目录项使 web-search-deepseek 进入 dedicatedNamespaces；reader 按设计不投影它，仅 schema 能发现共享。
+				{ provider: "web-search-deepseek", displayName: "Web Search", settingsNs: "web-search-deepseek", settingsPath: [], declared: false },
+			];
+		},
+		async discoverModels() { throw new Error("must not discover"); },
+	};
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow(), webSearchRow(), agentRow()],
+		llm,
+		configEditor: trustedCredentialConfigEditor(),
+		credentials,
+	}, async ({ call }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true);
+		assert.equal(deep.key.sharedBuiltinConsumers, 1);
+		assert.deepEqual(deep.key.sharedBuiltinKinds, ["web-search-deepseek"]);
+		const pre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(765), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		assert.equal(pre.body.sharedBuiltinConsumers, 1);
+		assert.ok(pre.body.riskReasons.includes("shared-builtin-credential"));
+	});
+});
+
+test("C2b 真实 web-search-deepseek Config.toJSON + 默认值（reader 投影不完整）不导致全局只读：DeepSeek 可写带共享警告、pi-ai 可绑定/写", async () => {
+	const credentials = fakeCredentials();
+	await withHarness({
+		rows: [keyDeepseekRow(), keyPiAiRow({ apiKeyEnv: null }), realWebSearchRow(), agentRow()],
+		configEditor: trustedCredentialConfigEditor(),
+		credentials,
+	}, async ({ call, settings }) => {
+		const ctx = await modelsContext(call);
+		const deep = ctx.targets.find((t) => t.providerId === "deepseek-official");
+		assert.equal(deep.key.canSet, true, "真实 web-search 行 reader 不完整时仍按 schema 发现受控共享");
+		assert.equal(deep.key.sharedBuiltinConsumers, 1);
+		assert.deepEqual(deep.key.sharedBuiltinKinds, ["web-search-deepseek"]);
+		const pi = ctx.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(pi.key.canBind, true);
+		assert.equal(pi.key.canSet, false);
+		const deepPre = await keyPreflight(call, modelKeyBody(ctx, deep, REQUEST_ID(772), "setKey", {}));
+		assert.equal(deepPre.status, 200, JSON.stringify(deepPre.body));
+		assert.deepEqual(deepPre.body.riskReasons, ["credential-replaced", "shared-builtin-credential"]);
+		const deepDone = await keyCommit(call, modelKeyBody(ctx, deep, REQUEST_ID(772), "setKey", { value: "REAL-WEB-DEEPSEEK-KEY" }), deepPre.body.ticket);
+		assert.equal(deepDone.status, 200, JSON.stringify(deepDone.body));
+		assert.equal(deepDone.body.configured, true);
+		// pi-ai 缺省 apiKeyEnv：绑定在真实 web-search 行存在（不完整投影）下仍可完成
+		const bindBody = modelProviderEnvelope(ctx, pi, REQUEST_ID(773), 5, "bindCredentialRef", {});
+		const bindPre = await call("/dsh-settings/dedicated/v1/models/prepare", { body: bindBody });
+		assert.equal(bindPre.status, 200, JSON.stringify(bindPre.body));
+		const bindDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...bindBody, ticket: bindPre.body.ticket, confirmation: "strong" } });
+		assert.equal(bindDone.status, 200, JSON.stringify(bindDone.body));
+		assert.equal(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers["opencode-go"].apiKeyEnv, "OPENCODE_GO_API_KEY");
+		const after = await modelsContext(call);
+		const piAfter = after.targets.find((t) => t.providerId === "opencode-go");
+		assert.equal(piAfter.key.canSet, true);
+		assert.equal(piAfter.key.sharedBuiltinConsumers, undefined, "派生 ref 未被 web-search 共享，不应误报共享");
+		const piPre = await keyPreflight(call, modelKeyBody(after, piAfter, REQUEST_ID(774), "setKey", {}));
+		assert.equal(piPre.status, 200, JSON.stringify(piPre.body));
+		const piDone = await keyCommit(call, modelKeyBody(after, piAfter, REQUEST_ID(774), "setKey", { value: "REAL-WEB-OPENCODE-KEY" }), piPre.body.ticket);
+		assert.equal(piDone.status, 200, JSON.stringify(piDone.body));
+		assert.equal(piDone.body.configured, true);
 	});
 });

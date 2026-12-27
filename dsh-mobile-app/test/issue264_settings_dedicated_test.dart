@@ -36,6 +36,7 @@ Map<String, dynamic> _modelsTarget({
   String? deleteReason,
   String providerId = 'deepseek-official',
   String name = 'DeepSeek API',
+  Map<String, dynamic>? key,
 }) => {
   'providerId': providerId,
   'name': name,
@@ -57,7 +58,7 @@ Map<String, dynamic> _modelsTarget({
     'modelIdMaxLength': 120,
     'modelNameMaxLength': 120,
   },
-  'key': {
+  'key': key ?? {
     'state': 'unknown',
     'canSet': false,
     'canUnset': false,
@@ -72,11 +73,13 @@ Map<String, dynamic> _modelsDedicated({
   String flashName = 'DeepSeek Flash',
   List<Map<String, dynamic>>? targets,
   List<Map<String, dynamic>> addTargets = const [],
+  Map<String, dynamic>? credentialWrite,
 }) => {
   'ok': true,
   'protocol': 1,
   'epoch': 'epoch-1',
   'policyVersion': 1,
+  if (credentialWrite != null) 'credentialWrite': credentialWrite,
   'targets':
       targets ??
       [
@@ -291,6 +294,9 @@ class _FakeDedicatedSource
 
   int modelsDedicatedCalls = 0;
   int agentDedicatedCalls = 0;
+  int credentialCalls = 0;
+  final List<Map<String, dynamic>> credentialBodies = [];
+  Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? onCredential;
   int prepareCalls = 0;
   int mutateCalls = 0;
   final List<Map<String, dynamic>> prepareBodies = [];
@@ -573,6 +579,25 @@ class _FakeDedicatedSource
     final custom = onMutate == null ? null : await onMutate!(domain, copy);
     if (custom != null) return custom;
     return _defaultMutate(domain, copy);
+  }
+
+  @override
+  Future<Map<String, dynamic>> writeModelCredential(
+    Map<String, dynamic> body,
+  ) async {
+    credentialCalls += 1;
+    final copy = _copy(body);
+    credentialBodies.add(copy);
+    final custom = onCredential == null ? null : await onCredential!(copy);
+    if (custom != null) return custom;
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'result': 'applied',
+      'configured': true,
+      'effect': 'replaced',
+    };
   }
 }
 
@@ -2820,4 +2845,961 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
     await tester.pumpAndSettle();
   });
+
+Map<String, dynamic> _keyMap({
+  String state = 'missing',
+  bool canSet = true,
+  bool canUnset = false,
+  bool canBind = false,
+  String? reason,
+  String? unsetReason,
+  int sharedBuiltinConsumers = 0,
+  List<String> sharedBuiltinKinds = const [],
+}) => {
+  'state': state,
+  'canSet': canSet,
+  'canUnset': canUnset,
+  if (canBind) 'canBind': canBind,
+  if (reason != null) 'reason': reason,
+  if (unsetReason != null) 'unsetReason': unsetReason,
+  if (sharedBuiltinConsumers > 0) 'sharedBuiltinConsumers': sharedBuiltinConsumers,
+  if (sharedBuiltinConsumers > 0) 'sharedBuiltinKinds': sharedBuiltinKinds,
+};
+
+testWidgets('C2b DeepSeek API Key：输入初始为空/留空不写、只写替换与独立清除确认、每次清空、状态回读', (tester) async {
+  var key = _keyMap(state: 'missing', canSet: true, canUnset: false);
+  final target = _modelsTarget(
+    actions: ['editModels', 'editProvider'],
+    config: c2aConfig(),
+    key: key,
+  );
+  final source = _FakeDedicatedSource(
+    modelsDedicated: _modelsDedicated(
+      targets: [target],
+      credentialWrite: {
+        'available': true,
+        'reason': '',
+        'optedIn': false,
+        'secureTransport': true,
+        'transport': 'loopback',
+      },
+    ),
+  );
+  source.onCredential = (body) async {
+    final action = '${body['action'] ?? ''}';
+    final payload = _asMap(body['payload']);
+    if (body.containsKey('ticket')) {
+      if (action == 'setKey') {
+        expect(payload['value'], 'KEY-SECRET-SENTINEL');
+        key = _keyMap(state: 'configured', canSet: true, canUnset: true, unsetReason: 'credential-not-managed');
+        source.modelsDedicated = _modelsDedicated(targets: [
+          _modelsTarget(actions: ['editModels', 'editProvider'], config: c2aConfig(), key: key),
+        ]);
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'result': 'applied',
+          'configured': true,
+          'effect': 'replaced',
+        };
+      }
+      expect(payload, isEmpty);
+      key = _keyMap(state: 'missing', canSet: true, canUnset: false);
+      source.modelsDedicated = _modelsDedicated(targets: [
+        _modelsTarget(actions: ['editModels', 'editProvider'], config: c2aConfig(), key: key),
+      ]);
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': false,
+        'effect': 'managedRemoved',
+      };
+    }
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'ticket': 'T-KEY-$action',
+      'expiresAt': '2026-01-01T00:00:00.000Z',
+      'requiredConfirmation': 'strong',
+      'confirmationRequired': true,
+      'riskReasons': action == 'setKey' ? ['credential-replaced'] : ['credential-removed'],
+      'action': action,
+      'credential': {
+        'state': action == 'setKey' ? 'missing' : 'configured',
+        'effect': action == 'setKey' ? 'replaced' : 'managedRemoved',
+      },
+    };
+  };
+  await _pumpCenter(tester, source);
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+  await tester.pumpAndSettle();
+  expect(find.byKey(const ValueKey('dsh-provider-key-input')), findsOneWidget);
+  final input = tester.widget<TextField>(
+    find.byKey(const ValueKey('dsh-provider-key-input')),
+  );
+  expect(input.controller!.text, isEmpty, reason: '输入框每次初始为空');
+  expect(input.obscureText, true);
+  final emptySave = tester.widget<FilledButton>(
+    find.byKey(const ValueKey('dsh-provider-key-save')),
+  );
+  expect(emptySave.onPressed, isNull, reason: '留空不写入/保存禁用');
+  await tester.enterText(
+    find.byKey(const ValueKey('dsh-provider-key-input')),
+    'KEY-SECRET-SENTINEL',
+  );
+  await tester.pump();
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(1));
+  final preflight = source.credentialBodies[0];
+  expect(preflight['action'], 'setKey');
+  expect(_asMap(preflight['payload']), isEmpty, reason: '预检不发密钥值');
+  expect(preflight.toString().contains('KEY-SECRET-SENTINEL'), isFalse);
+  expect(find.text('确认替换模型 API Key'), findsOneWidget);
+  expect(
+    find.textContaining('只写替换、不回显、不保存到本机'),
+    findsOneWidget,
+  );
+  // 取消不写入；密钥输入已清空（每次为空）
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(1));
+  expect(
+    tester
+        .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+        .controller!
+        .text,
+    isEmpty,
+    reason: '取消后输入仍为空（每次重新输入）',
+  );
+  await tester.enterText(
+    find.byKey(const ValueKey('dsh-provider-key-input')),
+    'KEY-SECRET-SENTINEL',
+  );
+  await tester.pump();
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(3));
+  final commit = source.credentialBodies[2];
+  expect(commit['action'], 'setKey');
+  expect(_asMap(commit['payload']), {'value': 'KEY-SECRET-SENTINEL'});
+  expect(commit['confirmation'], 'strong');
+  expect(commit['ticket'], 'T-KEY-setKey');
+  expect(commit.toString().contains('DEEPSEEK_API_KEY'), isFalse);
+  expect(
+    tester
+        .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+        .controller!
+        .text,
+    isEmpty,
+    reason: '提交后立即清空输入',
+  );
+  expect(find.textContaining('API Key 已替换'), findsOneWidget);
+  expect(find.textContaining('密钥状态：已设置'), findsOneWidget);
+  expect(find.byKey(const ValueKey('dsh-provider-key-clear')), findsOneWidget);
+  // 独立清除确认
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-clear')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(4));
+  expect(source.credentialBodies[3]['action'], 'unsetKey');
+  expect(_asMap(source.credentialBodies[3]['payload']), isEmpty);
+  expect(find.text('确认清除模型 API Key'), findsOneWidget);
+  expect(
+    find.textContaining('环境/项目环境中的 ambient 凭据不受影响'),
+    findsOneWidget,
+  );
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(5));
+  expect(source.credentialBodies[4]['action'], 'unsetKey');
+  expect(_asMap(source.credentialBodies[4]['payload']), isEmpty);
+  expect(find.textContaining('受管 API Key 已清除'), findsOneWidget);
+  expect(find.textContaining('密钥状态：未设置'), findsOneWidget);
+  expect(tester.takeException(), isNull);
+});
+
+testWidgets('C2b 风险 opt-in 横幅与确认文案；只读原因（共享引用/自定义 ref）不显示输入与写按钮', (tester) async {
+  final target = _modelsTarget(
+    actions: ['editModels', 'editProvider'],
+    config: c2aConfig(),
+    key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+  );
+  final source = _FakeDedicatedSource(
+    modelsDedicated: _modelsDedicated(
+      targets: [target],
+      credentialWrite: {
+        'available': true,
+        'reason': '',
+        'optedIn': true,
+        'secureTransport': false,
+        'transport': 'insecure-opt-in',
+      },
+    ),
+  );
+  source.onCredential = (body) async => {
+    'ok': true,
+    'protocol': 1,
+    'requestId': body['requestId'],
+    'ticket': 'T-RISK',
+    'expiresAt': '2026-01-01T00:00:00.000Z',
+    'requiredConfirmation': 'strong',
+    'confirmationRequired': true,
+    'riskReasons': ['credential-replaced', 'insecure-transport'],
+    'action': 'setKey',
+    'credential': {'state': 'missing', 'effect': 'replaced'},
+  };
+  await _pumpCenter(tester, source);
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+  await tester.pumpAndSettle();
+  expect(find.byKey(const ValueKey('dsh-provider-key-insecure-banner')), findsOneWidget);
+  expect(find.textContaining('风险提示：当前为 LAN 明文连接'), findsOneWidget);
+  await tester.enterText(
+    find.byKey(const ValueKey('dsh-provider-key-input')),
+    'RISK-SECRET-1',
+  );
+  await tester.pump();
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+  await tester.pumpAndSettle();
+  expect(find.textContaining('不安全传输（LAN 明文 opt-in）'), findsOneWidget);
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+  await tester.pumpAndSettle();
+  expect(source.credentialBodies, hasLength(1), reason: '取消后未提交密钥');
+  expect(source.credentialBodies.toString().contains('RISK-SECRET-1'), isFalse);
+  // 只读共享引用
+  final readonly = _FakeDedicatedSource(
+    modelsDedicated: _modelsDedicated(
+      targets: [
+        _modelsTarget(
+          actions: ['editModels', 'editProvider'],
+          config: c2aConfig(),
+          key: _keyMap(
+            state: 'unknown',
+            canSet: false,
+            canUnset: false,
+            reason: 'credential-shared-ref',
+          ),
+        ),
+      ],
+    ),
+  );
+  await _pumpCenter(tester, readonly);
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+  await tester.pumpAndSettle();
+  expect(find.byKey(const ValueKey('dsh-provider-key-input')), findsNothing);
+  expect(find.byKey(const ValueKey('dsh-provider-key-save')), findsNothing);
+  expect(find.byKey(const ValueKey('dsh-provider-key-clear')), findsNothing);
+  expect(
+    find.textContaining('仍被其它配置/功能共享；为避免影响其它用途，拒绝写入或清除'),
+    findsOneWidget,
+  );
+  expect(tester.takeException(), isNull);
+});
+
+testWidgets('C2b 缺省 apiKeyEnv 绑定流：先配置 CAS 绑定（独立确认，无密钥），成功后显示输入；绑定未知不写 key', (tester) async {
+  var bound = false;
+  final missingTarget = _modelsTarget(
+    actions: ['editModels', 'editProvider', 'bindCredentialRef'],
+    config: c2aConfig(),
+    key: _keyMap(
+      state: 'unknown',
+      canSet: false,
+      canUnset: false,
+      canBind: true,
+      reason: 'credential-ref-missing',
+    ),
+  );
+  final boundTarget = _modelsTarget(
+    actions: ['editModels', 'editProvider'],
+    config: c2aConfig(),
+    key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+  );
+  final source = _FakeDedicatedSource(
+    modelsDedicated: _modelsDedicated(
+      targets: [missingTarget],
+      credentialWrite: {
+        'available': true,
+        'reason': '',
+        'optedIn': false,
+        'secureTransport': true,
+        'transport': 'loopback',
+      },
+    ),
+  );
+  source.onPrepare = (domain, body) async {
+    if ('${body['action'] ?? ''}' != 'bindCredentialRef') return null;
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'ticket': 'T-BIND',
+      'expiresAt': '2026-01-01T00:00:00.000Z',
+      'requiredConfirmation': 'strong',
+      'confirmationRequired': true,
+      'riskReasons': ['credential-ref-bound', 'strong-confirmation'],
+      'diff': [
+        {
+          'kind': 'bind-credential-ref',
+          'provider': 'deepseek-official',
+          'effect': 'derived',
+          'sharedBuiltinConsumers': 1,
+          'sharedBuiltinKinds': ['web-search-deepseek'],
+        },
+      ],
+      'revision': 3,
+    };
+  };
+  source.onMutate = (domain, body) async {
+    if ('${body['action'] ?? ''}' != 'bindCredentialRef') return null;
+    bound = true;
+    source.modelsDedicated = _modelsDedicated(
+      targets: [boundTarget],
+      credentialWrite: {
+        'available': true,
+        'reason': '',
+        'optedIn': false,
+        'secureTransport': true,
+        'transport': 'loopback',
+      },
+    );
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'result': 'applied',
+      'revision': 4,
+    };
+  };
+  await _pumpCenter(tester, source);
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+  await tester.pumpAndSettle();
+  expect(find.byKey(const ValueKey('dsh-provider-key-input')), findsNothing);
+  expect(find.byKey(const ValueKey('dsh-provider-key-bind')), findsOneWidget);
+  expect(find.textContaining('尚未绑定凭据引用'), findsOneWidget);
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-bind')));
+  await tester.pumpAndSettle();
+  expect(source.prepareBodies, hasLength(1));
+  expect(source.prepareBodies[0]['action'], 'bindCredentialRef');
+  expect(_asMap(source.prepareBodies[0]['payload']), isEmpty);
+  expect(find.text('确认绑定凭据引用'), findsOneWidget);
+  expect(
+    tester
+        .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+        .data,
+    contains('此密钥被 1 个内置功能共用（DeepSeek 网页搜索）'),
+  );
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+  await tester.pumpAndSettle();
+  expect(source.mutateBodies, hasLength(1));
+  expect(source.mutateBodies[0]['action'], 'bindCredentialRef');
+  expect(source.mutateBodies[0]['confirmation'], 'strong');
+  expect(source.credentialCalls, 0, reason: '绑定阶段不写 key');
+  expect(bound, true);
+  expect(find.textContaining('尚未写入 API Key'), findsOneWidget);
+  expect(find.byKey(const ValueKey('dsh-provider-key-input')), findsOneWidget);
+  expect(
+    tester
+        .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+        .controller!
+        .text,
+    isEmpty,
+  );
+
+  // 绑定结果未知：不显示输入、不写 key、不自动重试
+  final unknownSource = _FakeDedicatedSource(
+    modelsDedicated: _modelsDedicated(
+      targets: [missingTarget],
+      credentialWrite: {
+        'available': true,
+        'reason': '',
+        'optedIn': false,
+        'secureTransport': true,
+        'transport': 'loopback',
+      },
+    ),
+  );
+  unknownSource.onPrepare = (domain, body) async {
+    if ('${body['action'] ?? ''}' != 'bindCredentialRef') return null;
+    return {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'ticket': 'T-BIND-U',
+      'expiresAt': '2026-01-01T00:00:00.000Z',
+      'requiredConfirmation': 'strong',
+      'confirmationRequired': true,
+      'riskReasons': ['credential-ref-bound', 'strong-confirmation'],
+      'diff': [
+        {'kind': 'bind-credential-ref', 'provider': 'deepseek-official', 'effect': 'derived'},
+      ],
+      'revision': 3,
+    };
+  };
+  unknownSource.onMutate = (domain, body) async {
+    if ('${body['action'] ?? ''}' != 'bindCredentialRef') return null;
+    throw ApiException('outcome-unknown', status: 503, code: 'outcome-unknown', body: {
+      'ok': false,
+      'error': 'outcome-unknown',
+      'result': 'unknown',
+    });
+  };
+  await _pumpCenter(tester, unknownSource);
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-provider-key-bind')));
+  await tester.pumpAndSettle();
+  await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+  await tester.pumpAndSettle();
+  expect(unknownSource.credentialCalls, 0);
+  expect(unknownSource.mutateCalls, 1);
+  expect(find.textContaining('配置可能已保存，但不会自动重试，也不会继续写入密钥'), findsOneWidget);
+  expect(find.byKey(const ValueKey('dsh-provider-key-input')), findsNothing);
+  final bindButton = tester.widget<OutlinedButton>(
+    find.byKey(const ValueKey('dsh-provider-key-bind')),
+  );
+  expect(bindButton.onPressed, isNull, reason: '绑定未知后冻结');
+  expect(tester.takeException(), isNull);
+});
+
+testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、冻结不自动重试、保留提示', (tester) async {
+  Future<void> runUnknown({
+    required bool useHttp200,
+  }) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    source.onCredential = (body) async {
+      if (!_asMap(body['payload']).containsKey('value')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-UNK',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced'],
+          'action': 'setKey',
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      if (useHttp200) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'result': 'pending',
+          'configured': true,
+          'effect': 'replaced',
+        };
+      }
+      throw ApiException('outcome-unknown', status: 503, code: 'outcome-unknown', body: {
+        'ok': false,
+        'error': 'outcome-unknown',
+        'result': 'unknown',
+      });
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-key-input')),
+      'UNKNOWN-KEY-SENTINEL',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.credentialCalls, 2);
+    expect(source.credentialBodies[1]['payload'], {'value': 'UNKNOWN-KEY-SENTINEL'});
+    expect(find.textContaining('未确认'), findsOneWidget);
+    expect(find.textContaining('不会自动重试'), findsOneWidget);
+    expect(find.textContaining('已设置'), findsNothing, reason: '未知不得显示写入成功');
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+    final input = tester.widget<TextField>(
+      find.byKey(const ValueKey('dsh-provider-key-input')),
+    );
+    expect(input.enabled, false, reason: '未知后冻结输入');
+    final save = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-provider-key-save')),
+    );
+    expect(save.onPressed, isNull);
+    final callsBefore = source.credentialCalls;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(source.credentialCalls, callsBefore, reason: '不得自动重试');
+    expect(tester.takeException(), isNull);
+  }
+
+  await runUnknown(useHttp200: false);
+  await runUnknown(useHttp200: true);
+});
+
+
+  testWidgets('C2b 英文/320dp/2.0x/深色：API Key 卡片、风险横幅、替换/清除确认弹层无溢出', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(
+        state: 'configured',
+        canSet: true,
+        canUnset: true,
+        unsetReason: 'credential-not-managed',
+        sharedBuiltinConsumers: 1,
+        sharedBuiltinKinds: const ['web-search-deepseek'],
+      ),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': true,
+          'secureTransport': false,
+          'transport': 'insecure-opt-in',
+        },
+      ),
+    );
+    source.onCredential = (body) async => {
+      'ok': true,
+      'protocol': 1,
+      'requestId': body['requestId'],
+      'ticket': 'T-KEY-EN',
+      'expiresAt': '2026-01-01T00:00:00.000Z',
+      'requiredConfirmation': 'strong',
+      'confirmationRequired': true,
+      'riskReasons': ['credential-replaced', 'credential-ambient-overridden', 'shared-builtin-credential', 'insecure-transport'],
+      'action': body['action'],
+      'sharedBuiltinConsumers': 1,
+      'sharedBuiltinKinds': ['web-search-deepseek'],
+      'credential': {'state': 'configured', 'effect': 'replaced'},
+    };
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      store: store,
+    );
+    await tester.pumpAndSettle();
+    final modelsList = find.byKey(
+      const PageStorageKey<String>('dsh-settings-models'),
+    );
+    final providerRow = find.byKey(const ValueKey('dsh-models-provider-deepseek-official'));
+    await tester.dragUntilVisible(providerRow, modelsList, const Offset(0, -160), maxIteration: 80);
+    await tester.pumpAndSettle();
+    await tester.tap(providerRow);
+    await tester.pumpAndSettle();
+    final detailScroll = find.byType(ListView).last;
+    final keyInput = find.byKey(const ValueKey('dsh-provider-key-input'));
+    await tester.dragUntilVisible(keyInput, detailScroll, const Offset(0, -180), maxIteration: 80);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Key state: Configured'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-provider-key-insecure-banner')), findsOneWidget);
+    expect(find.textContaining('Risk: this is a plain LAN connection'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-provider-key-shared-warning')), findsOneWidget);
+    expect(
+      find.textContaining('this key is shared by 1 built-in feature(s) (DeepSeek web search)'),
+      findsOneWidget,
+    );
+    expect(
+      tester.widget<TextField>(keyInput).controller!.text,
+      isEmpty,
+      reason: '英文/窄屏输入框初始为空',
+    );
+    final emptySave = tester.widget<FilledButton>(
+      find.byKey(const ValueKey('dsh-provider-key-save')),
+    );
+    expect(emptySave.onPressed, isNull);
+    await tester.enterText(keyInput, 'EN-KEY-SECRET');
+    await tester.pump();
+    final saveButton = find.byKey(const ValueKey('dsh-provider-key-save'));
+    await tester.dragUntilVisible(saveButton, detailScroll, const Offset(0, -120), maxIteration: 40);
+    await tester.pumpAndSettle();
+    await tester.tap(saveButton);
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm replacing the model API key'), findsOneWidget);
+    expect(find.textContaining('explicitly opted-in insecure LAN transport'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('changing or clearing it will affect all of them'),
+    );
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('An ambient environment/project credential is currently in effect'),
+    );
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    await tester.dragUntilVisible(
+      find.byKey(const ValueKey('dsh-provider-key-clear')),
+      detailScroll,
+      const Offset(0, -160),
+      maxIteration: 80,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-clear')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm clearing the model API key'), findsOneWidget);
+    expect(find.textContaining('Ambient environment/project credentials are unaffected'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('模型'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C2b 共享内置警告/确认；refreshRequired 成功不显示已设置；403 业务码优先；invalid-value 仅密钥上下文', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(
+        state: 'missing',
+        canSet: true,
+        canUnset: false,
+        sharedBuiltinConsumers: 1,
+        sharedBuiltinKinds: const ['web-search-deepseek'],
+      ),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    var writes = 0;
+    source.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-SHARE',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced', 'shared-builtin-credential'],
+          'action': body['action'],
+          'sharedBuiltinConsumers': 1,
+          'sharedBuiltinKinds': ['web-search-deepseek'],
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      writes += 1;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'replaced',
+        'sharedBuiltinConsumers': 1,
+        'sharedBuiltinKinds': ['web-search-deepseek'],
+        'refreshRequired': true,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-provider-key-shared-warning')), findsOneWidget);
+    expect(
+      find.textContaining('此密钥被 1 个内置功能共用（DeepSeek 网页搜索）'),
+      findsOneWidget,
+    );
+    await tester.enterText(
+      find.byKey(const ValueKey('dsh-provider-key-input')),
+      'SHARED-APP-KEY',
+    );
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认替换模型 API Key'), findsOneWidget);
+    expect(
+      tester
+          .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+          .data,
+      contains('修改或清除将影响全部这些功能'),
+    );
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(writes, 1);
+    expect(
+      find.textContaining('密钥操作已提交并可能已生效，但电脑端状态需刷新核对，当前生效状态未知'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('API Key 已替换（已设置）'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+
+    // 403 业务码先于无权限兜底；invalid-value 仅密钥上下文显示密钥值无效
+    final target2 = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final source2 = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target2],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    var phase = 0;
+    source2.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-PHASE-$phase',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced'],
+          'action': 'setKey',
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      phase += 1;
+      if (phase == 1) {
+        throw ApiException('credential-shared-ref', status: 403, code: 'credential-shared-ref', body: {
+          'ok': false,
+          'error': 'credential-shared-ref',
+        });
+      }
+      throw ApiException('validation', status: 422, code: 'validation', body: {
+        'ok': false,
+        'error': 'validation',
+        'fieldErrors': [
+          {'field': 'key', 'code': 'invalid-value'},
+        ],
+      });
+    };
+    await _pumpCenter(tester, source2);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-403-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('该凭据引用仍被其它配置/功能共享；为避免影响其它用途，拒绝写入或清除'), findsOneWidget);
+    expect(find.textContaining('当前连接无权执行此修改'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+    await tester.pump(const Duration(milliseconds: 100));
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-VALUE-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('密钥值无效：仅允许可见 ASCII 字符'), findsOneWidget);
+    expect(find.textContaining('输入内容不符合要求'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .controller!
+          .text,
+      isEmpty,
+    );
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C2b ambient 覆盖确认说明；成功响应 action→effect 不符按未确认未知冻结', (tester) async {
+    final target = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [target],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    source.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-AMBIENT',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced', 'credential-ambient-overridden'],
+          'action': 'setKey',
+          'credential': {'state': 'configured', 'effect': 'replaced'},
+        };
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'replaced',
+        'overriddenAmbient': true,
+      };
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'AMBIENT-NEW-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认替换模型 API Key'), findsOneWidget);
+    final ambientDialog = tester
+        .widget<Text>(find.byKey(const ValueKey('dsh-dedicated-confirm-message')))
+        .data;
+    expect(ambientDialog, contains('当前已有环境/项目环境（ambient）凭据生效'));
+    expect(ambientDialog, contains('覆盖该 ambient 来源'));
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('已覆盖 ambient 来源'), findsOneWidget);
+
+    // 成功响应 effect 与 action 不匹配（setKey 却 managedRemoved）→ 未确认冻结，不显示成功
+    final badTarget = _modelsTarget(
+      actions: ['editModels', 'editProvider'],
+      config: c2aConfig(),
+      key: _keyMap(state: 'missing', canSet: true, canUnset: false),
+    );
+    final badSource = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(
+        targets: [badTarget],
+        credentialWrite: {
+          'available': true,
+          'reason': '',
+          'optedIn': false,
+          'secureTransport': true,
+          'transport': 'loopback',
+        },
+      ),
+    );
+    badSource.onCredential = (body) async {
+      if (!body.containsKey('ticket')) {
+        return {
+          'ok': true,
+          'protocol': 1,
+          'requestId': body['requestId'],
+          'ticket': 'T-BAD-EFFECT',
+          'expiresAt': '2026-01-01T00:00:00.000Z',
+          'requiredConfirmation': 'strong',
+          'confirmationRequired': true,
+          'riskReasons': ['credential-replaced'],
+          'action': 'setKey',
+          'credential': {'state': 'missing', 'effect': 'replaced'},
+        };
+      }
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'result': 'applied',
+        'configured': true,
+        'effect': 'managedRemoved',
+      };
+    };
+    await _pumpCenter(tester, badSource);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-provider-deepseek-official')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-provider-key-input')), 'BAD-EFFECT-KEY');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-provider-key-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('操作结果未确认（未知/非 applied）'), findsOneWidget);
+    expect(find.textContaining('API Key 已替换（已设置）'), findsNothing);
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const ValueKey('dsh-provider-key-input')))
+          .enabled,
+      false,
+      reason: 'effect 不符按未知冻结',
+    );
+    final badCalls = badSource.credentialCalls;
+    await tester.pump(const Duration(seconds: 1));
+    await tester.pumpAndSettle();
+    expect(badSource.credentialCalls, badCalls, reason: '不自动重试');
+    expect(tester.takeException(), isNull);
+  });
+
 }
