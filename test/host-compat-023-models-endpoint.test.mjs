@@ -17,6 +17,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createFakeGateway } from "./lib/fake-gateway.mjs";
+import hostEndpoints from "./fixtures/host-endpoints.json" with { type: "json" };
 
 const CONFIG = {
 	path: "/m",
@@ -187,6 +188,20 @@ function harness({ endpoints = {}, withAgent = true } = {}) {
 		dispose,
 	};
 }
+
+test("#260 0.4.0-rc.1：无 session/page 和 session/search 仍能列会话和读取模型目录", async () => {
+	const endpoints = Object.fromEntries(hostEndpoints["0.4.0-rc.1"].map(name => [name, {}]));
+	endpoints["models/catalog"] = modelsDir();
+	const h = harness({ endpoints });
+	try {
+		const sessions = await request(h.route, "/m/api/sessions");
+		assert.equal(sessions.status, 200);
+		const catalog = await h.catalog();
+		assert.ok(catalog.body.models.some(model => model.id === "deepseek-flash"));
+		assert.equal(h.countOf("session/page"), 0);
+		assert.equal(h.countOf("session/search"), 0);
+	} finally { h.dispose?.(); }
+});
 
 // ── 案例 1：alpha.4 形状（只有新名 models/catalog）───────────────────────────
 test("#211 alpha.4 形状：只导出 models/catalog 时目录/建会话/诊断全部走新名", async () => {

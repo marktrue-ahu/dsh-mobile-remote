@@ -6,7 +6,7 @@
  * 而 canary 在无浏览器的隔离容器里无法调用模型目录（进程内 Peer 缺失，见
  * `tools/gates/host-canary/smoke.mjs` 的 session-gated 说明），所以真正的回归护栏必须离线可跑。
  *
- * 夹具 `test/fixtures/host-endpoints.json` 是三代宿主 `dsh-api-remotes` 端点描述符表的
+ * 夹具 `test/fixtures/host-endpoints.json` 是各代宿主 `dsh-api-remotes` 端点描述符表的
  * **端点名全集**（从 npm tarball 的 `lib/client.js` 抽取；条数与 issue #211 记录一致：
  * 158 / 167 / 168）。断言口径：插件声明的**每个候选序列**在**每一代受支持宿主**里
  * 至少要有一个端点存在——否则该功能在那一代必然 `gateway/invocation-unavailable`。
@@ -25,7 +25,7 @@ const fixture = JSON.parse(await readFile(new URL("./fixtures/host-endpoints.jso
 const docs = await readFile(new URL("../docs/09-compatibility.md", import.meta.url), "utf8");
 
 /** 受支持宿主代际（与 docs/09-compatibility.md 的声明式范围一致）。 */
-const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4", "0.3.0-rc.1"];
+const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4", "0.3.0-rc.1", "0.4.0-alpha.1", "0.4.0-rc.1"];
 /**
  * 只存在于 **0.2.2-rc.1 及更早**的 subagents 端点（`listChildren`/`interruptByParent` 代际）。
  * 它们本来就不在 rc.5+ 的端点表里：新版走 `subagents/interruptByUser`（由
@@ -34,9 +34,9 @@ const SUPPORTED = ["0.2.2-rc.5", "0.2.3-alpha.3", "0.2.3-alpha.4", "0.3.0-rc.1"]
  */
 const LEGACY_PRE_RC2_METHODS = new Set(["subagent.list", "subagent.interrupt"]);
 /** 端点表条数（issue #211 事实表；夹具过期时这里会红）。 */
-const EXPECTED_COUNTS = { "0.2.2-rc.5": 158, "0.2.3-alpha.3": 167, "0.2.3-alpha.4": 168, "0.3.0-rc.1": 170 };
+const EXPECTED_COUNTS = { "0.2.2-rc.5": 158, "0.2.3-alpha.3": 167, "0.2.3-alpha.4": 168, "0.3.0-rc.1": 170, "0.4.0-alpha.1": 175, "0.4.0-rc.1": 175 };
 
-test("#211 端点夹具：三代宿主端点条数与本 issue 记录一致，且与文档支持矩阵同步", () => {
+test("#211 端点夹具：各代宿主端点条数与记录一致，且与文档支持矩阵同步", () => {
 	assert.deepEqual(Object.keys(fixture).sort(), [...SUPPORTED].sort());
 	for (const version of SUPPORTED) {
 		assert.equal(fixture[version].length, EXPECTED_COUNTS[version], `${version} 端点条数变化 → 夹具过期，需按文件头方法重新生成`);
