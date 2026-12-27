@@ -857,20 +857,32 @@ class _DshSettingsCenterScreenState extends State<DshSettingsCenterScreen> {
           onOpenPermission: _openPermissionFromGeneral,
         ),
       DshSettingsSection.models => _ModelsSection(source: _source, store: widget.store),
-      DshSettingsSection.agentPresets => _AgentPresetsSection(source: _source, store: widget.store, permissionKey: _permissionCardKey),
+      DshSettingsSection.agentPresets => _AgentPresetsSection(
+          source: _source,
+          store: widget.store,
+          permissionKey: _permissionCardKey,
+          onPermissionCardBuilt: _onPermissionCardBuilt,
+        ),
       DshSettingsSection.remote => _RemoteSection(source: _source),
     };
   }
 
   final GlobalKey _permissionCardKey = GlobalKey();
+  bool _pendingPermissionScroll = false;
 
   void _openPermissionFromGeneral() {
+    _pendingPermissionScroll = true;
     _select(DshSettingsSection.agentPresets);
+  }
+
+  void _onPermissionCardBuilt() {
+    if (!_pendingPermissionScroll) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_pendingPermissionScroll) return;
       final ctx = _permissionCardKey.currentContext;
-      if (ctx != null) {
-        Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 200), alignment: 0.12);
-      }
+      if (ctx == null) return; // 页面/数据尚未就绪；后续构建再触发
+      _pendingPermissionScroll = false;
+      Scrollable.ensureVisible(ctx, duration: const Duration(milliseconds: 250), alignment: 0.12);
     });
   }
 
@@ -1372,6 +1384,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
   Map<String, Map<String, dynamic>> _writeTargets = const {};
   String? _writeEpoch;
   int? _writePolicyVersion;
+  String? _writeErrorKind;
 
   @override
   void initState() {
@@ -1386,11 +1399,13 @@ class _GeneralSectionState extends State<_GeneralSection> {
       _staleKind = null;
     });
     Map<String, dynamic>? official;
+    String? writeErrorKind;
     if (widget.source is DshSettingsDedicatedSource) {
       try {
         official = await (widget.source as DshSettingsDedicatedSource).fetchDedicatedOfficialCards();
-      } catch (_) {
+      } catch (e) {
         official = null;
+        writeErrorKind = _dshErrorKind(e);
       }
     }
     Map<String, Map<String, dynamic>> targets = const {};
@@ -1421,6 +1436,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
         _writeTargets = targets;
         _writeEpoch = epoch;
         _writePolicyVersion = policy;
+        _writeErrorKind = writeErrorKind;
       });
     } catch (e) {
       if (!mounted) return;
@@ -1430,6 +1446,7 @@ class _GeneralSectionState extends State<_GeneralSection> {
         _writeTargets = targets;
         _writeEpoch = epoch;
         _writePolicyVersion = policy;
+        _writeErrorKind = writeErrorKind;
         if (_data == null || _dshClearsSnapshot(kind)) {
           _data = null;
           _errorKind = kind;
@@ -1477,6 +1494,22 @@ class _GeneralSectionState extends State<_GeneralSection> {
     );
     if (!mounted) return;
     if (changed == true) await _load();
+  }
+
+  String _generalWriteUnavailableText() {
+    if (_writeErrorKind == 'auth') {
+      return L10n.t('专用写入鉴权失败（401），请重新扫码连接后再试', 'Dedicated write authentication failed (401); reconnect from the QR code and try again');
+    }
+    if (_writeErrorKind == 'forbidden') {
+      return L10n.t('当前连接无权使用专用写入（403），请检查权限', 'This connection cannot use dedicated writes (403); check permissions');
+    }
+    if (_writeErrorKind == 'unsupported') {
+      return L10n.t('当前电脑版本不支持在手机上修改这些通用设置', 'This DSH version does not support changing these general settings on the phone');
+    }
+    if (_writeErrorKind != null) {
+      return L10n.t('读取专用写入目标失败，当前保持只读', 'Failed to read dedicated write targets; staying read-only');
+    }
+    return '';
   }
 
   String _generalReasonText(String code) => switch (code) {
@@ -1559,6 +1592,14 @@ class _GeneralSectionState extends State<_GeneralSection> {
               key: const ValueKey('dsh-general-stale'),
               text: _dshStaleText(_staleKind!),
               icon: Icons.cloud_off_outlined,
+            ),
+          ],
+          if (_writeErrorKind != null) ...[
+            const SizedBox(height: 8),
+            _CenterBanner(
+              key: const ValueKey('dsh-general-write-error'),
+              text: _generalWriteUnavailableText(),
+              icon: Icons.lock_outline,
             ),
           ],
           const SizedBox(height: 10),
@@ -1664,12 +1705,17 @@ class _GeneralSectionState extends State<_GeneralSection> {
     final target = _writeTargetForRow(id);
     final writable = available && _writeTargetReady(target);
     final reason = '${target?['reason'] ?? ''}';
+    final unavailable = _writeErrorKind != null && (id == 'code-work-view' || id == 'session-log-upload')
+        ? _generalWriteUnavailableText()
+        : '';
     final subtitle = available
         ? (writable
             ? '$value'
-            : reason.isEmpty
-                ? '$value'
-                : '$value · ${_generalReasonText(reason)}')
+            : reason.isNotEmpty
+                ? '$value · ${_generalReasonText(reason)}'
+                : unavailable.isNotEmpty
+                    ? '$value · $unavailable'
+                    : '$value')
         : status == 'desktop-only'
             ? L10n.t('请在电脑端查看或修改', 'View or change this on the computer')
             : L10n.t('当前不可用', 'Unavailable now');
@@ -5378,37 +5424,48 @@ class _GeneralBoolEditSheetState extends State<_GeneralBoolEditSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(widget.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
-          const SizedBox(height: 8),
-          if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
-          if (_notice != null) _DedicatedMessageBanner(text: _notice!),
-          SwitchListTile(
-            key: const ValueKey('dsh-general-edit-switch'),
-            contentPadding: EdgeInsets.zero,
-            title: Text(L10n.t('启用', 'Enabled')),
-            value: _value,
-            onChanged: (_busy || _unknown || !canWrite) ? null : (value) => setState(() => _value = value),
-          ),
-          if (!canWrite && reason.isNotEmpty)
-            Text(
-              L10n.t('当前只读：$reason', 'Read-only: $reason'),
-              style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+          Flexible(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(widget.title, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 8),
+                  if (_error != null) _DedicatedMessageBanner(text: _error!, error: true),
+                  if (_notice != null) _DedicatedMessageBanner(text: _notice!),
+                  SwitchListTile(
+                    key: const ValueKey('dsh-general-edit-switch'),
+                    contentPadding: EdgeInsets.zero,
+                    title: Text(L10n.t('启用', 'Enabled')),
+                    value: _value,
+                    onChanged: (_busy || _unknown || !canWrite) ? null : (value) => setState(() => _value = value),
+                  ),
+                  if (!canWrite && reason.isNotEmpty)
+                    Text(
+                      L10n.t('当前只读：$reason', 'Read-only: $reason'),
+                      style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                    ),
+                  const SizedBox(height: 8),
+                  Text(
+                    L10n.t('保存前会显示差异并强确认；结果未知时冻结开关与保存、保留当前草稿显示但不提交、不自动重试。', 'A diff and strong confirmation are shown before saving; unknown outcomes freeze the switch and save, keep the current draft visible without committing, and never retry automatically.'),
+                    style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                  ),
+                ],
+              ),
             ),
-          const SizedBox(height: 8),
-          Text(
-            L10n.t('保存前会显示差异并强确认；结果未知时冻结保存，不自动重试。', 'A diff and strong confirmation are shown before saving; unknown outcomes freeze saving and never retry automatically.'),
-            style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
           ),
-          const SizedBox(height: 12),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.end,
+          const SizedBox(height: 8),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 8,
+            runSpacing: 6,
             children: [
               TextButton(
                 key: const ValueKey('dsh-general-edit-cancel'),
                 onPressed: _busy ? null : () => Navigator.of(context).pop(false),
                 child: Text(L10n.t('取消', 'Cancel')),
               ),
-              const SizedBox(width: 8),
               FilledButton(
                 key: const ValueKey('dsh-general-edit-save'),
                 onPressed: (_busy || _unknown || !canWrite || _value == (_target['value'] == true)) ? null : _save,
@@ -5426,7 +5483,8 @@ class _AgentPresetsSection extends StatefulWidget {
   final DshSettingsCenterDataSource source;
   final AppStore store;
   final GlobalKey? permissionKey;
-  const _AgentPresetsSection({required this.source, required this.store, this.permissionKey});
+  final VoidCallback? onPermissionCardBuilt;
+  const _AgentPresetsSection({required this.source, required this.store, this.permissionKey, this.onPermissionCardBuilt});
   @override
   State<_AgentPresetsSection> createState() => _AgentPresetsSectionState();
 }
@@ -6125,7 +6183,15 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
                 ),
               ),
             ),
-          if (permissionVisible) _buildPermissionCard(context, permissionTarget),
+          if (permissionVisible) ...[
+            if (widget.onPermissionCardBuilt != null)
+              Builder(builder: (innerContext) {
+                WidgetsBinding.instance.addPostFrameCallback((_) => widget.onPermissionCardBuilt?.call());
+                return _buildPermissionCard(innerContext, permissionTarget);
+              })
+            else
+              _buildPermissionCard(context, permissionTarget),
+          ],
           if (_data == null && _errorKind != null)
             const SizedBox.shrink()
           else if (!available) ...[

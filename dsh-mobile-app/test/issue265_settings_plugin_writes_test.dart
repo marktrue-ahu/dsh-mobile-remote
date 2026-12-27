@@ -834,7 +834,7 @@ void main() {
           'targetId': 'tgt-bash-to-11',
           'revision': 11,
           'actions': ['setOfficialCardField'],
-          'limits': {'min': 1, 'max': 2147483647},
+          'limits': {'min': 1, 'max': 2147483647, 'allowFloat': true},
         },
         {
           'cardId': 'shell',
@@ -848,7 +848,7 @@ void main() {
           'targetId': 'tgt-bash-out-11',
           'revision': 11,
           'actions': ['setOfficialCardField'],
-          'limits': {'min': 1, 'max': 2147483647},
+          'limits': {'min': 1, 'max': 2147483647, 'allowFloat': true},
         },
         {
           'cardId': 'shell',
@@ -960,6 +960,7 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
     await tester.pumpAndSettle();
     expect(find.text('Confirm official plugin field change'), findsOneWidget);
+    expect(find.textContaining('maxTimeoutMs'), findsWidgets, reason: 'timeout confirm 提示 clamp 有效上限');
     await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
     await tester.pumpAndSettle();
     expect(prepares, hasLength(1));
@@ -967,6 +968,21 @@ void main() {
     expect(prepares.single['expectedRevision'], 11);
     expect(prepares.single['payload'], {'value': 90000});
     expect(mutates.single['confirmation'], 'strong');
+    // 小数数值（maxOutputBytes 允许有限 number）：1234.5 原样提交，不强制整数
+    final bashMaxOutput = find.byKey(const ValueKey('plugin-official-field-shell-bash.maxOutputBytes'));
+    await tester.ensureVisible(bashMaxOutput);
+    await tester.tap(bashMaxOutput);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('plugin-official-edit-value')), '1234.5');
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm official plugin field change'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(prepares, hasLength(2));
+    expect(prepares[1]['targetId'], 'tgt-bash-out-11');
+    expect(prepares[1]['payload'], {'value': 1234.5});
+    expect(mutates, hasLength(2));
     await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
     await tester.pumpAndSettle();
     // Session Log 开关
@@ -985,10 +1001,10 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
     await tester.pumpAndSettle();
-    expect(prepares, hasLength(2));
-    expect(prepares[1]['targetId'], 'tgt-log-13');
-    expect(prepares[1]['payload'], {'value': false});
-    expect(mutates, hasLength(2));
+    expect(prepares, hasLength(3));
+    expect(prepares[2]['targetId'], 'tgt-log-13');
+    expect(prepares[2]['payload'], {'value': false});
+    expect(mutates, hasLength(3));
     expect(tester.takeException(), isNull);
   });
 

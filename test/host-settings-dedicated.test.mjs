@@ -1958,6 +1958,11 @@ test("官方插件卡片安全字段：复用 trusted policy 逐字段证明/强
 		assert.equal(byId["shell:pwsh.timeoutMs"].value, 120000);
 		assert.equal(byId["session-log:enabled"].value, true);
 		assert.equal(byId["general:code-work-view"].value, true);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.allowFloat, true);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.min, 1);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.max, 2147483647);
+		assert.equal(byId["shell:bash.maxOutputBytes"].limits.allowFloat, true);
+		assert.equal(byId["subagent:maxDepth"].limits.allowFloat, false, "既有整数字段保持 allowFloat:false");
 		for (const [fieldId, value] of [["subagent:maxDepth", 1], ["subagent:maxActiveSubagents", 8], ["web-search:model", "deepseek-chat"], ["web-search:maxTokens", 4096], ["agent-loop:maxParallelToolCalls", 4], ["action-cards:enabled", true]]) {
 			const t = byId[fieldId];
 			assert.equal(t.canWrite, true, fieldId);
@@ -4191,11 +4196,13 @@ test("C3 官方卡片 Shell/Session Log 与通用宿主行：真实 schema 证�
 		assert.equal(rowsById["dsh-version"].readOnly, true);
 		for (const row of general.body.rows) assert.equal(row.readOnly, true, "A1 通用摘要保持只读；写入走已证明专用目标");
 		const audit = await readAudit(profileDir);
-		const fields = audit.flatMap((a) => a.fields ?? []);
-		assert.ok(audit.some((a) => a.ns === "bash-sandbox" && fields.some((f) => f.pathTemplate === "timeoutMs")));
-		assert.ok(audit.some((a) => a.ns === "pwsh-sandbox" && fields.some((f) => f.pathTemplate === "maxOutputBytes")));
-		assert.ok(audit.some((a) => a.ns === "session-log-deepseek" && fields.some((f) => f.pathTemplate === "enabled")));
-		assert.ok(audit.some((a) => a.ns === "ui-settings" && fields.some((f) => f.pathTemplate === "enabled")));
+		const hasAuditPath = (ns, path) => audit.some((a) => a.ns === ns && Array.isArray(a.fields) && a.fields.some((f) => f.pathTemplate === path));
+		assert.ok(hasAuditPath("bash-sandbox", "timeoutMs"), "同一审计记录内匹配 bash-sandbox/timeoutMs");
+		assert.ok(hasAuditPath("bash-sandbox", "maxOutputBytes"));
+		assert.ok(hasAuditPath("pwsh-sandbox", "timeoutMs"));
+		assert.ok(hasAuditPath("pwsh-sandbox", "maxOutputBytes"));
+		assert.ok(hasAuditPath("session-log-deepseek", "enabled"));
+		assert.ok(hasAuditPath("ui-settings", "enabled"));
 		const auditRaw = JSON.stringify(audit);
 		assert.equal(auditRaw.includes("1234.5"), false);
 	});
@@ -4211,6 +4218,7 @@ test("C3 官方卡片 Shell/Session Log 与通用宿主行：真实 schema 证�
 			["shell:bash.timeoutMs", -1, "out-of-range"],
 			["shell:bash.timeoutMs", 2147483648, "out-of-range"],
 			["shell:bash.maxOutputBytes", 1e12, "out-of-range"],
+			["subagent:maxDepth", 1.5, "invalid-value"],
 			["session-log:enabled", 1, "invalid-type"],
 			["session-log:enabled", "false", "invalid-type"],
 			["general:code-work-view", 0, "invalid-type"],

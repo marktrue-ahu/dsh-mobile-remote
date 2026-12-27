@@ -2638,6 +2638,10 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
 
   String get _kind => '${widget.target['kind'] ?? 'string'}';
   String get _label => _officialFieldLabel(widget.target);
+  bool get _isTimeoutField {
+    final key = '${widget.target['key'] ?? ''}';
+    return key == 'bash.timeoutMs' || key == 'pwsh.timeoutMs' || key == 'timeoutMs';
+  }
 
   @override
   void initState() {
@@ -2736,14 +2740,24 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
     if (_kind == 'boolean') {
       value = _boolean;
     } else if (_kind == 'number') {
-      final parsed = int.tryParse(_controller.text.trim());
+      final text = _controller.text.trim();
+      final limits = widget.target['limits'];
+      final allowFloat = limits is Map && limits['allowFloat'] == true;
+      final num? parsed;
+      if (allowFloat) {
+        final d = double.tryParse(text);
+        parsed = (d == null || !d.isFinite) ? null : d;
+      } else {
+        parsed = int.tryParse(text);
+      }
       if (parsed == null) {
         setState(() {
-          _error = L10n.t('请输入整数', 'Enter a whole number');
+          _error = allowFloat
+              ? L10n.t('请输入有效数字', 'Enter a valid number')
+              : L10n.t('请输入整数', 'Enter a whole number');
         });
         return;
       }
-      final limits = widget.target['limits'];
       if (limits is Map) {
         final min = limits['min'];
         final max = limits['max'];
@@ -2817,8 +2831,8 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
         ),
         content: Text(
           L10n.t(
-            '$_label：${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。',
-            '$_label: ${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.',
+            '$_label：${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。${_isTimeoutField ? '\n\n提示：若超过电脑端 maxTimeoutMs，实际生效超时会被截断到该上限。' : ''}',
+            '$_label: ${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.${_isTimeoutField ? '\n\nNote: if this exceeds the desktop maxTimeoutMs, the effective timeout is clamped to that upper bound.' : ''}',
           ),
           style: const TextStyle(fontSize: 13, height: 1.45),
         ),
@@ -2928,6 +2942,17 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
                       : null,
                 ),
               ),
+            if (_isTimeoutField) ...[
+              const SizedBox(height: 8),
+              Text(
+                L10n.t(
+                  '若超过电脑端 maxTimeoutMs，实际命令超时会被截断到该上限。',
+                  'If this exceeds the desktop maxTimeoutMs, the effective command timeout is clamped to that upper bound.',
+                ),
+                key: const ValueKey('plugin-official-edit-clamp-note'),
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+              ),
+            ],
             if (_error != null) ...[
               const SizedBox(height: 8),
               Text(

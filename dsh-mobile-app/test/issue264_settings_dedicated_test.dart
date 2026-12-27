@@ -304,7 +304,9 @@ class _FakeDedicatedSource
   Catalog catalog;
   Object? modelsDedicatedError;
   Object? agentDedicatedError;
+  Object? officialCardsError;
   Object? presetsError;
+  Duration agentDedicatedDelay = Duration.zero;
   Future<Map<String, dynamic>?> Function(
     String domain,
     Map<String, dynamic> body,
@@ -336,6 +338,7 @@ class _FakeDedicatedSource
     Catalog? catalog,
     this.modelsDedicatedError,
     this.agentDedicatedError,
+    this.officialCardsError,
     this.presetsError,
   }) : modelsDedicated = modelsDedicated ?? _modelsDedicated(),
        agentDedicated = agentDedicated ?? _agentDedicated(),
@@ -412,12 +415,16 @@ class _FakeDedicatedSource
   @override
   Future<Map<String, dynamic>> fetchDedicatedAgentPresets() async {
     agentDedicatedCalls += 1;
+    if (agentDedicatedDelay > Duration.zero) {
+      await Future<void>.delayed(agentDedicatedDelay);
+    }
     if (agentDedicatedError != null) throw agentDedicatedError!;
     return _copy(agentDedicated);
   }
 
   @override
   Future<Map<String, dynamic>> fetchDedicatedOfficialCards() async {
+    if (officialCardsError != null) throw officialCardsError!;
     return _copy(officialCards);
   }
 
@@ -4091,14 +4098,31 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     expect(tester.takeException(), isNull);
   });
 
-  testWidgets('C3 通用设置弹层英文/320dp/2.0x/深色：开关/确认无溢出；只读原因英文可读', (tester) async {
+  testWidgets('C3 通用设置弹层英文/320dp/2.0x/深色：真实 modal 2.0x 无溢出、保存按钮可见可点、确认可读', (tester) async {
     final source = _FakeDedicatedSource(
       general: c3GeneralRows(),
-      officialCards: c3OfficialCards(codeCanWrite: false),
+      officialCards: c3OfficialCards(),
     );
+    source.onPrepare = (domain, body) async {
+      if (domain != 'official-cards') return null;
+      return {
+        'ok': true,
+        'protocol': 1,
+        'requestId': body['requestId'],
+        'ticket': 'T-EN',
+        'expiresAt': '2026-01-01T00:00:00.000Z',
+        'requiredConfirmation': 'strong',
+        'confirmationRequired': true,
+        'riskReasons': ['official-card-changed', 'strong-confirmation'],
+        'revision': body['expectedRevision'],
+      };
+    };
     final store = await _store();
     L10n.lang = 'en';
     addTearDown(() => L10n.lang = 'zh');
+    // 真正作用于 Navigator overlay/modal 路由的 2.0x（platformDispatcher），而不是仅 home 子树。
+    tester.platformDispatcher.textScaleFactorTestValue = 2.0;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await _pumpCenter(
       tester,
       source,
@@ -4112,9 +4136,90 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     final row = find.byKey(const ValueKey('dsh-general-row-code-work-view'));
     await tester.scrollUntilVisible(row, 120, scrollable: find.byType(Scrollable).last);
     await tester.pumpAndSettle();
-    expect(find.descendant(of: row, matching: find.textContaining('Trusted source is not proven')), findsOneWidget);
-    expect(find.text('Read-only'), findsWidgets);
+    await tester.tap(row);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-general-edit-switch')), findsOneWidget);
+    expect(find.text('Save and confirm'), findsOneWidget);
+    expect(tester.takeException(), isNull, reason: '弹层在 modal 2.0x 下不得溢出');
+    final save = find.byKey(const ValueKey('dsh-general-edit-save'));
+    final saveRect = tester.getRect(save);
+    expect(saveRect.bottom, lessThanOrEqualTo(640), reason: '保存按钮必须在视口内可见');
+    expect(saveRect.top, greaterThanOrEqualTo(0));
+    await tester.tap(find.byKey(const ValueKey('dsh-general-edit-switch')));
+    await tester.pump();
+    expect(tester.widget<FilledButton>(save).onPressed, isNotNull);
+    await tester.tap(save);
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm general setting change'), findsOneWidget);
+    expect(find.textContaining('Enabled → Disabled'), findsOneWidget);
+    expect(tester.takeException(), isNull, reason: '确认弹层在 modal 2.0x 下不得溢出');
+    await tester.tap(find.byKey(const ValueKey('dsh-general-confirm-cancel')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-general-edit-cancel')));
+    await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
 
+  testWidgets('C3 default-permission 深链：异步加载完成后滚动权限卡进入 320dp/2x 视口', (tester) async {
+    final source = _FakeDedicatedSource(
+      general: c3GeneralRows(),
+      officialCards: c3OfficialCards(),
+    );
+    source.agentDedicatedDelay = const Duration(milliseconds: 120);
+    await _pumpCenter(
+      tester,
+      source,
+      size: const Size(320, 640),
+      scaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+      initialSection: DshSettingsSection.general,
+    );
+    await tester.pumpAndSettle();
+    final permissionRow = find.byKey(const ValueKey('dsh-general-row-default-permission'));
+    await tester.scrollUntilVisible(permissionRow, 120, scrollable: find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    await tester.tap(permissionRow);
+    await tester.pump();
+    // 首帧权限数据尚未加载完成；等待异步加载后由 post-frame 滚动到权限卡。
+    await tester.pump(const Duration(milliseconds: 160));
+    await tester.pumpAndSettle();
+    final card = find.byKey(const ValueKey('dsh-permission-default-card'));
+    expect(card, findsOneWidget);
+    final rect = tester.getRect(card);
+    expect(rect.top, greaterThanOrEqualTo(0), reason: '权限卡顶部必须在视口内');
+    expect(rect.top, lessThan(640), reason: '权限卡必须已滚动进入视口');
+    expect(rect.bottom, greaterThan(0));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C3 通用页专用 GET 鉴权/旧宿主错误不吞：401/403 权限提示、404/405 不支持、其它读取失败原因', (tester) async {
+    for (final scenario in [
+      [ApiException('auth-required', status: 401, code: 'auth-required'), '重新扫码连接'],
+      [ApiException('forbidden', status: 403, code: 'forbidden'), '无权使用专用写入（403）'],
+      [ApiException('not-found', status: 404, code: 'not-found'), '当前电脑版本不支持在手机上修改这些通用设置'],
+      [ApiException('method-not-allowed', status: 405, code: 'method-not-allowed'), '当前电脑版本不支持在手机上修改这些通用设置'],
+      [ApiException('server', status: 500, code: 'server'), '读取专用写入目标失败'],
+    ]) {
+      final error = scenario[0] as ApiException;
+      final expected = scenario[1] as String;
+      final source = _FakeDedicatedSource(
+        general: c3GeneralRows(),
+        officialCardsError: error,
+      );
+      await _pumpCenter(tester, source, initialSection: DshSettingsSection.general);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('dsh-general-write-error')), findsOneWidget, reason: '${error.status}');
+      expect(find.textContaining(expected), findsWidgets, reason: '${error.status}');
+      expect(find.textContaining('读取代码工作视图'), findsNothing);
+      final row = find.byKey(const ValueKey('dsh-general-row-code-work-view'));
+      expect(find.descendant(of: row, matching: find.textContaining(expected)), findsOneWidget, reason: '${error.status} 行原因');
+      await tester.ensureVisible(row);
+      await tester.pumpAndSettle();
+      await tester.tap(row);
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('dsh-general-edit-switch')), findsNothing, reason: '${error.status} 不得可写');
+      // 通用页自身数据仍可见
+      expect(find.textContaining('显示代码工作视图'), findsOneWidget);
+    }
+  });
 }
