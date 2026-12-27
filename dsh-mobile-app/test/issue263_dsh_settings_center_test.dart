@@ -896,6 +896,7 @@ void main() {
   });
 
   testWidgets('A1 四轮：通用设置经真实 Api/data source mock HTTP 发送 locale=en 并显示英文行', (tester) async {
+    SharedPreferences.setMockInitialValues({});
     final store = await _store();
     L10n.lang = 'en';
     addTearDown(() => L10n.lang = 'zh');
@@ -931,7 +932,9 @@ void main() {
       reason: '生产数据源必须把 L10n.lang 作为 locale query 传给宿主',
     );
     expect(find.text('Show code work view'), findsOneWidget);
-    expect(find.text('On'), findsOneWidget);
+    // 真实 mock 对 official-cards 返回 404：旧宿主不支持专用写入 → 行只读并显示原因，不静默吞掉。
+    expect(find.textContaining('On · This DSH version does not support changing these general settings on the phone'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-general-write-error')), findsOneWidget);
     expect(find.text('Current version'), findsOneWidget);
     expect(find.textContaining('显示代码工作视图'), findsNothing);
     expect(find.textContaining('已开启'), findsNothing);

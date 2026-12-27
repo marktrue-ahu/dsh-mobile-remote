@@ -25,6 +25,7 @@ test.before(async () => {
 test.after(async () => { await rm(baseHome, { recursive: true, force: true }); });
 
 const REAL_PROVIDER_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-provider-schema.json", import.meta.url), "utf8"));
+const REAL_C3_SCHEMAS = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-c3-schemas.json", import.meta.url), "utf8"));
 const REAL_WEB_SEARCH_SCHEMA = JSON.parse(readFileSync(new URL("./fixtures/dsh-030-rc4-web-search-deepseek-schema.json", import.meta.url), "utf8")).schema;
 const TOKEN = "1234567890123456";
 const CONFIG = {
@@ -1888,10 +1889,14 @@ const officialEntries = () => [
 	{ id: "web-search-deepseek", name: "@deepseek-ai/dsh-web-search-deepseek" },
 	{ id: "agent-loop", name: "@deepseek-ai/dsh-agent-loop" },
 	{ id: "action-cards", name: "@deepseek-ai/dsh-action-cards" },
+	{ id: "bash-sandbox", name: "@deepseek-ai/dsh-bash-sandbox" },
+	{ id: "pwsh-sandbox", name: "@deepseek-ai/dsh-pwsh-sandbox" },
+	{ id: "session-log-deepseek", name: "@deepseek-ai/dsh-session-log-deepseek" },
+	{ id: "ui-settings", name: "@deepseek-ai/dsh-client-ui-settings" },
 ];
 const officialEditor = () => layeredEditor(officialEntries().map((entry) => ({
 	...entry,
-	source: entry.id === "action-cards" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
+	source: entry.id === "action-cards" || entry.id === "ui-settings" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
 })));
 const subagentSchema = () => schemaEnvelope({
 	1: { type: "object", meta: {}, dict: { maxDepth: 2, maxActiveSubagents: 3 } },
@@ -1919,6 +1924,10 @@ const officialRows = () => [
 	{ ns: "web-search-deepseek", revision: 7, schema: webSearchSchema(), value: { model: "deepseek-chat", maxTokens: 4096, baseURL: "https://secret.example/path", apiKey: "SECRET-SENTINEL" }, base: {}, user: {}, secrets: [] },
 	{ ns: "agent-loop", revision: 8, schema: agentLoopSchema(), value: { maxParallelToolCalls: 4 }, base: {}, user: {}, secrets: [] },
 	{ ns: "action-cards", revision: 9, schema: actionCardsSchema(), value: { enabled: true }, base: {}, user: {}, secrets: [] },
+	{ ns: "bash-sandbox", revision: 11, schema: REAL_C3_SCHEMAS.bashSandbox, value: { timeoutMs: 60000, maxOutputBytes: 64000 }, base: {}, user: {}, secrets: [] },
+	{ ns: "pwsh-sandbox", revision: 12, schema: REAL_C3_SCHEMAS.pwshSandbox, value: { timeoutMs: 120000, maxOutputBytes: 64000 }, base: {}, user: {}, secrets: [] },
+	{ ns: "session-log-deepseek", revision: 13, schema: REAL_C3_SCHEMAS.sessionLog, value: { enabled: true }, base: {}, user: {}, secrets: [] },
+	{ ns: "ui-settings", revision: 14, schema: REAL_C3_SCHEMAS.uiSettings, value: { enabled: true }, base: {}, user: {}, secrets: [] },
 ];
 const officialContext = async (call) => {
 	const res = await call("/dsh-settings/dedicated/v1/official-cards");
@@ -1936,8 +1945,24 @@ test("官方插件卡片安全字段：复用 trusted policy 逐字段证明/强
 		const ctx = await officialContext(call);
 		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
 		assert.deepEqual(Object.keys(byId).sort(), [
-			"action-cards:enabled", "agent-loop:maxParallelToolCalls", "subagent:maxActiveSubagents", "subagent:maxDepth", "web-search:maxTokens", "web-search:model",
+			"action-cards:enabled", "agent-loop:maxParallelToolCalls", "general:code-work-view", "session-log:enabled",
+			"shell:bash.maxOutputBytes", "shell:bash.timeoutMs", "shell:pwsh.maxOutputBytes", "shell:pwsh.timeoutMs",
+			"subagent:maxActiveSubagents", "subagent:maxDepth", "web-search:maxTokens", "web-search:model",
 		]);
+		for (const id of ["shell:bash.timeoutMs", "shell:bash.maxOutputBytes", "shell:pwsh.timeoutMs", "shell:pwsh.maxOutputBytes", "session-log:enabled", "general:code-work-view"]) {
+			assert.equal(byId[id].canWrite, true, `C3 真实 schema/身份可写：${id}`);
+			assert.equal(typeof byId[id].targetId, "string", id);
+		}
+		assert.equal(byId["shell:bash.timeoutMs"].value, 60000);
+		assert.equal(byId["shell:bash.maxOutputBytes"].value, 64000);
+		assert.equal(byId["shell:pwsh.timeoutMs"].value, 120000);
+		assert.equal(byId["session-log:enabled"].value, true);
+		assert.equal(byId["general:code-work-view"].value, true);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.allowFloat, true);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.min, 1);
+		assert.equal(byId["shell:bash.timeoutMs"].limits.max, 2147483647);
+		assert.equal(byId["shell:bash.maxOutputBytes"].limits.allowFloat, true);
+		assert.equal(byId["subagent:maxDepth"].limits.allowFloat, false, "既有整数字段保持 allowFloat:false");
 		for (const [fieldId, value] of [["subagent:maxDepth", 1], ["subagent:maxActiveSubagents", 8], ["web-search:model", "deepseek-chat"], ["web-search:maxTokens", 4096], ["agent-loop:maxParallelToolCalls", 4], ["action-cards:enabled", true]]) {
 			const t = byId[fieldId];
 			assert.equal(t.canWrite, true, fieldId);
@@ -2033,14 +2058,15 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 		assert.equal(action.canWrite, false);
 		assert.equal(action.reason, "write-identity-unproven");
 		assert.equal(Object.hasOwn(action, "targetId"), false);
-		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 5);
+		// 12 字段中 action-cards 与 ui-settings 属 web-app 未启动 → 只读，其余 10 可写
+		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 10);
 		assert.equal(settings.mutateCalls.length, 0);
 	});
 	// 包名不符 → 对应字段全部只读 write-identity-unproven
 	const badEditor = layeredEditor(officialEntries().map((entry) => ({
 		...entry,
 		name: entry.id === "web-search-deepseek" ? "@evil/fake-web-search" : entry.name,
-		source: entry.id === "action-cards" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
+		source: entry.id === "action-cards" || entry.id === "ui-settings" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
 	})));
 	const leakRows = officialRows().map((row) => row.ns === "web-search-deepseek"
 		? { ...row, value: { ...row.value, model: "SENTINEL-model-LEAK-123" } }
@@ -2054,7 +2080,8 @@ test("官方卡片负例：缺可信 entry/错误 bundle/缺行/坏值/只读/�
 			assert.equal(t.value, null, "身份未证明时不得投影当前值");
 		}
 		assert.equal(ctx.raw.includes("SENTINEL-model-LEAK-123"), false, "只读未证明目标不得泄漏当前值");
-		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 4);
+		// web-search 2 字段包名不符只读；其余 10 可写
+		assert.equal(ctx.targets.filter((t) => t.canWrite).length, 10);
 	});
 	// 坏当前值/隐藏字段/缺行 → 分别只读
 	const hiddenWebSchema = webSearchSchema();
@@ -4109,5 +4136,171 @@ test("C2b 真实 web-search-deepseek Config.toJSON + 默认值（reader 投影�
 		const piDone = await keyCommit(call, modelKeyBody(after, piAfter, REQUEST_ID(774), "setKey", { value: "REAL-WEB-OPENCODE-KEY" }), piPre.body.ticket);
 		assert.equal(piDone.status, 200, JSON.stringify(piDone.body));
 		assert.equal(piDone.body.configured, true);
+	});
+});
+
+// ── #268 C3：官方卡片 Shell/Session Log + 通用设置宿主行 ──
+test("C3 官方卡片 Shell/Session Log 与通用宿主行：真实 schema 证明、类型/范围/隐藏/身份负例、CAS/重放/未知/审计、通用页反映", async () => {
+	const hOpts = {
+		rows: officialRows(),
+		configEditor: officialEditor(),
+		startedBundles: ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-web-app"],
+	};
+	await withHarness(hOpts, async ({ call, settings, profileDir }) => {
+		const ctx = await officialContext(call);
+		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
+		for (const [fieldId, kind] of [
+			["shell:bash.timeoutMs", "number"],
+			["shell:bash.maxOutputBytes", "number"],
+			["shell:pwsh.timeoutMs", "number"],
+			["shell:pwsh.maxOutputBytes", "number"],
+			["session-log:enabled", "boolean"],
+			["general:code-work-view", "boolean"],
+		]) {
+			assert.ok(byId[fieldId], fieldId);
+			assert.equal(byId[fieldId].kind, kind, fieldId);
+			assert.equal(byId[fieldId].canWrite, true, fieldId);
+		}
+		// 写 Shell timeout / maxOutput（真实允许有限 number，包括非整数）、Session Log 开关、通用代码视图开关
+		let n = 900;
+		const write = async (fieldId, value) => {
+			const freshCtx = await officialContext(call);
+			const target = freshCtx.targets.find((t) => t.fieldId === fieldId);
+			const body = genericBody(freshCtx, target, target.revision, REQUEST_ID(n++), "setOfficialCardField", { value });
+			const prep = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body });
+			assert.equal(prep.status, 200, `${fieldId}: ${JSON.stringify(prep.body)}`);
+			const done = await call("/dsh-settings/dedicated/v1/official-cards/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			assert.equal(done.status, 200, `${fieldId}: ${JSON.stringify(done.body)}`);
+			assert.equal(done.body.result, "applied", fieldId);
+			return { body, prep, done };
+		};
+		await write("shell:bash.timeoutMs", 90000);
+		await write("shell:bash.maxOutputBytes", 1234.5);
+		await write("shell:pwsh.timeoutMs", 180000);
+		await write("shell:pwsh.maxOutputBytes", 131072);
+		await write("session-log:enabled", false);
+		await write("general:code-work-view", false);
+		assert.equal(settings.rows.find((r) => r.ns === "bash-sandbox").value.timeoutMs, 90000);
+		assert.equal(settings.rows.find((r) => r.ns === "bash-sandbox").value.maxOutputBytes, 1234.5);
+		assert.equal(settings.rows.find((r) => r.ns === "pwsh-sandbox").value.timeoutMs, 180000);
+		assert.equal(settings.rows.find((r) => r.ns === "pwsh-sandbox").value.maxOutputBytes, 131072);
+		assert.equal(settings.rows.find((r) => r.ns === "session-log-deepseek").value.enabled, false);
+		assert.equal(settings.rows.find((r) => r.ns === "ui-settings").value.enabled, false);
+		// 通用设置 A1 读取应反映新值（同一 settings 行）
+		const general = await call("/dsh-settings/general");
+		assert.equal(general.status, 200, JSON.stringify(general.body));
+		const rowsById = Object.fromEntries(general.body.rows.map((r) => [r.id, r]));
+		assert.equal(rowsById["code-work-view"].value, "已关闭");
+		assert.equal(rowsById["session-log-upload"].value, "已关闭");
+		assert.ok(rowsById["default-permission"]);
+		assert.equal(rowsById["dsh-version"].readOnly, true);
+		for (const row of general.body.rows) assert.equal(row.readOnly, true, "A1 通用摘要保持只读；写入走已证明专用目标");
+		const audit = await readAudit(profileDir);
+		const hasAuditPath = (ns, path) => audit.some((a) => a.ns === ns && Array.isArray(a.fields) && a.fields.some((f) => f.pathTemplate === path));
+		assert.ok(hasAuditPath("bash-sandbox", "timeoutMs"), "同一审计记录内匹配 bash-sandbox/timeoutMs");
+		assert.ok(hasAuditPath("bash-sandbox", "maxOutputBytes"));
+		assert.ok(hasAuditPath("pwsh-sandbox", "timeoutMs"));
+		assert.ok(hasAuditPath("pwsh-sandbox", "maxOutputBytes"));
+		assert.ok(hasAuditPath("session-log-deepseek", "enabled"));
+		assert.ok(hasAuditPath("ui-settings", "enabled"));
+		const auditRaw = JSON.stringify(audit);
+		assert.equal(auditRaw.includes("1234.5"), false);
+	});
+
+	// 类型/范围/无变更/未知/敏感字段：拒绝零写
+	await withHarness(hOpts, async ({ call, settings }) => {
+		const ctx = await officialContext(call);
+		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
+		const base = (fieldId, value) => genericBody(ctx, byId[fieldId], byId[fieldId].revision, REQUEST_ID(950), "setOfficialCardField", { value });
+		for (const [fieldId, value, code] of [
+			["shell:bash.timeoutMs", "60000", "invalid-type"],
+			["shell:bash.timeoutMs", 0, "out-of-range"],
+			["shell:bash.timeoutMs", -1, "out-of-range"],
+			["shell:bash.timeoutMs", 2147483648, "out-of-range"],
+			["shell:bash.maxOutputBytes", 1e12, "out-of-range"],
+			["subagent:maxDepth", 1.5, "invalid-value"],
+			["session-log:enabled", 1, "invalid-type"],
+			["session-log:enabled", "false", "invalid-type"],
+			["general:code-work-view", 0, "invalid-type"],
+		]) {
+			const res = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: base(fieldId, value) });
+			assert.equal(res.status, 422, `${fieldId}=${JSON.stringify(value)}: ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.error, "validation");
+			assert.equal(res.body.fieldErrors[0].code, code, `${fieldId}=${String(value)}`);
+		}
+		const same = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: base("shell:bash.timeoutMs", 60000) });
+		assert.equal(same.status, 422);
+		assert.equal(same.body.fieldErrors[0].code, "no-changes");
+		// 不在字段白名单的 Shell 字段（maxTimeoutMs/graceMs/cwd 等）不得成为目标/可写
+		assert.equal(byId["shell:bash.maxTimeoutMs"], undefined);
+		assert.equal(byId["shell:bash.graceMs"], undefined);
+		assert.equal(byId["shell:bash.cwd"], undefined);
+		// 错字段名（正确 target/语义但 payload 不合法）
+		const badPayload = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: { ...base("shell:bash.timeoutMs", 90000), payload: { value: 90000, ns: "bash-sandbox" } } });
+		assert.equal(badPayload.status, 400);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+
+	// schema 隐藏/类型不符 → 只读不投影；缺 entry/包名不符/来源未启动 → 只读原因
+	const hiddenBash = JSON.parse(JSON.stringify(REAL_C3_SCHEMAS.bashSandbox));
+	const hiddenRoot = hiddenBash.refs[hiddenBash.uid];
+	const timeoutRef = hiddenRoot.dict.timeoutMs;
+	const timeoutNode = typeof timeoutRef === "number" ? hiddenBash.refs[timeoutRef] : timeoutRef;
+	timeoutNode.meta = { ...timeoutNode.meta, hidden: true };
+	const badSchemaRows = officialRows().map((row) => row.ns === "bash-sandbox" ? { ...row, schema: hiddenBash } : row);
+	await withHarness({ ...hOpts, rows: badSchemaRows }, async ({ call, settings }) => {
+		const ctx = await officialContext(call);
+		const target = ctx.targets.find((t) => t.fieldId === "shell:bash.timeoutMs");
+		assert.equal(target.canWrite, false);
+		assert.equal(target.reason, "schema-unverified");
+		assert.equal(target.value, null);
+		const res = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, 11, REQUEST_ID(960), "setOfficialCardField", { value: 90000 }) });
+		assert.notEqual(res.status, 200);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	const missingEntryEditor = layeredEditor(officialEntries().map((entry) => ({ ...entry, source: entry.id === "action-cards" || entry.id === "ui-settings" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base" })).filter((entry) => entry.id !== "bash-sandbox"));
+	await withHarness({ ...hOpts, configEditor: missingEntryEditor }, async ({ call, settings }) => {
+		const ctx = await officialContext(call);
+		const target = ctx.targets.find((t) => t.fieldId === "shell:bash.timeoutMs");
+		assert.equal(target.canWrite, false);
+		assert.equal(target.reason, "write-identity-unproven");
+		const res = await call("/dsh-settings/dedicated/v1/official-cards/prepare", { body: genericBody(ctx, target, 11, REQUEST_ID(961), "setOfficialCardField", { value: 90000 }) });
+		assert.notEqual(res.status, 200);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	const wrongPackageEditor = layeredEditor(officialEntries().map((entry) => ({
+		...entry,
+		name: entry.id === "session-log-deepseek" ? "@evil/fake-session-log" : entry.name,
+		source: entry.id === "action-cards" || entry.id === "ui-settings" ? "@deepseek-ai/dsh-web-app" : "@deepseek-ai/dsh-base",
+	})));
+	await withHarness({ ...hOpts, configEditor: wrongPackageEditor }, async ({ call }) => {
+		const ctx = await officialContext(call);
+		const target = ctx.targets.find((t) => t.fieldId === "session-log:enabled");
+		assert.equal(target.canWrite, false);
+		assert.equal(target.reason, "write-identity-unproven");
+		assert.equal(target.value, null);
+	});
+	// 来源 bundle 未启动（ui-settings web-app）→ 只读 write-identity-unproven；bash-sandbox base 仍可写
+	await withHarness({ ...hOpts, startedBundles: ["@deepseek-ai/dsh-base"] }, async ({ call }) => {
+		const ctx = await officialContext(call);
+		const byId = Object.fromEntries(ctx.targets.map((t) => [t.fieldId, t]));
+		assert.equal(byId["general:code-work-view"].canWrite, false);
+		assert.equal(byId["general:code-work-view"].reason, "write-identity-unproven");
+		assert.equal(byId["action-cards:enabled"].canWrite, false);
+		assert.equal(byId["shell:bash.timeoutMs"].canWrite, true);
+		assert.equal(byId["session-log:enabled"].canWrite, true);
+	});
+
+	// 旧路由/旁路：/defaults、/llm-providers POST/probe、模型/通用专页通用旁路继续拒绝
+	await withHarness(hOpts, async ({ call, settings }) => {
+		assert.equal((await call("/defaults", { method: "POST", body: {} })).status, 409);
+		assert.equal((await call("/llm-providers", { method: "POST", body: {} })).status, 409);
+		assert.equal((await call("/llm-providers/probe", { method: "POST", body: {} })).status, 409);
+		const genericModel = await call("/host-settings/v2/prepare", { body: { ns: "llm-deepseek", expectedRevision: 3, ops: [{ op: "set", path: ["baseURL"], value: "https://x" }] } });
+		assert.notEqual(genericModel.status, 200);
+		// C3 新增字段只进入 dedicated official-cards 策略；全局 /host-settings/v2 不因本次修改新增可信写入规则
+		const genericShell = await call("/host-settings/v2/prepare", { body: { ns: "bash-sandbox", expectedRevision: 11, ops: [{ op: "set", path: ["timeoutMs"], value: 90000 }] } });
+		assert.notEqual(genericShell.status, 200);
+		assert.equal(settings.mutateCalls.length, 0);
 	});
 });

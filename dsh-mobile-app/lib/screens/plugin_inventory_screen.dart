@@ -604,7 +604,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                     style: const TextStyle(fontSize: 13, height: 1.45),
                   ),
                   const SizedBox(height: 8),
-                  Wrap(spacing: 6, runSpacing: 6, children: [_officialCardBadge(card)]),
+                  Wrap(spacing: 6, runSpacing: 6, children: [_officialCardBadge(card, editable: fields.any((field) => field['canWrite'] == true))]),
                   const SizedBox(height: 10),
                   if (fields.isEmpty)
                     Text(
@@ -735,9 +735,12 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     );
   }
 
-  Widget _officialCardBadge(Map<String, dynamic> card) {
+  Widget _officialCardBadge(Map<String, dynamic> card, {bool editable = false}) {
     final state = '${card['state'] ?? ''}';
     final tone = state == 'desktop_only' || state == 'unknown' ? DshColors.ink2(context) : DshColors.brand(context);
+    if (editable && state != 'desktop_only') {
+      return _OfficialBadge(label: L10n.t('可修改', 'Editable'), color: tone);
+    }
     return _OfficialBadge(label: _officialCardStateLabel(card), color: tone);
   }
 
@@ -2334,8 +2337,8 @@ String _officialCardDescription(Map<String, dynamic> card) => switch ('${card['i
       'subagent' => L10n.t('委派子任务并聚合结果；安全字段可改，其余只读', 'Delegate subtasks and aggregate results; safe fields are editable, others read-only'),
       'web-search' => L10n.t('网页搜索与获取；模型与 token 上限可改，凭据仅显示状态', 'Web search and fetch; model and token cap are editable, credentials show status only'),
       'agent-loop' => L10n.t('Agent 运行循环与终止条件；并发上限可改，其余只读', 'Agent loop and stopping conditions; parallel cap is editable, others read-only'),
-      'shell' => L10n.t('命令执行与沙箱偏好（当前无可证明安全字段，只读）', 'Command execution and sandbox preferences (no safely proven fields; read-only)'),
-      'session-log' => L10n.t('使用官方模型 API 时上传会话日志（当前只读）', 'Session log upload when using the official model API (read-only)'),
+      'shell' => L10n.t('命令执行与沙箱偏好；超时与输出上限可按真实 schema 证明修改，其余只读', 'Shell execution and sandbox preferences; timeout and output limits are editable when proven by the real schema, the rest read-only'),
+      'session-log' => L10n.t('使用官方模型 API 时上传会话日志；上传开关可按证明修改', 'Session log upload when using the official model API; the upload switch is editable when proven'),
       'action-cards' => L10n.t('会话交互卡片与推荐（启用开关可改）', 'Interactive cards and recommendations in sessions (enable switch is editable)'),
       _ => '${card['description'] ?? ''}',
     };
@@ -2635,6 +2638,10 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
 
   String get _kind => '${widget.target['kind'] ?? 'string'}';
   String get _label => _officialFieldLabel(widget.target);
+  bool get _isTimeoutField {
+    final key = '${widget.target['key'] ?? ''}';
+    return key == 'bash.timeoutMs' || key == 'pwsh.timeoutMs' || key == 'timeoutMs';
+  }
 
   @override
   void initState() {
@@ -2733,14 +2740,24 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
     if (_kind == 'boolean') {
       value = _boolean;
     } else if (_kind == 'number') {
-      final parsed = int.tryParse(_controller.text.trim());
+      final text = _controller.text.trim();
+      final limits = widget.target['limits'];
+      final allowFloat = limits is Map && limits['allowFloat'] == true;
+      final num? parsed;
+      if (allowFloat) {
+        final d = double.tryParse(text);
+        parsed = (d == null || !d.isFinite) ? null : d;
+      } else {
+        parsed = int.tryParse(text);
+      }
       if (parsed == null) {
         setState(() {
-          _error = L10n.t('请输入整数', 'Enter a whole number');
+          _error = allowFloat
+              ? L10n.t('请输入有效数字', 'Enter a valid number')
+              : L10n.t('请输入整数', 'Enter a whole number');
         });
         return;
       }
-      final limits = widget.target['limits'];
       if (limits is Map) {
         final min = limits['min'];
         final max = limits['max'];
@@ -2814,8 +2831,8 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
         ),
         content: Text(
           L10n.t(
-            '$_label：${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。',
-            '$_label: ${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.',
+            '$_label：${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\n将按可信策略校验来源与版本并写入修改记录，需要强确认。${_isTimeoutField ? '\n\n提示：若超过电脑端 maxTimeoutMs，实际生效超时会被截断到该上限。' : ''}',
+            '$_label: ${_officialFormatValue(widget.target['value'])} → ${_officialFormatValue(value)}\n\nSource and revision are verified by trusted policy and the change is audited; strong confirmation is required.${_isTimeoutField ? '\n\nNote: if this exceeds the desktop maxTimeoutMs, the effective timeout is clamped to that upper bound.' : ''}',
           ),
           style: const TextStyle(fontSize: 13, height: 1.45),
         ),
@@ -2845,7 +2862,7 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
         {...body, 'ticket': ticket, 'confirmation': 'strong'},
       );
       if (!mounted) return;
-      if (done['result'] == 'applied' || done['ok'] == true) {
+      if (done['result'] == 'applied') {
         Navigator.of(context).pop(true);
         return;
       }
@@ -2925,6 +2942,17 @@ class _OfficialFieldEditDialogState extends State<_OfficialFieldEditDialog> {
                       : null,
                 ),
               ),
+            if (_isTimeoutField) ...[
+              const SizedBox(height: 8),
+              Text(
+                L10n.t(
+                  '若超过电脑端 maxTimeoutMs，实际命令超时会被截断到该上限。',
+                  'If this exceeds the desktop maxTimeoutMs, the effective command timeout is clamped to that upper bound.',
+                ),
+                key: const ValueKey('plugin-official-edit-clamp-note'),
+                style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+              ),
+            ],
             if (_error != null) ...[
               const SizedBox(height: 8),
               Text(

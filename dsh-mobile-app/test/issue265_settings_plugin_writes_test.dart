@@ -812,4 +812,200 @@ void main() {
     }
     L10n.lang = 'zh';
   });
+
+  testWidgets('C3 Shell/Session Log 官方卡片字段：真实数值/开关编辑、确认、只读原因；英文/320dp/2.0x/深色', (tester) async {
+    final prepares = <Map<String, dynamic>>[];
+    final mutates = <Map<String, dynamic>>[];
+    final targets = <String, dynamic>{
+      'ok': true,
+      'protocol': 1,
+      'epoch': 'e1',
+      'policyVersion': 1,
+      'targets': [
+        {
+          'cardId': 'shell',
+          'fieldId': 'shell:bash.timeoutMs',
+          'key': 'bash.timeoutMs',
+          'label': 'Bash 命令超时（毫秒）',
+          'labelEn': 'Bash command timeout (ms)',
+          'kind': 'number',
+          'value': 60000,
+          'canWrite': true,
+          'targetId': 'tgt-bash-to-11',
+          'revision': 11,
+          'actions': ['setOfficialCardField'],
+          'limits': {'min': 1, 'max': 2147483647, 'allowFloat': true},
+        },
+        {
+          'cardId': 'shell',
+          'fieldId': 'shell:bash.maxOutputBytes',
+          'key': 'bash.maxOutputBytes',
+          'label': 'Bash 输出上限（字节）',
+          'labelEn': 'Bash output limit (bytes)',
+          'kind': 'number',
+          'value': 64000,
+          'canWrite': true,
+          'targetId': 'tgt-bash-out-11',
+          'revision': 11,
+          'actions': ['setOfficialCardField'],
+          'limits': {'min': 1, 'max': 2147483647, 'allowFloat': true},
+        },
+        {
+          'cardId': 'shell',
+          'fieldId': 'shell:pwsh.timeoutMs',
+          'key': 'pwsh.timeoutMs',
+          'label': 'PowerShell 命令超时（毫秒）',
+          'labelEn': 'PowerShell command timeout (ms)',
+          'kind': 'number',
+          'value': null,
+          'canWrite': false,
+          'reason': 'write-identity-unproven',
+          'actions': <String>[],
+          'limits': {'min': 1, 'max': 2147483647},
+        },
+        {
+          'cardId': 'session-log',
+          'fieldId': 'session-log:enabled',
+          'key': 'enabled',
+          'label': '上传会话日志',
+          'labelEn': 'Upload session log',
+          'kind': 'boolean',
+          'value': true,
+          'canWrite': true,
+          'targetId': 'tgt-log-13',
+          'revision': 13,
+          'actions': ['setOfficialCardField'],
+          'limits': <String, dynamic>{},
+        },
+      ],
+    };
+    final cards = <String, dynamic>{
+      'ok': true,
+      'available': true,
+      'cards': [
+        {'id': 'shell', 'title': '终端', 'description': 'x', 'state': 'read_only'},
+        {'id': 'session-log', 'title': '会话日志', 'description': 'x', 'state': 'read_only'},
+      ],
+    };
+    final api = Api(
+      client: MockClient((request) async {
+        final path = request.url.path;
+        if (path.endsWith('/dsh-settings/dedicated/v1/official-cards/prepare')) {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          prepares.add(body);
+          return _json({
+            'ok': true,
+            'protocol': 1,
+            'requestId': body['requestId'],
+            'ticket': 'TICKET-C3-${prepares.length}',
+            'expiresAt': '2026-01-01T00:00:00.000Z',
+            'requiredConfirmation': 'strong',
+            'confirmationRequired': true,
+            'riskReasons': ['official-card-changed', 'strong-confirmation'],
+            'revision': body['expectedRevision'],
+          });
+        }
+        if (path.endsWith('/dsh-settings/dedicated/v1/official-cards/mutate')) {
+          final body = jsonDecode(request.body) as Map<String, dynamic>;
+          mutates.add(body);
+          final list = (targets['targets'] as List).cast<Map<String, dynamic>>();
+          final target = list.firstWhere((item) => item['targetId'] == body['targetId']);
+          target['value'] = body['payload']['value'];
+          target['revision'] = (target['revision'] as int) + 1;
+          target['targetId'] = '${target['fieldId']}-${target['revision']}';
+          return _json({
+            'ok': true,
+            'protocol': 1,
+            'requestId': body['requestId'],
+            'result': 'applied',
+            'revision': target['revision'],
+          });
+        }
+        return _json({'error': 'not-found'}, status: 404);
+      }),
+    );
+    final store = await _store(api);
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.dark(),
+        home: MediaQuery(
+          data: const MediaQueryData(size: Size(320, 640), textScaler: TextScaler.linear(2.0)),
+          child: PluginInventoryScreen(
+            store: store,
+            loader: () async => _inventory([_entryPlugin()]),
+            officialCardsLoader: () async => _copy(cards),
+            officialTargetsLoader: () async => _copy(targets),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final shellCard = find.byKey(const ValueKey('plugin-official-card-shell'));
+    await tester.scrollUntilVisible(shellCard, 150, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    await tester.tap(shellCard);
+    await tester.pumpAndSettle();
+    expect(find.text('Editable'), findsOneWidget);
+    expect(find.textContaining('Bash command timeout (ms)'), findsWidgets);
+    expect(find.textContaining('Trusted source is not proven'), findsOneWidget);
+    final bashTimeout = find.byKey(const ValueKey('plugin-official-field-shell-bash.timeoutMs'));
+    await tester.ensureVisible(bashTimeout);
+    await tester.tap(bashTimeout);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('plugin-official-edit-value')), '90000');
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm official plugin field change'), findsOneWidget);
+    expect(find.textContaining('maxTimeoutMs'), findsWidgets, reason: 'timeout confirm 提示 clamp 有效上限');
+    await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(prepares, hasLength(1));
+    expect(prepares.single['targetId'], 'tgt-bash-to-11');
+    expect(prepares.single['expectedRevision'], 11);
+    expect(prepares.single['payload'], {'value': 90000});
+    expect(mutates.single['confirmation'], 'strong');
+    // 小数数值（maxOutputBytes 允许有限 number）：1234.5 原样提交，不强制整数
+    final bashMaxOutput = find.byKey(const ValueKey('plugin-official-field-shell-bash.maxOutputBytes'));
+    await tester.ensureVisible(bashMaxOutput);
+    await tester.tap(bashMaxOutput);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('plugin-official-edit-value')), '1234.5');
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm official plugin field change'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(prepares, hasLength(2));
+    expect(prepares[1]['targetId'], 'tgt-bash-out-11');
+    expect(prepares[1]['payload'], {'value': 1234.5});
+    expect(mutates, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('plugin-official-card-close')));
+    await tester.pumpAndSettle();
+    // Session Log 开关
+    final logCard = find.byKey(const ValueKey('plugin-official-card-session-log'));
+    await tester.scrollUntilVisible(logCard, 150, scrollable: find.byType(Scrollable).first);
+    await tester.pumpAndSettle();
+    await tester.tap(logCard);
+    await tester.pumpAndSettle();
+    final logField = find.byKey(const ValueKey('plugin-official-field-session-log-enabled'));
+    await tester.ensureVisible(logField);
+    await tester.tap(logField);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-value')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plugin-official-edit-save')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('plugin-official-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(prepares, hasLength(3));
+    expect(prepares[2]['targetId'], 'tgt-log-13');
+    expect(prepares[2]['payload'], {'value': false});
+    expect(mutates, hasLength(3));
+    expect(tester.takeException(), isNull);
+  });
+
 }
