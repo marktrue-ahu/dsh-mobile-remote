@@ -5169,3 +5169,226 @@ test("C4a P4 自定义 provider 编辑/删除：同源改址、跨源拒绝、ed
 		assert.ok(audit.some((a) => a.fields.some((f) => f.pathTemplate === "providers.*" && f.action === "unset")));
 	});
 });
+
+// ── #270 C4b：目录离线候选发现（只读，无网络/无密钥/无配置写） ──
+const c4bDirectory = ({ includeCustom = false } = {}) => {
+	const list = [
+		{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false },
+		{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/secret-path" },
+		{ provider: "catalog-openai", displayName: "Catalog OpenAI", settingsNs: "llm-pi-ai", settingsPath: ["providers", "catalog-openai"], declared: false, defaultBaseURL: "https://api.openai.example/v1" },
+	];
+	if (includeCustom) list.push({ provider: "custom-del", displayName: "Custom Del", settingsNs: "llm-pi-ai", settingsPath: ["providers", "custom-del"], declared: true });
+	return list;
+};
+const c4bLlm = ({ discoverModels, includeCustom = false, failDirectory = false } = {}) => ({
+	async listProviders() { return []; },
+	async listConfigurableProviders() {
+		if (failDirectory) throw new Error("directory unavailable");
+		return c4bDirectory({ includeCustom });
+	},
+	...(discoverModels === undefined ? {} : { discoverModels }),
+});
+
+test("C4b 离线候选正例：GET/HEAD 鉴权/限流形状/no-store、仅 {provider}+signal、结果投影去重、无网络/无密钥/无配置写、旧路由拒绝", async () => {
+	const creds = fakeCredentials();
+	const calls = [];
+	const discover = async (ns, request, signal) => {
+		calls.push({ ns, request, signal });
+		return [
+			{ id: "m1", name: "Model One", contextWindow: 128000, maxTokens: 4096, inputModalities: ["text"] },
+			{ id: "m2", name: "  Model Two  " },
+			{ id: "m1", name: "duplicate ignored" },
+			{ id: "m3" },
+		];
+	};
+	const originalFetch = globalThis.fetch;
+	let fetchCalls = 0;
+	globalThis.fetch = async () => { fetchCalls += 1; throw new Error("network forbidden"); };
+	try {
+		await withHarness({
+			rows: [deepseekRow(), piPrivateRow(), agentRow()],
+			credentials: creds, llm: c4bLlm({ discoverModels: discover, includeCustom: true }),
+		}, async ({ call, settings, profileDir }) => {
+			const path = "/dsh-settings/dedicated/v1/models/catalog-candidates?providerId=opencode-go";
+			const unauth = await call(path, { headers: { "x-mobile-token": "" } });
+			assert.equal(unauth.status, 401);
+			const badMethod = await call(path, { method: "POST", body: {} });
+			assert.equal(badMethod.status, 405);
+			const res = await call(path);
+			assert.equal(res.status, 200, JSON.stringify(res.body));
+			assert.equal(res.headers["cache-control"], "no-store");
+			assert.deepEqual(res.body, {
+				ok: true, protocol: 1, providerId: "opencode-go", mode: "catalog-inventory",
+				candidates: [{ id: "m1", name: "Model One" }, { id: "m2", name: "Model Two" }, { id: "m3" }],
+				truncated: false,
+			});
+			assert.equal(calls.length, 1);
+			assert.equal(calls[0].ns, "llm-pi-ai");
+			assert.deepEqual(Object.keys(calls[0].request), ["provider"]);
+			assert.equal(calls[0].request.provider, "opencode-go");
+			assert.equal(calls[0].signal instanceof AbortSignal, true);
+			assert.equal(calls[0].signal.aborted, false);
+			assert.equal(fetchCalls, 0, "不得触发网络 fetch");
+			assert.equal(creds.describeCalls.length, 0, "不得读取凭据 describe");
+			assert.equal(creds.calls.length, 0, "不得读写凭据");
+			assert.equal(settings.mutateCalls.length, 0, "不得写配置");
+			assert.equal((await readAudit(profileDir)).length, 0, "不得产生审计/写意图");
+			for (const leak of ["baseURL", "apiKey", "apiKeyEnv", "contextWindow", "maxTokens", "secret-path", "MUST-NOT"]) {
+				assert.equal(res.raw.includes(leak), false, `响应不得包含 ${leak}`);
+			}
+			const head = await call(path, { method: "HEAD" });
+			assert.equal(head.status, 200);
+			assert.equal(head.raw, "");
+			assert.equal(head.headers["cache-control"], "no-store");
+			// 旧路由/通用旁路继续拒绝；新端点不代理旧 probe
+			assert.equal((await call("/llm-providers", { method: "POST", body: {} })).status, 409);
+			assert.equal((await call("/llm-providers/probe", { method: "POST", body: {} })).status, 409);
+			assert.equal((await call("/defaults", { method: "POST", body: {} })).status, 409);
+			assert.notEqual((await call("/host-settings/v2/prepare", { body: { ns: "llm-deepseek" } })).status, 200);
+			// 旧 GET 列表不出现候选字段
+			const oldList = await call("/llm-providers");
+			if (oldList.status === 200) assert.equal(oldList.raw.includes("catalog-inventory"), false);
+		});
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+test("C4b 离线候选负例：非法/不受信/自定义 declared/目录畸形/非数组/抛错/畸形项/超时/上限与响应体积", async () => {
+	let mode = "ok";
+	let discoverCalls = 0;
+	const discover = async () => {
+		discoverCalls += 1;
+		if (mode === "throw") throw new Error("host secret error https://internal.example");
+		if (mode === "non-array") return { models: [{ id: "x" }] };
+		if (mode === "malformed") return [{ id: "ok" }, null];
+		if (mode === "many") return Array.from({ length: 205 }, (_, i) => ({ id: `m${i}`, name: `Model ${i}` }));
+		if (mode === "oversize") return Array.from({ length: 200 }, (_, i) => ({ id: `m${i}`, name: "汉".repeat(120) }));
+		if (mode === "hang") return new Promise(() => {});
+		return [{ id: "m1" }];
+	};
+	let signals = [];
+	const spyDiscover = async (ns, request, signal) => { signals.push(signal); return discover(ns, request, signal); };
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm: c4bLlm({ discoverModels: spyDiscover, includeCustom: true }) }, async ({ call, settings }) => {
+		const base = "/dsh-settings/dedicated/v1/models/catalog-candidates";
+		for (const query of ["", "?providerId=", `?providerId=${"a".repeat(150)}`, "?providerId=bad%20id", "?providerId=bad%2Fid", "?providerId=opencode-go&baseURL=https%3A%2F%2Fevil.example", "?providerId=opencode-go&apiKey=x"]) {
+			const res = await call(base + query);
+			assert.ok([400, 404].includes(res.status), `${query}: ${res.status} ${JSON.stringify(res.body)}`);
+		}
+		// 非法/缺失/providerId 非法字符/额外参数均不调用发现
+		assert.equal(discoverCalls, 0);
+		// declared:true 自定义、非 pi-ai 规则、未知 provider：404 不调用
+		for (const id of ["custom-del", "deepseek-official", "does-not-exist"]) {
+			const res = await call(`${base}?providerId=${id}`);
+			assert.equal(res.status, 404, `${id}: ${JSON.stringify(res.body)}`);
+			assert.equal(res.body.error, "catalog-provider-not-found");
+		}
+		assert.equal(discoverCalls, 0);
+		// 宿主抛错/非数组/畸形项：200 空候选 + 稳定 reason，不泄漏原始错误
+		for (const [m, reason] of [["throw", "catalog-unavailable"], ["non-array", "catalog-unavailable"], ["malformed", "catalog-unavailable"]]) {
+			mode = m;
+			const res = await call(`${base}?providerId=opencode-go`);
+			assert.equal(res.status, 200, `${m}: ${JSON.stringify(res.body)}`);
+			assert.deepEqual(res.body.candidates, [], m);
+			assert.equal(res.body.truncated, false, m);
+			assert.equal(res.body.reason, reason, m);
+			assert.equal(res.raw.includes("internal.example"), false, m);
+			assert.equal(res.raw.includes("host secret"), false, m);
+		}
+		// 205 项 → 200 项 + truncated
+		mode = "many";
+		const many = await call(`${base}?providerId=opencode-go`);
+		assert.equal(many.status, 200, JSON.stringify(many.body));
+		assert.equal(many.body.candidates.length, 200);
+		assert.equal(many.body.truncated, true);
+		assert.equal(many.body.candidates[0].id, "m0");
+		assert.equal(many.body.candidates[199].id, "m199");
+		// 中文名使响应超过 64KiB → 截断保持字节上限
+		mode = "oversize";
+		const big = await call(`${base}?providerId=opencode-go`);
+		assert.equal(big.status, 200);
+		assert.equal(big.body.truncated, true);
+		assert.ok(Buffer.byteLength(JSON.stringify(big.body), "utf8") <= 65536);
+		assert.ok(big.body.candidates.length > 0);
+		// 宿主挂起 → 3s 上限返回空候选 + catalog-unavailable，signal 被 abort
+		mode = "hang";
+		const started = Date.now();
+		const hang = await call(`${base}?providerId=opencode-go`);
+		const elapsed = Date.now() - started;
+		assert.equal(hang.status, 200, JSON.stringify(hang.body));
+		assert.deepEqual(hang.body.candidates, []);
+		assert.equal(hang.body.reason, "catalog-unavailable");
+		assert.ok(elapsed >= 2500 && elapsed < 6000, `timeout elapsed=${elapsed}`);
+		assert.equal(signals.at(-1).aborted, true);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 缺宿主 discoverModels → 200 空 + discovery-unavailable
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm: c4bLlm({ includeCustom: true }) }, async ({ call }) => {
+		const res = await call("/dsh-settings/dedicated/v1/models/catalog-candidates?providerId=opencode-go");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		assert.deepEqual(res.body.candidates, []);
+		assert.equal(res.body.reason, "discovery-unavailable");
+		assert.equal(res.body.truncated, false);
+	});
+	// 目录缺失/畸形 → 503 capability-unavailable，不调用发现
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm: c4bLlm({ discoverModels: spyDiscover, failDirectory: true }) }, async ({ call }) => {
+		const before = discoverCalls;
+		const res = await call("/dsh-settings/dedicated/v1/models/catalog-candidates?providerId=opencode-go");
+		assert.equal(res.status, 503, JSON.stringify(res.body));
+		assert.equal(res.body.error, "capability-unavailable");
+		assert.equal(discoverCalls, before);
+	});
+});
+
+test("C4b GET /models 元数据：kind/discovery（catalog-inventory/custom desktop-only/unsupported/unavailable）且不泄露/不改写能力", async () => {
+	const discover = async () => [{ id: "m1" }];
+	const llm = c4bLlm({ discoverModels: discover, includeCustom: true });
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm }, async ({ call, settings }) => {
+		const res = await call("/dsh-settings/dedicated/v1/models");
+		assert.equal(res.status, 200, JSON.stringify(res.body));
+		const byId = Object.fromEntries(res.body.targets.map((t) => [t.providerId, t]));
+		assert.equal(byId["opencode-go"].kind, "catalog");
+		assert.deepEqual(byId["opencode-go"].discovery, { mode: "catalog-inventory" });
+		assert.equal(byId["deepseek-official"].kind, "catalog");
+		assert.equal(byId["deepseek-official"].discovery.mode, "unavailable");
+		assert.equal(byId["custom-del"].kind, "custom");
+		assert.deepEqual(byId["custom-del"].discovery, { mode: "desktop-only", reason: "network-discovery-unproven" });
+		const customAdd = res.body.addTargets.find((t) => t.kind === "custom");
+		assert.deepEqual(customAdd.discovery, { mode: "desktop-only", reason: "network-discovery-unproven" });
+		const catalogAdd = res.body.addTargets.find((t) => t.kind === "catalog" && t.providerId === "catalog-openai");
+		assert.deepEqual(catalogAdd.discovery, { mode: "catalog-inventory" });
+		// 元数据不改变动作/targetId/revision 语义，不泄露 baseURL path/ref
+		assert.ok(byId["opencode-go"].actions.includes("editModels"));
+		assert.equal(typeof byId["opencode-go"].targetId, "string");
+		assert.equal(res.raw.includes("secret-path"), false);
+		assert.equal(res.raw.includes("apiKeyEnv"), false);
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+	// 宿主缺 discoverModels → catalog 显示 unavailable；custom 仍 desktop-only
+	const llmNo = c4bLlm({ includeCustom: true });
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm: llmNo }, async ({ call }) => {
+		const res = await call("/dsh-settings/dedicated/v1/models");
+		const byId = Object.fromEntries(res.body.targets.map((t) => [t.providerId, t]));
+		assert.equal(byId["opencode-go"].discovery.mode, "unavailable");
+		assert.equal(byId["custom-del"].discovery.mode, "desktop-only");
+		const catalogAdd = res.body.addTargets.find((t) => t.kind === "catalog" && t.providerId === "catalog-openai");
+		assert.equal(catalogAdd.discovery.mode, "unavailable");
+	});
+});
+
+test("C4b 目录离线候选只读限流：连续读取到上限返回 429，不发起额外发现写/网络", async () => {
+	let calls = 0;
+	const discover = async () => { calls += 1; return [{ id: "m1" }]; };
+	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm: c4bLlm({ discoverModels: discover, includeCustom: true }) }, async ({ call, settings }) => {
+		let limited = null;
+		for (let i = 0; i < 130; i += 1) {
+			const res = await call("/dsh-settings/dedicated/v1/models/catalog-candidates?providerId=opencode-go");
+			if (res.status === 429) { limited = res; break; }
+			assert.equal(res.status, 200, `request ${i}: ${JSON.stringify(res.body)}`);
+		}
+		assert.ok(limited, "必须触发只读限流 429");
+		assert.equal(limited.body.error, "rate-limited");
+		assert.equal(limited.headers["retry-after"], "60");
+		assert.equal(settings.mutateCalls.length, 0);
+	});
+});

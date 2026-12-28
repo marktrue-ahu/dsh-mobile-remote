@@ -2262,6 +2262,13 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   Future<Map<String, dynamic>> dshSettingsDedicatedOfficialCards() =>
       getJson('/api/dsh-settings/dedicated/v1/official-cards');
 
+  /// #270 C4b：目录离线候选（仅可信 pi-ai catalog provider；只读，不联网、不读密钥、不写配置）。
+  Future<Map<String, dynamic>> dshSettingsDedicatedCatalogCandidates(
+    String providerId,
+  ) => getJson(
+    '/api/dsh-settings/dedicated/v1/models/catalog-candidates?providerId=${Uri.encodeQueryComponent(providerId)}',
+  );
+
   /// 专用写预检（仅返回票据/差异/风险；不写宿主）。
   Future<Map<String, dynamic>> dshSettingsDedicatedPrepare(
     String domain,

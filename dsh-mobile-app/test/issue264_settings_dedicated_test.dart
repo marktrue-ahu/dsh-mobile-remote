@@ -37,9 +37,13 @@ Map<String, dynamic> _modelsTarget({
   String providerId = 'deepseek-official',
   String name = 'DeepSeek API',
   Map<String, dynamic>? key,
+  String? kind,
+  Map<String, dynamic>? discovery,
 }) => {
   'providerId': providerId,
   'name': name,
+  if (kind != null) 'kind': kind,
+  if (discovery != null) 'discovery': discovery,
   if (canWrite) 'targetId': targetId,
   if (canWrite) 'revision': revision,
   'canWrite': canWrite,
@@ -320,6 +324,9 @@ class _FakeDedicatedSource
 
   int modelsDedicatedCalls = 0;
   int agentDedicatedCalls = 0;
+  final List<String> catalogCandidateCalls = [];
+  Object? catalogCandidatesError;
+  Future<Map<String, dynamic>> Function(String providerId)? onCatalogCandidates;
   int credentialCalls = 0;
   final List<Map<String, dynamic>> credentialBodies = [];
   Future<Map<String, dynamic>> Function(Map<String, dynamic> body)? onCredential;
@@ -426,6 +433,23 @@ class _FakeDedicatedSource
   Future<Map<String, dynamic>> fetchDedicatedOfficialCards() async {
     if (officialCardsError != null) throw officialCardsError!;
     return _copy(officialCards);
+  }
+
+  @override
+  Future<Map<String, dynamic>> fetchCatalogCandidates(String providerId) async {
+    catalogCandidateCalls.add(providerId);
+    if (catalogCandidatesError != null) throw catalogCandidatesError!;
+    if (onCatalogCandidates != null) {
+      return _copy(await onCatalogCandidates!(providerId));
+    }
+    return {
+      'ok': true,
+      'protocol': 1,
+      'providerId': providerId,
+      'mode': 'catalog-inventory',
+      'candidates': <Map<String, dynamic>>[],
+      'truncated': false,
+    };
   }
 
   List<Map<String, dynamic>> _modelDiff(
@@ -1366,7 +1390,11 @@ void main() {
     final enStore = await _store();
     L10n.lang = 'en';
     addTearDown(() => L10n.lang = 'zh');
-    final source = _FakeDedicatedSource();
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [
+        _modelsTarget(kind: 'catalog', discovery: {'mode': 'catalog-inventory'}),
+      ]),
+    );
     await _pumpCenter(
       tester,
       source,
@@ -4641,6 +4669,287 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     expect(find.byKey(const ValueKey('dsh-add-provider-submit')), findsNothing);
     expect(source.mutateBodies, hasLength(1));
     expect(source.credentialCalls, 0);
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C4b 目录离线候选：从内置目录选择仅加入添加草稿，保存仍强确认/CAS；custom 不显示获取按钮；英文/320dp/2.0x/深色', (tester) async {
+    final catalog = {
+      'kind': 'catalog', 'providerId': 'catalog-openai', 'name': 'Catalog OpenAI', 'canWrite': true,
+      'targetId': 'tgt-add-cat-1', 'revision': 5, 'actions': ['addCatalogProvider'],
+      'discovery': {'mode': 'catalog-inventory'},
+      'values': {'config': {'sameOriginOnly': true, 'defaultApiOrigin': 'https://api.openai.example', 'nativeAuthMayApply': false}},
+      'limits': <String, dynamic>{},
+    };
+    final custom = {
+      'kind': 'custom', 'providerId': '', 'name': '自定义提供商', 'canWrite': true,
+      'targetId': 'tgt-add-custom-b', 'revision': 5, 'actions': ['addCustomProvider'],
+      'discovery': {'mode': 'desktop-only', 'reason': 'network-discovery-unproven'},
+      'values': {'config': {'sameOriginOnly': true, 'custom': true, 'protocols': ['openai-completions'], 'staticDestinationOnly': true, 'keyWrittenSeparately': true}},
+      'limits': <String, dynamic>{},
+    };
+    final source = _FakeDedicatedSource(modelsDedicated: _modelsDedicated(targets: [], addTargets: [custom, catalog]));
+    source.onCatalogCandidates = (providerId) async => {
+      'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory',
+      'candidates': [
+        {'id': 'gpt-a', 'name': 'GPT A'},
+        {'id': 'gpt-b', 'name': 'GPT B'},
+        {'id': 'gpt-c'},
+      ],
+      'truncated': false,
+    };
+    source.onPrepare = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'addCatalogProvider') return null;
+      return {
+        'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'ticket': 'T-C4B-ADD',
+        'expiresAt': '2026-01-01T00:00:00.000Z', 'requiredConfirmation': 'strong', 'confirmationRequired': true,
+        'riskReasons': ['provider-added', 'strong-confirmation'],
+        'diff': [{
+          'kind': 'add-provider', 'provider': 'catalog-openai', 'name': 'Catalog OpenAI',
+          'apiBase': 'https://api.openai.example/v1', 'models': 3, 'credentialsCopied': false,
+          'credentialRefWritten': false, 'nativeAuthMayApply': false, 'defaultEndpoint': true,
+        }],
+        'revision': 5,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'addCatalogProvider') return null;
+      return {'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'result': 'applied', 'revision': 6};
+    };
+    final store = await _store();
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    await _pumpCenter(tester, source, size: const Size(320, 640), scaler: const TextScaler.linear(2.0), theme: DshTheme.dark(), store: store);
+    await tester.pumpAndSettle();
+    final addButton = find.byKey(const ValueKey('dsh-models-add-provider'));
+    await tester.scrollUntilVisible(addButton, 120, scrollable: find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+    final addSheetScroll = find.byType(Scrollable).last;
+    final customTile = find.byKey(const ValueKey('dsh-add-target-custom-'));
+    await tester.scrollUntilVisible(customTile, 100, scrollable: addSheetScroll);
+    await tester.ensureVisible(customTile);
+    await tester.pumpAndSettle();
+    await tester.tap(customTile);
+    await tester.pumpAndSettle();
+    for (var i = 0; i < 12 && find.byKey(const ValueKey('dsh-add-provider-discovery-desktop')).evaluate().isEmpty; i++) {
+      await tester.drag(find.byType(ListView).last, const Offset(0, -240));
+      await tester.pumpAndSettle();
+    }
+    expect(find.byKey(const ValueKey('dsh-add-provider-discovery-desktop')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')), findsNothing);
+    expect(find.textContaining('read-only and does not probe'), findsOneWidget);
+    final back = find.byKey(const ValueKey('dsh-add-provider-back'));
+    for (var i = 0; i < 12 && back.evaluate().isEmpty; i++) {
+      await tester.drag(find.byType(ListView).last, const Offset(0, -240));
+      await tester.pumpAndSettle();
+    }
+    await tester.ensureVisible(back);
+    await tester.pumpAndSettle();
+    await tester.tap(back);
+    await tester.pumpAndSettle();
+    final catalogTile = find.byKey(const ValueKey('dsh-add-target-catalog-catalog-openai'));
+    await tester.scrollUntilVisible(catalogTile, 100, scrollable: addSheetScroll);
+    await tester.ensureVisible(catalogTile);
+    await tester.pumpAndSettle();
+    await tester.tap(catalogTile);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')), findsOneWidget);
+    await tester.ensureVisible(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    // 候选弹层：搜索/全选，仅选入草稿，不自动保存
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-search')), findsOneWidget);
+    await tester.enterText(find.byKey(const ValueKey('dsh-catalog-candidates-search')), 'b');
+    await tester.pump();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-gpt-b')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-gpt-a')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-select-all')));
+    await tester.pump();
+    await tester.enterText(find.byKey(const ValueKey('dsh-catalog-candidates-search')), '');
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-select-all')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-confirm')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, isEmpty, reason: '候选选择不得自动保存');
+    expect(source.mutateBodies, isEmpty);
+    expect(source.catalogCandidateCalls, ['catalog-openai']);
+    expect(find.byKey(const ValueKey('dsh-add-provider-candidate-gpt-a')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-add-provider-candidate-gpt-b')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-add-provider-candidate-gpt-c')), findsOneWidget);
+    final submit = find.byKey(const ValueKey('dsh-add-provider-submit'));
+    for (var i = 0; i < 12 && submit.evaluate().isEmpty; i++) {
+      await tester.drag(find.byType(ListView).last, const Offset(0, -240));
+      await tester.pumpAndSettle();
+    }
+    await tester.ensureVisible(submit);
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
+    await tester.pumpAndSettle();
+    expect(find.text('Confirm adding a model provider'), findsOneWidget);
+    expect(find.textContaining('3 model(s)'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(1));
+    expect(source.prepareBodies.single['action'], 'addCatalogProvider');
+    expect(_asMap(source.prepareBodies.single['payload']), {
+      'models': [
+        {'id': 'gpt-a', 'name': 'GPT A'},
+        {'id': 'gpt-b', 'name': 'GPT B'},
+        {'id': 'gpt-c'},
+      ],
+    });
+    expect(source.mutateBodies.single['confirmation'], 'strong');
+    expect(tester.takeException(), isNull);
+  });
+
+
+  testWidgets('C4b 已配置目录 provider 编辑：从目录候选加入草稿并仍走 editModels 强确认；custom/declared 不显示联网获取', (tester) async {
+    L10n.lang = 'zh';
+    final catalogId = 'opencode-go';
+    final customId = 'custom-${'ef' * 16}';
+    final catalog = _modelsTarget(
+      providerId: catalogId, name: 'OpenCode Go', revision: 5, targetId: 'tgt-open-5',
+      actions: ['editModels', 'editProvider'], kind: 'catalog', discovery: {'mode': 'catalog-inventory'},
+    );
+    final custom = _modelsTarget(
+      providerId: customId, name: 'Custom Provider', revision: 5, targetId: 'tgt-custom-5',
+      actions: ['editModels', 'deleteProvider'], kind: 'custom',
+      discovery: {'mode': 'desktop-only', 'reason': 'network-discovery-unproven'},
+    );
+    final source = _FakeDedicatedSource(
+      modelsDedicated: _modelsDedicated(targets: [catalog, custom]),
+      providers: [
+        ..._providersData(),
+        {'id': catalogId, 'name': 'OpenCode Go', 'dormant': false, 'keyStatus': 'configured', 'baseURL': 'https://pi.example', 'catalogModels': []},
+        {'id': customId, 'name': 'Custom Provider', 'dormant': false, 'keyStatus': 'unknown', 'baseURL': 'https://custom.example', 'catalogModels': []},
+      ],
+    );
+    source.onCatalogCandidates = (providerId) async {
+      expect(providerId, catalogId);
+      return {
+        'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory',
+        'candidates': [
+          {'id': 'new-a', 'name': 'New A'},
+          {'id': 'deepseek-flash', 'name': 'Existing One'},
+        ],
+        'truncated': false,
+      };
+    };
+    source.onPrepare = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'editModels') return null;
+      return {
+        'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'ticket': 'T-C4B-EDIT',
+        'expiresAt': '2026-01-01T00:00:00.000Z', 'requiredConfirmation': 'strong', 'confirmationRequired': true,
+        'riskReasons': ['models-changed', 'strong-confirmation'],
+        'diff': [{'kind': 'add', 'id': 'new-a', 'name': 'New A'}],
+        'revision': 5,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'editModels') return null;
+      return {'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'result': 'applied', 'revision': 6};
+    };
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    final catalogRow = find.byKey(ValueKey('dsh-models-provider-$catalogId'));
+    await tester.scrollUntilVisible(catalogRow, 120, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(catalogRow);
+    await tester.pumpAndSettle();
+    await tester.tap(catalogRow);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-model-edit-catalog-candidates')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-catalog-candidates')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-new-a')), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-deepseek-flash')), findsNothing, reason: '已在草稿中的模型不再作为候选');
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidate-new-a')));
+    await tester.pump();
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-confirm')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, isEmpty, reason: '候选仅加入草稿，不自动保存');
+    expect(find.byKey(const ValueKey('dsh-model-edit-id-2')), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-model-edit-save')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认保存模型列表'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, hasLength(1));
+    expect(source.prepareBodies.single['action'], 'editModels');
+    final models = _asMap(source.prepareBodies.single['payload'])['changes'] is Map
+        ? _asMap(_asMap(source.prepareBodies.single['payload'])['changes'])['models']
+        : null;
+    expect(models, [
+      {'id': 'deepseek-flash', 'name': 'DeepSeek Flash'},
+      {'id': 'deepseek-v4-pro'},
+      {'id': 'new-a', 'name': 'New A'},
+    ]);
+    expect(source.mutateBodies.single['confirmation'], 'strong');
+    // custom/declared：编辑弹层不显示联网候选按钮，仅电脑端说明
+    final customRow = find.byKey(ValueKey('dsh-models-provider-$customId'));
+    await tester.scrollUntilVisible(customRow, 120, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(customRow);
+    await tester.pumpAndSettle();
+    await tester.tap(customRow);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-models-edit')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-model-edit-catalog-candidates')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-model-edit-discovery-desktop')), findsOneWidget);
+    expect(find.textContaining('手机端只读，不发起探测'), findsOneWidget);
+    expect(source.catalogCandidateCalls, [catalogId]);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C4b 目录候选失败/为空：显示稳定提示、保留手输与草稿、不自动重试', (tester) async {
+    L10n.lang = 'zh';
+    final catalog = {
+      'kind': 'catalog', 'providerId': 'catalog-openai', 'name': 'Catalog OpenAI', 'canWrite': true,
+      'targetId': 'tgt-add-cat-c', 'revision': 5, 'actions': ['addCatalogProvider'],
+      'discovery': {'mode': 'catalog-inventory'},
+      'values': {'config': {'sameOriginOnly': true, 'defaultApiOrigin': 'https://api.openai.example', 'nativeAuthMayApply': false}},
+      'limits': <String, dynamic>{},
+    };
+    final source = _FakeDedicatedSource(modelsDedicated: _modelsDedicated(targets: [], addTargets: [catalog]));
+    source.catalogCandidatesError = ApiException('catalog-unavailable', status: 503, code: 'catalog-unavailable');
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    final addButton = find.byKey(const ValueKey('dsh-models-add-provider'));
+    await tester.scrollUntilVisible(addButton, 120, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(addButton);
+    await tester.pumpAndSettle();
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-target-catalog-catalog-openai')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-error')), findsOneWidget);
+    expect(find.textContaining('暂未取得内置目录候选'), findsOneWidget);
+    expect(source.catalogCandidateCalls, hasLength(1));
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-provider-model-id')), findsOneWidget);
+    await tester.pump(const Duration(seconds: 1));
+    expect(source.catalogCandidateCalls, hasLength(1), reason: '失败不得自动重试');
+    // 空候选
+    source.catalogCandidatesError = null;
+    source.onCatalogCandidates = (providerId) async {
+      return {'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory', 'candidates': <Map<String, dynamic>>[], 'truncated': false};
+    };
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-empty')), findsOneWidget);
+    expect(find.textContaining('内置目录暂无候选'), findsOneWidget);
+    expect(source.catalogCandidateCalls, hasLength(2));
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-provider-model-id')), findsOneWidget);
+    expect(source.prepareBodies, isEmpty);
     expect(tester.takeException(), isNull);
   });
 

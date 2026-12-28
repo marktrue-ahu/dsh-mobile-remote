@@ -68,6 +68,7 @@ abstract class DshSettingsDedicatedSource
   Future<Map<String, dynamic>> fetchDedicatedModels();
   Future<Map<String, dynamic>> fetchDedicatedAgentPresets();
   Future<Map<String, dynamic>> fetchDedicatedOfficialCards();
+  Future<Map<String, dynamic>> fetchCatalogCandidates(String providerId);
   Future<Map<String, dynamic>> prepareDedicated(
     String domain,
     Map<String, dynamic> body,
@@ -112,6 +113,9 @@ class ApiDshSettingsCenterDataSource
   @override
   Future<Map<String, dynamic>> fetchDedicatedOfficialCards() =>
       api.dshSettingsDedicatedOfficialCards();
+  @override
+  Future<Map<String, dynamic>> fetchCatalogCandidates(String providerId) =>
+      api.dshSettingsDedicatedCatalogCandidates(providerId);
   @override
   Future<Map<String, dynamic>> prepareDedicated(
     String domain,
@@ -2221,7 +2225,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           const SizedBox(height: 10),
           _CenterBanner(
             text: _hasWritableModel
-                ? L10n.t('可编辑模型列表、同源 API 地址、推理等级/重试策略，并安全添加/删除自定义提供商；自定义提供商可在添加时可选填写 API Key（留空不写）或稍后在详情页独立设置。API Key 只写不回显、不复制/继承已有密钥；模型发现/探测仍在电脑端。', 'Edit model lists, same-origin API URLs, reasoning/retry policies, and safely add/remove custom providers; for a custom provider an API key is optional at add time (empty writes nothing) or can be set later on the detail page. Keys are write-only, never shown, and never copied or inherited; model discovery/probing stays on the computer.')
+                ? L10n.t('可编辑模型列表、同源 API 地址、推理等级/重试策略，并安全添加/删除自定义提供商；内置目录 provider 的离线候选可加入本地草稿（不自动保存）；自定义/声明提供商的联网发现与测试连接仍在电脑端。API Key 只写不回显、不复制/继承已有密钥。', 'Edit model lists, same-origin API URLs, reasoning/retry policies, and safely add/remove custom providers; offline candidates from the built-in catalog can be added to the local draft (never auto-saved); networked discovery/probing for custom/declared providers stays on the computer. Keys are write-only, never shown, and never copied or inherited.')
                 : L10n.t('修改模型配置需在电脑端操作，或等待后续版本提供手机端编辑。密钥仅显示是否已配置，不显示值、长度或引用名。', 'Change model settings on the computer, or wait for a later version. Keys only show configured status; values, length and references are never shown.'),
             icon: _hasWritableModel ? Icons.edit_outlined : Icons.desktop_windows_outlined,
             action: _Pill(
@@ -2492,7 +2496,7 @@ class DshModelProviderDetailPage extends StatelessWidget {
           const SizedBox(height: 10),
           _CenterBanner(
             text: canEditModels || cfg != null
-                ? L10n.t('可编辑支持的模型列表、同源 API 地址、推理/重试，并安全删除自定义提供商配置（不删除凭据）；API 密钥/凭据写入与模型发现/探测仍在电脑端。', 'Edit supported model lists, same-origin API URLs, reasoning/retry and safely remove custom provider config (credentials are not deleted); API keys/credential writes and model discovery/probing stay on the computer.')
+                ? L10n.t('可编辑支持的模型列表、同源 API 地址、推理/重试，并安全删除自定义提供商配置（不删除凭据）；内置目录 provider 的离线候选可加入本地草稿（不自动保存）；自定义/声明提供商的联网发现/测试连接仍在电脑端。', 'Edit supported model lists, same-origin API URLs, reasoning/retry and safely remove custom provider config (credentials are not deleted); offline candidates from the built-in catalog can be added to the local draft (never auto-saved); networked discovery/probing for custom/declared providers stays on the computer.')
                 : L10n.t('只读：修改模型配置、密钥、模型列表或重试策略请在电脑端完成。', 'Read-only: change model configuration, keys, model lists or retry policies on the computer.'),
             icon: canEditModels ? Icons.edit_outlined : Icons.desktop_windows_outlined,
           ),
@@ -2971,6 +2975,291 @@ String _modelRetryFieldLabel(String key) => switch (key) {
   _ => key,
 };
 
+Map<String, dynamic>? _modelDiscoveryOf(Map<String, dynamic> target) => _mapOf(target['discovery']);
+
+bool _catalogCandidatesAvailable(Map<String, dynamic> target) {
+  final discovery = _modelDiscoveryOf(target);
+  return '${target['kind'] ?? ''}' == 'catalog' && '${discovery?['mode'] ?? ''}' == 'catalog-inventory';
+}
+
+bool _discoveryDesktopOnly(Map<String, dynamic> target) {
+  final discovery = _modelDiscoveryOf(target);
+  if (discovery == null) return false;
+  return '${target['kind'] ?? ''}' == 'custom' || '${discovery['mode'] ?? ''}' == 'desktop-only';
+}
+
+class _CatalogCandidatesSheet extends StatefulWidget {
+  final DshSettingsDedicatedSource source;
+  final String providerId;
+  final String title;
+  final Set<String> existingIds;
+  final int maxSelectable;
+  const _CatalogCandidatesSheet({
+    required this.source,
+    required this.providerId,
+    required this.title,
+    required this.existingIds,
+    required this.maxSelectable,
+  });
+
+  @override
+  State<_CatalogCandidatesSheet> createState() => _CatalogCandidatesSheetState();
+}
+
+class _CatalogCandidatesSheetState extends State<_CatalogCandidatesSheet> {
+  final _search = TextEditingController();
+  final Set<String> _selected = {};
+  List<Map<String, String>> _candidates = const [];
+  bool _loading = true;
+  bool _failed = false;
+  String? _notice;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_load());
+  }
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
+
+  Future<void> _load() async {
+    setState(() {
+      _loading = true;
+      _failed = false;
+      _notice = null;
+    });
+    try {
+      final data = await widget.source.fetchCatalogCandidates(widget.providerId);
+      if (!mounted) return;
+      final list = <Map<String, String>>[];
+      final raw = data['candidates'];
+      if (raw is List) {
+        for (final item in raw) {
+          final map = _mapOf(item);
+          if (map == null) continue;
+          final id = '${map['id'] ?? ''}'.trim();
+          if (id.isEmpty) continue;
+          final name = '${map['name'] ?? ''}'.trim();
+          list.add({'id': id, if (name.isNotEmpty) 'name': name});
+        }
+      }
+      setState(() {
+        _candidates = list;
+        _loading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _loading = false;
+        _failed = true;
+      });
+    }
+  }
+
+  bool _isExisting(Map<String, String> item) => widget.existingIds.contains(item['id']);
+
+  List<Map<String, String>> _visible() {
+    final query = _search.text.trim().toLowerCase();
+    return _candidates.where((item) {
+      if (_isExisting(item)) return false;
+      if (query.isEmpty) return true;
+      return item['id']!.toLowerCase().contains(query) ||
+          (item['name'] ?? '').toLowerCase().contains(query);
+    }).toList();
+  }
+
+  void _toggle(String id) {
+    if (_selected.contains(id)) {
+      setState(() {
+        _selected.remove(id);
+        _notice = null;
+      });
+      return;
+    }
+    if (_selected.length >= widget.maxSelectable) {
+      setState(() => _notice = widget.maxSelectable <= 0
+          ? L10n.t('已达到模型数量上限（最多 100 个）；请先移除已有草稿模型。', 'Model limit reached (at most 100); remove draft models first.')
+          : L10n.t('最多还能选择 ${widget.maxSelectable} 个模型。', 'You can select at most ${widget.maxSelectable} more model(s).'));
+      return;
+    }
+    setState(() {
+      _selected.add(id);
+      _notice = null;
+    });
+  }
+
+  void _selectAll() {
+    if (widget.maxSelectable <= 0) {
+      setState(() => _notice = L10n.t('已达到模型数量上限（最多 100 个）。', 'Model limit reached (at most 100).'));
+      return;
+    }
+    var skipped = false;
+    for (final item in _visible()) {
+      if (_selected.length >= widget.maxSelectable) {
+        skipped = true;
+        break;
+      }
+      _selected.add(item['id']!);
+    }
+    setState(() {
+      _notice = skipped
+          ? L10n.t('已选择到上限（最多新增 ${widget.maxSelectable} 个）。', 'Selection limit reached (at most ${widget.maxSelectable} new model(s)).')
+          : null;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible = _visible();
+    return SafeArea(
+      child: ConstrainedBox(
+        constraints: BoxConstraints(maxHeight: MediaQuery.sizeOf(context).height * 0.85),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 12, 8, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      widget.title,
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: DshColors.ink(context)),
+                    ),
+                  ),
+                  IconButton(
+                    key: const ValueKey('dsh-catalog-candidates-cancel'),
+                    tooltip: L10n.t('关闭', 'Close'),
+                    onPressed: () => Navigator.of(context).pop(<Map<String, String>>[]),
+                    icon: const Icon(Icons.close, size: 20),
+                  ),
+                ],
+              ),
+            ),
+            if (_loading)
+              const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator(strokeWidth: 2))
+            else if (_failed)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
+                child: Text(
+                  L10n.t('暂未取得内置目录候选，可手动输入模型。', 'Could not fetch built-in catalog candidates; enter models manually.'),
+                  key: const ValueKey('dsh-catalog-candidates-error'),
+                  style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context)),
+                ),
+              )
+            else ...[
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+                child: TextField(
+                  key: const ValueKey('dsh-catalog-candidates-search'),
+                  controller: _search,
+                  onChanged: (_) => setState(() {}),
+                  decoration: InputDecoration(
+                    labelText: L10n.t('搜索候选模型', 'Search candidates'),
+                    isDense: true,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    OutlinedButton(
+                      key: const ValueKey('dsh-catalog-candidates-select-all'),
+                      onPressed: widget.maxSelectable <= 0 ? null : _selectAll,
+                      child: Text(L10n.t('全选当前结果', 'Select all shown')),
+                    ),
+                    Text(
+                      L10n.t('已选 ${_selected.length}/${widget.maxSelectable}', '${_selected.length}/${widget.maxSelectable} selected'),
+                      style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                    ),
+                  ],
+                ),
+              ),
+              if (_notice != null)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 2, 16, 4),
+                  child: Text(
+                    _notice!,
+                    key: const ValueKey('dsh-catalog-candidates-notice'),
+                    style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                  ),
+                ),
+              Flexible(
+                child: _candidates.isEmpty
+                    ? Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                        child: Text(
+                          L10n.t('内置目录暂无候选，可手动输入模型。', 'No built-in catalog candidates; enter models manually.'),
+                          key: const ValueKey('dsh-catalog-candidates-empty'),
+                          style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context)),
+                        ),
+                      )
+                    : visible.isEmpty
+                        ? Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 20),
+                            child: Text(
+                              L10n.t('没有匹配或尚未添加的候选，可手动输入模型。', 'No matching or addable candidates; enter models manually.'),
+                              key: const ValueKey('dsh-catalog-candidates-empty'),
+                              style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context)),
+                            ),
+                          )
+                        : ListView(
+                            shrinkWrap: true,
+                            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+                            children: [
+                              for (final item in visible)
+                                CheckboxListTile(
+                                  key: ValueKey('dsh-catalog-candidate-${item['id']}'),
+                                  dense: true,
+                                  value: _selected.contains(item['id']),
+                                  onChanged: widget.maxSelectable <= 0 ? null : (_) => _toggle(item['id']!),
+                                  title: Text(item['id']!, style: const TextStyle(fontSize: 13)),
+                                  subtitle: (item['name'] ?? '').isEmpty ? null : Text(item['name']!, style: const TextStyle(fontSize: 11.5)),
+                                ),
+                            ],
+                          ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 12),
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 4,
+                  children: [
+                    TextButton(
+                      key: const ValueKey('dsh-catalog-candidates-dismiss'),
+                      onPressed: () => Navigator.of(context).pop(<Map<String, String>>[]),
+                      child: Text(L10n.t('取消', 'Cancel')),
+                    ),
+                    FilledButton(
+                      key: const ValueKey('dsh-catalog-candidates-confirm'),
+                      onPressed: _selected.isEmpty
+                          ? null
+                          : () => Navigator.of(context).pop([
+                                for (final item in _candidates)
+                                  if (_selected.contains(item['id'])) item,
+                              ]),
+                      child: Text(L10n.t('加入草稿', 'Add to draft')),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _AddProviderSheet extends StatefulWidget {
   final DshSettingsDedicatedSource source;
   final List<Map<String, dynamic>> addTargets;
@@ -2997,6 +3286,7 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
   final _modelId = TextEditingController();
   final _modelName = TextEditingController();
   final _apiKey = TextEditingController();
+  final List<Map<String, String>> _selectedCandidates = [];
   String? _api;
   bool _busy = false;
   bool _unknown = false;
@@ -3034,8 +3324,46 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
     setState(() {
       _selected = index;
       _api = protocols.isNotEmpty ? protocols.first : null;
+      _selectedCandidates.clear();
       _error = null;
       _notice = null;
+    });
+  }
+
+  Future<void> _openCatalogCandidates(Map<String, dynamic> target) async {
+    final providerId = '${target['providerId'] ?? ''}';
+    if (providerId.isEmpty) return;
+    final existing = <String>{
+      for (final item in _selectedCandidates) item['id']!,
+      if (_modelId.text.trim().isNotEmpty) _modelId.text.trim(),
+    };
+    final picked = await showModalBottomSheet<List<Map<String, String>>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _CatalogCandidatesSheet(
+        source: widget.source,
+        providerId: providerId,
+        title: L10n.t('从内置目录选择模型', 'Choose models from built-in catalog'),
+        existingIds: existing,
+        maxSelectable: 100 - _selectedCandidates.length,
+      ),
+    );
+    if (!mounted || picked == null || picked.isEmpty) return;
+    setState(() {
+      for (final item in picked) {
+        if (_selectedCandidates.length >= 100) break;
+        if (_selectedCandidates.any((existingItem) => existingItem['id'] == item['id'])) continue;
+        _selectedCandidates.add(Map<String, String>.from(item));
+      }
+      _error = null;
+      _notice = L10n.t('候选仅加入本地草稿；保存仍会显示差异并强确认。', 'Candidates were added to the local draft only; saving still shows a diff and strong confirmation.');
+    });
+  }
+
+  void _removeCandidate(String id) {
+    setState(() {
+      _selectedCandidates.removeWhere((item) => item['id'] == id);
     });
   }
 
@@ -3176,11 +3504,18 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
         return L10n.t('目录未声明受信任的默认端点', 'The directory declares no trusted default endpoint');
       }
     }
-    if (modelId.isEmpty || !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$').hasMatch(modelId)) {
+    if (modelId.isEmpty && _selectedCandidates.isEmpty) {
+      return L10n.t('至少需要一个模型（可手动输入或从内置目录选择）', 'At least one model is required (enter one manually or choose from the built-in catalog)');
+    }
+    if (modelId.isNotEmpty && !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$').hasMatch(modelId)) {
       return L10n.t('模型 ID 需为 1–120 位字母、数字或 . _ : @ + / -', 'Model ID must be 1–120 letters, digits or . _ : @ + / -');
     }
     if (modelName.length > 120) {
       return L10n.t('显示名不能超过 120 个字符', 'Display name must be at most 120 characters');
+    }
+    final totalModels = _selectedCandidates.length + (modelId.isNotEmpty ? 1 : 0);
+    if (totalModels > 100) {
+      return L10n.t('模型数量不能超过 100 个', 'No more than 100 models are allowed');
     }
     if (!custom && _displayName.text.trim().length > 80) {
       return L10n.t('提供商名称不能超过 80 个字符', 'Provider name must be at most 80 characters');
@@ -3190,12 +3525,18 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
 
   Map<String, dynamic> _payload(Map<String, dynamic> target) {
     final custom = '${target['kind'] ?? ''}' == 'custom';
-    final models = [
-      {
-        'id': _modelId.text.trim(),
-        if (_modelName.text.trim().isNotEmpty) 'name': _modelName.text.trim(),
-      },
-    ];
+    final models = <Map<String, dynamic>>[];
+    final seen = <String>{};
+    for (final item in _selectedCandidates) {
+      final id = '${item['id'] ?? ''}'.trim();
+      if (id.isEmpty || seen.contains(id)) continue;
+      seen.add(id);
+      models.add({'id': id, if ((item['name'] ?? '').trim().isNotEmpty) 'name': item['name']!.trim()});
+    }
+    final manualId = _modelId.text.trim();
+    if (manualId.isNotEmpty && !seen.contains(manualId)) {
+      models.add({'id': manualId, if (_modelName.text.trim().isNotEmpty) 'name': _modelName.text.trim()});
+    }
     if (custom) {
       return {
         'displayName': _displayName.text.trim(),
@@ -3647,6 +3988,53 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
                             style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
                           ),
                         ],
+                      ],
+                      if (_catalogCandidatesAvailable(target)) ...[
+                        const SizedBox(height: 8),
+                        OutlinedButton.icon(
+                          key: const ValueKey('dsh-add-provider-catalog-candidates'),
+                          onPressed: _busy || _unknown ? null : () => _openCatalogCandidates(target),
+                          icon: const Icon(Icons.travel_explore_outlined, size: 18),
+                          label: Text(L10n.t('从内置目录选择模型', 'Choose models from built-in catalog')),
+                        ),
+                        if (_selectedCandidates.isNotEmpty) ...[
+                          const SizedBox(height: 6),
+                          Wrap(
+                            spacing: 6,
+                            runSpacing: 4,
+                            children: [
+                              for (final item in _selectedCandidates)
+                                InputChip(
+                                  key: ValueKey('dsh-add-provider-candidate-${item['id']}'),
+                                  label: Text(
+                                    (item['name'] ?? '').isEmpty
+                                        ? item['id']!
+                                        : '${item['id']} · ${item['name']}',
+                                    style: const TextStyle(fontSize: 11.5),
+                                  ),
+                                  onDeleted: _busy || _unknown ? null : () => _removeCandidate(item['id']!),
+                                ),
+                            ],
+                          ),
+                        ],
+                        Text(
+                          L10n.t('候选仅加入本地草稿；保存仍走原有差异确认、强确认与版本校验，不会自动保存。', 'Candidates are only added to the local draft; saving still uses the existing diff/strong confirmation and revision checks, never auto-saved.'),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                        ),
+                      ] else if (_discoveryDesktopOnly(target)) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          L10n.t('自定义/声明提供商的联网获取模型需在电脑端操作；手机端只读，不发起探测。', 'Fetching models for custom/declared providers must be done on the computer; the phone is read-only and does not probe.'),
+                          key: const ValueKey('dsh-add-provider-discovery-desktop'),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                        ),
+                      ] else if (_modelDiscoveryOf(target) != null) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          L10n.t('当前无法获取内置目录候选，可手动输入模型。', 'Built-in catalog candidates are unavailable; enter models manually.'),
+                          key: const ValueKey('dsh-add-provider-discovery-unavailable'),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                        ),
                       ],
                       const SizedBox(height: 6),
                       TextField(
@@ -5104,6 +5492,40 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
     super.dispose();
   }
 
+  Future<void> _openCatalogCandidates() async {
+    final existing = <String>{
+      for (final draft in _drafts)
+        if (draft.id.text.trim().isNotEmpty) draft.id.text.trim(),
+    };
+    final picked = await showModalBottomSheet<List<Map<String, String>>>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      builder: (_) => _CatalogCandidatesSheet(
+        source: widget.source,
+        providerId: _providerId,
+        title: L10n.t('从内置目录选择模型', 'Choose models from built-in catalog'),
+        existingIds: existing,
+        maxSelectable: 100 - _drafts.length,
+      ),
+    );
+    if (!mounted || picked == null || picked.isEmpty) return;
+    setState(() {
+      var added = 0;
+      for (final item in picked) {
+        if (_drafts.length >= 100) break;
+        final id = '${item['id'] ?? ''}'.trim();
+        if (id.isEmpty || _drafts.any((draft) => draft.id.text.trim() == id)) continue;
+        _drafts.add(_ModelDraft(idValue: id, nameValue: '${item['name'] ?? ''}', isNew: true));
+        added += 1;
+      }
+      _error = null;
+      if (added > 0) {
+        _notice = L10n.t('已加入草稿，尚未保存；保存仍走差异确认、强确认与版本校验。', 'Added to the local draft (not saved); saving still uses diff/strong confirmation and revision checks.');
+      }
+    });
+  }
+
   List<Map<String, dynamic>> _desiredModels() {
     final out = <Map<String, dynamic>>[];
     for (final draft in _drafts) {
@@ -5423,6 +5845,33 @@ class _ModelListEditSheetState extends State<_ModelListEditSheet> {
                         color: DshColors.ink2(context),
                       ),
                     ),
+                    if (_catalogCandidatesAvailable(_target)) ...[
+                      const SizedBox(height: 8),
+                      OutlinedButton.icon(
+                        key: const ValueKey('dsh-model-edit-catalog-candidates'),
+                        onPressed: editable && _drafts.length < 100 ? _openCatalogCandidates : null,
+                        icon: const Icon(Icons.travel_explore_outlined, size: 18),
+                        label: Text(L10n.t('从内置目录选择模型', 'Choose models from built-in catalog')),
+                      ),
+                      Text(
+                        L10n.t('候选仅加入本地草稿；保存仍走原有强确认与版本校验。', 'Candidates are added to the local draft only; saving still uses strong confirmation and revision checks.'),
+                        style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                      ),
+                    ] else if (_discoveryDesktopOnly(_target)) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        L10n.t('自定义/声明提供商的联网获取模型需在电脑端操作；手机端只读，不发起探测。', 'Fetching models for custom/declared providers must be done on the computer; the phone is read-only and does not probe.'),
+                        key: const ValueKey('dsh-model-edit-discovery-desktop'),
+                        style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                      ),
+                    ] else if (_modelDiscoveryOf(_target) != null) ...[
+                      const SizedBox(height: 6),
+                      Text(
+                        L10n.t('当前无法获取内置目录候选，可手动输入或保留现有模型。', 'Built-in catalog candidates are unavailable; enter models manually or keep existing ones.'),
+                        key: const ValueKey('dsh-model-edit-discovery-unavailable'),
+                        style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                      ),
+                    ],
                     const SizedBox(height: 8),
                     for (var i = 0; i < _drafts.length; i += 1)
                       Padding(
