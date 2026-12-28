@@ -4370,6 +4370,9 @@ test("C4a 基本闭环：0.4 真实 schema 可添加，服务端生成 id/ref，
 		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
 		assert.equal(done.status, 200, JSON.stringify(done.body));
 		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.view.providerId, diff.provider, "成功返回新 target view");
+		assert.equal(done.body.view.kind, "custom");
+		assert.equal(done.raw.includes("DSH_CUSTOM_"), false);
 		const id = diff.provider;
 		const row = settings.rows.find((item) => item.ns === "llm-pi-ai");
 		const expectedRef = `DSH_CUSTOM_${id.slice(7).toUpperCase()}_API_KEY`;
@@ -4541,16 +4544,6 @@ test("C4a schema/协议/URL/字段负例：0.3 缺 api 只读、真实 0.4 union
 		const custom = ctx.addTargets.find((t) => t.kind === "custom");
 		assert.equal(custom.canWrite, false);
 		assert.equal(custom.reason, "credential-service-unavailable");
-	});
-	await withHarness({ rows: customAddHarnessRows(), credentials: fakeCredentials() }, async ({ call }) => {
-		const ctx = await modelsContext(call);
-		const custom = ctx.addTargets.find((t) => t.kind === "custom");
-		assert.equal(custom.canWrite, true);
-		const res = await call("/dsh-settings/dedicated/v1/models/prepare", {
-			body: modelProviderEnvelope(ctx, custom, REQUEST_ID(870), custom.revision, "addCustomProvider", customPayload({ baseURL: "https://API.example.com/v1" })),
-		});
-		// URL 规范化（大写 host）不接受原始值不一致时由校验拒绝；只验证不写入
-		assert.ok(res.status === 422 || res.status === 200, JSON.stringify(res.body));
 	});
 });
 
@@ -4730,7 +4723,13 @@ test("C4a key 策略/部分成功/删除保留：custom 独立凭据、ambient �
 		assert.equal(prep.status, 200, JSON.stringify(prep.body));
 		const done = await callback(call, ctx, body, prep.body.ticket);
 		assert.equal(done.status, 200, JSON.stringify(done.body));
-		assert.equal(done.body.refreshRequired, true, "add custom 响应不回旧模板，要求刷新");
+		assert.equal(done.body.refreshRequired, undefined, "add custom 成功返回新 target view");
+		assert.ok(done.body.view, JSON.stringify(done.body));
+		assert.equal(done.body.view.providerId, prep.body.diff[0].provider);
+		assert.equal(done.body.view.kind, "custom");
+		assert.equal(done.body.view.key.state, "missing");
+		assert.equal(done.body.view.key.canSet, true);
+		assert.equal(done.raw.includes("DSH_CUSTOM_"), false);
 		const id = prep.body.diff[0].provider;
 		return { id, ref: `DSH_CUSTOM_${id.slice(7).toUpperCase()}_API_KEY` };
 	};
@@ -4831,4 +4830,342 @@ test("C4a key 策略/部分成功/删除保留：custom 独立凭据、ambient �
 			assert.equal(settings.mutateCalls.length, 1);
 		});
 	}
+});
+
+test("C4a P1 真实目录 declared:true 自定义 route：GET key 可写、独立提交/ambient/共享拒绝；添加成功回读新 target（失败才 refreshRequired）", async () => {
+	const baseDirectory = () => [
+		{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false, nativeAuth: { env: ["DEEPSEEK_API_KEY"], oauth: false } },
+		{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/v1" },
+	];
+	const creds = fakeCredentials();
+	let addedId = null;
+	const llm = {
+		async listProviders() { return []; },
+		async listConfigurableProviders() {
+			const list = baseDirectory();
+			if (addedId) {
+				list.push({ provider: addedId, displayName: "Directory Custom", settingsNs: "llm-pi-ai", settingsPath: ["providers", addedId], declared: true });
+			}
+			return list;
+		},
+		async discoverModels() { throw new Error("discover must not be called"); },
+	};
+	await withHarness({ rows: [keyDeepseekRow(), realPiAiRow040(), agentRow()], credentials: creds, llm, runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) } }, async ({ call, settings }) => {
+		settings.afterMutate = async (_s, { ns, ops }) => {
+			if (ns !== "llm-pi-ai") return;
+			for (const op of ops) {
+				if (op.op === "set" && Array.isArray(op.path) && op.path.length === 2 && op.path[0] === "providers") addedId = op.path[1];
+			}
+		};
+		const ctx = await modelsContext(call);
+		const custom = ctx.addTargets.find((t) => t.kind === "custom");
+		const body = modelProviderEnvelope(ctx, custom, REQUEST_ID(930), custom.revision, "addCustomProvider", customPayload({ displayName: "Declared Custom" }));
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const id = prep.body.diff[0].provider;
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		assert.equal(done.body.result, "applied");
+		assert.equal(done.body.refreshRequired, undefined);
+		assert.equal(done.body.view.providerId, id);
+		assert.equal(done.body.view.kind, "custom");
+		assert.equal(done.body.view.name, "Declared Custom");
+		assert.equal(done.body.view.key.state, "missing");
+		assert.equal(done.body.view.key.canSet, true);
+		assert.equal(done.raw.includes("DSH_CUSTOM_"), false);
+		assert.equal(addedId, id);
+		// 真实目录 declared:true：GET key 仍可写
+		const ctx2 = await modelsContext(call);
+		const target = ctx2.targets.find((t) => t.providerId === id);
+		assert.ok(target);
+		assert.equal(target.kind, "custom");
+		assert.equal(target.name, "Declared Custom");
+		assert.equal(target.key.canSet, true);
+		assert.equal(target.key.state, "missing");
+		assert.equal(target.key.reason, undefined);
+		assert.equal(JSON.stringify(ctx2).includes("DSH_CUSTOM_"), false);
+		const ref = `DSH_CUSTOM_${id.slice(7).toUpperCase()}_API_KEY`;
+		const pre = await keyPreflight(call, modelKeyBody(ctx2, target, REQUEST_ID(931), "setKey", {}));
+		assert.equal(pre.status, 200, JSON.stringify(pre.body));
+		assert.ok(pre.body.riskReasons.includes("custom-provider-credential"));
+		const doneKey = await keyCommit(call, modelKeyBody(ctx2, target, REQUEST_ID(931), "setKey", { value: "DECLARED-KEY-931" }), pre.body.ticket);
+		assert.equal(doneKey.status, 200, JSON.stringify(doneKey.body));
+		assert.equal(doneKey.body.configured, true);
+		assert.equal(doneKey.body.effect, "replaced");
+		assert.equal(doneKey.raw.includes(ref), false);
+		// ambient（env）→ GET 只读、预检 403 不覆盖
+		creds.store.set(ref, { configured: true, source: "env", writable: true });
+		const ctx3 = await modelsContext(call);
+		const ambientTarget = ctx3.targets.find((t) => t.providerId === id);
+		assert.equal(ambientTarget.key.canSet, false);
+		assert.equal(ambientTarget.key.canUnset, false);
+		assert.equal(ambientTarget.key.reason, "credential-ambient-present");
+		const ambPre = await keyPreflight(call, modelKeyBody(ctx3, ambientTarget, REQUEST_ID(932), "setKey", {}));
+		assert.equal(ambPre.status, 403, JSON.stringify(ambPre.body));
+		assert.equal(ambPre.body.error, "credential-ambient-present");
+		// 共享：实际目录/row 中另一 provider 引用同一 ref → GET/预检拒绝
+		creds.store.delete(ref);
+		const row = settings.rows.find((r) => r.ns === "llm-pi-ai");
+		const id2 = `custom-${"ee".repeat(16)}`;
+		row.value.providers[id2] = { api: "openai-completions", baseURL: "https://other.example/v1", displayName: "Other", apiKeyEnv: ref, models: [{ id: "o1" }] };
+		const ctx4 = await modelsContext(call);
+		const sharedTarget = ctx4.targets.find((t) => t.providerId === id);
+		assert.equal(sharedTarget.key.canSet, false);
+		assert.equal(sharedTarget.key.reason, "credential-shared-ref");
+		const sharedPre = await keyPreflight(call, modelKeyBody(ctx4, sharedTarget, REQUEST_ID(933), "setKey", {}));
+		assert.equal(sharedPre.status, 403, JSON.stringify(sharedPre.body));
+		assert.equal(sharedPre.body.error, "credential-shared-ref");
+	});
+
+	// 回读失败才 refreshRequired:true（配置已写、无 ref/无 key 自动写）
+	{
+		const llmFail = {
+			async listProviders() { return []; },
+			async listConfigurableProviders() {
+				if (llmFail.fail) throw new Error("directory read failed");
+				return baseDirectory();
+			},
+			async discoverModels() { throw new Error("discover must not be called"); },
+		};
+		await withHarness({ rows: [keyDeepseekRow(), realPiAiRow040(), agentRow()], credentials: fakeCredentials(), llm: llmFail, runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) } }, async ({ call, settings }) => {
+			settings.afterMutate = () => { llmFail.fail = true; };
+			const ctx = await modelsContext(call);
+			const custom = ctx.addTargets.find((t) => t.kind === "custom");
+			const body = modelProviderEnvelope(ctx, custom, REQUEST_ID(934), custom.revision, "addCustomProvider", customPayload());
+			const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			assert.equal(done.status, 200, JSON.stringify(done.body));
+			assert.equal(done.body.result, "applied");
+			assert.equal(done.body.view, undefined);
+			assert.equal(done.body.refreshRequired, true);
+			assert.equal(done.raw.includes("DSH_CUSTOM_"), false);
+		});
+	}
+});
+
+test("C4a P4 票边界：弱确认/重放/同 requestId 异 payload/过期/跨目标/跨 action/篡改 payload 零写", async () => {
+	await withHarness({ rows: [keyDeepseekRow(), realPiAiRow040(), agentRow()], credentials: fakeCredentials(), runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) } }, async ({ call, settings, advanceClock }) => {
+		const fresh = async () => {
+			const ctx = await modelsContext(call);
+			return { ctx, custom: ctx.addTargets.find((t) => t.kind === "custom") };
+		};
+		const prepare = async (payload, requestId) => {
+			const { ctx, custom } = await fresh();
+			const body = modelProviderEnvelope(ctx, custom, REQUEST_ID(requestId), custom.revision, "addCustomProvider", payload);
+			const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			return { body, prep, ctx };
+		};
+		const mutate = (body, ticket, confirmation = "strong") => call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket, confirmation } });
+
+		const first = await prepare(customPayload({ displayName: "Ticket A" }), 940);
+		const weak = await mutate(first.body, first.prep.body.ticket, "review");
+		assert.equal(weak.status, 403, JSON.stringify(weak.body));
+		assert.equal(weak.body.error, "confirmation-required");
+		assert.equal(settings.mutateCalls.length, 0);
+		const applied = await mutate(first.body, first.prep.body.ticket);
+		assert.equal(applied.status, 200, JSON.stringify(applied.body));
+		assert.equal(applied.body.result, "applied");
+		assert.equal(settings.mutateCalls.length, 1);
+		const replay = await mutate(first.body, first.prep.body.ticket);
+		assert.equal(replay.status, 200, JSON.stringify(replay.body));
+		assert.equal(replay.body.result, "applied");
+		assert.equal(settings.mutateCalls.length, 1, "重放不得二次写");
+		// 同 requestId 异 payload
+		const second = await prepare(customPayload({ displayName: "Ticket B" }), 940);
+		const reused = await mutate(second.body, second.prep.body.ticket);
+		assert.equal(reused.status, 409, JSON.stringify(reused.body));
+		assert.equal(reused.body.error, "request-reused");
+		assert.equal(settings.mutateCalls.length, 1);
+		// 过期票
+		const third = await prepare(customPayload({ displayName: "Ticket C" }), 941);
+		advanceClock(61_000);
+		const expired = await mutate(third.body, third.prep.body.ticket);
+		assert.equal(expired.status, 409, JSON.stringify(expired.body));
+		assert.equal(expired.body.error, "ticket-expired");
+		assert.equal(settings.mutateCalls.length, 1);
+		// 跨目标、跨 action、篡改 payload
+		const fourth = await prepare(customPayload({ displayName: "Ticket D" }), 942);
+		const deep = fourth.ctx.targets.find((t) => t.providerId === "deepseek-official");
+		const crossTarget = await mutate({ ...fourth.body, targetId: deep.targetId }, fourth.prep.body.ticket);
+		assert.ok([403, 409].includes(crossTarget.status), JSON.stringify(crossTarget.body));
+		const crossAction = await mutate({ ...fourth.body, action: "editModels", payload: { changes: { models: [{ id: "x" }] } } }, fourth.prep.body.ticket);
+		assert.ok([403, 409].includes(crossAction.status), JSON.stringify(crossAction.body));
+		const tamperedPayload = await mutate({ ...fourth.body, payload: customPayload({ displayName: "Tampered" }) }, fourth.prep.body.ticket);
+		assert.equal(tamperedPayload.status, 403, JSON.stringify(tamperedPayload.body));
+		assert.equal(tamperedPayload.body.error, "confirmation-required");
+		assert.equal(settings.mutateCalls.length, 1, "所有拒绝均零写");
+	});
+});
+
+test("C4a P4 URL 规范化精确值；候选 describe/listRecords 异常 → 503 零写；apiKeyEnv 改/删后 key 只读/目标漂移", async () => {
+	// URL 规范化 + 候选凭据服务异常
+	{
+		const creds = fakeCredentials();
+		await withHarness({ rows: customAddHarnessRows(), credentials: creds, runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) } }, async ({ call, settings }) => {
+			const ctx = await modelsContext(call);
+			const custom = ctx.addTargets.find((t) => t.kind === "custom");
+			const base = modelProviderEnvelope(ctx, custom, REQUEST_ID(950), custom.revision, "addCustomProvider", customPayload({ baseURL: "https://API.Example.com:443/v1" }));
+			const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: base });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			assert.equal(prep.body.diff[0].apiBase, "https://api.example.com/v1");
+			assert.equal(prep.body.diff[0].apiBaseOrigin, "https://api.example.com");
+			assert.equal(settings.mutateCalls.length, 0);
+			creds.describeError = true;
+			const badDescribe = await call("/dsh-settings/dedicated/v1/models/prepare", {
+				body: modelProviderEnvelope(ctx, custom, REQUEST_ID(951), custom.revision, "addCustomProvider", customPayload()),
+			});
+			assert.equal(badDescribe.status, 503, JSON.stringify(badDescribe.body));
+			assert.equal(badDescribe.body.error, "credential-service-unavailable");
+			creds.describeError = false;
+			creds.listRecordsError = true;
+			const badRecords = await call("/dsh-settings/dedicated/v1/models/prepare", {
+				body: modelProviderEnvelope(ctx, custom, REQUEST_ID(952), custom.revision, "addCustomProvider", customPayload()),
+			});
+			assert.equal(badRecords.status, 503, JSON.stringify(badRecords.body));
+			assert.equal(badRecords.body.error, "credential-service-unavailable");
+			creds.listRecordsError = false;
+			creds.listRecordsMalformed = true;
+			const malformedRecords = await call("/dsh-settings/dedicated/v1/models/prepare", {
+				body: modelProviderEnvelope(ctx, custom, REQUEST_ID(953), custom.revision, "addCustomProvider", customPayload()),
+			});
+			assert.equal(malformedRecords.status, 503, JSON.stringify(malformedRecords.body));
+			assert.equal(malformedRecords.body.error, "credential-service-unavailable");
+			assert.equal(settings.mutateCalls.length, 0);
+		});
+	}
+	// apiKeyEnv 被改/删：旧目标 409 target-changed；新目标 key 只读 credential-ref-custom
+	{
+		const creds = fakeCredentials();
+		await withHarness({ rows: customAddHarnessRows(), credentials: creds, runtime: { getDefaultModelProvider: async () => ({ known: true, provider: null }) } }, async ({ call, settings }) => {
+			const ctx = await modelsContext(call);
+			const custom = ctx.addTargets.find((t) => t.kind === "custom");
+			const body = modelProviderEnvelope(ctx, custom, REQUEST_ID(954), custom.revision, "addCustomProvider", customPayload());
+			const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body });
+			assert.equal(prep.status, 200, JSON.stringify(prep.body));
+			const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...body, ticket: prep.body.ticket, confirmation: "strong" } });
+			assert.equal(done.status, 200, JSON.stringify(done.body));
+			const id = prep.body.diff[0].provider;
+			const row = settings.rows.find((r) => r.ns === "llm-pi-ai");
+			const targetBefore = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+			assert.equal(targetBefore.key.canSet, true);
+			row.value.providers[id].apiKeyEnv = "CUSTOM_OTHER_REF";
+			const ctxChanged = await modelsContext(call);
+			const changed = ctxChanged.targets.find((t) => t.providerId === id);
+			assert.equal(changed.key.canSet, false);
+			assert.equal(changed.key.reason, "credential-ref-custom");
+			const stalePre = await keyPreflight(call, modelKeyBody(ctxChanged, targetBefore, REQUEST_ID(955), "setKey", {}));
+			assert.equal(stalePre.status, 409, JSON.stringify(stalePre.body));
+			assert.equal(stalePre.body.error, "target-changed");
+			const changedPre = await keyPreflight(call, modelKeyBody(ctxChanged, changed, REQUEST_ID(956), "setKey", {}));
+			assert.equal(changedPre.status, 403, JSON.stringify(changedPre.body));
+			assert.equal(changedPre.body.error, "credential-ref-custom");
+			delete row.value.providers[id].apiKeyEnv;
+			const ctxDeleted = await modelsContext(call);
+			const deleted = ctxDeleted.targets.find((t) => t.providerId === id);
+			assert.equal(deleted.key.canSet, false);
+			assert.equal(deleted.key.reason, "credential-ref-custom");
+			const deletedPre = await keyPreflight(call, modelKeyBody(ctxDeleted, deleted, REQUEST_ID(957), "setKey", {}));
+			assert.equal(deletedPre.status, 403, JSON.stringify(deletedPre.body));
+			assert.equal(deletedPre.body.error, "credential-ref-custom");
+			assert.equal(creds.calls.length, 0);
+			assert.equal(settings.mutateCalls.length, 1);
+		});
+	}
+});
+
+test("C4a P4 自定义 provider 编辑/删除：同源改址、跨源拒绝、editModels、declared custom 默认/被引用拒绝、删除保留凭据", async () => {
+	const baseDirectory = () => [
+		{ provider: "deepseek-official", displayName: "DeepSeek API", settingsNs: "llm-deepseek", settingsPath: [], declared: false },
+		{ provider: "opencode-go", displayName: "OpenCode Go", settingsNs: "llm-pi-ai", settingsPath: ["providers", "opencode-go"], declared: false, defaultBaseURL: "https://pi.example/v1" },
+	];
+	let addedId = null;
+	let defaultProvider = null;
+	const llm = {
+		async listProviders() { return []; },
+		async listConfigurableProviders() {
+			const list = baseDirectory();
+			if (addedId) list.push({ provider: addedId, displayName: "Directory Custom", settingsNs: "llm-pi-ai", settingsPath: ["providers", addedId], declared: true });
+			return list;
+		},
+		async discoverModels() { throw new Error("discover must not be called"); },
+	};
+	await withHarness({
+		rows: [keyDeepseekRow(), realPiAiRow040(), agentRow()],
+		credentials: fakeCredentials(), llm,
+		runtime: { getDefaultModelProvider: async () => ({ known: true, provider: defaultProvider }) },
+	}, async ({ call, settings, profileDir }) => {
+		settings.afterMutate = async (_s, { ns, ops }) => {
+			if (ns !== "llm-pi-ai") return;
+			for (const op of ops) {
+				if (op.op === "set" && Array.isArray(op.path) && op.path.length === 2 && op.path[0] === "providers") addedId = op.path[1];
+				if (op.op === "unset" && Array.isArray(op.path) && op.path.length === 2 && op.path[0] === "providers" && op.path[1] === addedId) addedId = null;
+			}
+		};
+		const ctx = await modelsContext(call);
+		const custom = ctx.addTargets.find((t) => t.kind === "custom");
+		const addBody = modelProviderEnvelope(ctx, custom, REQUEST_ID(960), custom.revision, "addCustomProvider", customPayload({ displayName: "Editable Custom" }));
+		const prep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: addBody });
+		assert.equal(prep.status, 200, JSON.stringify(prep.body));
+		const done = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...addBody, ticket: prep.body.ticket, confirmation: "strong" } });
+		assert.equal(done.status, 200, JSON.stringify(done.body));
+		const id = prep.body.diff[0].provider;
+		let target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		assert.equal(target.kind, "custom");
+		assert.ok(target.actions.includes("editModels"));
+		assert.ok(target.actions.includes("editProvider"));
+		assert.ok(target.actions.includes("deleteProvider"));
+		// editModels
+		const modelsBody = modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(961), target.revision, "editModels", { changes: { models: [{ id: "m1", name: "M1 renamed" }, { id: "m2" }] } });
+		const modelsPrep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: modelsBody });
+		assert.equal(modelsPrep.status, 200, JSON.stringify(modelsPrep.body));
+		const modelsDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...modelsBody, ticket: modelsPrep.body.ticket, confirmation: "strong" } });
+		assert.equal(modelsDone.status, 200, JSON.stringify(modelsDone.body));
+		assert.deepEqual(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers[id].models, [{ id: "m1", name: "M1 renamed" }, { id: "m2" }]);
+		target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		// editProvider 同源成功，跨源拒绝
+		const sameBody = modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(962), target.revision, "editProvider", { changes: { baseURL: "https://api.example.com/v2" } });
+		const samePrep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: sameBody });
+		assert.equal(samePrep.status, 200, JSON.stringify(samePrep.body));
+		const sameDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...sameBody, ticket: samePrep.body.ticket, confirmation: "strong" } });
+		assert.equal(sameDone.status, 200, JSON.stringify(sameDone.body));
+		assert.equal(settings.rows.find((r) => r.ns === "llm-pi-ai").value.providers[id].baseURL, "https://api.example.com/v2");
+		target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		const crossBody = modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(963), target.revision, "editProvider", { changes: { baseURL: "https://evil.example/v1" } });
+		const cross = await call("/dsh-settings/dedicated/v1/models/prepare", { body: crossBody });
+		assert.equal(cross.status, 422, JSON.stringify(cross.body));
+		assert.equal(cross.body.fieldErrors[0].code, "destination-not-allowed");
+		// 默认 provider 不可删
+		defaultProvider = id;
+		target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		const delDefault = await call("/dsh-settings/dedicated/v1/models/prepare", { body: modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(964), target.revision, "deleteProvider", {}) });
+		assert.equal(delDefault.status, 422, JSON.stringify(delDefault.body));
+		assert.equal(delDefault.body.fieldErrors[0].code, "provider-default");
+		defaultProvider = null;
+		// 被其它 row 引用不可删
+		settings.rows.find((r) => r.ns === "agent-preset-registry").value.selectedDefault = id;
+		target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		assert.equal(target.deleteReason, "provider-in-use");
+		const delRef = await call("/dsh-settings/dedicated/v1/models/prepare", { body: modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(965), target.revision, "deleteProvider", {}) });
+		assert.equal(delRef.status, 422, JSON.stringify(delRef.body));
+		assert.equal(delRef.body.fieldErrors[0].code, "provider-in-use");
+		delete settings.rows.find((r) => r.ns === "agent-preset-registry").value.selectedDefault;
+		// 删除 declared custom 成功：保留 key（不触碰 credentials），保留兄弟
+		target = (await modelsContext(call)).targets.find((t) => t.providerId === id);
+		const delBody = modelProviderEnvelope((await modelsContext(call)), target, REQUEST_ID(966), target.revision, "deleteProvider", {});
+		const delPrep = await call("/dsh-settings/dedicated/v1/models/prepare", { body: delBody });
+		assert.equal(delPrep.status, 200, JSON.stringify(delPrep.body));
+		assert.equal(delPrep.body.diff[0].credentialsRetained, true);
+		const delDone = await call("/dsh-settings/dedicated/v1/models/mutate", { body: { ...delBody, ticket: delPrep.body.ticket, confirmation: "strong" } });
+		assert.equal(delDone.status, 200, JSON.stringify(delDone.body));
+		const row = settings.rows.find((r) => r.ns === "llm-pi-ai");
+		assert.equal(Object.hasOwn(row.value.providers, id), false);
+		assert.equal(Object.hasOwn(row.value.providers, "opencode-go"), true);
+		const ctxAfter = await modelsContext(call);
+		assert.equal(ctxAfter.targets.some((t) => t.providerId === id), false);
+		assert.equal(ctxAfter.addTargets.some((t) => t.kind === "catalog" && t.providerId === id), false);
+		const audit = await readAudit(profileDir);
+		assert.ok(audit.some((a) => a.fields.some((f) => f.pathTemplate === "providers.*" && f.action === "unset")));
+	});
 });

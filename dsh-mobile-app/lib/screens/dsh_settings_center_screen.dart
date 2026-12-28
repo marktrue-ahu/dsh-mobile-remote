@@ -2743,8 +2743,8 @@ String _dedicatedDiffLine(Object? raw) {
   }
   if (kind == 'remove-provider') {
     return L10n.t(
-      '删除模型提供商配置：${item['name'] ?? item['provider'] ?? ''}（仅移除配置实例；不删除凭据，已存凭据或环境变量可能保留）',
-      'Remove model provider config: ${item['name'] ?? item['provider'] ?? ''} (config instance only; credentials are not deleted and stored credentials or environment values may remain)',
+      '删除模型提供商配置：${item['name'] ?? item['provider'] ?? ''}（仅移除配置实例；不删除凭据，已存凭据或环境变量可能保留；建议先在详情页清除 API Key）',
+      'Remove model provider config: ${item['name'] ?? item['provider'] ?? ''} (config instance only; credentials are not deleted and stored credentials or environment values may remain; clear the API key on the detail page first)',
     );
   }
   if (kind == 'add') {
@@ -3457,7 +3457,14 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       if (!mounted) return;
       if (done['result'] == 'applied') {
         final addedProviderId = _addedProviderId(prepared);
-        if (custom && secretValue.isNotEmpty && addedProviderId != null) {
+        if (custom && secretValue.isNotEmpty) {
+          if (addedProviderId == null) {
+            await _partialAfterAdd(L10n.t(
+              '提供商已添加，但无法识别新提供商 ID（配置回读不完整）；API Key 未写入，请刷新核对后在详情页设置，不会自动重试。',
+              'The provider was added, but the new provider ID could not be identified (incomplete config readback); the API key was not written. Refresh and set it on the detail page; no automatic retry.',
+            ));
+            return;
+          }
           await _writeKeyAfterAdd(addedProviderId, secretValue);
           return;
         }
@@ -3473,7 +3480,14 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
     } catch (e) {
       if (e is ApiException && e.body?['result'] == 'applied') {
         final addedProviderId = _addedProviderId(prepared);
-        if (custom && secretValue.isNotEmpty && addedProviderId != null) {
+        if (custom && secretValue.isNotEmpty) {
+          if (addedProviderId == null) {
+            await _partialAfterAdd(L10n.t(
+              '提供商已添加，但无法识别新提供商 ID（配置回读不完整）；API Key 未写入，请刷新核对后在详情页设置，不会自动重试。',
+              'The provider was added, but the new provider ID could not be identified (incomplete config readback); the API key was not written. Refresh and set it on the detail page; no automatic retry.',
+            ));
+            return;
+          }
           await _writeKeyAfterAdd(addedProviderId, secretValue);
           return;
         }

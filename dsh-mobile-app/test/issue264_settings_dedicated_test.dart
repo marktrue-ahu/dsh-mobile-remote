@@ -2869,6 +2869,10 @@ void main() {
       find.textContaining('credentials are not deleted and stored credentials or environment values may remain'),
       findsOneWidget,
     );
+    expect(
+      find.textContaining('clear the API key on the detail page first'),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
     await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-cancel')));
     await tester.pumpAndSettle();
@@ -4580,6 +4584,64 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     expect(source.mutateBodies, isEmpty);
     expect(source.credentialCalls, 0);
     expect(find.textContaining('CONFLICT-KEY'), findsNothing);
+  });
+
+
+  testWidgets('C4a 配置 applied 响应缺 provider id 且填写 key：部分成功提示，不静默丢 key/不报成功', (tester) async {
+    L10n.lang = 'zh';
+    final addTarget = {
+      'kind': 'custom', 'providerId': '', 'name': '自定义提供商', 'canWrite': true,
+      'targetId': 'tgt-add-custom-4', 'revision': 5, 'actions': ['addCustomProvider'],
+      'values': {'config': {'sameOriginOnly': true, 'custom': true, 'protocols': ['openai-completions'], 'staticDestinationOnly': true, 'keyWrittenSeparately': true}},
+      'limits': {'displayNameMaxLength': 80, 'baseUrlMaxLength': 512, 'maxModels': 100},
+    };
+    final source = _FakeDedicatedSource(modelsDedicated: _modelsDedicated(targets: [], addTargets: [addTarget]));
+    source.onPrepare = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'addCustomProvider') return null;
+      return {
+        'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'ticket': 'T-ADD-4',
+        'expiresAt': '2026-01-01T00:00:00.000Z', 'requiredConfirmation': 'strong', 'confirmationRequired': true,
+        'riskReasons': ['provider-added', 'custom-provider', 'custom-destination-static-only', 'strong-confirmation'],
+        'diff': [{'kind': 'add-provider', 'name': 'Missing Id API', 'api': 'openai-completions', 'apiBase': 'https://api.example.com/v1', 'models': 1, 'credentialsCopied': false, 'credentialRefWritten': true, 'keyWrittenSeparately': true, 'staticDestinationOnly': true}],
+        'revision': 5,
+      };
+    };
+    source.onMutate = (domain, body) async {
+      if (domain != 'models' || '${body['action']}' != 'addCustomProvider') return null;
+      return {'ok': true, 'protocol': 1, 'requestId': body['requestId'], 'result': 'applied', 'refreshRequired': true};
+    };
+    source.onCredential = (body) async => throw StateError('key must not be attempted without provider id');
+    await _pumpCenter(tester, source);
+    await tester.pumpAndSettle();
+    final addButton = find.byKey(const ValueKey('dsh-models-add-provider'));
+    await tester.scrollUntilVisible(addButton, 120, scrollable: find.byType(Scrollable).last);
+    await tester.pumpAndSettle();
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-target-custom-')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-display-name')), 'Missing Id API');
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-base-url')), 'https://api.example.com/v1');
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-api-key')), 'MISSING-ID-KEY');
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-model-id')), 'm1');
+    await tester.ensureVisible(find.byKey(const ValueKey('dsh-add-provider-submit')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('确认添加模型提供商'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('dsh-dedicated-confirm-ok')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-key-partial-dialog')), findsOneWidget);
+    expect(find.textContaining('无法识别新提供商 ID'), findsOneWidget);
+    expect(find.textContaining('API Key 未写入'), findsOneWidget);
+    expect(find.textContaining('MISSING-ID-KEY'), findsNothing);
+    expect(source.credentialCalls, 0);
+    await tester.tap(find.byKey(const ValueKey('dsh-add-key-partial-close')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-add-provider-submit')), findsNothing);
+    expect(source.mutateBodies, hasLength(1));
+    expect(source.credentialCalls, 0);
+    expect(tester.takeException(), isNull);
   });
 
 }
