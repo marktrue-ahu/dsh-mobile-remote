@@ -4949,8 +4949,69 @@ testWidgets('C2b 密钥未知/HTTP200 非 applied/只读错误：输入清空、
     await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-cancel')));
     await tester.pumpAndSettle();
     expect(find.byKey(const ValueKey('dsh-add-provider-model-id')), findsOneWidget);
+    // 200 空候选但 reason=catalog-unavailable（全部候选被安全过滤）：显示暂未取得，不当作“暂无候选”，可手动重试
+    source.onCatalogCandidates = (providerId) async {
+      return {'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory', 'candidates': <Map<String, dynamic>>[], 'truncated': true, 'reason': 'catalog-unavailable'};
+    };
+    await tester.ensureVisible(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-error')), findsOneWidget);
+    expect(find.textContaining('暂未取得内置目录候选'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-empty')), findsNothing);
+    expect(find.byKey(const ValueKey('dsh-catalog-candidates-retry')), findsOneWidget);
+    expect(source.catalogCandidateCalls, hasLength(3));
+    await tester.pump(const Duration(seconds: 1));
+    expect(source.catalogCandidateCalls, hasLength(3), reason: '200 空候选也不自动重试');
+    source.onCatalogCandidates = (providerId) async {
+      return {'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory', 'candidates': [ {'id': 'retry-ok', 'name': 'Retry OK'} ], 'truncated': false};
+    };
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-retry')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-retry-ok')), findsOneWidget);
+    expect(source.catalogCandidateCalls, hasLength(4));
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-dismiss')));
+    await tester.pumpAndSettle();
     expect(source.prepareBodies, isEmpty);
     expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('C4b 添加候选上限扣除手输模型（100 上限）：已有手输模型时最多再选 99 个', (tester) async {
+    L10n.lang = 'zh';
+    final catalog = {
+      'kind': 'catalog', 'providerId': 'catalog-openai', 'name': 'Catalog OpenAI', 'canWrite': true,
+      'targetId': 'tgt-add-cat-limit', 'revision': 5, 'actions': ['addCatalogProvider'],
+      'discovery': {'mode': 'catalog-inventory'},
+      'values': {'config': {'sameOriginOnly': true, 'defaultApiOrigin': 'https://api.openai.example', 'nativeAuthMayApply': false}},
+      'limits': <String, dynamic>{},
+    };
+    final source = _FakeDedicatedSource(modelsDedicated: _modelsDedicated(targets: [], addTargets: [catalog]));
+    source.onCatalogCandidates = (providerId) async {
+      return {'ok': true, 'protocol': 1, 'providerId': providerId, 'mode': 'catalog-inventory', 'candidates': [ {'id': 'cand-a', 'name': 'Cand A'} ], 'truncated': false};
+    };
+    final store = await _store();
+    L10n.lang = 'zh';
+    await _pumpCenter(tester, source, store: store);
+    await tester.pumpAndSettle();
+    final addButton = find.byKey(const ValueKey('dsh-models-add-provider'));
+    await tester.scrollUntilVisible(addButton, 120, scrollable: find.byType(Scrollable).last);
+    await tester.ensureVisible(addButton);
+    await tester.pumpAndSettle();
+    await tester.tap(addButton);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-target-catalog-catalog-openai')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const ValueKey('dsh-add-provider-model-id')), 'manual-model');
+    await tester.ensureVisible(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('dsh-add-provider-catalog-candidates')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('0/99'), findsOneWidget);
+    expect(find.byKey(const ValueKey('dsh-catalog-candidate-manual-model')), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('dsh-catalog-candidates-cancel')));
+    await tester.pumpAndSettle();
+    expect(source.prepareBodies, isEmpty);
   });
 
 }

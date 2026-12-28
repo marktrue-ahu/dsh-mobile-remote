@@ -5180,11 +5180,13 @@ const c4bDirectory = ({ includeCustom = false } = {}) => {
 	if (includeCustom) list.push({ provider: "custom-del", displayName: "Custom Del", settingsNs: "llm-pi-ai", settingsPath: ["providers", "custom-del"], declared: true });
 	return list;
 };
-const c4bLlm = ({ discoverModels, includeCustom = false, failDirectory = false } = {}) => ({
+const c4bLlm = ({ discoverModels, includeCustom = false, failDirectory = false, unmatchedDeclared = false } = {}) => ({
 	async listProviders() { return []; },
 	async listConfigurableProviders() {
 		if (failDirectory) throw new Error("directory unavailable");
-		return c4bDirectory({ includeCustom });
+		const list = c4bDirectory({ includeCustom });
+		if (unmatchedDeclared) list.push({ provider: "unmatched-declared", displayName: "Unmatched Declared", settingsNs: "llm-custom", settingsPath: ["x"], declared: true });
+		return list;
 	},
 	...(discoverModels === undefined ? {} : { discoverModels }),
 });
@@ -5261,7 +5263,16 @@ test("C4b 离线候选负例：非法/不受信/自定义 declared/目录畸形/
 		discoverCalls += 1;
 		if (mode === "throw") throw new Error("host secret error https://internal.example");
 		if (mode === "non-array") return { models: [{ id: "x" }] };
-		if (mode === "malformed") return [{ id: "ok" }, null];
+		if (mode === "empty") return [];
+		if (mode === "mixed-invalid") return [
+			null,
+			{ id: "~anthropic/claude-3" },
+			{ id: "@cf/meta/llama-3" },
+			{ id: "valid-1", name: " Valid One " },
+			{ id: "valid-2", name: 123 },
+			{ id: "valid-1", name: "duplicate ignored" },
+		];
+		if (mode === "all-invalid") return [{ id: "~a" }, { id: "@cf/b" }, { id: "bad id" }];
 		if (mode === "many") return Array.from({ length: 205 }, (_, i) => ({ id: `m${i}`, name: `Model ${i}` }));
 		if (mode === "oversize") return Array.from({ length: 200 }, (_, i) => ({ id: `m${i}`, name: "汉".repeat(120) }));
 		if (mode === "hang") return new Promise(() => {});
@@ -5284,8 +5295,8 @@ test("C4b 离线候选负例：非法/不受信/自定义 declared/目录畸形/
 			assert.equal(res.body.error, "catalog-provider-not-found");
 		}
 		assert.equal(discoverCalls, 0);
-		// 宿主抛错/非数组/畸形项：200 空候选 + 稳定 reason，不泄漏原始错误
-		for (const [m, reason] of [["throw", "catalog-unavailable"], ["non-array", "catalog-unavailable"], ["malformed", "catalog-unavailable"]]) {
+		// 宿主抛错/非数组（整包问题）：200 空候选 + 稳定 reason，不泄漏原始错误
+		for (const [m, reason] of [["throw", "catalog-unavailable"], ["non-array", "catalog-unavailable"]]) {
 			mode = m;
 			const res = await call(`${base}?providerId=opencode-go`);
 			assert.equal(res.status, 200, `${m}: ${JSON.stringify(res.body)}`);
@@ -5295,6 +5306,34 @@ test("C4b 离线候选负例：非法/不受信/自定义 declared/目录畸形/
 			assert.equal(res.raw.includes("internal.example"), false, m);
 			assert.equal(res.raw.includes("host secret"), false, m);
 		}
+		// 真实目录混合形态（~ / @cf / null / 重复/非法 name 类型）：跳过非法项但保留合法项，truncated=true
+		mode = "mixed-invalid";
+		const mixed = await call(`${base}?providerId=opencode-go`);
+		assert.equal(mixed.status, 200, JSON.stringify(mixed.body));
+		assert.deepEqual(mixed.body.candidates, [
+			{ id: "valid-1", name: "Valid One" },
+			{ id: "valid-2" },
+		]);
+		assert.equal(mixed.body.truncated, true);
+		assert.equal(mixed.body.reason, undefined);
+		assert.equal(mixed.raw.includes("~anthropic"), false);
+		assert.equal(mixed.raw.includes("@cf/"), false);
+		// 全非法（Cloudflare/`~` 形态）：空候选 + truncated + catalog-unavailable，App 应显示暂未取得
+		mode = "all-invalid";
+		const allInvalid = await call(`${base}?providerId=opencode-go`);
+		assert.equal(allInvalid.status, 200, JSON.stringify(allInvalid.body));
+		assert.deepEqual(allInvalid.body.candidates, []);
+		assert.equal(allInvalid.body.truncated, true);
+		assert.equal(allInvalid.body.reason, "catalog-unavailable");
+		assert.equal(allInvalid.raw.includes("~a"), false);
+		assert.equal(allInvalid.raw.includes("@cf/b"), false);
+		// 真正空数组（无 reason）：仍为 truncated:false 的目录暂无候选
+		mode = "empty";
+		const empty = await call(`${base}?providerId=opencode-go`);
+		assert.equal(empty.status, 200, JSON.stringify(empty.body));
+		assert.deepEqual(empty.body.candidates, []);
+		assert.equal(empty.body.truncated, false);
+		assert.equal(empty.body.reason, undefined);
 		// 205 项 → 200 项 + truncated
 		mode = "many";
 		const many = await call(`${base}?providerId=opencode-go`);
@@ -5342,7 +5381,7 @@ test("C4b 离线候选负例：非法/不受信/自定义 declared/目录畸形/
 
 test("C4b GET /models 元数据：kind/discovery（catalog-inventory/custom desktop-only/unsupported/unavailable）且不泄露/不改写能力", async () => {
 	const discover = async () => [{ id: "m1" }];
-	const llm = c4bLlm({ discoverModels: discover, includeCustom: true });
+	const llm = c4bLlm({ discoverModels: discover, includeCustom: true, unmatchedDeclared: true });
 	await withHarness({ rows: [deepseekRow(), piPrivateRow(), agentRow()], credentials: fakeCredentials(), llm }, async ({ call, settings }) => {
 		const res = await call("/dsh-settings/dedicated/v1/models");
 		assert.equal(res.status, 200, JSON.stringify(res.body));
@@ -5353,6 +5392,8 @@ test("C4b GET /models 元数据：kind/discovery（catalog-inventory/custom desk
 		assert.equal(byId["deepseek-official"].discovery.mode, "unavailable");
 		assert.equal(byId["custom-del"].kind, "custom");
 		assert.deepEqual(byId["custom-del"].discovery, { mode: "desktop-only", reason: "network-discovery-unproven" });
+		assert.equal(byId["unmatched-declared"].kind, "custom", "未匹配可信规则的 declared:true 仍按 custom 只读");
+		assert.deepEqual(byId["unmatched-declared"].discovery, { mode: "desktop-only", reason: "network-discovery-unproven" });
 		const customAdd = res.body.addTargets.find((t) => t.kind === "custom");
 		assert.deepEqual(customAdd.discovery, { mode: "desktop-only", reason: "network-discovery-unproven" });
 		const catalogAdd = res.body.addTargets.find((t) => t.kind === "catalog" && t.providerId === "catalog-openai");

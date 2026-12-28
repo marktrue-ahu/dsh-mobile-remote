@@ -3012,6 +3012,7 @@ class _CatalogCandidatesSheetState extends State<_CatalogCandidatesSheet> {
   List<Map<String, String>> _candidates = const [];
   bool _loading = true;
   bool _failed = false;
+  bool _unavailable = false;
   String? _notice;
 
   @override
@@ -3030,25 +3031,33 @@ class _CatalogCandidatesSheetState extends State<_CatalogCandidatesSheet> {
     setState(() {
       _loading = true;
       _failed = false;
+      _unavailable = false;
       _notice = null;
     });
     try {
       final data = await widget.source.fetchCatalogCandidates(widget.providerId);
       if (!mounted) return;
-      final list = <Map<String, String>>[];
       final raw = data['candidates'];
-      if (raw is List) {
-        for (final item in raw) {
-          final map = _mapOf(item);
-          if (map == null) continue;
-          final id = '${map['id'] ?? ''}'.trim();
-          if (id.isEmpty) continue;
-          final name = '${map['name'] ?? ''}'.trim();
-          list.add({'id': id, if (name.isNotEmpty) 'name': name});
-        }
+      if (raw is! List) {
+        setState(() {
+          _loading = false;
+          _failed = true;
+        });
+        return;
       }
+      final list = <Map<String, String>>[];
+      for (final item in raw) {
+        final map = _mapOf(item);
+        if (map == null) continue;
+        final id = '${map['id'] ?? ''}'.trim();
+        if (id.isEmpty) continue;
+        final name = '${map['name'] ?? ''}'.trim();
+        list.add({'id': id, if (name.isNotEmpty) 'name': name});
+      }
+      final reason = data['reason'] is String ? (data['reason'] as String).trim() : '';
       setState(() {
         _candidates = list;
+        _unavailable = list.isEmpty && reason.isNotEmpty;
         _loading = false;
       });
     } catch (_) {
@@ -3142,13 +3151,24 @@ class _CatalogCandidatesSheetState extends State<_CatalogCandidatesSheet> {
             ),
             if (_loading)
               const Padding(padding: EdgeInsets.all(24), child: CircularProgressIndicator(strokeWidth: 2))
-            else if (_failed)
+            else if (_failed || _unavailable)
               Padding(
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 20),
-                child: Text(
-                  L10n.t('暂未取得内置目录候选，可手动输入模型。', 'Could not fetch built-in catalog candidates; enter models manually.'),
-                  key: const ValueKey('dsh-catalog-candidates-error'),
-                  style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context)),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      L10n.t('暂未取得内置目录候选，可手动输入模型。', 'Could not fetch built-in catalog candidates; enter models manually.'),
+                      key: const ValueKey('dsh-catalog-candidates-error'),
+                      style: TextStyle(fontSize: 12.5, height: 1.45, color: DshColors.ink2(context)),
+                    ),
+                    const SizedBox(height: 8),
+                    OutlinedButton(
+                      key: const ValueKey('dsh-catalog-candidates-retry'),
+                      onPressed: _load,
+                      child: Text(L10n.t('重试', 'Retry')),
+                    ),
+                  ],
                 ),
               )
             else ...[
@@ -3333,10 +3353,12 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
   Future<void> _openCatalogCandidates(Map<String, dynamic> target) async {
     final providerId = '${target['providerId'] ?? ''}';
     if (providerId.isEmpty) return;
+    final manualModelId = _modelId.text.trim();
     final existing = <String>{
       for (final item in _selectedCandidates) item['id']!,
-      if (_modelId.text.trim().isNotEmpty) _modelId.text.trim(),
+      if (manualModelId.isNotEmpty) manualModelId,
     };
+    final remaining = 100 - _selectedCandidates.length - (manualModelId.isNotEmpty ? 1 : 0);
     final picked = await showModalBottomSheet<List<Map<String, String>>>(
       context: context,
       isScrollControlled: true,
@@ -3346,7 +3368,7 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
         providerId: providerId,
         title: L10n.t('从内置目录选择模型', 'Choose models from built-in catalog'),
         existingIds: existing,
-        maxSelectable: 100 - _selectedCandidates.length,
+        maxSelectable: remaining < 0 ? 0 : remaining,
       ),
     );
     if (!mounted || picked == null || picked.isEmpty) return;
