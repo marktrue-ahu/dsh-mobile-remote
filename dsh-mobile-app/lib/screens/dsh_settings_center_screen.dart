@@ -256,8 +256,32 @@ String _dedicatedValidationText(Object? fieldErrors) {
   if (codes.contains('provider-not-supported')) {
     return L10n.t('当前提供商不在可信配置策略内，只读', 'This provider is outside the trusted configuration policy; read-only');
   }
+  if (codes.contains('port-not-allowed')) {
+    return L10n.t('自定义提供商地址只允许 HTTPS 默认端口 443（不接受显式非默认端口）', 'Custom provider URLs must use the default HTTPS port 443 (explicit non-default ports are not accepted)');
+  }
+  if (codes.contains('too-few')) {
+    return L10n.t('至少需要 1 个模型', 'At least one model is required');
+  }
+  if (codes.contains('too-many')) {
+    return L10n.t('模型数量超过上限（最多 100 个）', 'Too many models (at most 100)');
+  }
+  if (codes.contains('custom-api-unproven')) {
+    return L10n.t('无法从真实 schema 证明自定义协议枚举（含 api union const），自定义添加保持只读', 'The custom protocol enum (api union const) cannot be proven from the real schema; custom add is read-only');
+  }
+  if (codes.contains('custom-schema-unproven')) {
+    return L10n.t('无法从真实 schema 证明自定义提供商字段（displayName/baseURL/models/apiKeyEnv），保持只读', 'The custom provider fields (displayName/baseURL/models/apiKeyEnv) cannot be proven from the real schema; read-only');
+  }
+  if (codes.contains('credential-service-unavailable')) {
+    return L10n.t('电脑端凭据服务不可用或无法证明无已存凭据，禁止创建新自定义提供商', 'The desktop credential service is unavailable or cannot prove the new ref is unused; custom provider creation is refused');
+  }
+  if (codes.contains('credential-ambient-present')) {
+    return L10n.t('该自定义提供商已存在环境/非受管凭据；手机端不会覆盖或清除这类凭据', 'This custom provider already has an ambient/unmanaged credential; the phone will not overwrite or clear it');
+  }
+  if (codes.contains('credential-state-unknown')) {
+    return L10n.t('密钥状态未知（电脑端返回的凭据状态不完整/不可信），保持只读', 'The credential state is unknown (incomplete/untrusted status from the computer); read-only');
+  }
   if (codes.contains('custom-provider-disabled')) {
-    return L10n.t('自定义提供商在当前版本关闭（后续版本再开放）；不写入/不继承密钥', 'Custom providers are disabled in this version (planned for a later release); no key is written or inherited');
+    return L10n.t('当前宿主或策略未开放自定义提供商添加', 'Custom provider add is not enabled by the current host or policy');
   }
   if (codes.contains('default-endpoint-unavailable')) {
     return L10n.t('目录未声明受信任的默认端点，不能安全添加', 'The directory declares no trusted default endpoint; it cannot be added safely');
@@ -269,7 +293,7 @@ String _dedicatedValidationText(Object? fieldErrors) {
     return L10n.t('当前 apiKeyEnv 是自定义引用，手机端只写默认/派生凭据引用；密钥只读', 'The current apiKeyEnv is a custom reference; the phone only writes the default/derived credential reference, so the key is read-only');
   }
   if (codes.contains('credential-provider-unverified')) {
-    return L10n.t('仅官方 DeepSeek 或目录声明的内置 provider 允许写入 API Key；当前路由只读', 'API keys can only be written for official DeepSeek or catalog-declared built-in providers; this route is read-only');
+    return L10n.t('仅官方 DeepSeek、目录声明内置或已创建的自定义 provider 允许写入 API Key；当前路由只读', 'API keys can only be written for official DeepSeek, catalog-declared built-ins, or created custom providers; this route is read-only');
   }
   if (codes.contains('credential-identity-unproven') || codes.contains('credential-ref-unproven')) {
     return L10n.t('无法证明该 provider 的凭据身份/字段来源，密钥只读', 'The provider credential identity or field source cannot be proven; the key is read-only');
@@ -408,6 +432,8 @@ String _dedicatedErrorText(Object error) {
       'credential-not-writable',
       'credential-source-unknown',
       'credential-state-unknown',
+      'credential-ambient-present',
+      'credential-service-unavailable',
       'credentials-unavailable',
       'insecure-transport',
     }.contains(code)) {
@@ -662,8 +688,18 @@ class _CenterBanner extends StatelessWidget {
           children: [
             Icon(icon, size: 16, color: ink2),
             const SizedBox(width: 8),
-            Expanded(child: Text(text, style: TextStyle(fontSize: 12, height: 1.4, color: ink2))),
-            if (action != null) action!,
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(text, style: TextStyle(fontSize: 12, height: 1.4, color: ink2)),
+                  if (action != null) ...[
+                    const SizedBox(height: 6),
+                    action!,
+                  ],
+                ],
+              ),
+            ),
           ],
         ),
       ),
@@ -2185,7 +2221,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           const SizedBox(height: 10),
           _CenterBanner(
             text: _hasWritableModel
-                ? L10n.t('可编辑模型列表、同源 API 地址、推理等级/重试策略，并安全添加/删除自定义提供商；API 密钥、凭据写入与模型发现/探测仍在电脑端，密钥仅显示是否已配置，不复制/继承已有密钥。', 'Edit model lists, same-origin API URLs, reasoning/retry policies, and safely add/remove custom providers; API keys, credential writes and model discovery/probing stay on the computer. Keys only show configured status and are never copied or inherited.')
+                ? L10n.t('可编辑模型列表、同源 API 地址、推理等级/重试策略，并安全添加/删除自定义提供商；自定义提供商可在添加时可选填写 API Key（留空不写）或稍后在详情页独立设置。API Key 只写不回显、不复制/继承已有密钥；模型发现/探测仍在电脑端。', 'Edit model lists, same-origin API URLs, reasoning/retry policies, and safely add/remove custom providers; for a custom provider an API key is optional at add time (empty writes nothing) or can be set later on the detail page. Keys are write-only, never shown, and never copied or inherited; model discovery/probing stays on the computer.')
                 : L10n.t('修改模型配置需在电脑端操作，或等待后续版本提供手机端编辑。密钥仅显示是否已配置，不显示值、长度或引用名。', 'Change model settings on the computer, or wait for a later version. Keys only show configured status; values, length and references are never shown.'),
             icon: _hasWritableModel ? Icons.edit_outlined : Icons.desktop_windows_outlined,
             action: _Pill(
@@ -2237,8 +2273,8 @@ class _ModelsSectionState extends State<_ModelsSection> {
                 Text(
                   key: const ValueKey('dsh-models-add-unavailable'),
                   L10n.t(
-                    '当前没有可安全添加的模型提供商模板（自定义 provider 添加未开放）。',
-                    'No safely addable model provider templates are available (custom provider add is disabled).',
+                    '当前没有可安全添加的模型提供商模板（自定义模板需真实 schema 与凭据服务证明；目录模板需受信任默认端点）。',
+                    'No safely addable model provider templates are available (custom templates require real schema and credential-service proof; catalog templates require a trusted default endpoint).',
                   ),
                   style: TextStyle(
                     fontSize: 11.5,
@@ -2305,7 +2341,7 @@ class _ModelsSectionState extends State<_ModelsSection> {
           const SizedBox(height: 14),
           Text(
             _hasWritableModel
-                ? L10n.t('模型列表编辑使用一次性确认与版本校验；密钥、API 地址、添加/删除提供商、获取模型与重试策略仍只读。', 'Model-list edits use one-time confirmation and revision checks; keys, API addresses, adding/removing providers, discovery and retry policies remain read-only.')
+                ? L10n.t('模型列表、同源 API 地址、推理/重试与自定义提供商添加/删除使用强确认和版本校验；API Key 在详情页或添加流程中独立写入（只写不回显）；获取模型/发现与探测仍在电脑端。', 'Model lists, same-origin API URLs, reasoning/retry and custom provider add/remove use strong confirmation and revision checks; API keys are written independently on the detail page or in the add flow (write-only, never shown); model fetching/discovery and probing stay on the computer.')
                 : L10n.t('只读：添加或修改提供商、密钥、模型与重试策略请在电脑端完成。', 'Read-only: add or change providers, keys, models and retry policies on the computer.'),
             style: TextStyle(fontSize: 11.5, height: 1.45, color: DshColors.ink2(context)),
           ),
@@ -2687,6 +2723,13 @@ String _dedicatedDiffLine(Object? raw) {
   if (kind == 'add-provider') {
     final apiBase = '${item['apiBase'] ?? ''}';
     final modelCount = item['models'];
+    if (item['staticDestinationOnly'] == true || item.containsKey('api')) {
+      final api = '${item['api'] ?? ''}';
+      return L10n.t(
+        '新增自定义模型提供商：${item['provider'] ?? ''}（${item['name'] ?? ''}，协议 $api，目标地址 $apiBase，模型 ${modelCount ?? 0} 个）；将绑定新的独立凭据引用（尚未设置 API Key）；地址仅做静态格式校验，不验证实际 DNS/重定向，密钥将发送到该地址',
+        'Add custom model provider: ${item['provider'] ?? ''} (${item['name'] ?? ''}, protocol $api, destination $apiBase, ${modelCount ?? 0} model(s)); a new independent credential reference is bound (no API key is set yet); the URL is statically validated only — actual DNS/redirects are not verified and the key will be sent to that destination',
+      );
+    }
     final nativeNote = item['nativeAuthMayApply'] == true
         ? L10n.t(
             '；该 provider 自身声明的原生环境/账号认证如适用将由宿主用于此默认端点',
@@ -2700,8 +2743,8 @@ String _dedicatedDiffLine(Object? raw) {
   }
   if (kind == 'remove-provider') {
     return L10n.t(
-      '删除模型提供商配置：${item['name'] ?? item['provider'] ?? ''}（仅移除配置实例；不删除凭据，已存凭据或环境变量可能保留）',
-      'Remove model provider config: ${item['name'] ?? item['provider'] ?? ''} (config instance only; credentials are not deleted and stored credentials or environment values may remain)',
+      '删除模型提供商配置：${item['name'] ?? item['provider'] ?? ''}（仅移除配置实例；不删除凭据，已存凭据或环境变量可能保留；建议先在详情页清除 API Key）',
+      'Remove model provider config: ${item['name'] ?? item['provider'] ?? ''} (config instance only; credentials are not deleted and stored credentials or environment values may remain; clear the API key on the detail page first)',
     );
   }
   if (kind == 'add') {
@@ -2949,11 +2992,12 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
   late String _epoch;
   late int _policyVersion;
   int? _selected;
-  final _providerId = TextEditingController();
   final _baseURL = TextEditingController();
   final _displayName = TextEditingController();
   final _modelId = TextEditingController();
   final _modelName = TextEditingController();
+  final _apiKey = TextEditingController();
+  String? _api;
   bool _busy = false;
   bool _unknown = false;
   String? _error;
@@ -2969,12 +3013,43 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
 
   @override
   void dispose() {
-    _providerId.dispose();
     _baseURL.dispose();
     _displayName.dispose();
     _modelId.dispose();
     _modelName.dispose();
+    _apiKey.dispose();
     super.dispose();
+  }
+
+  List<String> _protocolsOf(Map<String, dynamic> target) {
+    final config = _mapOf(_mapOf(target['values'])?['config']);
+    final raw = config?['protocols'];
+    if (raw is! List) return const <String>[];
+    return raw.whereType<Object>().map((item) => '$item').where((item) => item.isNotEmpty).toList();
+  }
+
+  void _selectTarget(int index) {
+    final target = _targets[index];
+    final protocols = _protocolsOf(target);
+    setState(() {
+      _selected = index;
+      _api = protocols.isNotEmpty ? protocols.first : null;
+      _error = null;
+      _notice = null;
+    });
+  }
+
+  String? _addedProviderId(Map<String, dynamic> prepared) {
+    final raw = prepared['diff'];
+    if (raw is! List) return null;
+    for (final item in raw) {
+      final map = _mapOf(item);
+      if (map != null && '${map['kind'] ?? ''}' == 'add-provider') {
+        final id = '${map['provider'] ?? ''}';
+        if (id.startsWith('custom-')) return id;
+      }
+    }
+    return null;
   }
 
   Map<String, dynamic>? get _target {
@@ -3011,6 +3086,12 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       setState(() {
         _targets = next;
         _selected = nextIndex;
+        if (nextIndex != null) {
+          final protocols = _protocolsOf(next[nextIndex]);
+          if (_api == null || !protocols.contains(_api)) {
+            _api = protocols.isNotEmpty ? protocols.first : null;
+          }
+        }
         if (data['epoch'] is String) _epoch = data['epoch'] as String;
         if (data['policyVersion'] is int) _policyVersion = data['policyVersion'] as int;
         if (nextIndex == null && selected != null) {
@@ -3071,14 +3152,29 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
     final modelId = _modelId.text.trim();
     final modelName = _modelName.text.trim();
     if (custom) {
-      if (!RegExp(r'^[a-z][a-z0-9-]{0,63}$').hasMatch(_providerId.text.trim())) {
-        return L10n.t('提供商 ID 需小写字母开头，仅含小写字母、数字和连字符（至多 64 位）', 'Provider ID must start with a lowercase letter and use only lowercase letters, digits and hyphens (max 64)');
+      final displayName = _displayName.text.trim();
+      if (displayName.isEmpty) {
+        return L10n.t('请输入提供商名称', 'Enter a provider display name');
       }
-    }
-    if (custom) return L10n.t('自定义提供商在当前版本关闭', 'Custom providers are disabled in this version');
-    final cfg = _mapOf(_mapOf(target['values'])?['config']);
-    if ('${cfg?['defaultApiOrigin'] ?? ''}'.isEmpty) {
-      return L10n.t('目录未声明受信任的默认端点', 'The directory declares no trusted default endpoint');
+      if (RegExp(r'[\u0000-\u001f\u007f]').hasMatch(_displayName.text) || displayName.length > 80) {
+        return L10n.t('提供商名称不能含控制字符且不能超过 80 个字符', 'Provider name must not contain control characters and must be at most 80 characters');
+      }
+      final protocols = _protocolsOf(target);
+      if (_api == null || !protocols.contains(_api)) {
+        return L10n.t('请选择受支持的 API 协议', 'Choose a supported API protocol');
+      }
+      final baseURL = _baseURL.text.trim();
+      if (baseURL.isEmpty) {
+        return L10n.t('请输入 API 地址', 'Enter the API base URL');
+      }
+      if (baseURL.length > 512) {
+        return L10n.t('API 地址过长（最多 512 个字符）', 'API base URL is too long (max 512 characters)');
+      }
+    } else {
+      final cfg = _mapOf(_mapOf(target['values'])?['config']);
+      if ('${cfg?['defaultApiOrigin'] ?? ''}'.isEmpty) {
+        return L10n.t('目录未声明受信任的默认端点', 'The directory declares no trusted default endpoint');
+      }
     }
     if (modelId.isEmpty || !RegExp(r'^[A-Za-z0-9][A-Za-z0-9._:@+/\-]{0,119}$').hasMatch(modelId)) {
       return L10n.t('模型 ID 需为 1–120 位字母、数字或 . _ : @ + / -', 'Model ID must be 1–120 letters, digits or . _ : @ + / -');
@@ -3086,7 +3182,7 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
     if (modelName.length > 120) {
       return L10n.t('显示名不能超过 120 个字符', 'Display name must be at most 120 characters');
     }
-    if (_displayName.text.trim().length > 80) {
+    if (!custom && _displayName.text.trim().length > 80) {
       return L10n.t('提供商名称不能超过 80 个字符', 'Provider name must be at most 80 characters');
     }
     return null;
@@ -3102,13 +3198,178 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
     ];
     if (custom) {
       return {
-        'provider': _providerId.text.trim(),
+        'displayName': _displayName.text.trim(),
+        'api': _api,
         'baseURL': _baseURL.text.trim(),
-        if (_displayName.text.trim().isNotEmpty) 'displayName': _displayName.text.trim(),
         'models': models,
       };
     }
     return {'models': models};
+  }
+
+  Future<void> _partialAfterAdd(String message) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => AlertDialog(
+        key: const ValueKey('dsh-add-key-partial-dialog'),
+        title: Text(
+          L10n.t('提供商已添加，API Key 未完成', 'Provider added, API key not completed'),
+          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+        ),
+        content: SingleChildScrollView(
+          child: Text(message, style: const TextStyle(fontSize: 13, height: 1.45)),
+        ),
+        actions: [
+          FilledButton(
+            key: const ValueKey('dsh-add-key-partial-close'),
+            onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(L10n.t('知道了', 'Got it')),
+          ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    Navigator.of(context).pop('refresh');
+  }
+
+  Future<void> _writeKeyAfterAdd(String providerId, String secretValue) async {
+    Map<String, dynamic> data;
+    try {
+      data = await widget.source.fetchDedicatedModels();
+    } catch (e) {
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但读取新提供商目标失败：${_credentialErrorText(e)}。请刷新后在详情页设置 API Key；不会自动重试。',
+        'The provider was added, but reading the new target failed: ${_credentialErrorText(e)}. Refresh and set the API key from the detail page; no automatic retry.',
+      ));
+      return;
+    }
+    Map<String, dynamic>? target;
+    final rawTargets = data['targets'];
+    if (rawTargets is List) {
+      for (final item in rawTargets) {
+        final map = _mapOf(item);
+        if (map != null && '${map['providerId'] ?? ''}' == providerId) {
+          target = map;
+          break;
+        }
+      }
+    }
+    if (target == null) {
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但刷新后未找到刚创建的提供商；API Key 未写入。请刷新核对后重试。',
+        'The provider was added, but the newly created provider was not found after refresh; the API key was not written. Refresh and verify before retrying.',
+      ));
+      return;
+    }
+    final key = _mapOf(target['key']);
+    final targetId = '${target['targetId'] ?? ''}';
+    final revision = target['revision'];
+    final epoch = data['epoch'];
+    final policyVersion = data['policyVersion'];
+    if (key?['canSet'] != true || targetId.isEmpty || revision is! int || epoch is! String || policyVersion is! int) {
+      final reason = '${key?['reason'] ?? ''}';
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但当前无法设置 API Key：${_credentialReasonText(reason)}。请刷新后在详情页核对。',
+        'The provider was added, but the API key cannot be set now: ${_credentialReasonText(reason)}. Refresh and verify on the detail page.',
+      ));
+      return;
+    }
+    final body = <String, dynamic>{
+      'targetId': targetId,
+      'epoch': epoch,
+      'policyVersion': policyVersion,
+      'expectedRevision': revision,
+      'requestId': _newDshRequestId(),
+      'action': 'setKey',
+      'payload': <String, dynamic>{},
+    };
+    Map<String, dynamic> prepared;
+    try {
+      prepared = await widget.source.writeModelCredential(body);
+    } catch (e) {
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但 API Key 未写入：${_credentialErrorText(e)}。请到详情页核对后重试。',
+        'The provider was added, but the API key was not written: ${_credentialErrorText(e)}. Verify on the detail page before retrying.',
+      ));
+      return;
+    }
+    final ticket = '${prepared['ticket'] ?? ''}';
+    if (ticket.isEmpty) {
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但电脑端返回了无法识别的 API Key 预检数据；密钥未写入，请刷新核对。',
+        'The provider was added, but the computer returned unrecognized API key preflight data; the key was not written. Refresh to verify.',
+      ));
+      return;
+    }
+    if (!mounted) return;
+    final origin = '${_mapOf(_mapOf(target['values'])?['config'])?['apiBaseOrigin'] ?? ''}';
+    final risks = prepared['riskReasons'] is List
+        ? (prepared['riskReasons'] as List).map((item) => '$item').toList()
+        : const <String>[];
+    final insecureOptIn = risks.contains('insecure-transport');
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (_) => _DedicatedConfirmDialog(
+        title: L10n.t('确认写入新的 API Key', 'Confirm writing the new API key'),
+        message: L10n.t(
+          '自定义提供商已添加${origin.isEmpty ? '' : '（目标 origin：$origin）'}。将把 API Key 写入电脑端受管凭据存储（只写替换、不回显、不保存到本机）；该地址仅做静态格式校验，不验证实际 DNS/重定向，密钥将发送到该地址。${insecureOptIn ? ' 当前为显式允许的不安全传输（LAN 明文 opt-in），请仅在可信网络继续。' : ''}',
+          'The custom provider was added${origin.isEmpty ? '' : ' (target origin: $origin)'}. The API key will be written to the computer managed credential store (write-only replace; never shown or stored on this phone); the URL was statically validated only — actual DNS/redirects are not verified and the key will be sent to that destination.${insecureOptIn ? ' This connection is explicitly opted into an insecure LAN transport; continue only on a trusted network.' : ''}',
+        ),
+        diff: const <Object>[],
+        riskReasons: prepared['riskReasons'],
+        confirmLabel: L10n.t('确认写入', 'Confirm write'),
+      ),
+    );
+    if (!mounted) return;
+    if (confirmed != true) {
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但已取消写入 API Key；可稍后在详情页设置。',
+        'The provider was added, but writing the API key was cancelled; set it later from the detail page.',
+      ));
+      return;
+    }
+    try {
+      final done = await widget.source.writeModelCredential({
+        ...body,
+        'payload': {'value': secretValue},
+        'ticket': ticket,
+        'confirmation': 'strong',
+      });
+      if (!mounted) return;
+      if (done['result'] == 'applied') {
+        final configured = done['configured'];
+        final effect = '${done['effect'] ?? ''}';
+        final effectOk = effect == 'replaced' || effect == 'overriddenAmbient';
+        if (done['refreshRequired'] == true || configured != true || !effectOk) {
+          await _partialAfterAdd(L10n.t(
+            '提供商已添加；API Key 操作已提交，但状态需刷新核对或未确认设置成功。请到详情页核对，不会自动重试。',
+            'The provider was added; the API key operation was submitted, but its state requires refresh verification or is not confirmed as set. Verify on the detail page; no automatic retry.',
+          ));
+          return;
+        }
+        Navigator.of(context).pop(true);
+        return;
+      }
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但 API Key 保存结果未知（非 applied）；已停止且不会自动重试，请刷新核对。',
+        'The provider was added, but the API key save outcome is unknown (not applied); stopped with no automatic retry — refresh to verify.',
+      ));
+    } catch (e) {
+      if (!mounted) return;
+      if (e is ApiException && e.body?['result'] == 'applied') {
+        await _partialAfterAdd(L10n.t(
+          '提供商已添加；API Key 操作响应异常，结果需刷新核对。不会自动重试。',
+          'The provider was added; the API key response was abnormal and requires refresh verification. No automatic retry.',
+        ));
+        return;
+      }
+      await _partialAfterAdd(L10n.t(
+        '提供商已添加，但 API Key 写入失败或结果未知：${_credentialErrorText(e)}。请到详情页核对，不会自动重试。',
+        'The provider was added, but the API key write failed or its outcome is unknown: ${_credentialErrorText(e)}. Verify on the detail page; no automatic retry.',
+      ));
+    }
   }
 
   Future<void> _save() async {
@@ -3128,6 +3389,9 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       });
       return;
     }
+    final custom = '${target['kind'] ?? ''}' == 'custom';
+    final secretValue = custom ? _apiKey.text.trim() : '';
+    if (custom) _apiKey.clear();
     final body = <String, dynamic>{
       'targetId': target['targetId'],
       'epoch': _epoch,
@@ -3163,6 +3427,12 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       context: context,
       builder: (_) => _DedicatedConfirmDialog(
         title: L10n.t('确认添加模型提供商', 'Confirm adding a model provider'),
+        message: custom
+            ? L10n.t(
+                '自定义目的地仅做静态地址格式校验，不验证 DNS 解析结果或后续 HTTP 重定向；密钥将发送到该地址。仅绑定新的独立凭据引用，尚未设置 API Key。',
+                'The custom destination is statically validated only; DNS resolution and later HTTP redirects are not verified, and the key will be sent to that address. A new independent credential reference is bound only; no API key is set yet.',
+              )
+            : null,
         diff: prepared['diff'],
         riskReasons: prepared['riskReasons'],
         confirmLabel: L10n.t('确认添加', 'Confirm add'),
@@ -3186,6 +3456,18 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       });
       if (!mounted) return;
       if (done['result'] == 'applied') {
+        final addedProviderId = _addedProviderId(prepared);
+        if (custom && secretValue.isNotEmpty) {
+          if (addedProviderId == null) {
+            await _partialAfterAdd(L10n.t(
+              '提供商已添加，但无法识别新提供商 ID（配置回读不完整）；API Key 未写入，请刷新核对后在详情页设置，不会自动重试。',
+              'The provider was added, but the new provider ID could not be identified (incomplete config readback); the API key was not written. Refresh and set it on the detail page; no automatic retry.',
+            ));
+            return;
+          }
+          await _writeKeyAfterAdd(addedProviderId, secretValue);
+          return;
+        }
         Navigator.of(context).pop(true);
         return;
       }
@@ -3197,6 +3479,18 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
       await _refreshTargets();
     } catch (e) {
       if (e is ApiException && e.body?['result'] == 'applied') {
+        final addedProviderId = _addedProviderId(prepared);
+        if (custom && secretValue.isNotEmpty) {
+          if (addedProviderId == null) {
+            await _partialAfterAdd(L10n.t(
+              '提供商已添加，但无法识别新提供商 ID（配置回读不完整）；API Key 未写入，请刷新核对后在详情页设置，不会自动重试。',
+              'The provider was added, but the new provider ID could not be identified (incomplete config readback); the API key was not written. Refresh and set it on the detail page; no automatic retry.',
+            ));
+            return;
+          }
+          await _writeKeyAfterAdd(addedProviderId, secretValue);
+          return;
+        }
         if (mounted) Navigator.of(context).pop(true);
         return;
       }
@@ -3244,8 +3538,8 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
                   children: [
                     Text(
                       L10n.t(
-                        '仅支持安全子集：目录模板可按目录声明的受信任默认端点采用（不接受客户端自定义地址）；自定义 provider 在当前版本关闭（后续版本再开放）。不写入/不复制凭据引用，目录 provider 自身声明的原生环境/账号认证如适用仍会用于其默认端点；不接受 API Key/凭据字段。',
-                        'Safe subset only: catalog templates may be adopted at the directory-declared trusted default endpoint (no client-supplied URL); custom providers are disabled in this version. No credential reference is written or copied; a catalog provider\'s own declared native env/account auth may still apply at its default endpoint. API key/credential fields are not accepted.',
+                        '仅支持安全子集：自定义提供商由服务端生成不可猜测的内部 ID 与独立凭据引用，客户端只提交展示名、协议、公网 HTTPS 地址与初始模型（不提交/不接受 id、ref、apiKeyEnv 或任意配置键）；API Key 为可选项，留空则不写入，也可添加后在详情页独立设置。目录模板仅可按目录声明的受信任默认端点采用；目录 provider 自身声明的原生环境/账号认证如适用仍会用于其默认端点。',
+                        'Safe subset only: custom providers use a server-generated unpredictable internal ID and independent credential reference; the client submits only display name, protocol, public HTTPS URL and initial model (never id, ref, apiKeyEnv or arbitrary config keys). The API key is optional; leaving it empty writes nothing and it can be set later from the detail page. Catalog templates may only be adopted at the directory-declared trusted default endpoint; a catalog provider\'s own declared native env/account auth may still apply at its default endpoint.',
                       ),
                       style: TextStyle(fontSize: 12, height: 1.45, color: DshColors.ink2(context)),
                     ),
@@ -3265,22 +3559,76 @@ class _AddProviderSheetState extends State<_AddProviderSheet> {
                                   : () {
                                       final action = _modelAddActionFor(_targets[i]);
                                       if (!_dedicatedTargetReady(_targets[i], action)) return;
-                                      setState(() {
-                                        _selected = i;
-                                        _error = null;
-                                        _notice = null;
-                                      });
+                                      _selectTarget(i);
                                     },
                             ),
                           ),
                     ] else ...[
                       const SizedBox(height: 8),
-                      if ('${target['kind'] ?? ''}' == 'custom')
+                      if ('${target['kind'] ?? ''}' == 'custom') ...[
+                        TextField(
+                          key: const ValueKey('dsh-add-provider-display-name'),
+                          controller: _displayName,
+                          enabled: !_busy && !_unknown,
+                          decoration: InputDecoration(labelText: L10n.t('提供商展示名（必填，1–80 字符）', 'Provider display name (required, 1–80 characters)'), isDense: true),
+                        ),
+                        const SizedBox(height: 6),
+                        if (_protocolsOf(target).isEmpty)
+                          Text(
+                            L10n.t('当前无法从真实 schema 证明 API 协议枚举，自定义添加保持只读。', 'The API protocol enum cannot be proven from the real schema; custom add is read-only.'),
+                            style: TextStyle(fontSize: 11.5, color: DshColors.ink2(context)),
+                          )
+                        else
+                          DropdownButtonFormField<String>(
+                            key: const ValueKey('dsh-add-provider-api'),
+                            isExpanded: true,
+                            value: _protocolsOf(target).contains(_api) ? _api : _protocolsOf(target).first,
+                            decoration: InputDecoration(labelText: L10n.t('API 协议（来自真实 schema）', 'API protocol (from real schema)'), isDense: true),
+                            items: [
+                              for (final protocol in _protocolsOf(target))
+                                DropdownMenuItem<String>(value: protocol, child: Text(protocol)),
+                            ],
+                            onChanged: (_busy || _unknown)
+                                ? null
+                                : (value) => setState(() => _api = value),
+                          ),
+                        const SizedBox(height: 6),
+                        TextField(
+                          key: const ValueKey('dsh-add-provider-base-url'),
+                          controller: _baseURL,
+                          enabled: !_busy && !_unknown,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          decoration: InputDecoration(labelText: L10n.t('API 地址（公网 HTTPS 443，不含账号/查询/片段）', 'API base URL (public HTTPS port 443; no credentials/query/fragment)'), isDense: true),
+                        ),
+                        const SizedBox(height: 4),
                         Text(
-                          L10n.t('自定义提供商在当前版本关闭，仅可按目录默认端点采用模板。', 'Custom providers are disabled; only catalog templates at their default endpoint can be adopted.'),
-                          style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
-                        )
-                      else ...[
+                          L10n.t(
+                            '仅静态校验地址格式：不验证实际 DNS 解析结果，也不禁止或验证后续 HTTP 重定向；API Key 将发送到该地址。请确认目标地址可信。',
+                            'URL format is statically validated only: actual DNS resolution and later HTTP redirects are neither verified nor blocked; the API key will be sent to that address. Confirm the destination is trusted.',
+                          ),
+                          key: const ValueKey('dsh-add-provider-static-warning'),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                        ),
+                        const SizedBox(height: 6),
+                        TextField(
+                          key: const ValueKey('dsh-add-provider-api-key'),
+                          controller: _apiKey,
+                          enabled: !_busy && !_unknown,
+                          obscureText: true,
+                          autocorrect: false,
+                          enableSuggestions: false,
+                          decoration: InputDecoration(labelText: L10n.t('API Key（可选；留空不写入，可稍后在详情页设置）', 'API key (optional; leave empty to write nothing, set later on the detail page)'), isDense: true),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          L10n.t(
+                            'API Key 不会包含在提供商配置中：配置先经强确认保存，若填写了密钥再单独预检/确认并写入受管凭据存储（只写、不回显、不保存到本机）；配置成功但密钥未完成会明确提示，不会自动重试或补偿。',
+                            'The API key is not part of provider config: config is saved first with strong confirmation; if a key was entered it is separately preflighted/confirmed and written to the managed credential store (write-only, never shown or stored on this phone). If config succeeds but the key is not completed, the result is shown explicitly with no automatic retry or compensation.',
+                          ),
+                          style: TextStyle(fontSize: 11.5, height: 1.4, color: DshColors.ink2(context)),
+                        ),
+                      ] else ...[
                         Text(
                           L10n.t(
                             '采用目录声明的默认端点：${_mapOf(_mapOf(target['values'])?['config'])?['defaultApiOrigin'] ?? '—'}',
@@ -3354,7 +3702,9 @@ class _AddTargetTile extends StatelessWidget {
     final ready = _dedicatedTargetReady(target, action);
     final reason = '${target['reason'] ?? ''}';
     final subtitle = ready
-        ? L10n.t('安全添加（不复制密钥）', 'Safe add (no key copied)')
+        ? ('${target['kind'] ?? ''}' == 'custom'
+            ? L10n.t('服务端生成 ID/凭据引用；不复制已有密钥', 'Server-generated ID/credential ref; no existing key copied')
+            : L10n.t('安全添加（不复制密钥）', 'Safe add (no key copied)'))
         : _modelDeleteReasonText(reason).isEmpty
             ? L10n.t('当前不可添加', 'Not available')
             : _modelDeleteReasonText(reason);

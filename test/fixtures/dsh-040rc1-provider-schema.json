@@ -1,0 +1,1244 @@
+{
+  "source": "DSH 0.4.0-rc.1 dsh-llm-pi-ai Config.toJSON()",
+  "piAi": {
+    "uid": 288,
+    "refs": {
+      "3": {
+        "type": "number",
+        "meta": {
+          "min": 5e-324,
+          "max": 2147483647,
+          "default": 500
+        }
+      },
+      "7": {
+        "type": "number",
+        "meta": {
+          "min": 5e-324,
+          "max": 2147483647,
+          "default": 10000
+        }
+      },
+      "11": {
+        "type": "number",
+        "meta": {
+          "min": 0,
+          "max": 1,
+          "default": 0.1
+        }
+      },
+      "12": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "initialDelayMs": 3,
+          "maxDelayMs": 7,
+          "jitterRatio": 11
+        }
+      },
+      "14": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "normal"
+      },
+      "19": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 0,
+          "max": 9007199254740991,
+          "default": 5
+        }
+      },
+      "20": {
+        "type": "const",
+        "meta": {},
+        "value": "EMPTY_RESPONSE"
+      },
+      "21": {
+        "type": "const",
+        "meta": {},
+        "value": "INVALID_TOOL_ARGUMENTS"
+      },
+      "22": {
+        "type": "const",
+        "meta": {},
+        "value": "MALFORMED_RESPONSE"
+      },
+      "23": {
+        "type": "const",
+        "meta": {},
+        "value": "QUOTA"
+      },
+      "24": {
+        "type": "const",
+        "meta": {},
+        "value": "RATE_LIMIT"
+      },
+      "25": {
+        "type": "const",
+        "meta": {},
+        "value": "SERVER"
+      },
+      "26": {
+        "type": "const",
+        "meta": {},
+        "value": "STREAM_CLOSED"
+      },
+      "27": {
+        "type": "const",
+        "meta": {},
+        "value": "TIMEOUT"
+      },
+      "28": {
+        "type": "const",
+        "meta": {},
+        "value": "TRANSPORT"
+      },
+      "30": {
+        "type": "string",
+        "meta": {
+          "min": 1
+        }
+      },
+      "31": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          20,
+          21,
+          22,
+          23,
+          24,
+          25,
+          26,
+          27,
+          28,
+          30
+        ]
+      },
+      "34": {
+        "type": "array",
+        "meta": {
+          "default": [
+            "EMPTY_RESPONSE",
+            "INVALID_TOOL_ARGUMENTS",
+            "RATE_LIMIT",
+            "SERVER",
+            "TIMEOUT",
+            "TRANSPORT"
+          ],
+          "min": 1
+        },
+        "inner": 31
+      },
+      "35": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 14,
+          "maxRetries": 19,
+          "retryableCodes": 34,
+          "backoff": 12
+        }
+      },
+      "37": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "always"
+      },
+      "38": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "mode": 37,
+          "backoff": 12
+        }
+      },
+      "39": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          35,
+          38
+        ]
+      },
+      "40": {
+        "type": "number",
+        "meta": {}
+      },
+      "41": {
+        "type": "number",
+        "meta": {}
+      },
+      "42": {
+        "type": "number",
+        "meta": {}
+      },
+      "43": {
+        "type": "number",
+        "meta": {}
+      },
+      "44": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "minimal": 40,
+          "low": 41,
+          "medium": 42,
+          "high": 43
+        }
+      },
+      "45": {
+        "type": "string",
+        "meta": {}
+      },
+      "46": {
+        "type": "number",
+        "meta": {}
+      },
+      "47": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "48": {
+        "type": "const",
+        "meta": {},
+        "value": null
+      },
+      "51": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking.enabled"
+      },
+      "53": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking.effort"
+      },
+      "55": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking.budget"
+      },
+      "56": {
+        "type": "union",
+        "meta": {
+          "required": true
+        },
+        "list": [
+          51,
+          53,
+          55
+        ]
+      },
+      "57": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "58": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "$var": 56,
+          "omitWhenOff": 57
+        }
+      },
+      "59": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          45,
+          46,
+          47,
+          48,
+          58
+        ]
+      },
+      "60": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "61": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "62": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "63": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "64": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "65": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          67,
+          69
+        ]
+      },
+      "67": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max_completion_tokens"
+      },
+      "69": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max_tokens"
+      },
+      "70": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "71": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "72": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "73": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "74": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "75": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "76": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          78,
+          80,
+          82,
+          84,
+          86,
+          88,
+          90,
+          92,
+          94,
+          96,
+          98
+        ]
+      },
+      "78": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "openai"
+      },
+      "80": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "deepseek"
+      },
+      "82": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "openrouter"
+      },
+      "84": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "together"
+      },
+      "86": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "baseten"
+      },
+      "88": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "zai"
+      },
+      "90": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "qwen"
+      },
+      "92": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "chat-template"
+      },
+      "94": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "qwen-chat-template"
+      },
+      "96": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "string-thinking"
+      },
+      "98": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "ant-ling"
+      },
+      "99": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 59,
+        "sKey": 100
+      },
+      "100": {
+        "type": "string",
+        "meta": {}
+      },
+      "101": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 59,
+        "sKey": 102
+      },
+      "102": {
+        "type": "string",
+        "meta": {}
+      },
+      "103": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "104": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          106,
+          108,
+          110
+        ]
+      },
+      "106": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking_token_budget"
+      },
+      "108": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking_budget"
+      },
+      "110": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "thinking_budget_tokens"
+      },
+      "112": {
+        "type": "number",
+        "meta": {
+          "step": 1
+        }
+      },
+      "113": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "114": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "115": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          117,
+          119
+        ]
+      },
+      "117": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "level"
+      },
+      "119": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "budget"
+      },
+      "120": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "121": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          123
+        ]
+      },
+      "123": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "anthropic"
+      },
+      "124": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          126,
+          128,
+          130
+        ]
+      },
+      "126": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "auto"
+      },
+      "128": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "enabled"
+      },
+      "130": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "disabled"
+      },
+      "131": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "132": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "133": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "134": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "135": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "136": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "137": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "138": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "139": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "140": {
+        "type": "boolean",
+        "meta": {}
+      },
+      "141": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "supportsStore": 60,
+          "supportsDeveloperRole": 61,
+          "supportsReasoningEffort": 62,
+          "supportsUsageInStreaming": 63,
+          "supportsFinishReason": 64,
+          "maxTokensField": 65,
+          "requiresToolResultName": 70,
+          "requiresAssistantAfterToolResult": 71,
+          "requiresNonNullAssistantContent": 72,
+          "requiresToolsWithToolHistory": 73,
+          "requiresThinkingAsText": 74,
+          "requiresReasoningContentOnAssistantMessages": 75,
+          "thinkingFormat": 76,
+          "chatTemplateKwargs": 99,
+          "chatTemplateArgs": 101,
+          "supportsThinkingTokenBudget": 103,
+          "thinkingTokenBudgetField": 104,
+          "vllmPriority": 112,
+          "supportsMaxOutputTokens": 113,
+          "supportsStrictMode": 114,
+          "thinkingConfig": 115,
+          "requiresToolCallId": 120,
+          "cacheControlFormat": 121,
+          "promptCacheKeyMode": 124,
+          "supportsLongCacheRetention": 131,
+          "supportsEagerToolInputStreaming": 132,
+          "supportsCacheControlOnTools": 133,
+          "supportsTemperature": 134,
+          "forceAdaptiveThinking": 135,
+          "allowEmptySignature": 136,
+          "supportsStrictTools": 137,
+          "supportsMessageThreads": 138,
+          "supportsMidConvoSystemMessages": 139,
+          "supportsMidConvoToolChanges": 140
+        }
+      },
+      "142": {
+        "type": "string",
+        "meta": {}
+      },
+      "143": {
+        "type": "const",
+        "meta": {},
+        "value": null
+      },
+      "144": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          142,
+          143
+        ]
+      },
+      "145": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          147,
+          149,
+          151,
+          153,
+          155,
+          157,
+          159
+        ]
+      },
+      "147": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "off"
+      },
+      "149": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "minimal"
+      },
+      "151": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "low"
+      },
+      "153": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "medium"
+      },
+      "155": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "high"
+      },
+      "157": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "xhigh"
+      },
+      "159": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max"
+      },
+      "160": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 144,
+        "sKey": 145
+      },
+      "161": {
+        "type": "string",
+        "meta": {}
+      },
+      "164": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1
+        }
+      },
+      "167": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1
+        }
+      },
+      "168": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          170,
+          172
+        ]
+      },
+      "170": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "text"
+      },
+      "172": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "image"
+      },
+      "173": {
+        "type": "array",
+        "meta": {
+          "default": []
+        },
+        "inner": 168
+      },
+      "174": {
+        "type": "const",
+        "meta": {},
+        "value": false
+      },
+      "175": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          174,
+          160
+        ]
+      },
+      "177": {
+        "type": "string",
+        "meta": {
+          "required": true
+        }
+      },
+      "178": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "id": 177,
+          "name": 161,
+          "contextWindow": 164,
+          "maxTokens": 167,
+          "input": 173,
+          "reasoningEfforts": 175,
+          "compat": 141
+        }
+      },
+      "179": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "name": 161,
+          "contextWindow": 164,
+          "maxTokens": 167,
+          "input": 173,
+          "reasoningEfforts": 175,
+          "compat": 141
+        }
+      },
+      "181": {
+        "type": "string",
+        "meta": {
+          "role": "credential-ref"
+        }
+      },
+      "182": {
+        "type": "string",
+        "meta": {}
+      },
+      "183": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          185,
+          187,
+          189,
+          191
+        ]
+      },
+      "185": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "openai-completions"
+      },
+      "187": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "openai-responses"
+      },
+      "189": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "anthropic-messages"
+      },
+      "191": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "google-generative-ai"
+      },
+      "192": {
+        "type": "string",
+        "meta": {}
+      },
+      "193": {
+        "type": "array",
+        "meta": {
+          "default": []
+        },
+        "inner": 178
+      },
+      "194": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 179,
+        "sKey": 195
+      },
+      "195": {
+        "type": "string",
+        "meta": {}
+      },
+      "199": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 1000000
+        }
+      },
+      "203": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 128000
+        }
+      },
+      "204": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          206,
+          208
+        ]
+      },
+      "206": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "text"
+      },
+      "208": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "image"
+      },
+      "210": {
+        "type": "array",
+        "meta": {
+          "default": [
+            "text"
+          ]
+        },
+        "inner": 204
+      },
+      "211": {
+        "type": "string",
+        "meta": {}
+      },
+      "212": {
+        "type": "dict",
+        "meta": {
+          "default": {}
+        },
+        "inner": 211,
+        "sKey": 213
+      },
+      "213": {
+        "type": "string",
+        "meta": {}
+      },
+      "214": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          216,
+          218,
+          220,
+          222,
+          224,
+          226,
+          228
+        ]
+      },
+      "216": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "off"
+      },
+      "218": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "minimal"
+      },
+      "220": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "low"
+      },
+      "222": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "medium"
+      },
+      "224": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "high"
+      },
+      "226": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "xhigh"
+      },
+      "228": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "max"
+      },
+      "229": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          231,
+          233,
+          235
+        ]
+      },
+      "231": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "none"
+      },
+      "233": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "short"
+      },
+      "235": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "long"
+      },
+      "236": {
+        "type": "union",
+        "meta": {},
+        "list": [
+          238,
+          240,
+          242,
+          244
+        ]
+      },
+      "238": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "sse"
+      },
+      "240": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "websocket"
+      },
+      "242": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "websocket-cached"
+      },
+      "244": {
+        "type": "const",
+        "meta": {
+          "required": true
+        },
+        "value": "auto"
+      },
+      "247": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 0
+        }
+      },
+      "250": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 0
+        }
+      },
+      "254": {
+        "type": "number",
+        "meta": {
+          "min": 5e-324,
+          "max": 2147483647,
+          "default": 300000
+        }
+      },
+      "258": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 20971520
+        }
+      },
+      "262": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 50
+        }
+      },
+      "265": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1
+        }
+      },
+      "270": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "max": 9007199254740991,
+          "default": 20
+        }
+      },
+      "274": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "default": 4194304
+        }
+      },
+      "278": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "max": 9007199254740991
+        }
+      },
+      "282": {
+        "type": "number",
+        "meta": {
+          "step": 1,
+          "min": 1,
+          "max": 9007199254740991
+        }
+      },
+      "283": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "apiKeyEnv": 181,
+          "displayName": 182,
+          "api": 183,
+          "baseURL": 192,
+          "models": 193,
+          "modelOverrides": 194,
+          "compat": 141,
+          "defaultContextWindow": 199,
+          "defaultMaxTokens": 203,
+          "defaultInput": 210,
+          "headers": 212,
+          "reasoning": 214,
+          "thinkingBudgets": 44,
+          "cacheRetention": 229,
+          "transport": 236,
+          "timeoutMs": 247,
+          "websocketConnectTimeoutMs": 250,
+          "streamIdleTimeoutMs": 254,
+          "maxRequestImageBytes": 258,
+          "maxRequestImages": 262,
+          "imageOffloadCountQuantum": 265,
+          "requestImageBudgetCount": 270,
+          "requestImagePixelBudget": 274,
+          "requestImageMaxDimension": 278,
+          "requestImageMaxBytes": 282,
+          "retryPolicy": 39
+        }
+      },
+      "285": {
+        "type": "string",
+        "meta": {}
+      },
+      "287": {
+        "type": "dict",
+        "meta": {
+          "default": {},
+          "volatile": true
+        },
+        "inner": 283,
+        "sKey": 285
+      },
+      "288": {
+        "type": "object",
+        "meta": {
+          "default": {}
+        },
+        "dict": {
+          "providers": 287
+        }
+      }
+    }
+  }
+}
