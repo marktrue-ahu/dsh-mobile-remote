@@ -86,7 +86,7 @@ void main() {
       expect(ReleasePointer.fromJson(null), isNull);
     });
 
-    test('当前发布健康：state/runningContentSha256/实例/事务代际解析', () {
+    test('当前发布健康：state/runningContentSha256/实例解析（忽略旧事务字段）', () {
       final h = ReleaseHealth.fromJson({
         'state': 'confirmed',
         'runningContentSha256': hash.toUpperCase(),
@@ -96,10 +96,8 @@ void main() {
       expect(h.confirmed, isTrue);
       expect(h.runningContentSha256, hash, reason: '统一小写');
       expect(h.instanceId, 'inst-1');
-      expect(h.transactionOpId, 'op-1');
-      expect(h.transactionGeneration, 7);
       expect(ReleaseHealth.fromJson({'state': 'waiting'})!.waiting, isTrue);
-      expect(ReleaseHealth.fromJson({'state': 'failed'})!.failed, isTrue);
+      expect(ReleaseHealth.fromJson({'state': 'failed'})!.confirmed, isFalse);
       expect(ReleaseHealth.fromJson(null), isNull);
       expect(ReleaseHealth.fromJson({}), isNull);
     });

@@ -141,9 +141,13 @@ test("#35 下载面鉴权属性：/update/apk 是唯一匿名例外，其余 upd
 	assert.deepEqual(anonymous, ["/update/apk"]);
 });
 
-test("本次新增的自更新端点已登记并保护 NPM check/prepare/log API", () => {
+test("#272 自更新移除后端点仍登记，且四条兼容路由全部要求移动鉴权", () => {
 	const byPath = new Map(REGISTERED_ENDPOINTS.map((entry) => [entry.path, entry]));
-	for (const p of ["/plugin-update", "/update/manifest", "/update/apk", "/update/plugin"]) {
+	for (const p of ["/plugin-update", "/plugin-update/check", "/plugin-update/prepare", "/plugin-update/log"]) {
+		assert.ok(byPath.has(p), `${p} 未登记`);
+		assert.equal(byPath.get(p)?.auth, "required", `${p} 必须要求移动鉴权`);
+	}
+	for (const p of ["/update/manifest", "/update/apk", "/update/plugin"]) {
 		assert.ok(byPath.has(p), `${p} 未登记`);
 	}
 	for (const [path, methods] of [["/plugin-update/check", "GET/POST"], ["/plugin-update/prepare", "POST"], ["/plugin-update/log", "GET"]]) {

@@ -260,19 +260,17 @@ class ReleasePointer {
 
 /// **当前发布**的健康确认（bootstrap 的 `currentReleaseHealth`，§5.3）。
 ///
-/// “健康”不是文件指针或哈希相同的别名：既不可是在飞/回滚事务，也要以本实例实际
-/// 运行内容为准。缺失（旧宿主）时 App 按“运行内容 + 无矛盾事务”兜底判定。
+/// “健康”不是文件指针或哈希相同的别名：以本实例实际运行内容为准。
+/// 缺失（旧宿主）时 App 按“运行内容与激活发布匹配”兜底判定。
 @immutable
 class ReleaseHealth {
   const ReleaseHealth({
     required this.state,
     this.runningContentSha256 = '',
     this.instanceId = '',
-    this.transactionOpId = '',
-    this.transactionGeneration = 0,
   });
 
-  /// `confirmed` / `waiting` / `failed`；空串表示宿主未给出该字段。
+  /// `confirmed` / `waiting`；空串表示宿主未给出该字段。
   final String state;
 
   /// 本实例**实际运行**的插件内容标识（不是磁盘字节）。
@@ -281,38 +279,17 @@ class ReleaseHealth {
   /// 服务实例身份：换实例后旧健康结论不能冒充新的。
   final String instanceId;
 
-  /// 关联事务身份与代际（在飞/回滚矛盾判据）。
-  final String transactionOpId;
-  final int transactionGeneration;
-
   bool get confirmed => state == 'confirmed';
   bool get waiting => state == 'waiting';
-  bool get failed => state == 'failed' || state == 'error';
 
   static ReleaseHealth? fromJson(Object? value) {
     if (value is! Map) return null;
     final state = ((value['state'] as String?) ?? '').toLowerCase();
     if (state.isEmpty && value['runningContentSha256'] is! String) return null;
-    final tx = value['transaction'];
-    var opId = '';
-    var generation = 0;
-    if (tx is Map) {
-      opId = (tx['opId'] as String?) ?? '';
-      final g = tx['generation'];
-      if (g is int) {
-        generation = g;
-      } else if (g is num) {
-        generation = g.toInt();
-      } else if (g is String) {
-        generation = int.tryParse(g) ?? 0;
-      }
-    }
     return ReleaseHealth(
       state: state,
       runningContentSha256: (((value['runningContentSha256'] as String?) ?? '')).toLowerCase(),
       instanceId: (value['instanceId'] as String?) ?? '',
-      transactionOpId: opId,
-      transactionGeneration: generation,
     );
   }
 }

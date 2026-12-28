@@ -24,12 +24,13 @@ const pluginScanSkipNotUpdatable = 'not-updatable';
 /// 它的新版本信息只有桌面端能拿到，所以在这里就排除，避免一次无意义的网络请求。
 List<PluginInfo> pluginUpdateScanTargets(PluginInventory inventory) => inventory
     .plugins
-    .where((p) => p.canUpdate && p.updateKind != 'git')
+    // 当前连接插件不可在手机升级（旧宿主可能仍报 canUpdate:true，App 侧同样排除）。
+    .where((p) => p.canUpdate && !p.current && p.updateKind != 'git')
     .toList();
 
 /// 全部“本应检查”的行（含 Git 来源，用于进度总数与 skipped 结果）。
 List<PluginInfo> pluginUpdateScanCandidates(PluginInventory inventory) =>
-    inventory.plugins.where((p) => p.canUpdate).toList();
+    inventory.plugins.where((p) => p.canUpdate && !p.current).toList();
 
 /// 单项检查：把一次 `checkVersions` 归一到 `PluginUpdateCheckResult`。
 ///

@@ -435,24 +435,6 @@ class _DshAppState extends State<DshApp> with WidgetsBindingObserver {
 
   void _onStore() {
     if (mounted) setState(() {});
-    _flushPluginUpdateNotice();
-  }
-
-  /// 更新接续/失败的一次性提示统一在这里浮出（§5.9：两端不匹配、目标过期、
-  /// 认证未配置等必须让用户看到，而不只是存在 store 里）。
-  String? _lastPluginNotice;
-  void _flushPluginUpdateNotice() {
-    final notice = store.pluginUpdateNotice;
-    if (notice == null || notice.isEmpty) {
-      _lastPluginNotice = null;
-      return;
-    }
-    if (notice == _lastPluginNotice) return;
-    final ctx = rootNavigatorKey.currentContext;
-    if (ctx == null || !ctx.mounted) return;
-    _lastPluginNotice = notice;
-    showToast(ctx, notice);
-    store.clearPluginUpdateNotice();
   }
 
   /// M2：读取保活开关（默认关），开启中则补一次启动。

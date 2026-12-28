@@ -53,11 +53,7 @@ Map<String, dynamic> pointerJson({
 }) => {'releaseId': releaseId, 'release': release ?? releaseJson()};
 
 Map<String, dynamic> bootstrapJson({
-  String state = 'up-to-date',
   Map<String, dynamic>? currentRelease,
-  Map<String, dynamic>? updateTarget,
-  Map<String, dynamic>? release,
-  Map<String, dynamic>? transaction,
   String loaded = pluginHash,
 }) => {
   'plugin': {
@@ -65,14 +61,7 @@ Map<String, dynamic> bootstrapJson({
     'contentSha256': loaded,
     'instanceId': 'inst-1',
   },
-  'pluginUpdate': {
-    'state': state,
-    'canSelfUpdate': true,
-    'release': ?release,
-    'transaction': transaction,
-  },
   'currentRelease': currentRelease,
-  'updateTarget': updateTarget,
 };
 
 void localVersion(String version, String build) =>
@@ -121,56 +110,6 @@ void main() {
       isTrue,
       reason: '不得请求 GitHub / 拼 GitHub 资产地址',
     );
-  });
-
-  test('插件有内容更新时优先消费宿主 updateTarget（固定目标仍是宿主地址）', () async {
-    final client = Api(
-      client: MockClient(
-        (_) async => http.Response(
-          jsonEncode(
-            bootstrapJson(
-              state: 'update-available',
-              currentRelease: pointerJson(
-                release: releaseJson(version: '3.2.0+44'),
-              ),
-              updateTarget: pointerJson(
-                releaseId: 'r2',
-                release: releaseJson(appUrl: fixedAppUrl(releaseId: 'r2')),
-              ),
-            ),
-          ),
-          200,
-        ),
-      ),
-    )..baseUrl = hostBase;
-    final store = AppStore(apiClient: client);
-    addTearDown(store.dispose);
-    await store.loadPrefs();
-    client.absorbBootstrap(await client.getJson('/api/bootstrap'));
-
-    expect(store.hostReleasePointer?.releaseId, 'r2');
-    final outcome = await Updater.check(store);
-    expect(outcome.verdict, UpdateVerdict.updateAvailable);
-    expect(outcome.candidate?.downloadUrl, fixedAppUrl(releaseId: 'r2'));
-  });
-
-  test('旧宿主兼容：只给 pluginUpdate.release 时沿用（地址同样由宿主投影）', () async {
-    final client = Api(
-      client: MockClient(
-        (_) async => http.Response(
-          jsonEncode(bootstrapJson(release: releaseJson())),
-          200,
-        ),
-      ),
-    )..baseUrl = hostBase;
-    final store = AppStore(apiClient: client);
-    addTearDown(store.dispose);
-    await store.loadPrefs();
-    client.absorbBootstrap(await client.getJson('/api/bootstrap'));
-
-    final outcome = await Updater.check(store);
-    expect(outcome.error, isNull);
-    expect(outcome.candidate?.downloadUrl, fixedAppUrl());
   });
 
   test('F19: 旧快照里的 GitHub 资产地址被明确拒绝（不复用、不改写、不自行拼接）', () async {

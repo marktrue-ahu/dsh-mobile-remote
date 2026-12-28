@@ -18,8 +18,6 @@ import 'models.dart';
 import 'native_update.dart';
 import 'update_core.dart';
 import 'updater.dart';
-import 'plugin_update_resume.dart';
-import 'plugin_update_status.dart';
 import 'version_alignment.dart';
 import 'session_list.dart';
 import 'theme.dart';
@@ -39,12 +37,6 @@ class UpdateGate {
 }
 
 final Api _defaultStoreApi = api;
-
-class _UpdateCtx {
-  const _UpdateCtx(this.epoch, this.scope);
-  final int epoch;
-  final String scope;
-}
 
 class AppStore extends ChangeNotifier {
   AppStore({
@@ -94,43 +86,27 @@ class AppStore extends ChangeNotifier {
   }) async {
     if (_installingApp) return 'App 更新已在进行中';
     if (!appUpdateGate(candidate).allowed) {
-      return '插件目标尚未健康确认，或候选已变化；不会安装 APK';
+      return _gateBlockedMessage(candidate);
     }
     // §5.9：下载前重新鉴权读取当前状态；无法复核时不靠旧缓存证明启动安装。
     final refreshError = await _refreshUpdateStateForInstall();
     if (refreshError != null) return refreshError;
-    if (!appUpdateGate(candidate).allowed)
+    if (!appUpdateGate(candidate).allowed) {
       return _gateBlockedMessage(candidate);
-    final release = pluginUpdateJournal?.release ?? candidate.release;
+    }
+    final release = candidate.release;
     final outcome = await checkFixedAppUpdate(release);
     if (outcome.error != null) return outcome.error;
     if (outcome.verdict != UpdateVerdict.updateAvailable || release == null) {
       return '固定目标不比本机 App 新，不会重装或降级';
     }
-    // 复核期间可能出现新的在飞/回滚事务：写记录与下载前再确认一次。
-    if (!appUpdateGate(candidate).allowed)
+    // 复核期间状态可能变化：下载前再确认一次。
+    if (!appUpdateGate(candidate).allowed) {
       return _gateBlockedMessage(candidate);
-    if (pluginUpdateJournal == null) {
-      pluginUpdateJournal = PluginUpdateJournal(
-        opId: api.pluginUpdate.transaction?.opId ?? genRequestId(),
-        targetVersion: release.plugin.version,
-        targetContentSha256: release.plugin.contentSha256,
-        startedAt: DateTime.now().toUtc(),
-        phase: UpdatePhase.appPending,
-        release: release,
-        manifestUrl: release.manifestUrl,
-        appVersion: candidate.version,
-        pluginVerified: _pluginProofFor(release),
-      );
-      await _persistPrefs(
-        _kPluginUpdateJournal,
-        jsonEncode(pluginUpdateJournal!.toJson()),
-      );
     }
     _installingApp = true;
-    UpdateFailure? failure;
     try {
-      final result = _installer != null
+      return _installer != null
           ? await _installer(
               candidate,
               onProgress: onProgress,
@@ -143,7 +119,7 @@ class AppStore extends ChangeNotifier {
               onStage: onStage,
               cancel: cancel,
               apiClient: api,
-              // §5.9：拉起安装器前再读取一次当前状态并复核"插件先行"；失败则拒绝安装。
+              // §5.9：拉起安装器前再读取一次当前状态并复核固定发布门禁。
               beforeInstall: () async {
                 final err = await _refreshUpdateStateForInstall();
                 if (err != null) return err;
@@ -152,56 +128,22 @@ class AppStore extends ChangeNotifier {
                 }
                 return null;
               },
-              onFailure: (f) => failure = f,
             );
-      if (_disposed) return result;
-      await reportInstallOutcome(result, failure: failure);
-      return result;
     } finally {
       _installingApp = false;
     }
-  }
-
-  /// 安装/下载结果上报（真实下载路径与契约测试共用）：
-  /// 目标失效（410/404/400）→ 退出旧候选；就绪（503）/认证 → 保留目标可重试。
-  Future<void> reportInstallOutcome(String? result, {UpdateFailure? failure}) =>
-      _applyInstallOutcome(result, failure);
-
-  /// 下载/安装结果 → 接续出口（§5.9 / F13）：
-  /// 目标失效自动退出旧候选，就绪/认证问题保留目标可重试，其余保留记录。
-  Future<void> _applyInstallOutcome(
-    String? result,
-    UpdateFailure? failure,
-  ) async {
-    if (failure?.targetGone == true) {
-      await _abandonUpdate('${failure!.message}；已退出旧目标，请重新检查两端版本');
-      return;
-    }
-    if (failure?.notReady == true) {
-      pluginUpdateNotice = '${failure!.message}；固定目标已保留，可稍后重试';
-    } else if (failure?.authFailure == true) {
-      pluginUpdateNotice = failure!.message; // 重扫二维码后可重试，记录保留
-    } else if (result == null) {
-      pluginUpdateNotice = '已拉起安装器；更新记录保留，重开 App 后核对目标版本/build 与已安装 APK 内容';
-    } else if (result == 'cancelled') {
-      pluginUpdateNotice = '已取消下载，固定更新仍待安装，可重试';
-    } else {
-      pluginUpdateNotice = 'App 更新失败：$result；固定更新记录已保留，可重试';
-    }
-    notifyListeners();
   }
 
   /// 门禁拒绝时给用户/调用方能读的原因（不暴露内部 reason 码）。
   String _gateBlockedMessage(UpdateCandidate candidate) {
     final gate = appUpdateGate(candidate);
     switch (gate.reason) {
-      case 'plugin-update-failed':
-        return '电脑端插件更新未确认（或已回滚），APK 不会先装；请重新检查后在设置页重试';
-      case 'plugin-update-available':
-      case 'plugin-update-guidance':
-        return '电脑端插件需要先更新，APK 不会先装；请先在设置页更新电脑端插件';
-      case 'plugin-check-unavailable':
-        return '无法确认电脑端插件状态，已取消安装；请恢复连接后重试';
+      case 'plugin-release-unconfirmed':
+        return '无法确认固定发布与电脑端插件内容，已取消安装；请检查电脑端插件与更新目录后重试';
+      case 'plugin-content-mismatch':
+        return '电脑端插件与这次 App 发布不一致，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试';
+      case 'plugin-health-unconfirmed':
+        return '电脑端插件健康尚未确认，APK 不会先装；请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试';
       default:
         return '插件状态已变化，已取消 App 安装；请重试确认';
     }
@@ -217,9 +159,7 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  Future<void>? _resumingUpdate;
   bool _disposed = false;
-  void Function()? _updateBootstrapCallback;
 
   /// Production and orchestration tests cross the same HTTP seam.
   final Api api;
@@ -386,1088 +326,44 @@ class AppStore extends ChangeNotifier {
   /// 当前对齐状态（界面按 state 本地化文案）。
   AppAlignment get alignment => api.alignment;
 
-  /// App 自身更新的**统一前置门禁**（F8）。
+  /// App 自身更新的统一前置门禁（#272 去事务化）。
   ///
-  /// 编排只在这里判一次：插件有内容更新、事务在飞、检查不可用、或本机形态需要人工指引时，
-  /// 都**不允许**先把 App 升上去——否则正是"App 新、插件旧"的坏形态。
-  ///
-  /// §5.9 / §5.3：同时核对固定快照、**正在运行的内容标识**、当前发布健康结果与
-  /// 在飞/回滚矛盾；但远端检查 off／失败不得否定**本地完整验证且健康**的当前配对
-  /// （F14：这只允许继续本地 App 安装，不允许触发外部插件更新）。
+  /// 只看固定发布（currentRelease）、已加载插件内容哈希与当前发布健康；
+  /// 不再读取 pluginUpdate/journal/transaction。旧宿主无 currentReleaseHealth 时，
+  /// 内容匹配即允许（与旧行为一致）。
   UpdateGate appUpdateGate([UpdateCandidate? candidate]) {
-    final journal = pluginUpdateJournal;
-    if (journal != null) {
-      if (journal.phase == UpdatePhase.pluginRetry)
-        return const UpdateGate(false, 'plugin-update-failed');
-      if (journal.phase == UpdatePhase.appPending &&
-          journal.release != null &&
-          journal.pluginVerified &&
-          // E1：证明是**下载开始前**记下的；放行前必须重新核对当前事务——
-          // 期间可能出现新的在飞/回滚/矛盾事务，纯哈希比较会漏掉它们。
-          _pluginTargetHealthy(journal.release!) &&
-          (candidate == null ||
-              journal.release!.containsCandidate(candidate))) {
-        return const UpdateGate(true, '');
-      }
-      return const UpdateGate(false, 'plugin-update-in-progress');
-    }
-    final st = api.pluginUpdate;
-    if (st.contentUpdateAvailable) {
-      return UpdateGate(
-        false,
-        st.canSelfUpdate ? 'plugin-update-available' : 'plugin-update-guidance',
-      );
-    }
-    final tx = st.transaction;
-    if (tx != null) {
-      // 终态失败/回滚且未处于回滚中：属于历史记录，由下面的“运行内容=固定发布”证明裁决；
-      // 否则会因一次早已被覆盖的失败永久挡住 App 更新。
-      final terminalHistorical =
-          !tx.rolledBack && const {'failed', 'rolled-back'}.contains(tx.phase);
-      if (!terminalHistorical && (tx.rolledBack || tx.phase != 'settled')) {
-        return UpdateGate(
-          false,
-          st.retryableFailure
-              ? 'plugin-update-failed'
-              : 'plugin-transaction-pending',
-        );
-      }
-    }
     final selected = candidate ?? updateCandidate;
-    final release =
-        selected?.release ?? st.release ?? hostReleasePointer?.release;
+    final release = selected?.release ?? api.currentRelease?.release;
     if (release == null) {
-      // 没有固定发布就无法确认配对；检查不可用时先把原因说清楚（W3），不退而取 latest。
-      return UpdateGate(
-        false,
-        st.checkUnavailable
-            ? 'plugin-check-unavailable'
-            : 'plugin-release-unconfirmed',
-      );
-    }
-    if (selected != null && !release.containsCandidate(selected)) {
       return const UpdateGate(false, 'plugin-release-unconfirmed');
     }
-    if (api.pluginContentSha256 != release.plugin.contentSha256) {
-      return UpdateGate(
-        false,
-        st.canSelfUpdate ? 'plugin-update-available' : 'plugin-update-guidance',
-      );
+    if (candidate != null && !release.containsCandidate(candidate)) {
+      return const UpdateGate(false, 'plugin-release-unconfirmed');
     }
-    if (!_pluginTargetHealthy(release)) {
-      // 历史失败事务已被当前运行内容覆盖时，不以它否决固定发布的健康安装。
-      if (_staleFailureProof(release)) return const UpdateGate(true, '');
-      if (st.retryableFailure || api.currentReleaseHealth?.failed == true) {
-        return const UpdateGate(false, 'plugin-update-failed');
-      }
-      return const UpdateGate(false, 'plugin-transaction-pending');
-    }
-    // F14：这里允许本地 App 安装——本地配对已完整验证且健康；不能由此新建插件更新。
-    return const UpdateGate(true, '');
-  }
-
-  /// 宿主下发的固定发布定位（§5.3 三角色）：
-  /// 插件有内容更新时优先"更新目标"，否则优先"当前发布"；旧宿主退回 `pluginUpdate.release`。
-  /// Legacy host manifest is only a compatibility fallback when no fixed release is projected.
-  ReleasePointer? get hostReleasePointer {
-    final st = api.pluginUpdate;
-    final target = api.updateTarget;
-    final current = api.currentRelease;
-    final legacy = st.release;
-    ReleasePointer wrap(ReleaseSnapshot release) =>
-        ReleasePointer(releaseId: '', release: release);
-    if (st.contentUpdateAvailable) {
-      return target ?? (legacy != null ? wrap(legacy) : null) ?? current;
-    }
-    return current ?? (legacy != null ? wrap(legacy) : null) ?? target;
-  }
-
-  /// 进行中的**两端更新**记录（跨断线、跨进程持久化，见 CONTEXT「更新接续」）。
-  PluginUpdateJournal? pluginUpdateJournal;
-
-  /// #152：更新操作的连接代；切换时递增，迟到 continuation 必须丢弃。
-  int _updateEpoch = 0;
-  Future<void> Function()? updateResumeGate;
-  Future<void> Function(String key)? persistGate;
-  Future<void> Function()? continueGate;
-
-  bool _updateStillCurrent(int epoch, String scope) =>
-      epoch == _updateEpoch && scope == ProfileNamespace.scope;
-
-  _UpdateCtx _captureUpdateCtx() =>
-      _UpdateCtx(_updateEpoch, ProfileNamespace.scope);
-
-  bool _updateCtxCurrent(_UpdateCtx ctx) =>
-      _updateStillCurrent(ctx.epoch, ctx.scope);
-
-  /// 一次性提示（更新完成/失败/结果待确认），由界面消费后清空。
-  String? pluginUpdateNotice;
-  String lastPluginUpdateOpId = '';
-
-  /// 供设置页日志面板读取的操作：本地进行中的记录优先，否则读取宿主当前事务，
-  /// 这样电脑端发起的更新也能在手机上查看日志。
-  String get pluginUpdateLogOpId {
-    final journal = pluginUpdateJournal;
-    if (journal != null &&
-        !journal.isPreparationPhase &&
-        journal.opId.trim().isNotEmpty) {
-      return journal.opId.trim();
-    }
-    if (journal?.isPreparationPhase == true) {
-      return lastPluginUpdateOpId.trim();
-    }
-    final hostOpId = api.pluginUpdate.transaction?.opId.trim() ?? '';
-    if (hostOpId.isNotEmpty) return hostOpId;
-    return lastPluginUpdateOpId.trim();
-  }
-
-  /// 接续超时的独立推进定时器（评审 R8）：不依赖任何一次请求成功。
-  Timer? _pluginUpdateTimer;
-
-  /// 提交一次插件自更新。
-  ///
-  /// **先持久化提交意图（带 opId），再发请求**（评审 R6）：下载/安装可能在电脑侧跑很久，
-  /// 响应超时、App 被杀、网络抖动都不该让"已经开始的事"在手机上消失。超时按
-  /// "结果待确认"表达，重连后凭同一个 opId 查询同一事务，而不是另开一次更新。
-  Future<void> _clearLastPluginUpdateLogIfMatches(String opId) async {
-    if (lastPluginUpdateOpId != opId) return;
-    lastPluginUpdateOpId = '';
-    await _persistPrefs(_kLastPluginUpdateOpId, '');
-  }
-
-  Future<void> abandonPluginUpdatePreparation(String opId) async {
-    final journal = pluginUpdateJournal;
-    if (journal?.opId == opId && journal!.isPreparationPhase) {
-      await _clearPluginUpdateJournal();
-      await _clearLastPluginUpdateLogIfMatches(opId);
-    }
-    notifyListeners();
-  }
-
-  Map<String, dynamic>? _pluginUpdateMap(Object? value) {
-    if (value is Map<String, dynamic>) return value;
-    if (value is Map) {
-      return value.map((key, value) => MapEntry(key.toString(), value));
-    }
-    return null;
-  }
-
-  String _pluginUpdateString(Map<String, dynamic>? value, String key) {
-    final raw = value?[key];
-    return raw is String ? raw.trim() : '';
-  }
-
-  Future<Map<String, dynamic>> preparePluginUpdate({
-    required String opId,
-    Map<String, dynamic>? candidate,
-  }) async {
-    final existing = pluginUpdateJournal;
-    final retryingPreparation = existing?.isPreparationPhase == true;
-    if (existing != null && !retryingPreparation) {
-      throw StateError('Plugin update ${existing.opId} is already in progress');
-    }
-    final effectiveOpId = retryingPreparation ? existing!.opId : opId;
-    if (existing?.phase == UpdatePhase.pluginPrepared &&
-        existing?.prepareId != null) {
-      return {
-        'action': 'prepared',
-        'opId': effectiveOpId,
-        'prepareId': existing!.prepareId,
-        'candidate': {
-          'plugin': {
-            'version': existing.targetVersion,
-            'contentSha256': existing.targetContentSha256,
-          },
-          'carrier': {
-            'version': existing.carrierVersion,
-            'appVersion': existing.appVersion,
-          },
-        },
-      };
-    }
-
-    final initialCandidate = retryingPreparation
-        ? null
-        : _pluginUpdateMap(candidate);
-    final initialPlugin = _pluginUpdateMap(initialCandidate?['plugin']);
-    final initialCarrier = _pluginUpdateMap(initialCandidate?['carrier']);
-    final initialVersion = _pluginUpdateString(initialPlugin, 'version');
-    final initialHash = _pluginUpdateString(
-      initialPlugin,
-      'contentSha256',
-    ).toLowerCase();
-    final initialCarrierVersion = _pluginUpdateString(
-      initialCarrier,
-      'version',
-    );
-    final initialAppVersion = _pluginUpdateString(initialCarrier, 'appVersion');
-    var journal = retryingPreparation
-        ? existing!.copyWith(
-            phase: UpdatePhase.pluginPreparePending,
-            targetVersion: initialVersion.isEmpty ? null : initialVersion,
-            targetContentSha256: initialHash.isEmpty ? null : initialHash,
-            carrierVersion: initialCarrierVersion.isEmpty
-                ? null
-                : initialCarrierVersion,
-            appVersion: initialAppVersion.isEmpty ? null : initialAppVersion,
-            release: ReleaseSnapshot.fromJson(initialCandidate?['release']),
-          )
-        : PluginUpdateJournal(
-            opId: effectiveOpId,
-            targetVersion: initialVersion,
-            targetContentSha256: initialHash,
-            startedAt: DateTime.now().toUtc(),
-            phase: UpdatePhase.pluginPreparePending,
-            appVersion: initialAppVersion,
-            carrierVersion: initialCarrierVersion,
-            release: ReleaseSnapshot.fromJson(initialCandidate?['release']),
-          );
-
-    // A lost prepare response is ambiguous: persist the same opId and candidate
-    // before the request so retrying cannot silently switch to a moving tag.
-    pluginUpdateJournal = journal;
-    pluginUpdateNotice = null;
-    await _persistPrefs(_kPluginUpdateJournal, jsonEncode(journal.toJson()));
-    notifyListeners();
-
-    try {
-      final response = await api.preparePluginUpdate(opId: effectiveOpId);
-      final responseOpId = _pluginUpdateString(response, 'opId');
-      if (responseOpId.isNotEmpty && responseOpId != effectiveOpId) {
-        await abandonPluginUpdatePreparation(effectiveOpId);
-        pluginUpdateNotice = '宿主返回的准备操作编号不匹配';
-        notifyListeners();
-        return response;
-      }
-      final action = response['action'];
-      final prepareId = _pluginUpdateString(response, 'prepareId');
-      if ((action != 'prepared' && action != 'confirmation-required') ||
-          prepareId.isEmpty) {
-        await abandonPluginUpdatePreparation(effectiveOpId);
-        pluginUpdateNotice = '无法准备插件更新';
-        notifyListeners();
-        return response;
-      }
-
-      final preparedCandidate = _pluginUpdateMap(response['candidate']);
-      final preparedPlugin = _pluginUpdateMap(preparedCandidate?['plugin']);
-      final preparedCarrier = _pluginUpdateMap(preparedCandidate?['carrier']);
-      final targetVersion =
-          _pluginUpdateString(preparedPlugin, 'version').isNotEmpty
-          ? _pluginUpdateString(preparedPlugin, 'version')
-          : journal.targetVersion;
-      final targetHash =
-          _pluginUpdateString(preparedPlugin, 'contentSha256').isNotEmpty
-          ? _pluginUpdateString(preparedPlugin, 'contentSha256').toLowerCase()
-          : journal.targetContentSha256;
-      final carrierVersion =
-          _pluginUpdateString(preparedCarrier, 'version').isNotEmpty
-          ? _pluginUpdateString(preparedCarrier, 'version')
-          : journal.carrierVersion;
-      final appVersion =
-          _pluginUpdateString(preparedCarrier, 'appVersion').isNotEmpty
-          ? _pluginUpdateString(preparedCarrier, 'appVersion')
-          : journal.appVersion;
-      if (targetVersion.isEmpty || appVersion.isEmpty) {
-        await abandonPluginUpdatePreparation(effectiveOpId);
-        pluginUpdateNotice = '准备结果缺少插件版本或 App build';
-        notifyListeners();
-        return response;
-      }
-
-      final release =
-          ReleaseSnapshot.fromJson(response['release']) ??
-          ReleaseSnapshot.fromJson(preparedCandidate?['release']) ??
-          journal.release;
-      journal = journal.copyWith(
-        phase: UpdatePhase.pluginPrepared,
-        prepareId: prepareId,
-        targetVersion: targetVersion,
-        targetContentSha256: targetHash,
-        carrierVersion: carrierVersion,
-        appVersion: appVersion,
-        release: release,
-        manifestUrl: release?.manifestUrl,
-      );
-      pluginUpdateJournal = journal;
-      await _persistPrefs(_kPluginUpdateJournal, jsonEncode(journal.toJson()));
-      notifyListeners();
-      return response;
-    } on ApiException catch (error) {
-      if (error.status != null &&
-          error.status! >= 400 &&
-          error.status! < 500 &&
-          error.status != 408) {
-        await abandonPluginUpdatePreparation(effectiveOpId);
-        pluginUpdateNotice =
-            authFixHint(error) ??
-            '更新准备被拒绝（${error.code ?? error.status}）；可重新检查，尚未开始安装';
-      } else {
-        journal = pluginUpdateJournal ?? journal;
-        if (journal.opId == effectiveOpId && journal.isPreparationPhase) {
-          pluginUpdateJournal = journal.copyWith(
-            phase: UpdatePhase.pluginPrepareRetry,
-          );
-          await _persistPrefs(
-            _kPluginUpdateJournal,
-            jsonEncode(pluginUpdateJournal!.toJson()),
-          );
-        }
-        pluginUpdateNotice = '更新准备结果待确认；重试会使用同一操作编号';
-      }
-      notifyListeners();
-      rethrow;
-    } catch (error) {
-      journal = pluginUpdateJournal ?? journal;
-      if (journal.opId == effectiveOpId && journal.isPreparationPhase) {
-        pluginUpdateJournal = journal.copyWith(
-          phase: UpdatePhase.pluginPrepareRetry,
-        );
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(pluginUpdateJournal!.toJson()),
-        );
-      }
-      pluginUpdateNotice = '更新准备结果待确认；重试会使用同一操作编号';
-      notifyListeners();
-      rethrow;
-    }
-  }
-
-  Future<void> beginPluginUpdate({
-    String? targetVersion,
-    String? targetContentSha256,
-    String? targetAppVersion,
-    String? prepareId,
-    String? opId,
-  }) async {
-    final existing = pluginUpdateJournal;
-    final requestedContentSha256 =
-        targetContentSha256?.trim().toLowerCase() ?? '';
-    final requestedAppVersion = targetAppVersion?.trim() ?? '';
-    final prepared = existing?.phase == UpdatePhase.pluginPrepared;
-    final retrying = existing?.phase == UpdatePhase.pluginRetry;
-    if (existing?.isPreparationPhase == true && !prepared) return;
-    if (prepared) {
-      if (existing != null && opId != null && opId != existing.opId) return;
-      opId = existing!.opId;
-      targetVersion ??= existing.targetVersion;
-    } else if (retrying) {
-      // A failed/rolled-back admitted transaction is a new attempt. Only an
-      // unadmitted prepare retry reuses its opId; a prepared proof takes the
-      // separate branch above and remains bound to its original opId.
-      if (existing != null && (opId == null || opId == existing.opId)) {
-        opId = genRequestId();
-      }
-      targetVersion ??= existing?.targetVersion;
-    } else if (existing != null) {
-      if (opId == null || existing.opId != opId) return;
-    } else {
-      opId ??= genRequestId();
-    }
-    if (existing?.opId != opId) {
-      pluginUpdateJournal = PluginUpdateJournal(
-        opId: opId!,
-        targetVersion: targetVersion ?? '',
-        targetContentSha256: requestedContentSha256,
-        startedAt: DateTime.now().toUtc(),
-        phase: UpdatePhase.pluginPending,
-        manifestUrl: '',
-        appVersion: requestedAppVersion,
-      );
-    }
-    final journalContentHash =
-        pluginUpdateJournal?.targetContentSha256.trim().toLowerCase() ?? '';
-    if (requestedContentSha256.isNotEmpty &&
-        journalContentHash.isNotEmpty &&
-        journalContentHash != requestedContentSha256) {
-      pluginUpdateNotice = '插件内容标识与已保存的更新目标不匹配';
-      notifyListeners();
-      return;
-    }
-    if (requestedContentSha256.isNotEmpty && journalContentHash.isEmpty) {
-      pluginUpdateJournal = pluginUpdateJournal!.copyWith(
-        targetContentSha256: requestedContentSha256,
-      );
-    }
-    final journalAppVersion = pluginUpdateJournal?.appVersion.trim() ?? '';
-    if (requestedAppVersion.isNotEmpty &&
-        journalAppVersion.isNotEmpty &&
-        journalAppVersion != requestedAppVersion) {
-      pluginUpdateNotice = 'App 目标版本与已保存的插件更新目标不匹配';
-      notifyListeners();
-      return;
-    }
-    if (requestedAppVersion.isNotEmpty && journalAppVersion.isEmpty) {
-      pluginUpdateJournal = pluginUpdateJournal!.copyWith(
-        appVersion: requestedAppVersion,
-      );
-    }
-    prepareId ??= pluginUpdateJournal?.prepareId;
-    if (prepared &&
-        (prepareId == null || targetVersion == null || targetVersion.isEmpty)) {
-      pluginUpdateNotice = '准备好的插件候选信息不完整，请重新检查';
-      notifyListeners();
-      return;
-    }
-    if (targetVersion != null &&
-        pluginUpdateJournal!.targetVersion != targetVersion) {
-      pluginUpdateJournal = pluginUpdateJournal!.copyWith(
-        targetVersion: targetVersion,
-      );
-    }
-    if (pluginUpdateJournal!.phase == UpdatePhase.pluginPrepared ||
-        pluginUpdateJournal!.phase == UpdatePhase.pluginRetry) {
-      pluginUpdateJournal = pluginUpdateJournal!.copyWith(
-        phase: UpdatePhase.pluginPending,
-      );
-    }
-    lastPluginUpdateOpId = opId!;
-    await _persistPrefs(_kLastPluginUpdateOpId, opId);
-    pluginUpdateNotice = null;
-    await _persistPrefs(
-      _kPluginUpdateJournal,
-      jsonEncode(pluginUpdateJournal!.toJson()),
-    );
-    notifyListeners();
-    _armPluginUpdateTimer();
-    try {
-      final resp = await api.triggerPluginUpdate(
-        opId: opId,
-        targetVersion: targetVersion,
-        prepareId: prepareId,
-      );
-      final action = resp['action'];
-      final check = resp['check'];
-      final release =
-          ReleaseSnapshot.fromJson(resp['release']) ??
-          ReleaseSnapshot.fromJson(check is Map ? check['release'] : null);
-      final serverTransaction = PluginTransaction.fromJson(
-        _pluginUpdateMap(resp['transaction']),
-      );
-      final currentJournal = pluginUpdateJournal;
-      if (currentJournal?.opId == opId) {
-        final targetVersion = currentJournal!.targetVersion.isNotEmpty
-            ? currentJournal.targetVersion
-            : serverTransaction?.targetVersion ?? release?.plugin.version ?? '';
-        final targetHash = currentJournal.targetContentSha256.isNotEmpty
-            ? currentJournal.targetContentSha256
-            : serverTransaction?.targetContentSha256 ??
-                  release?.plugin.contentSha256 ??
-                  '';
-        final appVersion = currentJournal.appVersion.isNotEmpty
-            ? currentJournal.appVersion
-            : serverTransaction?.targetAppVersion ?? release?.app.version ?? '';
-        final releaseMatchesTargets =
-            release != null &&
-            (targetVersion.isEmpty ||
-                release.plugin.version == targetVersion) &&
-            (targetHash.isEmpty ||
-                release.plugin.contentSha256.toLowerCase() ==
-                    targetHash.toLowerCase()) &&
-            (appVersion.isEmpty || release.app.version == appVersion);
-        pluginUpdateJournal = currentJournal.copyWith(
-          release: releaseMatchesTargets ? release : null,
-          manifestUrl: releaseMatchesTargets ? release.manifestUrl : null,
-          targetVersion: targetVersion.isEmpty ? null : targetVersion,
-          targetContentSha256: targetHash.isEmpty ? null : targetHash,
-          appVersion: appVersion.isEmpty ? null : appVersion,
-        );
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(pluginUpdateJournal!.toJson()),
-        );
-      }
-      if (action == 'accepted') {
-        pluginUpdateNotice = '已提交更新，等待电脑端完成并重启…';
-      } else if (action == 'none') {
-        // 检查没做成时**不能**说成"无需更新"（评审 W3）：只有明确的 up-to-date / local-ahead
-        // 才是"没有新版"，其余（unavailable / disabled / unknown）如实说不可用。
-        final check = resp['check'];
-        final state = check is Map ? ((check['state'] as String?) ?? '') : '';
-        final reason = check is Map ? ((check['reason'] as String?) ?? '') : '';
-        if (state == 'up-to-date' || state == 'local-ahead') {
-          pluginUpdateNotice = '电脑端插件已是最新';
-        } else {
-          pluginUpdateNotice =
-              '无法确认更新（${state.isEmpty ? 'unknown' : state}${reason.isEmpty ? '' : '：$reason'}）';
-        }
-        await _clearPluginUpdateJournal();
-        await _clearLastPluginUpdateLogIfMatches(opId);
-      } else {
-        pluginUpdateNotice = '结果待确认：重连后会自动确认';
-      }
-    } on ApiException catch (e) {
-      final auth = authFixHint(e);
-      if (e.status != null && e.status! >= 400 && e.status! < 500) {
-        await _clearPluginUpdateJournal();
-        await _clearLastPluginUpdateLogIfMatches(opId);
-        if (auth != null) {
-          // F21：口令未配置/错误不是通用网络错误——明确让用户用电脑连接页二维码重扫一次。
-          pluginUpdateNotice = auth;
-        } else if (e.code == 'plugin-mutation-busy' || e.code == 'plugin-mutation-result-unknown' || e.code == 'plugin-mutation-lock-unavailable') {
-          // #183：手机自身升级也纳入跨手机互斥。busy 不是“可重试的失败”，未知态更不能
-          // 说成成功/已回滚——两者都按服务端事实直说。
-          final lock = e.body?['lock'];
-          final action = lock is Map && lock['action'] is String ? lock['action'] as String : '';
-          final name = lock is Map && lock['name'] is String ? lock['name'] as String : '';
-          if (e.code == 'plugin-mutation-result-unknown') {
-            pluginUpdateNotice =
-                '上次插件操作结果未知：手机端不能自动恢复，也不会判定为成功或已回滚；请在电脑端核对并移除遗留锁后再试';
-          } else if (e.code == 'plugin-mutation-lock-unavailable') {
-            pluginUpdateNotice = '电脑端插件锁暂时不可用，本次没有开始任何操作；请稍后重试，仍失败请检查电脑端插件目录权限';
-          } else {
-            final actionText = action == 'install' ? '安装' : action == 'uninstall' ? '卸载' : '升级';
-            pluginUpdateNotice = name.isEmpty
-                ? '已有插件$actionText正在进行，请等待完成后再更新插件'
-                : '已有插件「$name」$actionText正在进行，请等待完成后再更新插件';
-          }
-        } else if (e.code == 'update-busy') {
-          final body = e.body;
-          if (body?['transaction'] is Map) {
-            api.pluginUpdate = PluginUpdateStatus.fromJson({
-              'state': 'unknown',
-              'transaction': body!['transaction'],
-            });
-          } else {
-            try {
-              final epoch = api.connectionEpoch;
-              final identity = api.connectionIdentity;
-              final d = await api.getJson('/api/bootstrap');
-              api.absorbBootstrapIfCurrent(d, epoch: epoch, identity: identity);
-            } catch (_) {}
-          }
-          final current = api.pluginUpdate.transaction;
-          pluginUpdateNotice = current == null
-              ? '电脑端已有更新操作，请刷新查看；本次请求未提交'
-              : '电脑端已有操作 ${current.opId}（${current.phase}）；本次请求未提交';
-        } else {
-          pluginUpdateNotice =
-              '更新请求被拒绝（${e.code ?? e.status}），可重试；旧插件仍可继续使用，必要时按设置页指引更新';
-        }
-      } else {
-        // Response loss / timeout / 5xx may hide an accepted operation.
-        pluginUpdateNotice = '结果待确认（${e.code}）：电脑端可能已在更新，重连后会自动确认';
-      }
-    } catch (e) {
-      pluginUpdateNotice = '结果待确认（$e）：重连后会自动确认';
-    }
-    notifyListeners();
-  }
-
-  /// 接续判定：宿主重启造成的断线是**正常环节**（评审 R7/R8）。
-  /// 判定依据是电脑端下发的事务 + **正在运行的内容标识**，不是版本号。
-  Future<void> resumePluginUpdate({bool connected = true}) {
-    final existing = _resumingUpdate;
-    if (existing != null) return existing;
-    final future = _resumePluginUpdate(connected: connected);
-    _resumingUpdate = future;
-    // 清理附在已处理的派生链上；不丢弃派生 Future，也不吞原错误。
-    unawaited(future.then<void>(
-      (_) {
-        if (identical(_resumingUpdate, future)) _resumingUpdate = null;
-      },
-      onError: (Object _, StackTrace __) {
-        if (identical(_resumingUpdate, future)) _resumingUpdate = null;
-      },
-    ));
-    return future;
-  }
-
-  Future<void> _resumePluginUpdate({required bool connected}) async {
-    final ctx = _captureUpdateCtx();
-    final updateScope = ctx.scope;
-    bool stillCurrent() => _updateCtxCurrent(ctx);
-    final journal = pluginUpdateJournal;
-    if (journal == null) {
-      _pluginUpdateTimer?.cancel();
-      _pluginUpdateTimer = null;
-      return;
-    }
-    if (journal.isPreparationPhase) {
-      // A prepare is not an admitted update transaction. It waits for an explicit
-      // user retry/confirmation; the normal restart monitor must not time it out.
-      _pluginUpdateTimer?.cancel();
-      _pluginUpdateTimer = null;
-      return;
-    }
-    await updateResumeGate?.call();
-    if (!stillCurrent()) return;
-    if (journal.phase == UpdatePhase.appPending ||
-        journal.phase == UpdatePhase.pluginConfirmed) {
-      if (!connected && journal.release == null) {
-        // A host-pointer recovery cannot be proven from stale cached bootstrap data.
-        _armPluginUpdateTimer();
-        return;
-      }
-      await _continueAppUpdateAfterPlugin(context: ctx);
-      return;
-    }
-    // D2：**先恢复固定快照再判定**。POST 已被接受、响应丢失/手机被杀时，本地 journal 是空的，
-    // 而服务端同 opId 的已 settled 事务里带着完整 release；不先回填就永远走不到 completed 分支。
-    var current = journal;
-    final serverTx = connected ? api.pluginUpdate.transaction : null;
-    if (serverTx != null &&
-        serverTx.opId == journal.opId &&
-        (journal.release == null || journal.targetContentSha256.isEmpty)) {
-      final release = serverTx.release;
-      if (release != null) {
-        // 只回填**空**快照，绝不覆盖已经固定的完整快照。
-        current = journal.copyWith(
-          release: release,
-          manifestUrl: release.manifestUrl,
-          targetVersion: release.plugin.version,
-          targetContentSha256: release.plugin.contentSha256,
-          appVersion: journal.appVersion.isEmpty ? release.app.version : null,
-        );
-        if (!stillCurrent()) return;
-        pluginUpdateJournal = current;
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(current.toJson()),
-          scope: updateScope,
-          epoch: ctx.epoch,
-        );
-        if (!stillCurrent()) return;
-      } else if (serverTx.targetContentSha256.isNotEmpty) {
-        current = journal.copyWith(
-          targetVersion: serverTx.targetVersion.isEmpty
-              ? journal.targetVersion
-              : serverTx.targetVersion,
-          targetContentSha256: serverTx.targetContentSha256,
-          appVersion:
-              journal.appVersion.isEmpty && serverTx.targetAppVersion.isNotEmpty
-              ? serverTx.targetAppVersion
-              : null,
-        );
-        pluginUpdateJournal = current;
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(current.toJson()),
-          scope: updateScope,
-          epoch: ctx.epoch,
-        );
-        if (!stillCurrent()) return;
-      }
-    }
-    final decision = decidePluginUpdateResume(
-      journal: current,
-      loadedContentSha256: connected ? api.pluginContentSha256 : '',
-      transaction: serverTx,
-      now: DateTime.now().toUtc(),
-    );
-    switch (decision.action) {
-      case ResumeAction.none:
-      case ResumeAction.wait:
-        _armPluginUpdateTimer(); // 继续等；超时由独立定时器推进
-        return;
-      case ResumeAction.completed:
-        if (!stillCurrent()) return;
-        final tx = api.pluginUpdate.transaction;
-        final target = tx?.targetVersion ?? current.targetVersion;
-        pluginUpdateJournal = current.copyWith(
-          phase: UpdatePhase.pluginConfirmed,
-          targetVersion: target,
-          targetContentSha256:
-              tx?.targetContentSha256 ?? journal.targetContentSha256,
-          appVersion:
-              current.appVersion.isEmpty &&
-                  (tx?.targetAppVersion.isNotEmpty ?? false)
-              ? tx!.targetAppVersion
-              : null,
-          release: current.release ?? tx?.release,
-          pluginVerified: true,
-        );
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(pluginUpdateJournal!.toJson()),
-          scope: updateScope,
-          epoch: ctx.epoch,
-        );
-        if (!stillCurrent()) return;
-        pluginUpdateNotice = '电脑端插件已更新到 v$target';
-        if (!stillCurrent()) return;
-        await _continueAppUpdateAfterPlugin(context: ctx);
-      case ResumeAction.rolledBack:
-      case ResumeAction.failed:
-      case ResumeAction.timedOut:
-        if (!stillCurrent()) return;
-        pluginUpdateJournal = journal.copyWith(phase: UpdatePhase.pluginRetry);
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(pluginUpdateJournal!.toJson()),
-          scope: updateScope,
-          epoch: ctx.epoch,
-        );
-        if (!stillCurrent()) return;
-        _pluginUpdateTimer?.cancel();
-        pluginUpdateNotice =
-            '插件目标未确认（${decision.reason}），APK 不会先装；可在设置页重新检查并重试，旧组合仍可继续使用';
-    }
-    notifyListeners();
-  }
-
-  /// 消费一次性提示。
-  void clearPluginUpdateNotice() {
-    pluginUpdateNotice = null;
-    notifyListeners();
-  }
-
-  /// 插件目标是否**确实健康**（§5.3 / §5.9）。
-  ///
-  /// 当前运行内容哈希与固定发布目标一致是必要条件；宿主给出 `currentReleaseHealth`
-  /// 时还要求健康已确认、运行内容/服务实例一致；在飞或回滚事务一律拒绝。
-  /// settled 事务可能记录较早的插件目标（例如发布流程手工同步后），不应盖过当前内容证明。
-  bool _pluginTargetHealthy(ReleaseSnapshot release) {
     final loaded = api.pluginContentSha256;
-    if (loaded.isEmpty || loaded != release.plugin.contentSha256) return false;
+    if (loaded.isEmpty || loaded != release.plugin.contentSha256) {
+      return const UpdateGate(false, 'plugin-content-mismatch');
+    }
     final health = api.currentReleaseHealth;
     if (health != null) {
-      if (!health.confirmed) return false;
+      if (!health.confirmed) {
+        return const UpdateGate(false, 'plugin-health-unconfirmed');
+      }
       if (health.runningContentSha256.isNotEmpty &&
-          health.runningContentSha256 != loaded)
-        return false;
-      // 换了服务实例的旧健康结论不能冒充新的；宿主未给 instanceId 时不猜。
+          health.runningContentSha256 != loaded) {
+        return const UpdateGate(false, 'plugin-health-unconfirmed');
+      }
       if (health.instanceId.isNotEmpty &&
           api.pluginInstanceId.isNotEmpty &&
           health.instanceId != api.pluginInstanceId) {
-        return false;
+        return const UpdateGate(false, 'plugin-health-unconfirmed');
       }
     }
-    final tx = api.pluginUpdate.transaction;
-    if (tx == null) return true; // 预装且已加载目标内容：无历史操作也算健康
-    if (tx.rolledBack) return false;
-    // 内容证明已在上方完成；历史终态失败/回滚记录不否定“运行内容 = 固定发布内容”。
-    if (const {'settled', 'failed', 'rolled-back'}.contains(tx.phase))
-      return true;
-    return false; // 非终态：交给门禁的在飞分支处理
+    return const UpdateGate(true, '');
   }
 
-  /// 终态失败事务是否已被当前运行内容覆盖（内容证明优先于历史失败记录）。
-  bool _staleFailureProof(ReleaseSnapshot release) {
-    final tx = api.pluginUpdate.transaction;
-    if (tx == null || tx.rolledBack) return false;
-    if (!const {'failed', 'rolled-back'}.contains(tx.phase)) return false;
-    final loaded = api.pluginContentSha256;
-    if (loaded.isEmpty || loaded != release.plugin.contentSha256) return false;
-    final health = api.currentReleaseHealth;
-    if (health != null &&
-        health.runningContentSha256.isNotEmpty &&
-        health.runningContentSha256 != loaded) {
-      return false;
-    }
-    return true;
-  }
-
-  /// 配对是否已被**明确打断**（回滚/失败/运行内容与快照不符且无在飞事务）。
-  /// 用于接续时给出"两端不匹配，请重新检查"出口，而不是永久等待。
-  bool _pairingBroken(ReleaseSnapshot release) {
-    final tx = api.pluginUpdate.transaction;
-    if (tx != null &&
-        (tx.rolledBack || tx.phase == 'rolled-back' || tx.phase == 'failed'))
-      return true;
-    final health = api.currentReleaseHealth;
-    if (health != null && health.failed) return true;
-    final loaded = api.pluginContentSha256;
-    if (loaded.isEmpty) return false; // 未拿到运行内容（离线/旧宿主）不据此断言
-    return tx == null && loaded != release.plugin.contentSha256;
-  }
-
-  /// 记录"进入 appPending 时插件目标已被确认健康"的持久证明（D1）。
-  bool _pluginProofFor(ReleaseSnapshot release) =>
-      _pluginTargetHealthy(release);
-
-  /// 插件已健康对齐后，再推进 App 自己那半边的更新（**同一份清单**，F9）。
-  ///
-  /// - `plugin-confirmed`：插件健康后第一次确定 App 目标；
-  /// - `app-pending`：安装器返回后的**首次启动复核**（§5.9）：核对真实安装版本/构建号与配对。
-  Future<void> _continueAppUpdateAfterPlugin({_UpdateCtx? context}) async {
-    final ctx = context ?? _captureUpdateCtx();
-    bool current() => _updateCtxCurrent(ctx);
-    Future<void> abandon(String notice) =>
-        _abandonUpdate(notice, context: ctx);
-    var journal = pluginUpdateJournal;
-    if (journal == null || !current()) return;
-    // 测试/取消 guard：整条 continuation 对外部 gate 也保持同一连接代。
-    await continueGate?.call();
-    if (!current()) return;
-    var release = journal.release;
-    if (release == null) {
-      final transaction = api.pluginUpdate.transaction;
-      if (transaction != null &&
-          transaction.opId == journal.opId &&
-          !transaction.rolledBack &&
-          transaction.phase != 'settled' &&
-          transaction.phase != 'failed' &&
-          transaction.phase != 'rolled-back') {
-        pluginUpdateNotice =
-            '电脑端插件事务尚未 settled（${transaction.phase}）；不会从其他发布拼接 App 目标';
-        notifyListeners();
-        return;
-      }
-      final recovered = resolveHostReleaseForPluginUpdate(
-        journal: journal,
-        transaction: transaction,
-        loadedContentSha256: api.pluginContentSha256,
-        updateTarget: api.updateTarget,
-        currentRelease: api.currentRelease,
-      );
-      if (recovered == null) {
-        await abandon(
-          '电脑端没有与本次插件事务精确匹配的固定 App 发布；已退出本次更新（不会回退到 latest/GitHub）',
-        );
-        return;
-      }
-      journal = journal.copyWith(
-        release: recovered,
-        manifestUrl: recovered.manifestUrl,
-        appVersion: journal.appVersion.isEmpty ? recovered.app.version : null,
-      );
-      pluginUpdateJournal = journal;
-      await _persistPrefs(
-        _kPluginUpdateJournal,
-        jsonEncode(journal.toJson()),
-        scope: ctx.scope,
-        epoch: ctx.epoch,
-      );
-      await continueGate?.call();
-      if (!current()) return;
-      release = recovered;
-    }
-    // 来源接线（F19）：旧版本可能存下外部 Release 资产地址，新流程只认宿主固定目标。
-    final urlIssue = fixedArtifactUrlIssue(release);
-    if (urlIssue != null) {
-      await abandon('$urlIssue；已退出旧目标，请重新检查两端版本');
-      return;
-    }
-    if (journal.phase == UpdatePhase.appPending) {
-      await _verifyInstalledApp(journal, release, context: ctx);
-      return;
-    }
-    // 插件半边还在等（重启/旧实例仍在服务）：不推进 App，也不误判完成。
-    final tx = api.pluginUpdate.transaction;
-    if (tx != null && tx.phase != 'settled' && !tx.rolledBack) {
-      pluginUpdateNotice = '电脑端插件更新尚未确认（${tx.phase}），APK 不会先装；重连后会自动继续';
-      notifyListeners();
-      return;
-    }
-    if (_pairingBroken(release)) {
-      await abandon('电脑端插件更新已回滚或失败，本次两端更新已结束；请重新检查两端版本（旧组合仍可继续使用）');
-      return;
-    }
-    if (!_pluginTargetHealthy(release)) {
-      // 插件健康尚未确认：保留固定快照等它收敛，绝不让 APK 先行。
-      pluginUpdateNotice = '电脑端插件目标尚未确认健康，APK 不会先装；重连后会自动继续，也可在设置页重新检查';
-      notifyListeners();
-      return;
-    }
-    final candidate = release.candidate;
-    final outcome = await checkFixedAppUpdate(release);
-    if (!current() || _disposed || pluginUpdateJournal?.opId != journal.opId) return;
-    if (outcome.error != null || outcome.candidate == null) {
-      if (_isTransientCheckError(outcome.error)) {
-        pluginUpdateNotice = '${outcome.error ?? '无法确认 App 目标'}，请重试检查；更新记录已保留';
-        notifyListeners();
-        return;
-      }
-      await abandon(
-        '${outcome.error ?? '无法确认 App 目标'}；已退出本次更新，请重新检查两端版本',
-      );
-      return;
-    }
-    if (outcome.verdict == UpdateVerdict.upToDate) {
-      pluginUpdateNotice = '两端已更新到 v${candidate.version}';
-      updateCandidate = null;
-      await _clearPluginUpdateJournal(context: ctx);
-      notifyListeners();
-      return;
-    }
-    if (outcome.verdict == UpdateVerdict.updateAvailable) {
-      pluginUpdateJournal = journal.copyWith(
-        phase: UpdatePhase.appPending,
-        appVersion: candidate.version,
-        manifestUrl: release.manifestUrl,
-        pluginVerified: _pluginProofFor(release),
-      );
-      await _persistPrefs(
-        _kPluginUpdateJournal,
-        jsonEncode(pluginUpdateJournal!.toJson()),
-        scope: ctx.scope,
-        epoch: ctx.epoch,
-      );
-      if (!current()) return;
-      updateCandidate = candidate;
-      notifyListeners();
-      return;
-    }
-    // remoteOlder：本机 App 已更高，不尝试降级。
-    await abandon(
-      '本机 App 已高于固定目标 v${release.app.version}；不会降级，请重新检查两端发布',
-    );
-  }
-
-  /// 是否为瞬时的"本机版本读取失败"类错误（保留记录可重试）；否则视为结构性失效。
-  bool _isTransientCheckError(String? error) {
-    if (error == null) return true;
-    return error.contains('无法读取或核对') || error.contains('App 检查失败');
-  }
-
-  /// 安装器返回后的**首次启动复核**（§5.9 / C6 / F13）：
-  /// 读真实安装版本/构建号；若插件已回滚或运行内容与快照不符，明确提示"两端不匹配，
-  /// 请重新检查"，不自动降级、不静默继续。
-  Future<void> _verifyInstalledApp(
-    PluginUpdateJournal journal,
-    ReleaseSnapshot release, {
-    _UpdateCtx? context,
-  }) async {
-    final ctx = context ?? _captureUpdateCtx();
-    bool stillCurrent() => _updateCtxCurrent(ctx);
-    Future<void> abandon(String notice) =>
-        _abandonUpdate(notice, context: ctx);
-    var current = journal;
-    // appPending 的持久证明可能来自旧记录（升级前没有 pluginVerified 字段）：
-    // 只要此刻插件目标健康，就补记这份"下载/安装前已确认"的证明。
-    if (!current.pluginVerified && _pluginTargetHealthy(release)) {
-      current = current.copyWith(pluginVerified: true);
-      pluginUpdateJournal = current;
-      await _persistPrefs(
-        _kPluginUpdateJournal,
-        jsonEncode(current.toJson()),
-        scope: ctx.scope,
-        epoch: ctx.epoch,
-      );
-      if (!stillCurrent()) return;
-    }
-    final target = parseAppVersion(release.app.version);
-    final local = await _localVersion();
-    if (!stillCurrent() || _disposed || pluginUpdateJournal?.opId != current.opId) return;
-    if (target == null) {
-      await abandon('固定快照的 App 版本不可解析；已退出本次更新，请重新检查两端版本');
-      return;
-    }
-    if (local == null || !local.buildSet) {
-      pluginUpdateNotice = '无法读取本机 App 版本/build，安装结果待确认；更新记录已保留';
-      notifyListeners();
-      return;
-    }
-    final cmp = compareAppVersion(local, target);
-    if (cmp == 0) {
-      if (_pluginTargetHealthy(release)) {
-        // #236：本机 core/build 已达目标时不能仅凭版本相等判成功（同版本内容更新语义）：
-        // 必须确认当前已安装 APK 的 SHA-256 与固定快照 release.app.sha256 相同。
-        // 内容不同或读取失败 → 保留 journal/candidate 提示安装尚未完成可重试，
-        // 绝不把取消/未完成安装误判为已更新。
-        final installedHash = await _readInstalledApkSha256();
-        if (!stillCurrent() || _disposed || pluginUpdateJournal?.opId != current.opId) {
-          return;
-        }
-        final targetHash = normalizeSha256Hex(release.app.sha256);
-        if (targetHash == null || installedHash == null || installedHash != targetHash) {
-          updateCandidate = release.candidate;
-          pluginUpdateNotice =
-              '安装尚未完成：已安装 APK 与目标发布内容不一致或无法核对；请完成系统安装提示后重试，安装包已保留，可直接重试';
-          notifyListeners();
-          return;
-        }
-        pluginUpdateJournal = current.copyWith(phase: UpdatePhase.done);
-        await _persistPrefs(
-          _kPluginUpdateJournal,
-          jsonEncode(pluginUpdateJournal!.toJson()),
-          scope: ctx.scope,
-        epoch: ctx.epoch,
-        );
-        if (!stillCurrent()) return;
-        await _clearPluginUpdateJournal(context: ctx);
-        if (!stillCurrent()) return;
-        pluginUpdateNotice = '两端已更新到 v${release.app.version}';
-        updateCandidate = null;
-      } else if (_pairingBroken(release)) {
-        // 装完首次启动复核发现配对已断：明确提示，不自动降级、不静默继续。
-        await abandon(
-          '两端不匹配：电脑端插件已回滚或运行内容与固定快照不符，请重新检查两端版本（不会自动降级 App）',
-        );
-        return;
-      } else {
-        // 只是健康结论还没确认（重启/监督器确认中）：保留记录等它收敛，不误报完成。
-        pluginUpdateNotice =
-            'App 已安装到 v${release.app.version}；等待电脑端插件健康确认后自动收尾';
-        notifyListeners();
-        return;
-      }
-      notifyListeners();
-      return;
-    }
-    // 配对在安装前就断了（另一事务回滚/失败）：退出旧目标，给出重新检查出口。
-    if (_pairingBroken(release)) {
-      await abandon('本次 App 更新目标已失效：电脑端插件已回滚或事务失败；请重新检查两端版本（APK 不会先装）');
-      return;
-    }
-    if (cmp < 0) {
-      // 安装器已返回但系统尚未完成安装：保留固定目标让它可重试/可取消（F13）。
-      updateCandidate = release.candidate;
-      pluginUpdateNotice =
-          '安装尚未完成：请完成系统安装提示（本机仍是 v$local，目标 v${release.app.version}）；'
-          '若未出现安装界面，请允许本应用「安装未知应用」。安装包已保留，可直接重试';
-      notifyListeners();
-      return;
-    }
-    // 本机 App 已更高：不降级，退出并提示重新对齐。
-    await abandon(
-      '本机 App v$local 已高于固定目标 v${release.app.version}；不会降级，请重新检查两端发布',
-    );
-  }
-
-  /// 退出旧目标并给出明确提示（不永久停在"更新进行中"）：清记录 + 清候选。
-  Future<void> _abandonUpdate(String notice, {_UpdateCtx? context}) async {
-    if (context != null && !_updateCtxCurrent(context)) return;
-    updateCandidate = null;
-    await _clearPluginUpdateJournal(context: context);
-    if (context != null && !_updateCtxCurrent(context)) return;
-    pluginUpdateNotice = notice;
-    notifyListeners();
-  }
-
-  /// 宿主已恢复健康（PC 端完成更新）后，自动退出手机端残留的未确认记录。
-  Future<void> discardStaleUpdateJournal() async {
-    updateCandidate = null;
-    pluginUpdateNotice = null;
-    await _clearPluginUpdateJournal();
-    notifyListeners();
-  }
-
-  /// 用户可见出口（F13）：取消当前两端更新记录，并按当前电脑端状态**重新检查**。
-  /// 目标改变、过期（410）、失败、另一事务回滚导致卡住时都走这里。
-  Future<void> cancelUpdateAndRecheck() async {
-    if (pluginUpdateJournal == null) {
-      pluginUpdateNotice = '当前没有进行中的两端更新';
-      notifyListeners();
-      return;
-    }
-    await _clearPluginUpdateJournal();
-    updateCandidate = null;
-    pluginUpdateNotice = null;
-    notifyListeners();
-    final outcome = await Updater.check(this);
-    if (outcome.verdict == UpdateVerdict.updateAvailable &&
-        outcome.candidate != null) {
-      updateCandidate = outcome.candidate;
-      pluginUpdateNotice =
-          '已取消旧更新目标；发现固定目标 v${outcome.candidate!.version}，请重新更新';
-    } else if (outcome.error != null) {
-      pluginUpdateNotice = '已取消旧更新目标；重新检查未完成：${outcome.error}';
-    } else {
-      pluginUpdateNotice = '已取消旧更新目标；当前没有可用的固定更新目标';
-    }
-    notifyListeners();
-  }
-
-  /// 安装器返回后的首次启动复核入口（保持既有公开方法名）。
-  Future<void> markAppUpdateConfirmed() async {
-    final journal = pluginUpdateJournal;
-    final release = journal?.release;
-    if (journal == null || release == null) return;
-    await _verifyInstalledApp(journal, release);
-  }
+  /// 宿主下发的固定发布定位：只认 `currentRelease`；旧宿主走 `/update/manifest` 兜底。
+  ReleasePointer? get hostReleasePointer => api.currentRelease;
 
   /// No network/source lookup: only the immutable snapshot and this device's real version/build.
   Future<UpdateCheckOutcome> checkFixedAppUpdate(
@@ -1527,28 +423,6 @@ class AppStore extends ChangeNotifier {
         error: 'App 检查失败：$error',
       );
     }
-  }
-
-  /// 独立的超时推进（评审 R8）：只靠请求成功才能推进的话，长期离线会永久停在"等待重启"。
-  void _armPluginUpdateTimer() {
-    _pluginUpdateTimer?.cancel();
-    if (pluginUpdateJournal == null) return;
-    _pluginUpdateTimer = Timer(const Duration(seconds: 30), () {
-      unawaited(resumePluginUpdate(connected: api.pluginVersion.isNotEmpty));
-    });
-  }
-
-  Future<void> _clearPluginUpdateJournal({_UpdateCtx? context}) async {
-    if (context != null && !_updateCtxCurrent(context)) return;
-    pluginUpdateJournal = null;
-    _pluginUpdateTimer?.cancel();
-    _pluginUpdateTimer = null;
-    await _persistPrefs(
-      _kPluginUpdateJournal,
-      '',
-      scope: context?.scope,
-      epoch: context?.epoch,
-    );
   }
 
   int petHeight = 96; // 宠物画布高度 dp（56~160）
@@ -1802,8 +676,6 @@ class AppStore extends ChangeNotifier {
   static const _kBalanceAlert = 'dsh_mr_balance_alert';
   static const _kBalanceThreshold = 'dsh_mr_balance_threshold';
   static const _kFloating = 'dsh_mr_floating';
-  static const _kPluginUpdateJournal = 'dsh_mr_plugin_update_journal';
-  static const _kLastPluginUpdateOpId = 'dsh_mr_plugin_update_last_op_id';
   static const _kPetHeight = 'dsh_mr_pet_height';
   static const _kPetReducedMotion = 'dsh_mr_pet_reduced_motion';
   static const _kPetEdgeHide = 'dsh_mr_pet_edge_hide';
@@ -1894,35 +766,6 @@ class AppStore extends ChangeNotifier {
     balanceAlert = prefs.getBool(_kBalanceAlert) ?? false;
     balanceThreshold = prefs.getDouble(_kBalanceThreshold) ?? 10;
     floatingEnabled = prefs.getBool(_kFloating) ?? false;
-    // 进行中的插件自更新记录（跨断线/跨进程）：宿主重启会断线，重连后据此接续
-    lastPluginUpdateOpId = prefs.getString(_scopedKey(_kLastPluginUpdateOpId)) ?? '';
-    try {
-      final rawJournal = prefs.getString(_scopedKey(_kPluginUpdateJournal));
-      pluginUpdateJournal = (rawJournal == null || rawJournal.isEmpty)
-          ? null
-          : PluginUpdateJournal.fromJson(
-              jsonDecode(rawJournal) as Map<String, dynamic>,
-            );
-    } catch (_) {
-      pluginUpdateJournal = null; // 记录损坏即丢弃，不阻塞启动
-    }
-    if (lastPluginUpdateOpId.isEmpty &&
-        pluginUpdateJournal != null &&
-        !pluginUpdateJournal!.isPreparationPhase) {
-      lastPluginUpdateOpId = pluginUpdateJournal!.opId;
-      unawaited(_persistPrefs(_kLastPluginUpdateOpId, lastPluginUpdateOpId));
-    }
-    // 统一接续入口（评审 R8）：首连、SSE 自动重连、下拉刷新、存活探测都会吸收 bootstrap，
-    // 因此把"接续推进"挂在这里，就不会漏掉"用户什么都没做、只是自动重连"的路径。
-    _updateBootstrapCallback = () {
-      notifyListeners(); // host-started update opId can reveal its log panel without a local journal
-      unawaited(resumePluginUpdate());
-    };
-    api.onBootstrapAbsorbed = _updateBootstrapCallback;
-    if (pluginUpdateJournal != null &&
-        !pluginUpdateJournal!.isPreparationPhase) {
-      _armPluginUpdateTimer();
-    }
     petHeight = (prefs.getInt(_kPetHeight) ?? 96).clamp(56, 160).toInt();
     petReducedMotion = prefs.getBool(_kPetReducedMotion) ?? false;
     petEdgeHide = prefs.getBool(_kPetEdgeHide) ?? true;
@@ -2061,8 +904,6 @@ class AppStore extends ChangeNotifier {
     _kSession,
     _kWorkspace,
     _kSessCache,
-    _kPluginUpdateJournal,
-    _kLastPluginUpdateOpId,
   };
 
   String _scopedKey(String key) =>
@@ -2070,28 +911,9 @@ class AppStore extends ChangeNotifier {
       ? '$key.$_profileScope'
       : key;
 
-  Future<void> _persistPrefs(
-    String key,
-    Object? value, {
-    String? scope,
-    int? epoch,
-  }) async {
-    final capturedScope = scope ?? _profileScope;
-    bool stillCurrent() =>
-        capturedScope == _profileScope &&
-        (epoch == null || epoch == _updateEpoch);
-    if (key == _kPluginUpdateJournal) {
-      await persistGate?.call(key);
-      if (!stillCurrent()) return;
-    }
-    key = scope == null
-        ? _scopedKey(key)
-        : (_profileScopedKeys.contains(key)
-              ? '$key.$scope'
-              : key);
+  Future<void> _persistPrefs(String key, Object? value) async {
+    key = _scopedKey(key);
     final prefs = await SharedPreferences.getInstance();
-    // getInstance 也是 await：真正写前再核验 epoch+scope（A→B→A 同 scope 不同代）。
-    if (!stillCurrent()) return;
     if (value is String) {
       await prefs.setString(key, value);
     } else if (value is bool) {
@@ -2709,10 +1531,6 @@ class AppStore extends ChangeNotifier {
       _refreshAllInner(),
       Future<void>.delayed(const Duration(seconds: 8)),
     ]);
-    if (!ok) {
-      // 离线也接续判定一次：宿主重启期间连不上是正常的，但等太久要如实收敛为超时
-      unawaited(resumePluginUpdate(connected: false));
-    }
     return ok;
   }
 
@@ -2978,12 +1796,6 @@ class AppStore extends ChangeNotifier {
     catalog = null;
     sessionConfig = SessionConfig();
     actions = [];
-    pluginUpdateJournal = null;
-    lastPluginUpdateOpId = '';
-    _updateEpoch++;
-    _resumingUpdate = null;
-    _pluginUpdateTimer?.cancel();
-    _pluginUpdateTimer = null;
     updateChecking = false;
     api.resetHostProjection();
     agentStatus = 'idle';
@@ -4235,9 +3047,6 @@ class AppStore extends ChangeNotifier {
   void dispose() {
     // disposeBridge 会自增连接代，使在途请求的 finally 不再补发（评审 WARNING 2）。
     _disposed = true;
-    _pluginUpdateTimer?.cancel();
-    if (api.onBootstrapAbsorbed == _updateBootstrapCallback)
-      api.onBootstrapAbsorbed = null;
     disposeBridge();
     super.dispose();
   }

@@ -108,6 +108,7 @@ PluginInventory inventory({
 PluginInfo installedPlugin({
   String name = 'dsh-up',
   bool canUpdate = true,
+  bool current = false,
   String updateKind = 'registry',
 }) => PluginInfo(
   id: name,
@@ -115,6 +116,7 @@ PluginInfo installedPlugin({
   packageName: name,
   version: '1.0.0',
   health: const PluginHealth(state: 'ok'),
+  current: current,
   canUpdate: canUpdate,
   updateKind: updateKind,
 );
@@ -258,6 +260,38 @@ void main() {
     // 重启只提示，不提供按钮。
     expect(find.widgetWithText(FilledButton, '重启'), findsNothing);
     expect(find.widgetWithText(TextButton, '重启'), findsNothing);
+  });
+
+  testWidgets('#272 当前连接插件只读：即使旧宿主报 canUpdate 也不提供检查/升级', (tester) async {
+    final fake = FakeActions(
+      installOp: operation(action: 'update', status: 'running', name: 'dsh-mobile-remote'),
+      pollOp: operation(action: 'update', status: 'succeeded', name: 'dsh-mobile-remote'),
+    );
+    await pumpScreen(
+      tester,
+      data: inventory(plugins: [
+        installedPlugin(name: 'dsh-mobile-remote', current: true),
+      ]),
+      actions: fake.actions,
+    );
+    await tester.tap(find.text('dsh-mobile-remote'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('当前连接插件请在电脑端 DSH 插件页更新。'),
+      findsOneWidget,
+    );
+    expect(find.text('检查更新'), findsNothing);
+    expect(find.widgetWithText(TextButton, '升级'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '升级'), findsNothing);
+  });
+
+  test('#272 当前插件 409 错误码有明确文案', () {
+    final zh = pluginOperationErrorText('current-plugin-update-desktop-required');
+    expect(zh, contains('电脑端 DSH 插件页'));
+    L10n.lang = 'en';
+    final en = pluginOperationErrorText('current-plugin-update-desktop-required');
+    expect(en.toLowerCase(), contains('desktop dsh plugins page'));
+    L10n.lang = 'zh';
   });
 
   testWidgets('失败自动回滚/恢复失败/取消都以真实结果可见', (tester) async {

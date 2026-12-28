@@ -74,7 +74,6 @@ function config(over = {}) {
 		sessionTtlMs: 60_000,
 		rechargeUrl: "",
 		updateDir: "",
-		pluginUpdateManifest: "off",
 		maxConnections: 16,
 		pushUrls: [],
 		pushCooldownMs: 60_000,

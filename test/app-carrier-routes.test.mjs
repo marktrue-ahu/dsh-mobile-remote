@@ -76,7 +76,6 @@ function config(over = {}) {
 		sessionTtlMs: 60_000,
 		rechargeUrl: "",
 		updateDir: "",
-		pluginUpdateManifest: "off",
 		maxConnections: 16,
 		pushUrls: [],
 		pushCooldownMs: 60_000,
@@ -468,7 +467,7 @@ test("匿名下载与登录限流是独立资源桶（互不消耗/重置）", a
 	});
 });
 
-test("历史失败事务：目标内容被运行内容覆盖后不再永久报 failed，匹配时仍如实报 failed", async () => {
+test("#272 旧失败事务文件不再影响 currentReleaseHealth（只由当前发布/运行内容匹配决定）", async () => {
 	const txFile = join(testHome, ".dsh", "mobile-remote", "plugin-update-transaction.json");
 	const writeFailedTx = async (targetContentSha256) => {
 		await mkdir(join(testHome, ".dsh", "mobile-remote"), { recursive: true });
@@ -487,18 +486,13 @@ test("历史失败事务：目标内容被运行内容覆盖后不再永久报 f
 	try {
 		await withStoreFixture({}, async (fixture) => {
 			await withHarness({ config: { updateDir: fixture.carrierDir, updateProfileDir: fixture.profileDir } }, async ({ api }) => {
-				// A) 该失败尝试的目标内容已被当前运行内容覆盖（例如随后手工升级）：健康结论回到当前发布判定。
-				await writeFailedTx("f".repeat(64));
-				const stale = await request(api, { url: "/m/api/bootstrap", headers: { "x-mobile-token": TOKEN } });
-				assert.equal(stale.status, 200);
-				assert.equal(stale.json().currentReleaseHealth.state, "confirmed", "历史失败不应永久污染健康结论");
-				assert.equal(stale.json().pluginUpdate.transaction.phase, "failed", "历史事务仍保留给详情页");
-
-				// B) 失败目标仍等于当前运行内容：继续如实报 failed。
 				await writeFailedTx(RUNNING_CONTENT);
-				const current = await request(api, { url: "/m/api/bootstrap", headers: { "x-mobile-token": TOKEN } });
-				assert.equal(current.status, 200);
-				assert.equal(current.json().currentReleaseHealth.state, "failed");
+				const boot = await request(api, { url: "/m/api/bootstrap", headers: { "x-mobile-token": TOKEN } });
+				assert.equal(boot.status, 200);
+				assert.equal(boot.json().currentReleaseHealth.state, "confirmed");
+				assert.equal("transaction" in boot.json().currentReleaseHealth, false);
+				assert.equal(boot.json().pluginUpdate.transaction, undefined);
+				assert.equal(boot.json().pluginUpdate.state, "disabled");
 			});
 		});
 	} finally {
@@ -522,9 +516,8 @@ test("bootstrap 四字段：currentRelease / currentReleaseHealth / updateTarget
 			assert.equal(boot.status, 200);
 			const body = boot.json();
 
-			// 旧 pluginUpdate.* 保留兼容。
-			assert.equal(typeof body.pluginUpdate, "object");
-			assert.ok(body.pluginUpdate !== null);
+			// 旧自更新字段保留为固定只读兼容标记。
+			assert.deepEqual(body.pluginUpdate, { state: "disabled", reason: "plugin-update-removed", canSelfUpdate: false });
 
 			assert.equal(body.currentRelease.releaseId, fixture.current.releaseId);
 			const snapshot = body.currentRelease.release;
@@ -548,7 +541,7 @@ test("bootstrap 四字段：currentRelease / currentReleaseHealth / updateTarget
 			assert.equal(body.currentReleaseHealth.state, "confirmed");
 			assert.equal(body.currentReleaseHealth.runningContentSha256, RUNNING_CONTENT);
 			assert.equal(body.currentReleaseHealth.instanceId, body.plugin.instanceId);
-			assert.equal(body.currentReleaseHealth.transaction, null);
+			assert.equal("transaction" in body.currentReleaseHealth, false);
 
 			assert.equal(body.updateTarget, null, "没有检查/候选时不得伪造更新目标");
 

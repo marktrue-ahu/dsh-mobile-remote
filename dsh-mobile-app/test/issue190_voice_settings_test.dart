@@ -112,8 +112,6 @@ class FakeBackend {
         body = {'ok': true, 'provider': catalog['providers'][0]};
       } else if (request.url.path == '/m/api/usage') {
         body = {'ok': true};
-      } else if (request.url.path == '/m/api/plugin-update/status') {
-        body = {'ok': true};
       } else {
         body = {'ok': true};
       }

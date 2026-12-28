@@ -97,14 +97,14 @@
 
 ### 2.2 App 更新判定、同版本内容更新与自动检查（issue #236）
 
-本节描述 **App 客户端**的更新判定与确认行为；`manifest.json`、固定发布快照（`currentRelease`/`updateTarget`/`pluginUpdate.release`）的字段契约不变，也不为同版本更新伪造版本号/build 或跳过大小、sha256、签名校验。
+本节描述 **App 客户端**的更新判定与确认行为；App 只消费固定发布快照（`currentRelease`）。自 #272 起插件自更新已移除，`updateTarget` 保留键但恒为 `null`，`currentReleaseHealth` 固定为 `{runningContentSha256, instanceId, state:"confirmed"|"waiting"}`（无 `transaction`）。本插件不为同版本更新伪造版本号/build 或跳过大小、sha256、签名校验。
 
 - **版本判定不变**：`verdictFor` 先比较 `major.minor.patch` 与 `build`（远端仅显式带 `+build` 时参与）；`local < remote` → `updateAvailable`；`local > remote` → `remoteOlder`（防降级优先，绝不自动降级）；主版本相等且远端未显式带 build 时维持 `upToDate`。
 - **同版本内容更新（仅本地/预发布通道）**：仅当本机与远端的 core（`major.minor.patch`）和 build **完全相等**且均显式带 build、宿主固定发布的配对插件版本 `release.plugin.version` 为**预发布**（含 SemVer prerelease `-`，如 `-alpha.N`/`-rc.N`；stable 版本永不因同版本不同内容提示更新）、且远端 `release.app.sha256` 为合法 64 位十六进制时，读取**本机已安装 base APK 的 SHA-256** 与 `release.app.sha256` 比较：不同 → `updateAvailable`（候选仍为同一 App 版本与 build、携带远端 sha、size、url 与完整固定快照）；相同 → `upToDate`；本机 hash 读取失败/非法/非预发布/远端 sha 非法 → 保守 `upToDate`；`remoteOlder` 优先级高于上述比较。正常版本更新（远端版本更高）与防降级判定不使用本机 hash，也不因该通道受限。
 - **本机 APK 哈希来源**：Android 原生 `MainActivity` 的 `dsh/update` 通道新增 `installedApkSha256`：对 `applicationInfo.sourceDir` 做**流式计算** SHA-256，返回小写 hex；文件不存在/IO 异常/旧原生实现未提供时返回 `null`，不打印也不返回路径或内容。Dart `NativeUpdate.installedApkSha256()` 在非 Android/异常时返回 `null`；`AppStore` 支持注入本机 hash provider（测试用），默认走 `NativeUpdate`。只有版本相等且满足预发布/远端摘要合法条件时才读取本机 hash（避免每次检查都对大 APK 做哈希）。
-- **候选与安装流程沿用**：同版本候选仍带 `sha256`，`containsCandidate`/`appUpdateGate`/journal 固定快照身份继续生效；下载缓存键使用候选 sha（各内容各自一份）；下载后仍校验 `size`、`sha256`、APK 签名与自身一致，并经 `NativeUpdate.installApk` 拉起系统安装器（Android 仍弹确认，非静默安装）；`beforeInstall` 复核插件状态不变。
-- **安装后内容确认**：`_verifyInstalledApp` 在本机 `core/build == target` 时不再仅凭 `compareAppVersion == 0` 判成功：必须同时确认（a）当前已安装 APK SHA-256 与 `release.app.sha256` 相同且（b）配对插件健康（与既有健康/回滚门禁一致），才进入 `done` 并清除 journal/candidate；hash 不同或读取失败时保留 journal/candidate，并提示“安装尚未完成…可重试”（取消/失败/未完成安装不得误判为已更新）。普通版本更新同样执行内容确认；安装器取消/失败后的重试、App 重启后的确认与插件健康/回滚语义保持既有行为（不产生自动弹窗循环，用户可从横幅/设置重试或选择取消并重新检查）。
-- **自动静默检查接线**：生产触发点为（1）App 启动且 bootstrap 拉取成功（`RootScreen` 等待 `refreshAll()` 返回成功）后；（2）App 回到前台且 `store.resume()` 确认连接 `connected` 后。由 `AppStore.autoCheckAppUpdate` 统一守卫（未配置连接、已销毁、手动/自动检查进行中、并发已存在在飞任务、10 秒内已自动检查均跳过；失败静默且不改变 `updateChecking` 残留），调用 `Updater.autoCheckSilent`；仅命中 `updateAvailable` 时写入 `updateCandidate` 供首页「发现新版本」横幅展示（同版本候选显示同一 App 版本号）；不递归触发 bootstrap/刷新、不改变手动「检查 App 更新」、两端门禁或更新接续语义。旧宿主无固定发布且主机清单不可用时静默无候选。
+- **候选与安装流程**：同版本候选仍带 `sha256`，`containsCandidate` 固定快照身份继续生效；`appUpdateGate` 只看固定发布、已加载插件内容哈希与 `currentReleaseHealth`（旧宿主无 health 时内容匹配即允许），不再读取 `pluginUpdate`/journal/transaction。`installAppUpdate` 在下载前与拉起安装器前重新读取当前状态并重跑门禁；下载缓存键使用候选 sha（各内容各自一份）；下载后仍校验 `size`、`sha256`、APK 签名与自身一致，并经 `NativeUpdate.installApk` 拉起系统安装器（Android 仍弹确认，非静默安装）。
+- **安装结果与无跨重启记录（#272 决策）**：移除 `pluginUpdateJournal` 后不再保存跨重启的安装待确认记录/两端更新接续记录。安装器返回后的结果由本次流程 toast 反馈；安装器取消/失败/未完成时，下一次自动检查会按同一固定候选重新提示（同版本内容更新仍由本机 APK SHA-256 判定）。不新增仅 App 的待安装 journal；取消/失败/未完成安装不得显示为已更新。
+- **自动静默检查接线**：生产触发点为（1）App 启动且 bootstrap 拉取成功（`RootScreen` 等待 `refreshAll()` 返回成功）后；（2）App 回到前台且 `store.resume()` 确认连接 `connected` 后。由 `AppStore.autoCheckAppUpdate` 统一守卫（未配置连接、已销毁、手动/自动检查进行中、并发已存在在飞任务、10 秒内已自动检查均跳过；失败静默且不改变 `updateChecking` 残留），调用 `Updater.autoCheckSilent`；仅命中 `updateAvailable` 时写入 `updateCandidate` 供首页「发现新版本」横幅展示（同版本候选显示同一 App 版本号）；不递归触发 bootstrap/刷新、不改变手动「检查 App 更新」或门禁判定。旧宿主无固定发布且主机清单不可用时静默无候选。
 - **边界**：同版本内容更新只在已安装构建包含本判定逻辑且宿主提供预发布固定发布时生效；首次需手动安装包含本逻辑的 APK。Android 系统安装器是否允许同 versionCode 覆盖由系统决定，App 不伪造版本号绕过；若被拒需手动重装或后续改为递增版本策略。上述更新判定/确认/自动检查不改变任何服务端端点字段。
 
 ## 3. 端点详述（v1 既有端点）
@@ -150,6 +150,8 @@
 - `capabilities.contextInjection`：上下文注入标签能力位（v3.3.2，issue #191）：`{ "version": 1, "producers": ["agent-instructions", "skill-invocation", "session-reference"] }`；bootstrap 与 SSE hello 同判据、同形状。它声明宿主**确实会派生** `sourceLabel` 的 producer 清单。App 只在 `version >= 1` 且来源 kind 在 `producers` 内时使用 C1 标签；旧宿主不声明该键（或字段异常）→ App 回退 `sourceKind` 粗标签，原文与布局不变（见 §3.6、§6.30）。
 - `capabilities.hold`：手机端待办（提问/审批）等待上限。v3.2.4（issue #55）引入；**GitLab #202 方案 A** 起增加离线语义：`{ "version": 1, "onlineMs": 3600000, "offlineMs": 0, "offlineNoTimeout": true, "offlineTakeover": true }`。`onlineMs` 是在线 fail-close 上限（跟随 `pendingTimeoutMs`，默认 1 小时）；`offlineNoTimeout: true` 表示手机离线时**不按时间取消**提问/审批，此时 `offlineMs` 固定为 `0`——**0 = 无时间上限，不是立即取消**；App 读到 `offlineNoTimeout === true` 时不得展示「离线 5 分钟后取消」类倒计时/提示，缺该位（旧宿主）时保持旧行为。`offlineTakeover` 表示离线时手机侧是否仍建条目（由 `offlineHoldMs > 0` 决定；`false` = 离线一律交桌面 GUI）。离线条目靠结算 / 另一端先答 / Context 释放 / 容量逐出清理；容量逐出与插件卸载均按条目来源收尾：本地接管条目结算（审批 `rejected`、提问 `UserQuestionError`），`$events` 条目只撤卡（`resolved` + `outcome: "cancelled"`）、结算权仍归网关（见 §3.6 与 `docs/09-compatibility.md`）。bootstrap 与 SSE hello 同判据、同形状。
 - `plugin.hostId`：宿主**稳定身份**（随机 UUID，持久化于插件状态目录；与访问口令、`instanceId` 无关，issue #60 R15）。手机用它隔离通知账本（同口令的不同宿主不得互相撤销）；旧插件缺失该字段时 App 回退既有 scope。
+- `pluginUpdate`（#272 兼容标记）：固定为 `{ "state": "disabled", "reason": "plugin-update-removed", "canSelfUpdate": false }`；不再下发 `release`/`transaction`/`candidate`/`guidance`/`checkLog`/`updateChannel`。bootstrap 不触发任何插件更新检查或出网。
+- `currentRelease` / `currentReleaseHealth` / `updateTarget` / `appArtifact`：App 更新三角色保留。`currentReleaseHealth` 只含 `{runningContentSha256, instanceId, state:"confirmed"|"waiting"}`（无 `transaction`）；`updateTarget` 保留键但恒 `null`。`update/manifest|apk|plugin` 与匿名 APK 下载不变。
 
 - 未认证：`401`（见通用约定）。
 ### 3.2 POST /m/api/send
@@ -1714,7 +1716,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - **启用与健康分离**：`enabled` 保留宿主配置启用事实（即使有兼容/加载错误也不改写为停用）；健康/兼容错误由 `health`/`compatibility` 单独表达。`ok` 仅在**所有 bundle rows 都匹配且 fiberPhase 全为 active**（或独立 entry active）时给出。缺失运行期服务/抛错/空 entries/无匹配（`runtime-unknown`）、`pending|loading|unloading`（`starting`）、`failed`（`failed`）都不得冒充健康。不返回 `diagnostic` 原文。
 - **兼容事实**：只有宿主明确报告 `incompatible-version` 才是 `state:"incompatible"`（`ok:false`，`requirements` ≤4 项）；其余无判定信息一律 `state:"unknown"`、`ok:null`，不得 `ok:true`。
 - **来源本地化**：服务端 `label` 是中文兜底；App 对已知 `kind` 按当前语言映射，未知 kind 才回退 `label`。
-- `current=true` 表示该插件是当前手机连接所依赖的插件；不提供任何安装/升级/卸载/启停/重启**写方法**。
+- `current=true` 表示该插件是当前手机连接所依赖的插件；当前连接插件不可在手机升级：即使 `updateKind:"registry"`，`management.canUpdate` 也恒为 `false`（`updateKind` 仍如实反映宿主能力）。App 插件页对当前行显示只读提示「当前连接插件请在电脑端 DSH 插件页更新」，并从「检查全部更新」排除（旧宿主即使报 `canUpdate:true` 也排除）。
 - **`host.restartSupported`（bool，始终下发；issue #156）**：当前宿主形态是否允许手机触发重启（`restartFormOf() !== "unsupported"`）。仅作为能力位，供 App 在 `restartRequired` 时决定是否显示「重启电脑端」；实际重启仍走 `POST /plugin-inventory/restart`（#147，需显式 confirm）。旧宿主缺字段时 App 按 `false` 处理。
 - `updateAvailable` 固定 `null`：更新候选检查属于 #146/#147，本端点不触网检查 registry。
 
@@ -1741,7 +1743,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 - `GET /m/api/plugin-inventory/versions?name=<name>&registry=<url>`：检查已安装 registry bundle 的更新。返回 `{status:"listed",installedVersion,versions:[{version,prerelease,deprecated,bundle,incompatible:{requirements}}],omitted,requestedRegistry,answeredRegistry,attempts:[{registry,problem}]}` 或 `{status:"refused",problem,reason,requestedRegistry,answeredRegistry,attempts}`；Git/内置/不可升级 → 409（稳定码 `git-update-desktop-required`/`plugin-not-updatable`）。
 - `POST /m/api/plugin-inventory/install` `{name, registry?}`：仅接受宿主清单里带 `installTarget` 的候选；spec 由宿主决定，`expected` 固定目标版本。返回 `{ok,operation}`。
-- `POST /m/api/plugin-inventory/update` `{name,version, registry?}`：仅接受 `update:"registry"` 的已安装 bundle；App 不能传 `spec`。返回 `{ok,operation}`。
+- `POST /m/api/plugin-inventory/update` `{name,version, registry?}`：仅接受 `update:"registry"` 的已安装 bundle；App 不能传 `spec`。返回 `{ok,operation}`。当前连接插件（`name === pluginPackageName`）在参数校验后、取共享锁/启动宿主更新前返回 **409 `{ok:false,error:"current-plugin-update-desktop-required"}`**，零副作用；其它插件行为不变。
 - `GET /m/api/plugin-inventory/op?opId=`：轮询操作快照：`status(running|succeeded|failed|cancelled)`、`steps[{key,state}]`、`version/fromVersion`、`restartRequired`、`rolledBack`、`rollbackFailed`、`unchanged`、`outcomeUnknown`、`cancelled`、`errorCode`，以及 issue #153 的源归因 `registries:[url]`、`attempt:{index,total}|null`、`answeredRegistry:url|null`（卸载/启停恒为空/null）。
 - `POST /m/api/plugin-inventory/op/cancel` `{opId}`：委托宿主 `cancelInstall`；返回 `{cancel:"cancelled|too-late|not-running",operation}`。
 
@@ -1772,9 +1774,9 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 ### 6.28 跨手机插件写操作互斥（v3.3.2，issue #183）
 
-**保证范围**：同一台电脑上**所有手机端**的安装、升级、卸载（含手机自身插件自更新 `POST /plugin-update` 的两条通道）相互排斥；任一进行中时，其余请求**不进入宿主写事务**。插件启用/停用、电脑端本机的 `dsh plugin` 操作**不在**本保证范围内。
+**保证范围**：同一台电脑上**所有手机端**对其它插件的安装、升级、卸载相互排斥；任一进行中时，其余请求**不进入宿主写事务**。插件启用/停用、电脑端本机的 `dsh plugin` 操作**不在**本保证范围内。插件自更新已移除（`POST /plugin-update*` 仅返回 410，见 §6.28.1）；当前连接插件的升级请求在取锁前即返回 409。
 
-- **落点**：宿主进程内以 profile 目录（`profileContext.dir` 的 realpath）为锚点，原子独占 `<profileDir>/package.json.mobile-mutation.lock`（`open(..., 'wx')`）。不按插件名、不按按钮禁用、不用 App 本地状态冒充互斥；`name`/`spec` 两条安装路径与自更新共用同一把锁。
+- **落点**：宿主进程内以 profile 目录（`profileContext.dir` 的 realpath）为锚点，原子独占 `<profileDir>/package.json.mobile-mutation.lock`（`open(..., 'wx')`）。不按插件名、不按按钮禁用、不用 App 本地状态冒充互斥；`name`/`spec` 两条安装路径共用同一把锁。
 - **admission 时机**：在最后一次异步预检（`listBundles`/`inspect`/版本检查）之后、宿主写事务之前**同步**占用；被拒请求只做过只读预检。
 - **冲突响应（稳定 409）**：
 
@@ -1790,7 +1792,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   ```
 
   `operation.opId` 可直接用于 `GET /plugin-inventory/op?opId=` 查询进度；冲突响应是终态事实，**不会**被后台异步 catch 改写成 `host-exception`/`outcomeUnknown`。
-- **admission 错误分类（管理入口与手机自更新入口共用同一判断，禁止各写一套）**：
+- **admission 错误分类（管理入口共用同一判断，禁止各写一套）**：
   | 情况 | HTTP | `error` | 响应要点 |
   |---|---|---|---|
   | 锁记录属于**当前宿主进程**（确有操作进行中） | 409 | `plugin-mutation-busy` | `operation`/`lock` 透出持有操作，`recovery:null` |
@@ -1798,17 +1800,34 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   | 锁文件/记录**不可读或不可发布**（权限、写入故障、`open(wx)` 与写入之间的半写窗口） | 503 | `plugin-mutation-lock-unavailable` | `operation:null`、`lock:null`、`recovery:null`，**不声称已有操作**；不登记操作、不调用宿主 |
   | profile 目录不可定位 | 409 | `profile-not-found` | 既有语义，未开始任何操作 |
 
-  这条分类同时约束 `POST /plugin-inventory/install|update|uninstall` 与 `POST /plugin-update`（手机自更新）：自更新遇到 503 时不写事务、不排 worker；遇到 409 时同样不写事务。锁不可读**不得**被表述为「已有插件操作正在进行」——那会编造一个不存在的冲突。
+  这条分类约束 `POST /plugin-inventory/install|update|uninstall`：管理入口遇到 503 时不写事务、不排 worker；遇到 409 时同样不写事务。当前连接插件的升级请求在 admission 之前返回 409 `current-plugin-update-desktop-required`，不取锁、不登记操作、不调用宿主。锁不可读**不得**被表述为「已有插件操作正在进行」——那会编造一个不存在的冲突。
 - **HTTP 断线不释放**：锁的生命周期只随宿主写事务 settle 结束，不绑手机连接；重连后仍是 409。
 - **结果未知（`plugin-mutation-result-unknown`）**：宿主进程已重启而遗留锁记录不属于当前进程（pid + `/proc/<pid>/stat` starttime 都不同）时，写入一律 fail-closed。响应仍为 409，`operation.state:"unknown-after-restart"`、`lock.sameHost:false`，`recovery` 给出人工核查步骤。**不得**把这种状态表述为成功或已回滚。
-- **唯一自动结算**：手机自更新把 lease 交给外部监督器后，若事务文件里**同一 opId 已写入终态**（`settled`/`rolled-back`/`failed`，ADR 0019），插件在启动、admission 与查询时按该终态移除遗留锁；事务非终态（`staging`/`installing`/`restart-pending`/`rolling-back`）或记录对不上事务时**绝不移除**。管理类操作进程内崩溃没有事务可依据 → 保持 fail-closed，交电脑端人工核对。
+- **唯一自动结算（只读旧事务）**：自更新已移除，旧版本曾把 lease 交给外部监督器并留下事务文件；插件只在启动、admission 与查询时**只读**该文件，若里面**同一 opId 已写入终态**（`settled`/`rolled-back`/`failed`，ADR 0019），才移除遗留锁。事务非终态（`staging`/`installing`/`restart-pending`/`rolling-back`）或记录对不上时**绝不移除**；不再写入新事务。管理类操作进程内崩溃没有事务可依据 → 保持 fail-closed，交电脑端人工核对。
 - `GET /m/api/plugin-inventory/mutation`（只读，GET/HEAD）：返回 `{ok, lock, recovery, transaction}`。
   - `lock`：当前冲突视图（无锁 → `null`；进行中 → `error:"plugin-mutation-busy"`；未知 → `error:"plugin-mutation-result-unknown"`）。
   - `recovery`：仅未知态非空，`{state:"manual-verification-required", automaticRecovery:false, steps:[…], lockPath}`；步骤包含核对 profile/事务、确认无在跑的安装/监督器、以及删除遗留锁文件的**确切命令**（`rm -f <lockPath>`）。删除只是放弃该锁，不会被判定为成功或已回滚。
-  - `transaction`：`{opId, phase, rolledBack, terminal, result:{ok,reason}}` 的窄投影（自更新事务的权威事实，供人工核对；不含 release/路径原文）。
+  - `transaction`：`{opId, phase, rolledBack, terminal, result:{ok,reason}}` 的窄投影（**只读**旧自更新事务事实，供人工核对；不含 release/路径原文；新版本不再写该文件）。
 - 手机端提示：`plugin-mutation-busy` →「已有插件安装、升级或卸载正在进行，请查看当前进度并等待完成后重试」；`plugin-mutation-result-unknown` → 明确写出「结果未知，手机端不能自动恢复，也不会判定为成功或已回滚，请在电脑端核对并移除遗留锁后重试」；`plugin-mutation-lock-unavailable` →「电脑端插件锁暂时不可用，本次没有开始任何操作，请稍后重试」（不暗示有操作在跑）。
 - 未验证（真机/多实例边界）：跨手机真机并发验收；同一 profile 的不同路径别名（符号链接已由 realpath 归并，仅单测覆盖）；同一 profile 多宿主实例同时运行。
 
+
+### 6.28.1 插件自更新移除与旧客户端兼容（#272）
+
+本插件不再提供自更新：插件更新统一由用户在电脑端 DSH「插件」页完成（宿主 `pluginManager`）。手机端仅保留对**其它插件**的 DSH 原生管理能力；**当前连接插件**在手机端只读（§6.25/§6.26）。
+
+| 保留的旧路由 | 允许方法 | 响应 |
+|---|---|---|
+| `/m/api/plugin-update/check` | GET / POST | `410 {ok:false,error:"plugin-update-removed",detail:"插件自更新已移除；请在电脑端 DSH 插件页更新插件。"}` |
+| `/m/api/plugin-update/prepare` | POST | 同上 |
+| `/m/api/plugin-update/log` | GET | 同上 |
+| `/m/api/plugin-update` | POST | 同上 |
+
+- 四条路由仍登记在端点表并受同一鉴权/跨站/限流/方法门控：未带或错误口令仍先 `401 auth-required`，跨站写请求仍 `403`，非法方法仍 `405`；合法方法在读取 body 前返回 410，不写锁/事务/文件、不调用宿主。旧的 `checkId`/`opId`/`afterSeq` 参数不再有语义。
+- `bootstrap`/`diagnostics` 的 `pluginUpdate` 固定为 `{state:"disabled",reason:"plugin-update-removed",canSelfUpdate:false}`，不再有 `release/transaction/candidate/guidance/checkLog/updateChannel`；`updateTarget` 恒 `null`，`checks.updateTarget` 恒 `"none"`；`currentReleaseHealth` 不再由事务驱动且无 `transaction`。
+- `pluginUpdateManifest` 配置已删除；旧配置中残留该键被忽略（无迁移要求）。`updateDir`（App/载体发布及 `/update/*`）、`updateProfileDir`（profile 定位）保留；`pluginUpdateStateFile` 仅作旧锁核对只读（§6.28）。
+- App 侧删除自更新入口/「更新电脑端插件」/journal/resume 与相关解析；App APK 更新（`/update/manifest|apk|plugin`、`currentRelease`/`currentReleaseHealth`/`appArtifact`/`alignment`）保留，门禁按固定发布、已加载内容哈希与 health 判定。安装未完成不跨重启记录，由下一次自动检查按同一固定候选重新提示（本插件不新增仅 App 的待安装 journal）。
+- 新旧组合行为矩阵与残余风险见 `docs/09-compatibility.md` §2.8。
 
 ### 6.29 POST /m/api/voice/diagnostics（语音系统识别失败诊断摘要，v3.3.2，issue #190）
 

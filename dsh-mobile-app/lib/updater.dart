@@ -18,7 +18,6 @@ import 'logger.dart';
 import 'native_update.dart';
 import 'store.dart';
 import 'update_core.dart';
-import 'plugin_update_resume.dart';
 
 /// 一次「检查更新」的结果。
 class UpdateCheckOutcome {
@@ -170,30 +169,6 @@ class Updater {
 
   /// 检查更新：只消费宿主给出的固定发布 / 主机清单，不直连 GitHub。
   static Future<UpdateCheckOutcome> check(AppStore store) async {
-    var journal = store.pluginUpdateJournal;
-    if (journal != null && journal.release == null) {
-      // 旧 journal 可能只差“接续”：先按宿主当前状态推进一次，再决定是否能检查 App。
-      try {
-        await store.resumePluginUpdate();
-      } catch (_) {}
-      journal = store.pluginUpdateJournal;
-    }
-    if (journal != null) {
-      if (journal.phase == UpdatePhase.pluginPending) {
-        return const UpdateCheckOutcome(
-          verdict: UpdateVerdict.upToDate,
-          error: '电脑端插件更新尚未健康确认',
-        );
-      }
-      if (journal.phase == UpdatePhase.pluginRetry &&
-          _hostPluginRecovered(store)) {
-        // 电脑端后来已经完成插件更新（或恢复健康）：旧的“未确认”记录不能继续挡住 App 更新。
-        await store.discardStaleUpdateJournal();
-      } else {
-        return store.checkFixedAppUpdate(journal.release);
-      }
-    }
-
     // Only host-provided fixed release snapshots are trusted. There is no source preference
     // and no direct GitHub lookup; the old host manifest remains a host-owned compatibility path.
     final pointer = store.hostReleasePointer;
@@ -204,15 +179,6 @@ class Updater {
       verdict: UpdateVerdict.upToDate,
       error: _noFixedReleaseMessage(),
     );
-  }
-
-  /// 宿主插件已恢复健康且没有新候选：手机端残留的 pluginRetry 记录可以安全退出。
-  static bool _hostPluginRecovered(AppStore store) {
-    final status = store.api.pluginUpdate;
-    if (status.contentUpdateAvailable) return false;
-    final tx = status.transaction;
-    if (tx != null && (tx.rolledBack || tx.phase != 'settled')) return false;
-    return store.hostReleasePointer != null;
   }
 
   /// 主机目录清单（人工区 / 旧宿主兼容）。返回 null = 旧宿主没有可用清单，交给上层兜底。
@@ -271,6 +237,11 @@ class Updater {
       final o = await check(store);
       if (o.verdict == UpdateVerdict.updateAvailable && o.candidate != null) {
         store.setUpdateCandidate(o.candidate);
+      } else if (o.error == null &&
+          (o.verdict == UpdateVerdict.upToDate ||
+              o.verdict == UpdateVerdict.remoteOlder)) {
+        // 已安装目标版本（或本机更高）后清除过期候选，避免横幅长期停留。
+        store.clearUpdateCandidate();
       }
     } catch (e) {
       // 自动检查不得阻断启动/回前台/连接恢复：异常只记日志并静默跳过。

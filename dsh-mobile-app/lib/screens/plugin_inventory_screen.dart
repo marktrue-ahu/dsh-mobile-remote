@@ -183,6 +183,10 @@ String pluginOperationErrorText(String code) {
       '当前插件不支持手机端升级',
       'This plugin cannot be updated from the phone',
     ),
+    'current-plugin-update-desktop-required' => L10n.t(
+      '当前连接插件请在电脑端 DSH 插件页更新',
+      'Update the current-connection plugin on the desktop DSH Plugins page',
+    ),
     'git-update-desktop-required' => L10n.t(
       'Git 来源的升级请在电脑端进行',
       'Update this Git-sourced plugin on the desktop',
@@ -2152,7 +2156,15 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
           ],
         ),
         const Divider(height: 18),
-        if (plugin.updateKind == 'git')
+        if (plugin.current)
+          Text(
+            L10n.t(
+              '当前连接插件请在电脑端 DSH 插件页更新。',
+              'Update the current-connection plugin on the desktop DSH Plugins page.',
+            ),
+            style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
+          )
+        else if (plugin.updateKind == 'git')
           Text(
             L10n.t(
               'Git 来源的插件请在电脑端升级。',

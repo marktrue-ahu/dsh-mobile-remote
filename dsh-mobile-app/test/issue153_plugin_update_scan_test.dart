@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 PluginInfo plugin(
   String name, {
   bool canUpdate = true,
+  bool current = false,
   String updateKind = 'registry',
   String version = '1.0.0',
   PluginCategory? cat,
@@ -23,6 +24,7 @@ PluginInfo plugin(
   packageName: name,
   version: version,
   health: const PluginHealth(state: 'ok'),
+  current: current,
   canUpdate: canUpdate,
   updateKind: updateKind,
   category: cat ?? PluginCategory(kind: 'builtin', label: ''),
@@ -78,6 +80,16 @@ void main() {
       ]);
       final targets = pluginUpdateScanTargets(data);
       expect(targets.map((p) => p.name), ['updatable']);
+    });
+
+    test('当前连接插件即使旧宿主报 canUpdate:true 也不进入批量扫描', () {
+      final data = inventory([
+        plugin('current', canUpdate: true, current: true),
+        plugin('other', canUpdate: true),
+        plugin('git-current', canUpdate: true, current: true, updateKind: 'git'),
+      ]);
+      expect(pluginUpdateScanTargets(data).map((p) => p.name), ['other']);
+      expect(pluginUpdateScanCandidates(data).map((p) => p.name), ['other']);
     });
 
     test('listed 有可用版本 → available；无可用版本 → current', () {

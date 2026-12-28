@@ -192,56 +192,6 @@ test('进程重启遗留锁：写入 fail-closed 未知，查询给出人工核�
   } finally { h.clean(); releaseMutationLock(grant); }
 });
 
-test('手机自身升级与管理操作共用同一把锁：管理进行中时 submit 稳定 409 且不启动 worker', async () => {
-  const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
-  const dir = await profile('self-update-cross');
-  const grant = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'mgmt-1' });
-  let scheduled = 0;
-  const controller = createPluginUpdateController({
-    home: dir,
-    configValue: 'npm',
-    profileDir: dir,
-    packageName: 'pkg',
-    capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-    localVersion: '1.0.0',
-    localContentSha256: '',
-    status: {},
-    log: () => {},
-    schedule: () => { scheduled += 1; },
-    mutationGate: {
-      acquire: params => acquireMutationLock({ ...params, profileDir: dir }),
-      release: g => releaseMutationLock(g),
-      transfer: (g, p) => transferMutationLock(g, p),
-      read: () => readMutationLock({ profileDir: dir }),
-    },
-  });
-  const packageView = async spec => spec === 'pkg'
-    ? { 'dist-tags': { latest: '3.2.5', app: '3.2.5-app' } }
-    : spec === 'pkg@3.2.5'
-      ? { version: '3.2.5', optionalDependencies: { 'pkg-app': 'npm:pkg@3.2.5-app' }, dist: { integrity: 'sha512-' + Buffer.from('p').toString('base64') } }
-      : { version: '3.2.5-app', appVersion: '3.2.5+47', dist: { integrity: 'sha512-' + Buffer.from('c').toString('base64') } };
-  controller.npmPackageView = packageView;
-  // 直接以 npmPackageView 夹具重建 controller，确保 submit 的完整检查链真实执行。
-  const actual = createPluginUpdateController({
-    home: dir, configValue: 'npm', profileDir: dir, packageName: 'pkg', npmPackageView: packageView,
-    capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-    localVersion: '3.2.4', localContentSha256: '', status: {}, log: () => {},
-    schedule: () => { scheduled += 1; },
-    mutationGate: {
-      acquire: params => acquireMutationLock({ ...params, profileDir: dir }),
-      release: g => releaseMutationLock(g),
-      transfer: (g, p) => transferMutationLock(g, p),
-      read: () => readMutationLock({ profileDir: dir }),
-    },
-  });
-  const result = await actual.submit({});
-  assert.equal(result.status, 409);
-  assert.equal(result.body.error, MUTATION_LOCK_BUSY);
-  assert.equal(result.body.lock.opId, 'mgmt-1');
-  assert.equal(scheduled, 0);
-  assert.equal(releaseMutationLock(grant).ok, true);
-});
-
 test('跨进程遗留锁必须报 result-unknown 且不能盲解', async () => {
   const dir = await profile('cross-process');
   const grant = acquireMutationLock({ profileDir: dir, action: 'update', name: 'self', opId: 'old-host' });

@@ -27,7 +27,7 @@
 | Flutter 构建环境 | Flutter 3.35+（Dart SDK ^3.13） |
 | **DSH 0.3.0 兼容（issue #222）** | 隔离宿主实测（`@deepseek-ai/dsh@0.3.0-rc.1`，独立 `HOME`/`DSH_HOME`、回环高位端口、插件候选 tarball）通过：`/m/api/bootstrap` 200 `ok:true`、`checks.hostCapabilities` 全 `ok`、`hostGeneration.modelsEndpoint=models/catalog`；RC1 `dsh-api-remotes` 端点表 170 条、**只有** `models/catalog`（旧名不存在，回退链按候选序命中新名）、`agent-loop` 设置命名空间仍在。RC1 把 `sessionProjections.registrations` 收成私有 `viewCells`，插件改为形状探测（§2.1），否则 `turnOutline`/`teamMode` 能力位会静默变 false。真机/浏览器 Peer、非空模型目录与合成审批未在隔离环境验证（无浏览器、无模型凭据）。 |
 | **DSH 0.2.3-alpha.4 端点迁移（issue #211）** | 上游把 `session/modelCatalog` 改名为 `models/catalog`（`0.2.3-alpha.4` 起旧名被删）。插件按 **ADR 0017** 以「候选序列 + 探测回退」适配：`session/models` 依次尝试 `session/modelCatalog`（旧名优先）与 `models/catalog`，**只有** `gateway/invocation-unavailable` 才换下一个候选，进程内只缓存正解。已核对的三代宿主端点表：`0.2.2-rc.5`（158 条，旧名）、`0.2.3-alpha.3`（167 条，旧名）、`0.2.3-alpha.4`（168 条，新名），夹具 `test/fixtures/host-endpoints.json` + `test/host-compat-023-*` 在 `node --test` 里钉住「每代宿主每个候选序列至少有一个端点存在」。真实宿主端到端**未验证**（本机 Node `v24.19.0` 低于 alpha.3 起的 `^24.22.3 \|\| >=26.13.1`，宿主无法启动）。 |
-| 插件自更新通道（v3.5） | 按**能力**分两条通道，不按宿主版本号门禁：宿主提供 `pluginManager.updateBundle` 且本插件可被它更新 → **`host-manager`**（进程内热更新，**不重启宿主**；HMR 可用时立即生效，否则装完需重启）；否则退回传统通道（改依赖 → pnpm install → 重启 → 健康确认），再不行给人工指引。`0.2.2` 之前的宿主没有该服务，自动走传统通道，行为与旧版一致 |
+| 插件更新（#272） | 本插件自更新已整体移除：插件本体在**电脑端 DSH「插件」页**更新（宿主 `pluginManager`）；手机端不提供当前连接插件升级路径。详见 §2.8 |
 
 **DSH ≥0.2.3 路由准入（issue #216）**：DSH 自 `0.2.3` 起把 `webServer.register()` 的 `auth` 默认值改为 `required`：未声明 `auth` 的路由会在**宿主准入层**被拒绝，响应是纯文本 `401 unauthorized`（与插件自己返回的 JSON `auth-required` 可区分）。手机端没有、也不该有 DSH 浏览器登录 Cookie，所以本插件的两条 HTTP 路由——`/m/api`（`kind: "prefix"`）与 `/m/qr.png`（`kind: "exact"`）——都显式声明 `auth: "anonymous"`；漏掉 `/m/qr.png` 会让二维码渲染失败。匿名只移除 **DSH 层**的 Peer 凭据要求：插件自身的 host 白名单、`x-mobile-token` 常量时间比对、登录失败限流（10 次/60s）、跨站拦截与 fail-closed，以及 `/m/api/qr-config`、`/m/qr.png` 的 loopback + 代理头围栏全部不变（匿名 ≠ 不校验来源）。对旧宿主安全：`0.2.2-rc.5` 的 `register()` 只是 `Map.set`，会忽略未知的 `auth` 字段，无需版本分支。回归用例 `test/host-compat-023-route-auth.test.mjs` 用假 `webServer` 捕获 `register` 入参，钉住两条路由的 `auth`（移除字段或只漏 `qr.png` 都会失败）。真机验收必须从**非 loopback 地址**（LAN IP）请求 `/m/api/*`：`127.0.0.1` 走 DSH 的可信本机路径，会掩盖这一缺陷。
 
@@ -39,20 +39,7 @@
 
 注意两条判定通道语义不同：宿主 `@deepseek-ai/dsh-app-boot` 的 `evaluatePluginCompatibility()` 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })`（运行时放行预发布）；npm / pnpm 安装期的 peer 解析用默认语义，所以预发布宿主必须在范围里显式出现。上界**只用于声明可安装边界**，功能路径仍按能力探测（ADR 0017），不按版本号做功能门禁。
 
-**更新通道路由（v3.5，DSH 0.2.2+）**：`/m/api/bootstrap` 的 `pluginUpdate.updateChannel` 给出本机实际使用的通道，`updateChannelDescription` 是给用户的一句话说明（两端共用同一文案）：
-
-- `host-manager`：宿主原生插件管理器在进程内卸载旧版、安装新版。HMR 可用时**连接不中断**；`pluginUpdate.hostManager.hmrAvailable` 表示这一点。失败时宿主会自己把旧版本装回，并把结果如实报出。
-- `restart`：传统通道（`<0.2.2` 或宿主管理器不可用时）。安装后重启宿主，重启形态由 `restartForm` 给出（`web-systemd` / `web-foreground`）；前台 web 形态的 respawn **复用本进程原命令行**，因此 `--port` 等参数不会丢。
-- `guidance`：两条通道都不可用，只能给人工指引。
-
-**宿主拒绝的可执行提示（issue #116）**：`host-manager` 通道失败时，事务结果（`pluginUpdate.transaction.result`，以及检查响应里的同名结构）在保留 `reason: "host-manager-rejected"` 的同时新增：
-
-- `hostErrorCode`：宿主白名单错误码，原样保留未知码——`stop-profile` / `bundle-in-use` / `incompatible-version` / `not-bundle` / `invalid-spec` / `operation-error` 等；
-- `nextAction`：稳定动作枚举，只有五个值——`restart-host`（`stop-profile` / `bundle-in-use`，另有插件变更待重启）、`version-incompatible`、`invalid-target`（`not-bundle` / `invalid-spec`）、`retry-or-diagnose`（`operation-error`）、`diagnose`（未知码）。
-
-安全边界：**只透传 `code`**，绝不透传宿主 `diagnostic` 原文（可能含 registry URL、凭据或本机路径）；`nextAction` 只驱动提示，不自动重启、不自动重试、不自动 fallback 到重启通道。旧客户端忽略两个新字段；旧插件不发送时 App 回退既有 `reason` 文案。识别特征：更新失败但宿主机日志显示另有插件待重启 → 重启 DSH 后重试即可。
-
-`services` 一节同时新增 `pluginManager` / `hmr` 两项，可直接看到宿主是否提供这两项能力。
+`services` 一节保留 `pluginManager` / `hmr` 两项，可直接看到宿主是否提供这两项能力。
 
 **快速自检**：手机 App → 设置 → 环境诊断。`services` 一节列出每个内核服务是否存在；**v3.1.3+ 看 `checks.approvalMode`**（生效策略）与 **`checks.remoteEvents`**（`true` = `$events` 双端呈现通道就绪，`false` = both 降级 mobile 或配置即 mobile/desktop）；`notes` 说明当前审批策略实际语义与**任何非全绿的宿主能力**。
 
@@ -195,6 +182,28 @@
 **验证范围（如实标注）**：`0.2.1-rc.2` 路径已在**隔离宿主**（`HOME`/`DSH_HOME` 独立、独立 profile、3099 端口）完成端到端验证：`hostCapabilities` 全绿（当前 10 项全部 `ok`，含 `gateway.eventsPeer: ok` 与 issue #87 的 `subagents.catalog` / `subagents.interrupt`）、`hostGeneration.eventsPeer: createPeer`、`hostGeneration.subagents: { catalog: "descendants", interrupt: "user" }`、`checks.remoteEvents: true`、`POST /m/api/defaults {"permissionPreset":"workspace-write"}` 返回 `200 {"ok":true}`。三代实参位次、peer 同源（含 `$events/result` 结算）、单例复用与释放、drift 上报由 `test/host-compat-021.test.mjs` 夹具钉住（变异验证：去掉结算 peer 或改为每次新建都会红）；`0.2.0`/`0.1.x` 回归由 `test/host-compat-020.test.mjs` 保护。**生产宿主部署与真机验收不在本分支自动化范围内**，需按发布流程人工执行。
 
 ---
+
+### 2.8 插件更新统一走 DSH 本体（#272）
+
+本插件不再提供自更新。**电脑端 DSH「插件」页**（`pluginManager`）是插件本体的更新入口；手机端仅保留 DSH 原生插件管理：对**其它插件**的检查/升级/卸载/启停，以及当前连接插件的只读提示。当前连接插件在手机端不可升级：宿主清单对 current 给 `management.canUpdate:false`，App 插件页隐藏「检查更新/升级」并从「检查全部更新」排除，`POST /plugin-inventory/update` 对 current 返回 **409 `current-plugin-update-desktop-required`**（取锁前、零副作用）。原因：DSH `updateBundle` 有 HMR 时先卸载当前插件，承载请求的 HTTP 路由与操作表随之消失，手机拿不到权威结果；无 HMR 时安装后需重启宿主，同样断连。
+
+**接口与 App 契约**：
+
+- 旧自更新路由 `GET/POST /plugin-update/check`、`POST /plugin-update/prepare`、`GET /plugin-update/log`、`POST /plugin-update` 保留登记并受原鉴权/跨站/限流/方法门控；合法方法在读取 body 前返回 **410 `plugin-update-removed`**，不写锁/事务/文件、不调用宿主；未认证仍 401、非法方法仍 405。
+- `bootstrap`/`diagnostics` 的 `pluginUpdate` 固定为 `{state:"disabled",reason:"plugin-update-removed",canSelfUpdate:false}`；`updateTarget` 恒 `null`；`currentReleaseHealth` 为 `{runningContentSha256,instanceId,state:"confirmed"|"waiting"}`（无 `transaction`）；`checks.updateTarget="none"`。
+- App APK 更新保留全部闭环（`/update/manifest|apk|plugin`、`currentRelease`、`currentReleaseHealth`、`appArtifact`、`alignment`、自动检查/横幅/下载/校验/签名/安装）。`appUpdateGate` 只看固定发布、已加载内容哈希与 health；`installAppUpdate` 下载前/拉起安装器前 refresh 并重跑门禁。
+- **行为差异（无跨重启待安装记录）**：移除 App 侧 `pluginUpdateJournal`/resume 后不再保存安装待确认/两端更新接续记录；安装未完成或取消时由下一次自动检查按同一固定候选重新提示（同版本内容更新仍由本机 APK SHA-256 判定）。不新增仅 App 的待安装 journal。
+
+**新旧组合矩阵**：
+
+| 组合 | 行为 |
+|---|---|
+| 新宿主 + 新 App | 桌面 DSH 插件页更新插件；App 门禁按 `currentRelease`+`currentReleaseHealth`+`contentSha256`；当前插件行只读提示；无 `/plugin-update*` 调用；其它插件手机端原生管理可用。 |
+| 新宿主 + 旧 App | 旧 App 的 APK 更新门禁：`pluginUpdate` 为 disabled 标记、`transaction:null`、`release:null`，`currentRelease`/`health`/`contentSha256` 不变；健康 confirmed 且内容匹配时仍放行 APK 更新。旧 App 的「更新电脑端插件」入口仍在，触发检查会得到 410 `plugin-update-removed`；旧 App 若有历史 journal，因 `transaction:null` 最多等待超时后退出，期间可能短暂阻止 APK 更新（旧二进制无法修改，属残余兼容风险）。旧 App 调 `/plugin-inventory/update` 更新当前插件也返回 409 兜底。 |
+| 旧宿主 + 新 App | 新 App 不调用 `/plugin-update*`、不解析 `pluginUpdate`；旧宿主仍可能自动检查/返回 `pluginUpdate`/`updateTarget`，新 App 忽略。新 App 用 `currentRelease`+`currentReleaseHealth` 判定；旧宿主缺 `currentRelease` 时走既有 `/update/manifest` 兜底并核对 `plugin.contentSha256`；无法确认配对则阻止 APK 更新并提示恢复连接/更新宿主。新 App 插件页对 current 只读提示并从批量扫描排除（即使旧宿主报 `canUpdate:true`）；旧宿主无 `/plugin-inventory` 时按既有降级。 |
+| 旧宿主 + 旧 App | 行为不变（本变更不会部署到旧宿主，仅作为旧包残留说明）。 |
+
+**未验证/残余**：真实 DSH 0.4 桌面插件页执行 `updateBundle`、carrier 可选依赖随 DSH 更新落位、Android 真机升级配对、浏览器网络面板与旧 App 历史 journal 超时行为未在本仓库自动化验收中实测；设置审计与 `currentRelease` 相关能力不受本变更影响。
 
 ### 2.x 本地 Markdown 图片（issue #95）
 

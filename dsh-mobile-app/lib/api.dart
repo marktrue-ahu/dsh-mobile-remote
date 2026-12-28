@@ -22,7 +22,6 @@ import 'host_settings_v2.dart';
 import 'turn_tail.dart';
 import 'git_models.dart';
 import 'turn_outline.dart';
-import 'plugin_update_status.dart';
 import 'update_core.dart';
 import 'version_alignment.dart';
 import 'voice_input.dart';
@@ -60,22 +59,6 @@ class ApiException implements Exception {
   ApiException(this.message, {this.code, this.status, this.body});
   @override
   String toString() => message;
-}
-
-/// issue #96：恢复的 checkId 已过期/不存在（404/410），需重新发起检查。
-class PluginUpdateCheckExpired implements Exception {
-  final String checkId;
-  const PluginUpdateCheckExpired(this.checkId);
-  @override
-  String toString() => 'update-check-expired';
-}
-
-/// issue #96：异步检查轮询超时（checkId 保留，供 UI 提示“仍在电脑端进行”）。
-class PluginUpdateCheckTimeout implements Exception {
-  final String checkId;
-  const PluginUpdateCheckTimeout(this.checkId);
-  @override
-  String toString() => 'update-check-timeout';
 }
 
 /// 电脑端**口令生成/落盘失败**（罕见：状态目录不可写等；契约 §5.7 / F21）。
@@ -292,16 +275,9 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// 更新接续据此确认"新实例已健康生效"，而不是只看版本号（评审 R7）。
   String pluginContentSha256 = '';
 
-  /// 电脑端下发的插件自更新状态（含安装形态、能否自更新、降级指引、事务摘要）。
-  PluginUpdateStatus pluginUpdate = const PluginUpdateStatus.unknown();
-
   /// 电脑端**当前发布**（bootstrap 的 `currentRelease`）：releaseId + 完整快照。
   /// 新流程的权威来源：与"正在运行且健康确认"的插件内容配对，用于 App-only 首装/更新。
   ReleasePointer? currentRelease;
-
-  /// 电脑端**更新目标**（bootstrap 的 `updateTarget`）：受信来源解析出的候选发布。
-  /// 它可以早于实际安装进入候选状态，但不能提前把当前首装入口指向未生效的插件配对。
-  ReleasePointer? updateTarget;
 
   /// 当前发布的健康确认（`currentReleaseHealth`）。缺失 = 旧宿主，按运行内容兜底。
   ReleaseHealth? currentReleaseHealth;
@@ -311,11 +287,6 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
 
   /// 电脑端服务实例身份（`plugin.instanceId`/pid）：核对"服务实例"与旧健康结论。
   String pluginInstanceId = '';
-
-  /// 每次成功吸收 bootstrap 后的回调——**统一的接续入口**（评审 R8）：
-  /// 首次连接、SSE 自动重连、下拉刷新、存活探测都走 `absorbBootstrap`，
-  /// 因此把"接续推进"挂在这里，就不会漏掉"用户什么都没做、只是自动重连"的路径。
-  void Function()? onBootstrapAbsorbed;
 
   /// 手机端自身版本（`X.Y.Z+build`，启动时由 package_info_plus 填入）。
   /// 随每个请求以 `x-mobile-app-version` 上报：电脑端据此判定两端对齐，
@@ -628,9 +599,7 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
   /// #152：切换宿主时清空宿主投影（目录/更新/发布/身份），由 ConnectionManager/Store 调用。
   void resetHostProjection() {
     pluginContentSha256 = '';
-    pluginUpdate = const PluginUpdateStatus.unknown();
     currentRelease = null;
-    updateTarget = null;
     currentReleaseHealth = null;
     appArtifact = null;
   }
@@ -826,8 +795,6 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     applyCapabilities(d['capabilities']);
     // 正在运行的内容标识 + 插件自更新状态 + 三角色发布快照：接续/门禁/App 安装的依据
     _absorbUpdateFields(d);
-    // 统一接续入口：所有吸收 bootstrap 的路径（首连/自动重连/刷新/探测）都走到这里
-    onBootstrapAbsorbed?.call();
   }
 
   /// 只吸收与**两端更新**有关的字段（bootstrap / 诊断响应同构）。
@@ -845,10 +812,8 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       final instance = p['instanceId'] ?? p['pid'];
       if (instance != null) pluginInstanceId = '$instance';
     }
-    pluginUpdate = PluginUpdateStatus.fromJson(d['pluginUpdate']);
-    // 三角色发布（§5.3）：当前发布 / 更新目标 / 固定快照分开，旧字段只作兜底。
+    // 当前发布 / 健康 / APK 分发就绪（旧 pluginUpdate/updateTarget 不再消费）。
     currentRelease = ReleasePointer.fromJson(d['currentRelease']);
-    updateTarget = ReleasePointer.fromJson(d['updateTarget']);
     currentReleaseHealth = ReleaseHealth.fromJson(d['currentReleaseHealth']);
     // appArtifact 也可能只出现在诊断路由；bootstrap 的值优先。
     appArtifact = _findAppArtifact(d) ?? appArtifact;
@@ -1696,182 +1661,6 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     throw ApiException('清单重定向次数过多');
   }
 
-  /// 旧宿主/fallback：同步只读检查（35s 兼容旧 App 15s 检查窗口）。
-  Future<Map<String, dynamic>> checkPluginUpdate({
-    Duration timeout = const Duration(seconds: 35),
-  }) => getJson('/api/plugin-update/check', timeout: timeout);
-
-  /// issue #96：新宿主异步检查入口（200 checking + checkId）。
-  Future<Map<String, dynamic>> startPluginUpdateCheck({
-    bool force = false,
-    Duration timeout = const Duration(seconds: 15),
-  }) => postJson('/api/plugin-update/check', {
-    if (force) 'force': true,
-  }, timeout: timeout);
-
-  /// issue #96：轮询异步检查结果（timeout 取总预算剩余时间）。
-  Future<Map<String, dynamic>> pluginUpdateCheckStatus(
-    String checkId, {
-    Duration timeout = const Duration(seconds: 15),
-  }) => getJson(
-    '/api/plugin-update/check?checkId=${Uri.encodeQueryComponent(checkId)}',
-    timeout: timeout,
-  );
-
-  Future<Map<String, dynamic>> _legacyPluginUpdateCheck(
-    Duration totalTimeout,
-    Stopwatch watch,
-  ) async {
-    final remaining = totalTimeout - watch.elapsed;
-    try {
-      return await checkPluginUpdate(
-        timeout: remaining > Duration.zero ? remaining : totalTimeout,
-      );
-    } on TimeoutException {
-      throw ApiException('update-check-timeout', code: 'check-timeout');
-    }
-  }
-
-  /// issue #96：优先异步检查；旧宿主 POST 404/405 自动回退同步 GET。
-  ///
-  /// 轮询 1s/2s/3s 退避，总 35s；超时抛 [PluginUpdateCheckTimeout] 并保留 checkId，
-  /// 不抛裸 TimeoutException。只在 done 时返回结果，绝不返回半状态。
-  Future<Map<String, dynamic>> checkPluginUpdateAsync({
-    bool force = false,
-    Duration totalTimeout = const Duration(seconds: 35),
-    void Function(String state)? onProgress,
-    List<Duration>? pollDelays,
-  }) async {
-    final watch = Stopwatch()..start();
-    Map<String, dynamic> started;
-    try {
-      final startBudget = totalTimeout - watch.elapsed;
-      started = await startPluginUpdateCheck(
-        force: force,
-        timeout: startBudget < const Duration(seconds: 15)
-            ? startBudget
-            : const Duration(seconds: 15),
-      );
-    } on TimeoutException {
-      // 单请求超时也映射成友好检查超时，不冒泡裸 TimeoutException。
-      throw ApiException('update-check-timeout', code: 'check-timeout');
-    } on ApiException catch (error) {
-      if (error.status == 404 || error.status == 405) {
-        // 旧宿主无异步能力：照旧走同步 GET，不把探测失败暴露给用户。
-        return _legacyPluginUpdateCheck(totalTimeout, watch);
-      }
-      rethrow;
-    }
-    final checkId = (started['checkId'] ?? '').toString();
-    if (checkId.isEmpty) {
-      // 旧宿主/代理可能对未知 POST 返回 200 {}；按无异步能力回退同步 GET。
-      return _legacyPluginUpdateCheck(totalTimeout, watch);
-    }
-    return _pollPluginUpdateCheck(
-      checkId,
-      totalTimeout: totalTimeout,
-      onProgress: onProgress,
-      pollDelays: pollDelays,
-      watch: watch,
-    );
-  }
-
-  /// issue #96 review P2：用已保留的 checkId 续查（不重新 POST），用于超时后
-  /// 更新行「继续检查」；404/410 抛 [PluginUpdateCheckExpired] 由 UI 清状态重启。
-  Future<Map<String, dynamic>> resumePluginUpdateCheck(
-    String checkId, {
-    Duration totalTimeout = const Duration(seconds: 35),
-    void Function(String state)? onProgress,
-    List<Duration>? pollDelays,
-  }) {
-    return _pollPluginUpdateCheck(
-      checkId,
-      totalTimeout: totalTimeout,
-      onProgress: onProgress,
-      pollDelays: pollDelays,
-      watch: Stopwatch()..start(),
-    );
-  }
-
-  Future<Map<String, dynamic>> _pollPluginUpdateCheck(
-    String checkId, {
-    required Duration totalTimeout,
-    void Function(String state)? onProgress,
-    List<Duration>? pollDelays,
-    required Stopwatch watch,
-  }) async {
-    var pollIndex = 0;
-    while (true) {
-      final remaining = totalTimeout - watch.elapsed;
-      if (remaining <= Duration.zero) {
-        throw PluginUpdateCheckTimeout(checkId);
-      }
-      final wait = pollDelays == null || pollDelays.isEmpty
-          ? Duration(seconds: pollIndex < 2 ? pollIndex + 1 : 3)
-          : pollDelays[pollIndex < pollDelays.length
-                ? pollIndex
-                : pollDelays.length - 1];
-      await Future<void>.delayed(wait < remaining ? wait : remaining);
-      Map<String, dynamic> status;
-      try {
-        final requestBudget = totalTimeout - watch.elapsed;
-        status = await pluginUpdateCheckStatus(
-          checkId,
-          timeout: requestBudget < const Duration(seconds: 15)
-              ? (requestBudget > Duration.zero
-                    ? requestBudget
-                    : const Duration(milliseconds: 1))
-              : const Duration(seconds: 15),
-        );
-      } on TimeoutException {
-        throw PluginUpdateCheckTimeout(checkId);
-      } on ApiException catch (error) {
-        if (error.status == 404 || error.status == 410) {
-          throw PluginUpdateCheckExpired(checkId);
-        }
-        rethrow;
-      }
-      final state = (status['state'] ?? '').toString();
-      onProgress?.call(state);
-      if (state == 'done') {
-        final pluginUpdate = status['pluginUpdate'];
-        if (pluginUpdate is! Map) {
-          throw ApiException(
-            'update-check-incomplete',
-            code: 'update-check-incomplete',
-            body: status,
-          );
-        }
-        return <String, dynamic>{
-          ...status,
-          'pluginUpdate': Map<String, dynamic>.from(pluginUpdate),
-        };
-      }
-      if (state == 'error') {
-        throw ApiException(
-          (status['error'] ?? 'update-check-failed').toString(),
-          code: 'update-check-failed',
-          body: status,
-        );
-      }
-      pollIndex += 1;
-    }
-  }
-
-  /// Resolve legacy candidate metadata before asking for final update confirmation.
-  Future<Map<String, dynamic>> preparePluginUpdate({required String opId}) =>
-      postJson('/api/plugin-update/prepare', {
-        'opId': opId,
-      }, timeout: const Duration(minutes: 5));
-
-  /// Authenticated sanitized progress log for one idempotent update operation.
-  Future<Map<String, dynamic>> pluginUpdateLog({
-    required String opId,
-    int afterSeq = 0,
-  }) => getJson(
-    '/api/plugin-update/log?opId=${Uri.encodeQueryComponent(opId)}&afterSeq=$afterSeq',
-  );
-
   /// issue #145：当前宿主插件清单/健康（只读）。旧插件没有该端点 → unsupported 降级。
   Future<PluginInventory> pluginInventory() async {
     try {
@@ -2219,17 +2008,6 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     }, timeout: const Duration(seconds: 20));
     return (data['cancel'] as String?)?.trim() ?? 'unknown';
   }
-
-  /// Trigger desktop plugin update. Retries retain [opId] and optional prepare proof.
-  Future<Map<String, dynamic>> triggerPluginUpdate({
-    String opId = '',
-    String? targetVersion,
-    String? prepareId,
-  }) => postJson('/api/plugin-update', <String, dynamic>{
-    if (opId.isNotEmpty) 'opId': opId,
-    if (targetVersion != null) 'targetVersion': targetVersion,
-    if (prepareId != null) 'prepareId': prepareId,
-  }, timeout: const Duration(seconds: 15));
 
   // ── #263 A1：DSH 设置中心只读摘要（只读 GET；不含密钥/ref/token/登录链接） ──
   Future<Map<String, dynamic>> dshSettingsAccount({String locale = 'zh'}) =>

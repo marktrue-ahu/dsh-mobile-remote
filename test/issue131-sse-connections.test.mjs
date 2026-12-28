@@ -48,8 +48,6 @@ function config(over = {}) {
 		sessionTtlMs: 60_000,
 		rechargeUrl: "",
 		updateDir: "",
-		// 本测试只关心 SSE 配额，不应产生任何出网行为。
-		pluginUpdateManifest: "off",
 		maxConnections: 3,
 		pushUrls: [],
 		pushCooldownMs: 60_000,

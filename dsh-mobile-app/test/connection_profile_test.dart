@@ -11,8 +11,6 @@ import 'package:dsh_mobile_app/credential_store.dart';
 import 'package:dsh_mobile_app/attention_storage.dart';
 import 'package:dsh_mobile_app/git_file_history_controller.dart';
 import 'package:dsh_mobile_app/store.dart';
-import 'package:dsh_mobile_app/plugin_update_resume.dart';
-import 'package:dsh_mobile_app/update_core.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -95,20 +93,6 @@ class _DelayedHostReadApi extends _StoreApi {
       return gate.future;
     }
     return Future.value(SessionConfig(model: 'b-model'));
-  }
-}
-
-class _CountingStoreApi extends _StoreApi {
-  int requests = 0;
-
-  @override
-  Future<Map<String, dynamic>> getJson(
-    String path, {
-    Duration timeout = const Duration(seconds: 15),
-    bool logFailure = true,
-  }) {
-    requests++;
-    return super.getJson(path, timeout: timeout, logFailure: logFailure);
   }
 }
 
@@ -667,7 +651,6 @@ void main() {
       'dsh_mr_token': 'a-token',
       'dsh_mr_session': 'session-a',
       'dsh_mr_sessions_cache': 'cache-a',
-      'dsh_mr_plugin_update_journal': '{"opId":"op-a"}',
     });
     final manager = ConnectionManager(
       api: Api()..baseUrl = '',
@@ -696,7 +679,6 @@ void main() {
     final storeB = AppStore(apiClient: Api())..attachConnections(manager);
     await storeB.loadPrefs();
     expect(storeB.sessionId, isNull, reason: 'B 不得借 A 的旧 session');
-    expect(storeB.pluginUpdateJournal, isNull, reason: 'B 不得恢复 A 的插件事务');
     // marker 后新出现的全局旧 key 也不会被再次迁移。
     await prefs.setString('dsh_mr_session', 'late-global');
     final storeBAgain = AppStore(apiClient: Api())..attachConnections(manager);
@@ -1094,150 +1076,6 @@ void main() {
     expect(await manager.credentials.status().then((s) => s.activeProfileId), b.id);
   });
 
-  test('A update continuation gate 暂停切 B：旧链不写 B journal/候选', () async {
-    SharedPreferences.setMockInitialValues({
-      'dsh_mr_base': 'https://a.example.com/m',
-      'dsh_mr_token': 'a-token',
-    });
-    var host = 'host-a';
-    final api = _CountingStoreApi();
-    final manager = ConnectionManager(
-      api: api,
-      credentials: MemoryCredentialStore(),
-      probeBootstrap: (_) async => {'plugin': {'hostId': host}},
-    );
-    await manager.load();
-    final a = manager.profiles.single;
-    a.hostId = 'host-a';
-    manager.profiles[0] = a;
-    final b = ConnectionProfile(
-      id: ConnectionProfile.newId(),
-      displayName: 'B',
-      baseUrls: ['https://b.example.com/m'],
-      hostId: 'host-b',
-    );
-    manager.profiles.add(b);
-    await manager.credentials.writeToken(b.id, 'b-token');
-    final store = AppStore(apiClient: api)..attachConnections(manager);
-    addTearDown(store.disposeBridge);
-    store.pluginUpdateJournal = PluginUpdateJournal(
-      opId: 'op-a',
-      targetVersion: '3.3.0',
-      targetContentSha256: 'a' * 64,
-      startedAt: DateTime.now().toUtc(),
-      phase: UpdatePhase.pluginConfirmed,
-    );
-    final gate = Completer<void>();
-    var entered = false;
-    store.continueGate = () {
-      entered = true;
-      return gate.future;
-    };
-    final resume = store.resumePluginUpdate();
-    for (var i = 0; i < 100 && !entered; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-    }
-    expect(entered, isTrue);
-    host = 'host-b';
-    expect(await store.switchProfile(b.id), isNull);
-    // B 设置非空 sentinel，区分“旧 A 动态 ctx 误清”与真正的隔离。
-    final sentinelJournal = PluginUpdateJournal(
-      opId: 'op-b',
-      targetVersion: '3.3.1',
-      targetContentSha256: 'b' * 64,
-      startedAt: DateTime.now().toUtc(),
-      phase: UpdatePhase.pluginRetry,
-    );
-    const sentinelCandidate = UpdateCandidate(
-      version: '3.3.1+70',
-      downloadUrl: 'https://b.example.com/app.apk',
-      source: 'host',
-    );
-    store.pluginUpdateJournal = sentinelJournal;
-    store.pluginUpdateNotice = 'B sentinel notice';
-    store.updateCandidate = sentinelCandidate;
-    final requestsAfterB = api.requests;
-    gate.complete();
-    await resume;
-    expect(identical(store.pluginUpdateJournal, sentinelJournal), isTrue);
-    expect(store.pluginUpdateNotice, 'B sentinel notice');
-    expect(identical(store.updateCandidate, sentinelCandidate), isTrue);
-    expect(api.requests, requestsAfterB, reason: '旧 A continuation 不得额外请求 B');
-  });
-
-  test('A→B→A 后旧 A journal 写入不得覆盖新 A sentinel', () async {
-    SharedPreferences.setMockInitialValues({
-      'dsh_mr_base': 'https://a.example.com/m',
-      'dsh_mr_token': 'a-token',
-    });
-    var host = 'host-a';
-    final api = _StoreApi();
-    final manager = ConnectionManager(
-      api: api,
-      credentials: MemoryCredentialStore(),
-      probeBootstrap: (_) async => {'plugin': {'hostId': host}},
-    );
-    await manager.load();
-    final a = manager.profiles.single;
-    a.hostId = 'host-a';
-    manager.profiles[0] = a;
-    final b = ConnectionProfile(
-      id: ConnectionProfile.newId(),
-      displayName: 'B',
-      baseUrls: ['https://b.example.com/m'],
-      hostId: 'host-b',
-    );
-    manager.profiles.add(b);
-    await manager.credentials.writeToken(b.id, 'b-token');
-    final store = AppStore(apiClient: api)..attachConnections(manager);
-    addTearDown(store.disposeBridge);
-    store.pluginUpdateJournal = PluginUpdateJournal(
-      opId: 'op-a-old',
-      targetVersion: '3.3.0',
-      targetContentSha256: 'a' * 64,
-      startedAt: DateTime.now().toUtc(),
-      phase: UpdatePhase.pluginConfirmed,
-    );
-    final gate = Completer<void>();
-    var entered = false;
-    store.persistGate = (_) {
-      entered = true;
-      return gate.future;
-    };
-    final resume = store.resumePluginUpdate();
-    for (var i = 0; i < 100 && !entered; i++) {
-      await Future<void>.delayed(const Duration(milliseconds: 5));
-    }
-    expect(entered, isTrue);
-    host = 'host-b';
-    expect(await store.switchProfile(b.id), isNull);
-    host = 'host-a';
-    expect(await store.switchProfile(a.id), isNull);
-    // A 新一代 sentinel：旧 A persist 若只看 scope（A→B→A 后仍相同）会覆盖它。
-    final sentinel = PluginUpdateJournal(
-      opId: 'op-a-new',
-      targetVersion: '3.3.1',
-      targetContentSha256: 'n' * 64,
-      startedAt: DateTime.now().toUtc(),
-      phase: UpdatePhase.pluginRetry,
-    );
-    store.pluginUpdateJournal = sentinel;
-    store.pluginUpdateNotice = 'A new sentinel';
-    final sentinelPrefs = await SharedPreferences.getInstance();
-    await sentinelPrefs.setString(
-      'dsh_mr_plugin_update_journal.${a.id}:host-a',
-      jsonEncode(sentinel.toJson()),
-    );
-    gate.complete();
-    await resume;
-    expect(identical(store.pluginUpdateJournal, sentinel), isTrue);
-    expect(store.pluginUpdateNotice, 'A new sentinel');
-    final persisted = (await SharedPreferences.getInstance()).getString(
-      'dsh_mr_plugin_update_journal.${a.id}:host-a',
-    );
-    expect(persisted, contains('op-a-new'), reason: '旧 A 写不得覆盖 prefs');
-  });
-
   test('persist 失败发生在 apply B 后：回滚 A generation 并重建 A SSE', () async {
     SharedPreferences.setMockInitialValues({
       'dsh_mr_base': 'https://a.example.com/m',
@@ -1276,34 +1114,6 @@ void main() {
     expect(api.connectionGeneration, oldGeneration);
     await Future<void>.delayed(const Duration(milliseconds: 20));
     expect(store.connState, isNot('offline'));
-  });
-
-  test('_resumePluginUpdate 抛错：调用者捕获且无 unhandled async error', () async {
-    SharedPreferences.setMockInitialValues({
-      'dsh_mr_base': 'https://a.example.com/m',
-      'dsh_mr_token': 'a-token',
-    });
-    final manager = ConnectionManager(
-      api: Api()..baseUrl = '',
-      credentials: MemoryCredentialStore(),
-    );
-    await manager.load();
-    final store = AppStore(apiClient: _StoreApi())..attachConnections(manager);
-    addTearDown(store.disposeBridge);
-    store.pluginUpdateJournal = PluginUpdateJournal(
-      opId: 'op-a',
-      targetVersion: '3.3.0',
-      targetContentSha256: 'a' * 64,
-      startedAt: DateTime.now().toUtc(),
-      phase: UpdatePhase.pluginConfirmed,
-    );
-    store.continueGate = () async => throw StateError('boom');
-    final unhandled = <Object>[];
-    await runZonedGuarded(() async {
-      await expectLater(store.resumePluginUpdate(), throwsA(isA<StateError>()));
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-    }, (error, _) => unhandled.add(error));
-    expect(unhandled, isEmpty);
   });
 
   test('A 通知读挂起切 B：迟到 A 响应不写 B 未读/提醒', () async {
