@@ -322,6 +322,11 @@ void main() {
       brightness: Brightness.dark,
       language: 'en',
     );
+    expect(
+      find.byKey(const ValueKey('plugin-official-cards-unavailable')),
+      findsOneWidget,
+      reason: '官方插件卡片不可用分支在 320dp/2.0x/深色下可见',
+    );
     expect(tester.takeException(), isNull, reason: 'list screen at 320/2.0x/dark');
     await tester.scrollUntilVisible(
       find.text('dsh-mobile-remote'),

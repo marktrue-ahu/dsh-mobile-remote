@@ -638,8 +638,8 @@ class _MarkdownImageState extends State<_MarkdownImage> {
         413 => L10n.t('图片过大', 'Image too large'),
         415 => L10n.t('不支持的图片类型', 'Unsupported image type'),
         501 => L10n.t(
-            '当前电脑端不支持图片安全校验，请升级',
-            'This desktop cannot verify images safely; please update',
+            '当前电脑端不支持图片安全校验，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+            'This desktop cannot verify images safely; update dsh-mobile-remote on the desktop DSH Plugins page and retry',
           ),
         _ => L10n.t('图片加载失败', 'Failed to load image'),
       };

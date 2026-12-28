@@ -55,7 +55,7 @@ class _ProvidersScreenState extends State<ProvidersScreen> {
       final msg = '$e';
       // 旧插件没有 /api/llm-providers 端点（404 not-found）：给出可操作的提示
       if (msg.contains('not-found') || msg.contains('404')) {
-        setState(() => _error = L10n.t('电脑端插件版本过旧：缺少「模型提供商」接口。\n请升级 dsh-mobile-remote 插件后重启桌面端（已配置的模型不受影响）。', 'The desktop plugin is outdated: the "Model Providers" API is missing.\nPlease upgrade the dsh-mobile-remote plugin and restart the desktop app (configured models are unaffected).'));
+        setState(() => _error = L10n.t('电脑端插件版本过旧：缺少「模型提供商」接口。\n请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试（已配置的模型不受影响）。', 'The desktop plugin is outdated: the "Model Providers" API is missing.\nUpdate dsh-mobile-remote on the desktop DSH Plugins page, then retry (configured models are unaffected).'));
       } else {
         setState(() => _error = msg);
       }
