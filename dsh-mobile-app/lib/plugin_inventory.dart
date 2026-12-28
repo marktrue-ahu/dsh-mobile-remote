@@ -1048,6 +1048,10 @@ class PluginSpecError {
           '电脑端拒绝了这次安装。',
           'The desktop refused this installation.',
         ),
+        'current-plugin-update-desktop-required' => L10n.t(
+          '当前连接插件请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试。',
+          'Update dsh-mobile-remote on the desktop DSH Plugins page, then retry.',
+        ),
         _ => L10n.t('安装请求未能提交，请重试。', 'The install request could not be submitted; retry.'),
       },
     };

@@ -394,6 +394,22 @@ void main() {
       );
     });
 
+    test('#272 当前连接插件 409 文案指向电脑端 DSH 插件页（中英）', () {
+      L10n.lang = 'zh';
+      final zh = PluginSpecError.fromJson({
+        'error': 'current-plugin-update-desktop-required',
+      }).text();
+      expect(zh, contains('电脑端 DSH 插件页'));
+      expect(zh, contains('dsh-mobile-remote'));
+      L10n.lang = 'en';
+      final en = PluginSpecError.fromJson({
+        'error': 'current-plugin-update-desktop-required',
+      }).text();
+      expect(en, contains('desktop DSH Plugins page'));
+      expect(en, isNot(contains('电脑端')));
+      L10n.lang = 'zh';
+    });
+
     testWidgets('预校验返回 400（超长）→ 显示服务端原话，不伪造成功', (tester) async {
       final backend = FakeSpecBackend(
         inspectError: ApiException(
@@ -410,6 +426,24 @@ void main() {
       expect(find.byKey(const ValueKey('spec-error')), findsOneWidget);
       expect(find.textContaining('安装地址太长'), findsOneWidget);
       expect(find.byKey(const ValueKey('spec-accepted')), findsNothing);
+    });
+
+    testWidgets('#272 预校验返回当前插件 409 → 显示电脑端 DSH 插件页指引，不提示去详情升级', (tester) async {
+      final backend = FakeSpecBackend(
+        inspectError: ApiException(
+          'current plugin',
+          code: 'current-plugin-update-desktop-required',
+          status: 409,
+          body: const {'ok': false, 'error': 'current-plugin-update-desktop-required'},
+        ),
+      );
+      await pumpScreen(tester, backend: backend);
+      await enterSpec(tester, '@marktrue/dsh-mobile-remote@3.5.0');
+      await tester.tap(find.byKey(const ValueKey('spec-inspect')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('spec-error')), findsOneWidget);
+      expect(find.textContaining('电脑端 DSH 插件页'), findsOneWidget);
+      expect(find.textContaining('要换版本请在插件详情里升级'), findsNothing);
     });
   });
 
@@ -682,4 +716,3 @@ void main() {
     }
   });
 }
-

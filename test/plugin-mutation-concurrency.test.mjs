@@ -26,12 +26,8 @@ const { apply } = await import('../lib/index.js');
 const {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, releaseMutationLock,
-  transferMutationLock,
 } = await import('../lib/plugins/plugin-mutation-lock.js');
-const {
-  readTransaction, releaseLock, transactionFile, updateLockPath, writeTransaction, readLock,
-} = await import('../lib/update/plugin-update-transaction.js');
-const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
+const { transactionFile } = await import('../lib/update/plugin-update-transaction.js');
 
 const AUTH = 'mutation-fixture-token-1234';
 let seq = 0;
@@ -50,7 +46,7 @@ function tempProfile(label, homeDir = BASE_HOME) {
 }
 
 // ── 隔离假宿主：/m/api 路由 + 注入 pluginManager ──────────────────────────
-function harness({ homeDir, profileDir, manager = null, config = {}, pluginUpdates = {} } = {}) {
+function harness({ homeDir, profileDir, manager = null, config = {} } = {}) {
   process.env.HOME = homeDir;
   const routes = [];
   const logs = [];
@@ -70,11 +66,10 @@ function harness({ homeDir, profileDir, manager = null, config = {}, pluginUpdat
   apply(ctx, {
     path: '/m', authToken: AUTH, cookieName: 'dsh_mobile_token', trustedHosts: [],
     sessionTtlMs: 60_000, rechargeUrl: '', updateDir: '', updateProfileDir: profileDir,
-    pluginUpdateManifest: 'off',
     maxConnections: 8, pushUrls: [], pushCooldownMs: 1, doneGraceMs: 1, pushContent: 'minimal',
     rateLimit: {}, lanBridge: { enabled: false, port: 39421, host: '127.0.0.1' },
     ...config,
-  }, { pluginUpdates: { fetchImpl: async () => { throw new Error('no network in tests'); }, ...pluginUpdates } });
+  });
   const route = routes.find((r) => r.path === '/m/api' || (r.kind === 'prefix' && /\/api$/.test(r.path)));
   assert.ok(route, 'harness 必须注册 /m/api 路由');
   return { route, logs, homeDir, profileDir, dispose() { try { cleanup?.(); } catch { /* dispose best effort */ } } };
@@ -103,22 +98,6 @@ function openRequest(route, path, { method = 'GET', body } = {}) {
 }
 
 const request = (route, path, options) => openRequest(route, path, options).finished;
-
-// 宿主事务锁的仲裁走 `flock` + 子进程（lib/update/update-lock-arbiter.js），在**整机高负载**下
-// 可能返回 lock-arbitration-unavailable（fail-closed）。这不是本用例要测的逻辑，
-// 只对这类环境性失败重试一次，最终断言仍是期望的状态。
-async function stable(run, tries = 3) {
-  let result;
-  for (let i = 0; i < tries; i += 1) {
-    result = await run();
-    const environmental = (result?.status === 500 && result?.body?.error === 'update-state-write-failed')
-      || (result?.status === 409 && result?.body?.error === 'lock-arbitration-unavailable')
-      || (result?.status === 409 && result?.body?.error === 'lock-arbitration-invalid');
-    if (!environmental) return result;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  return result;
-}
 
 async function waitFor(predicate, label) {
   for (let i = 0; i < 400; i += 1) {
@@ -455,7 +434,7 @@ test('重启遗留锁（事务已终态）：启动按权威证据结算并放�
     assert.equal(leftover.ok, true);
     const txFile = transactionFile(homeDir);
     mkdirSync(join(homeDir, '.dsh', 'mobile-remote'), { recursive: true });
-    writeTransaction(txFile, { opId, phase, rolledBack: phase === 'rolled-back', lease: { generation: 'fixture' }, result: { ok: phase === 'settled' } });
+    writeFileSync(txFile, JSON.stringify({ opId, phase, rolledBack: phase === 'rolled-back', lease: { generation: 'fixture' }, result: { ok: phase === 'settled' } }));
     const { manager, calls } = fakeManager({ bundles: () => [bundle('dsh-rm', { removable: true })] });
     // 新宿主进程启动（同一 profile，同一 HOME）。
     const h = harness({ homeDir, profileDir, manager });
@@ -480,312 +459,6 @@ test('重启遗留锁（事务已终态）：启动按权威证据结算并放�
         assert.equal(view.body.transaction.terminal, false);
       }
     } finally { h.dispose(); rmSync(pluginMutationLockPath(profileDir), { force: true }); }
-  }
-});
-
-// ── 8. 手机自更新覆盖全事务（宿主管理器通道） ──────────────────────────
-const REPOSITORY_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
-const VERSION_PARTS = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(REPOSITORY_VERSION);
-assert.ok(VERSION_PARTS, `仓库版本不可解析：${REPOSITORY_VERSION}`);
-const REPOSITORY_CHANNEL = VERSION_PARTS[4] ? VERSION_PARTS[4].split('.')[0] : 'latest';
-const CANDIDATE_CORE = `${+VERSION_PARTS[1]}.${+VERSION_PARTS[2]}.${+VERSION_PARTS[3] + 1}`;
-const CANDIDATE_PLUGIN = VERSION_PARTS[4] ? `${CANDIDATE_CORE}-${VERSION_PARTS[4]}` : CANDIDATE_CORE;
-const CANDIDATE_CARRIER = `${CANDIDATE_PLUGIN}-app`;
-const CANDIDATE_APP = `${CANDIDATE_CORE}+70`;
-const PLUGIN_PACKAGE = '@marktrue/dsh-mobile-remote';
-const NPM_DOCS = new Map([
-  [PLUGIN_PACKAGE, { 'dist-tags': { latest: '3.2.1-alpha.1', alpha: CANDIDATE_PLUGIN, [REPOSITORY_CHANNEL]: CANDIDATE_PLUGIN, app: CANDIDATE_CARRIER } }],
-  [`${PLUGIN_PACKAGE}@${CANDIDATE_PLUGIN}`, {
-    version: CANDIDATE_PLUGIN,
-    dist: { integrity: `sha512-${Buffer.from('plugin').toString('base64')}` },
-    contentSha256: 'c'.repeat(64),
-    optionalDependencies: { [`${PLUGIN_PACKAGE}-app`]: `npm:${PLUGIN_PACKAGE}@${CANDIDATE_CARRIER}` },
-  }],
-  [`${PLUGIN_PACKAGE}@${CANDIDATE_CARRIER}`, {
-    version: CANDIDATE_CARRIER, appVersion: CANDIDATE_APP, pluginContentSha256: 'c'.repeat(64),
-    dist: { integrity: `sha512-${Buffer.from('carrier').toString('base64')}` },
-  }],
-]);
-const npmPackageView = async (spec) => NPM_DOCS.get(spec) ?? null;
-
-test('手机自更新（宿主管理器通道）覆盖全事务：进行中管理操作全 409，事务 settle 后才释放', async () => {
-  const homeDir = tempHome('self-host-manager');
-  const profileDir = tempProfile('self-host-manager', homeDir);
-  let releaseUpdate;
-  const updateGate = new Promise((resolve) => { releaseUpdate = resolve; });
-  const jobs = [];
-  const { manager, calls } = fakeManager({
-    bundles: () => [catalog('dsh-new'), bundle('dsh-rm', { removable: true }), bundle('dsh-up', { update: 'registry' })],
-  });
-  const h = harness({
-    homeDir, profileDir, manager,
-    config: { pluginUpdateManifest: 'npm' },
-    pluginUpdates: {
-      npmPackageView,
-      // 注入宿主管理器结论：探测是异步的，首请求可能还没 settle；不能靠环境变量
-      // DSH_PROFILE 等让测试在开发机上碰巧变绿（CI 未设置 DSH_* 时必红）。
-      hostCapabilities: { managerAvailable: true, updatable: true, state: 'ready', channel: 'host-manager', hmrAvailable: false, hmrReason: '', managerReason: '', installedVersion: '', packageName: PLUGIN_PACKAGE },
-      capabilities: () => ({ canSelfUpdate: true, updateChannel: 'host-manager' }),
-      schedule: (fn) => { jobs.push(fn); },
-      runHostUpdate: async () => { await updateGate; return { ok: true }; },
-    },
-  });
-  try {
-    const accepted = await stable(() => request(h.route, '/m/api/plugin-update', { method: 'POST', body: { opId: 'self-update-accepted' } }));
-    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-    assert.equal(accepted.body.action, 'accepted');
-    assert.equal(jobs.length, 1, '自更新已受理但 worker 尚未运行');
-    // 事务仍在进行：三条管理入口都必须 409，且都不能调用宿主。
-    for (const [path, body] of [
-      ['/m/api/plugin-inventory/install', { name: 'dsh-new' }],
-      ['/m/api/plugin-inventory/uninstall', { name: 'dsh-rm' }],
-      ['/m/api/plugin-inventory/update', { name: 'dsh-up', version: '2.0.0' }],
-    ]) {
-      const conflict = await request(h.route, path, { method: 'POST', body });
-      assert.equal(conflict.status, 409, path);
-      assert.equal(conflict.body.error, MUTATION_LOCK_BUSY, path);
-      assert.equal(conflict.body.operation.action, 'update', path);
-      assert.equal(conflict.body.operation.name, PLUGIN_PACKAGE, path);
-    }
-    assert.equal(calls.install.length, 0);
-    assert.equal(calls.remove.length, 0);
-    // 自更新进度仍可查（手机端自己的上报通道）。
-    const status = await request(h.route, '/m/api/plugin-inventory/mutation');
-    assert.equal(status.body.lock.lock.scope, 'plugin-management');
-    // 事务 settle 之后才释放。
-    releaseUpdate();
-    await jobs[0]();
-    await waitFor(() => readMutationLock({ profileDir }) === null, '宿主管理器自更新 settle 后释放锁');
-    const after = await request(h.route, '/m/api/plugin-inventory/uninstall', { method: 'POST', body: { name: 'dsh-rm' } });
-    assert.equal(after.status, 200);
-    await waitFor(() => readMutationLock({ profileDir }) === null, '卸载结束释放锁');
-  } finally { releaseUpdate?.(); h.dispose(); }
-});
-
-test('手机自更新（重启通道）覆盖全事务：restart-pending 期间持锁，宿主重启后按事务终态结算', async () => {
-  const homeDir = tempHome('self-restart');
-  const profileDir = tempProfile('self-restart', homeDir);
-  const jobs = [];
-  const { manager, calls } = fakeManager({ bundles: () => [bundle('dsh-rm', { removable: true })] });
-  const h = harness({
-    homeDir, profileDir, manager,
-    config: { pluginUpdateManifest: 'npm' },
-    pluginUpdates: {
-      npmPackageView,
-      capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-      schedule: (fn) => { jobs.push(fn); },
-      restartForm: () => 'web-foreground',
-      runSelfUpdate: async () => ({ ok: true, step: 'restart', transaction: { phase: 'restart-pending' } }),
-    },
-  });
-  try {
-    const accepted = await stable(() => request(h.route, '/m/api/plugin-update', { method: 'POST', body: { opId: 'self-update-restart' } }));
-    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-    assert.equal(jobs.length, 1);
-    // 交接完成后锁记录标记为 supervisor scope，仍持有。
-    const held = readMutationLock({ profileDir });
-    assert.ok(held, '重启通道必须持续持锁到监督器收尾');
-    assert.equal(held.lock.scope, 'self-update-supervisor');
-    assert.equal(held.lock.opId, accepted.body.opId);
-    // worker 返回 ok（事务仍是 restart-pending）→ 释放锁必须被拒绝（监督器仍拥有事务）。
-    await jobs[0]();
-    assert.ok(readMutationLock({ profileDir }), 'restart-pending 未终态时不得释放锁');
-    const conflict = await request(h.route, '/m/api/plugin-inventory/uninstall', { method: 'POST', body: { name: 'dsh-rm' } });
-    assert.equal(conflict.status, 409);
-    assert.equal(conflict.body.operation.action, 'update');
-    assert.equal(calls.remove.length, 0);
-
-    // 模拟宿主重启 + 监督器把事务写成终态：新进程启动时必须结算遗留锁。
-    const path = pluginMutationLockPath(profileDir);
-    const raw = JSON.parse(readFileSync(path, 'utf8'));
-    raw.hostPid = 777_777; raw.hostStart = '99';
-    writeFileSync(path, JSON.stringify(raw));
-    writeTransaction(transactionFile(homeDir), {
-      opId: accepted.body.opId, phase: 'settled', result: { ok: true }, rolledBack: false, lease: { generation: 'fixture' },
-    });
-    const restarted = harness({ homeDir, profileDir, manager });
-    try {
-      assert.equal(readMutationLock({ profileDir }), null, '终态事务必须结算遗留锁');
-      const op = await request(restarted.route, '/m/api/plugin-inventory/uninstall', { method: 'POST', body: { name: 'dsh-rm' } });
-      assert.equal(op.status, 200);
-      assert.deepEqual(calls.remove, ['dsh-rm']);
-      await waitFor(() => readMutationLock({ profileDir }) === null, '重启后操作结束释放锁');
-    } finally { restarted.dispose(); }
-  } finally { rmSync(pluginMutationLockPath(profileDir), { force: true }); h.dispose(); }
-});
-
-test('自更新入口同样结算遗留锁：事务已终态时不会被一把已结束的锁挡住（不误报结果未知）', async () => {
-  const homeDir = tempHome('self-reconcile');
-  const profileDir = tempProfile('self-reconcile', homeDir);
-  const jobs = [];
-  const { manager } = fakeManager({ bundles: () => [] });
-  const settledOpId = 'self-update-settled';
-  mkdirSync(join(homeDir, '.dsh', 'mobile-remote'), { recursive: true });
-  writeTransaction(transactionFile(homeDir), { opId: settledOpId, phase: 'settled', result: { ok: true }, lease: { generation: 'fixture' } });
-  const h = harness({
-    homeDir, profileDir, manager,
-    config: { pluginUpdateManifest: 'npm' },
-    pluginUpdates: {
-      npmPackageView,
-      // 注入宿主管理器结论：探测是异步的，首请求可能还没 settle；不能靠环境变量
-      // DSH_PROFILE 等让测试在开发机上碰巧变绿（CI 未设置 DSH_* 时必红）。
-      hostCapabilities: { managerAvailable: true, updatable: true, state: 'ready', channel: 'host-manager', hmrAvailable: false, hmrReason: '', managerReason: '', installedVersion: '', packageName: PLUGIN_PACKAGE },
-      capabilities: () => ({ canSelfUpdate: true, updateChannel: 'host-manager' }),
-      schedule: (fn) => { jobs.push(fn); },
-      runHostUpdate: async () => ({ ok: true }),
-    },
-  });
-  try {
-    // 模拟「监督器在宿主重启之后才写入终态」：apply 启动时事务还没终态，
-    // 之后才结算；下一次自更新必须按终态结算掉这把已结束的锁。
-    const leftover = acquireMutationLock({
-      profileDir, action: 'update', name: PLUGIN_PACKAGE, opId: settledOpId,
-      scope: 'self-update-supervisor', identity: { pid: 666_667, start: '6' },
-    });
-    assert.equal(leftover.ok, true);
-    const accepted = await stable(() => request(h.route, '/m/api/plugin-update', { method: 'POST', body: { opId: 'self-update-after-settle' } }));
-    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
-    assert.equal(accepted.body.action, 'accepted');
-    assert.equal(jobs.length, 1);
-    await jobs[0]();
-    await waitFor(() => readMutationLock({ profileDir }) === null, '自更新结束释放锁');
-  } finally { h.dispose(); rmSync(pluginMutationLockPath(profileDir), { force: true }); }
-});
-
-// ── 9. 控制器提前返回/交接失败不得泄漏互斥锁（纯控制器层） ──────────────
-const CONTROLLER_DOCS = new Map([
-  ['pkg', { 'dist-tags': { latest: '2.0.0', app: '2.0.0-app' } }],
-  ['pkg@2.0.0', { version: '2.0.0', dist: { integrity: `sha512-${Buffer.from('p').toString('base64')}` },
-    optionalDependencies: { 'pkg-app': 'npm:pkg@2.0.0-app' } }],
-  ['pkg@2.0.0-app', { version: '2.0.0-app', appVersion: '2.0.0+47', dist: { integrity: `sha512-${Buffer.from('c').toString('base64')}` } }],
-]);
-
-function controllerHarness({ homeDir, profileDir, updateChannel = 'host-manager', overrides = {} }) {
-  process.env.HOME = homeDir;
-  const gate = {
-    acquire: (params) => acquireMutationLock({ ...params, profileDir }),
-    release: (grant) => releaseMutationLock(grant),
-    transfer: (grant, params) => transferMutationLock(grant, params),
-    read: () => readMutationLock({ profileDir }),
-  };
-  return createPluginUpdateController({
-    home: homeDir, configValue: 'npm', profileDir, packageName: 'pkg',
-    npmPackageView: async (spec) => CONTROLLER_DOCS.get(spec) ?? null,
-    capabilities: () => ({ canSelfUpdate: true, updateChannel }),
-    localVersion: '1.0.0', localContentSha256: '', status: {}, log: () => {},
-    schedule: () => {}, mutationGate: gate,
-    ...overrides,
-  });
-}
-
-test('控制器提前返回不泄漏锁：持久化失败/更新锁被占/交接失败都回到无锁，并可被下一次请求重试', async () => {
-  // 1) 持久化失败（宿主管理器通道）
-  {
-    const homeDir = tempHome('leak-persist');
-    const profileDir = tempProfile('leak-persist', homeDir);
-    const controller = controllerHarness({ homeDir, profileDir, overrides: { persist: () => { throw new Error('disk full'); } } });
-    const result = await stable(() => controller.submit({ opId: 'persist-fail' }));
-    assert.equal(result.status, 500, JSON.stringify(result.body));
-    assert.equal(readMutationLock({ profileDir }), null, '持久化失败不得留下互斥锁');
-  }
-  // 2) 更新事务锁被别的进程占着（宿主管理器通道）
-  {
-    const homeDir = tempHome('leak-update-lock');
-    const profileDir = tempProfile('leak-update-lock', homeDir);
-    mkdirSync(updateLockPath(homeDir), { recursive: true });
-    writeFileSync(join(updateLockPath(homeDir), 'holder.json'), JSON.stringify({ opId: 'other', pid: process.pid, generation: 'x' }));
-    const controller = controllerHarness({ homeDir, profileDir });
-    const result = await stable(() => controller.submit({ opId: 'update-lock-busy' }));
-    assert.equal(result.status, 409, JSON.stringify(result.body));
-    assert.equal(readMutationLock({ profileDir }), null, '更新事务锁冲突不得留下互斥锁');
-    rmSync(updateLockPath(homeDir), { recursive: true, force: true });
-  }
-  // 3) 重启通道交接监督器失败：放弃本次升级，不留锁、不排 worker
-  {
-    const homeDir = tempHome('leak-handoff');
-    const profileDir = tempProfile('leak-handoff', homeDir);
-    const scheduled = [];
-    const gate = {
-      acquire: (params) => acquireMutationLock({ ...params, profileDir }),
-      release: (grant) => releaseMutationLock(grant),
-      transfer: () => ({ ok: false, error: MUTATION_LOCK_UNKNOWN }),
-      read: () => readMutationLock({ profileDir }),
-    };
-    const controller = createPluginUpdateController({
-      home: homeDir, configValue: 'npm', profileDir, packageName: 'pkg',
-      npmPackageView: async (spec) => CONTROLLER_DOCS.get(spec) ?? null,
-      capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-      localVersion: '1.0.0', localContentSha256: '', status: {}, log: () => {},
-      schedule: (fn) => { scheduled.push(fn); }, mutationGate: gate,
-    });
-    const result = await stable(() => controller.submit({ opId: 'handoff-fail' }));
-    assert.equal(result.status, 503, JSON.stringify(result.body));
-    assert.equal(result.body.error, 'lock-handoff-failed');
-    assert.equal(scheduled.length, 0, '交接失败不得启动没有互斥锁的写事务');
-    assert.equal(readMutationLock({ profileDir }), null, '交接失败不得留下互斥锁');
-    const tx = readTransaction(transactionFile(homeDir));
-    assert.ok(tx, '交接失败必须留下可核对的事务记录');
-    assert.ok(!['settled', 'rolled-back'].includes(tx.phase), '交接失败不得被表述为成功或已回滚');
-    const holder = readLock(updateLockPath(homeDir));
-    if (holder) releaseLock(updateLockPath(homeDir), holder, { stateFile: transactionFile(homeDir) });
-  }
-});
-
-test('自更新 admission 三类错误语义不混：busy 409 / unknown 409+recovery / 锁不可读 503 且不排 worker', async () => {
-  // 1) busy：锁属于当前宿主进程，确有操作在进行
-  {
-    const homeDir = tempHome('self-busy');
-    const profileDir = tempProfile('self-busy', homeDir);
-    const scheduled = [];
-    const held = acquireMutationLock({ profileDir, action: 'install', name: 'plugin-a', opId: 'mgmt-busy' });
-    assert.equal(held.ok, true);
-    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
-    const result = await stable(() => controller.submit({ opId: 'self-busy' }));
-    assert.equal(result.status, 409, JSON.stringify(result.body));
-    assert.equal(result.body.error, MUTATION_LOCK_BUSY);
-    assert.equal(result.body.operation.opId, 'mgmt-busy');
-    assert.equal(result.body.operation.action, 'install');
-    assert.equal(result.body.recovery, null);
-    assert.equal(scheduled.length, 0, 'busy 时不得排 worker');
-    assert.equal(releaseMutationLock(held).ok, true);
-  }
-  // 2) unknown：另一宿主进程遗留的记录，结果未知 + 人工恢复步骤
-  {
-    const homeDir = tempHome('self-unknown');
-    const profileDir = tempProfile('self-unknown', homeDir);
-    const scheduled = [];
-    const foreign = acquireMutationLock({
-      profileDir, action: 'update', name: 'self', opId: 'old-host',
-      identity: { pid: 991_001, start: '3' },
-    });
-    assert.equal(foreign.ok, true);
-    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
-    const result = await stable(() => controller.submit({ opId: 'self-unknown' }));
-    assert.equal(result.status, 409, JSON.stringify(result.body));
-    assert.equal(result.body.error, MUTATION_LOCK_UNKNOWN);
-    assert.equal(result.body.operation.state, 'unknown-after-restart');
-    assert.equal(result.body.operation.sameHost, false);
-    assert.equal(result.body.recovery.state, 'manual-verification-required');
-    assert.equal(result.body.recovery.automaticRecovery, false);
-    assert.equal(scheduled.length, 0, 'unknown 时不得排 worker');
-    rmSync(pluginMutationLockPath(profileDir), { force: true });
-  }
-  // 3) 不可读/不可发布：503，不声称有操作、不排 worker
-  {
-    const homeDir = tempHome('self-unreadable');
-    const profileDir = tempProfile('self-unreadable', homeDir);
-    const scheduled = [];
-    writeFileSync(pluginMutationLockPath(profileDir), '');
-    const controller = controllerHarness({ homeDir, profileDir, overrides: { schedule: (fn) => { scheduled.push(fn); } } });
-    const result = await stable(() => controller.submit({ opId: 'self-unreadable' }));
-    assert.equal(result.status, 503, JSON.stringify(result.body));
-    assert.equal(result.body.error, 'plugin-mutation-lock-unavailable');
-    assert.equal(result.body.operation ?? null, null);
-    assert.equal(result.body.lock ?? null, null);
-    assert.equal(result.body.recovery ?? null, null);
-    assert.doesNotMatch(result.body.message ?? '', /已有插件/);
-    assert.equal(scheduled.length, 0, '锁不可读不得排 worker');
-    rmSync(pluginMutationLockPath(profileDir), { force: true });
   }
 });
 

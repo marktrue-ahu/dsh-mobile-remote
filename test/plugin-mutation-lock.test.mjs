@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, reconcileMutationLock,
-  releaseFinishedMutationLock, releaseMutationLock, transferMutationLock,
+  releaseFinishedMutationLock, releaseMutationLock,
 } from '../lib/plugins/plugin-mutation-lock.js';
 
 let testHome;
@@ -65,12 +65,14 @@ test('错误 lease 不能被释放：锁记录被替换后结果视为未知', a
   assert.equal(releaseMutationLock(first).ok, true);
 });
 
-test('转交监督器后锁保留且查询给出人工恢复流程；不凭 PID 自动解锁', async () => {
+test('旧版监督器 scope 遗留锁保持 running；不凭 PID 自动解锁', async () => {
   const dir = await profile('supervisor');
-  const grant = acquireMutationLock({ profileDir: dir, action: 'update', name: '@marktrue/dsh-mobile-remote', opId: 'sup-1' });
-  const transferred = transferMutationLock(grant, { opId: 'sup-1' });
-  assert.equal(transferred.ok, true);
-  assert.equal(transferred.record.scope, 'self-update-supervisor');
+  const grant = acquireMutationLock({
+    profileDir: dir, action: 'update', name: '@marktrue/dsh-mobile-remote', opId: 'sup-1',
+    scope: 'self-update-supervisor',
+  });
+  assert.equal(grant.ok, true);
+  assert.equal(grant.record.scope, 'self-update-supervisor');
   const view = inspectMutationLock({ profileDir: dir });
   assert.equal(view.lock.lock.state, 'running');
   assert.equal(view.recovery, null);
@@ -190,56 +192,6 @@ test('进程重启遗留锁：写入 fail-closed 未知，查询给出人工核�
     assert.equal(view.body.ok, true);
     assert.equal(view.body.lock.lock.opId, 'restart-op');
   } finally { h.clean(); releaseMutationLock(grant); }
-});
-
-test('手机自身升级与管理操作共用同一把锁：管理进行中时 submit 稳定 409 且不启动 worker', async () => {
-  const { createPluginUpdateController } = await import('../lib/update/plugin-update-controller.js');
-  const dir = await profile('self-update-cross');
-  const grant = acquireMutationLock({ profileDir: dir, action: 'install', name: 'plugin-a', opId: 'mgmt-1' });
-  let scheduled = 0;
-  const controller = createPluginUpdateController({
-    home: dir,
-    configValue: 'npm',
-    profileDir: dir,
-    packageName: 'pkg',
-    capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-    localVersion: '1.0.0',
-    localContentSha256: '',
-    status: {},
-    log: () => {},
-    schedule: () => { scheduled += 1; },
-    mutationGate: {
-      acquire: params => acquireMutationLock({ ...params, profileDir: dir }),
-      release: g => releaseMutationLock(g),
-      transfer: (g, p) => transferMutationLock(g, p),
-      read: () => readMutationLock({ profileDir: dir }),
-    },
-  });
-  const packageView = async spec => spec === 'pkg'
-    ? { 'dist-tags': { latest: '3.2.5', app: '3.2.5-app' } }
-    : spec === 'pkg@3.2.5'
-      ? { version: '3.2.5', optionalDependencies: { 'pkg-app': 'npm:pkg@3.2.5-app' }, dist: { integrity: 'sha512-' + Buffer.from('p').toString('base64') } }
-      : { version: '3.2.5-app', appVersion: '3.2.5+47', dist: { integrity: 'sha512-' + Buffer.from('c').toString('base64') } };
-  controller.npmPackageView = packageView;
-  // 直接以 npmPackageView 夹具重建 controller，确保 submit 的完整检查链真实执行。
-  const actual = createPluginUpdateController({
-    home: dir, configValue: 'npm', profileDir: dir, packageName: 'pkg', npmPackageView: packageView,
-    capabilities: () => ({ canSelfUpdate: true, updateChannel: 'restart' }),
-    localVersion: '3.2.4', localContentSha256: '', status: {}, log: () => {},
-    schedule: () => { scheduled += 1; },
-    mutationGate: {
-      acquire: params => acquireMutationLock({ ...params, profileDir: dir }),
-      release: g => releaseMutationLock(g),
-      transfer: (g, p) => transferMutationLock(g, p),
-      read: () => readMutationLock({ profileDir: dir }),
-    },
-  });
-  const result = await actual.submit({});
-  assert.equal(result.status, 409);
-  assert.equal(result.body.error, MUTATION_LOCK_BUSY);
-  assert.equal(result.body.lock.opId, 'mgmt-1');
-  assert.equal(scheduled, 0);
-  assert.equal(releaseMutationLock(grant).ok, true);
 });
 
 test('跨进程遗留锁必须报 result-unknown 且不能盲解', async () => {

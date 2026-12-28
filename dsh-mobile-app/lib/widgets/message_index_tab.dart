@@ -102,11 +102,11 @@ class _MessageIndexTabState extends State<MessageIndexTab>
         _FilterBar(selected: _filter, onSelected: _setFilter),
         Expanded(
           child: unsupported
-              ? const _EmptyState(
+              ? _EmptyState(
                   key: ValueKey<String>('message-index-unsupported'),
                   icon: Icons.forum_outlined,
-                  title: '当前电脑端不支持消息索引',
-                  subtitle: '升级电脑端后，可在这里查看当前会话的消息并跳回对话。',
+                  title: L10n.t('当前电脑端不支持消息索引', 'This desktop does not support the message index'),
+                  subtitle: L10n.t('请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试；更新后可在这里查看当前会话的消息并跳回对话。', 'Update dsh-mobile-remote on the desktop DSH Plugins page, then retry; you can then view this session\'s messages here and jump back to chat.'),
                 )
               : _loading && _snapshot == null
               ? const Center(

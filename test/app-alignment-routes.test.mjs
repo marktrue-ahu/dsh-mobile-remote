@@ -49,8 +49,6 @@ function config(over = {}) {
 		sessionTtlMs: 60_000,
 		rechargeUrl: "",
 		updateDir: "",
-		// 默认关掉更新检查：这些用例只关心契约，不应产生任何出网行为
-		pluginUpdateManifest: "off",
 		maxConnections: 16,
 		pushUrls: [],
 		pushCooldownMs: 60_000,
@@ -109,19 +107,27 @@ function apiRouteOf(routes) {
 	return routes.find((route) => route.kind === "prefix" && route.path === "/m/api");
 }
 
-function request(route, { url, headers = {}, method = "GET" }) {
+function request(route, { url, headers = {}, method = "GET", rawBody }) {
+	const listeners = new Map();
 	const req = {
 		method,
 		url,
 		headers: { host: "127.0.0.1:3080", "x-mobile-token": AUTH_TOKEN, ...headers },
 		socket: { remoteAddress: "127.0.0.1" },
-		on() {
+		on(event, handler) {
+			listeners.set(event, handler);
 			return this;
 		},
 	};
 	const res = new MockResponse();
 	const finished = once(res, "finish");
 	route.handler(req, res);
+	if (rawBody !== undefined) {
+		setImmediate(() => {
+			listeners.get("data")?.(Buffer.from(rawBody));
+			listeners.get("end")?.();
+		});
+	}
 	return finished.then(() => ({
 		status: res.statusCode,
 		json: () => JSON.parse(res.body().toString("utf8")),
@@ -231,76 +237,95 @@ test("diagnostics：checks.appAlignment 是 PC 端的失配提示入口", async 
 	});
 });
 
-test("bootstrap：下发插件自更新状态（初始为未检查），并在 diagnostics 可见", async () => {
+test("#272 bootstrap/diagnostics：pluginUpdate 固定只读标记，updateTarget 恒 null", async () => {
 	await withHarness(async ({ api }) => {
 		const boot = (await request(api, { url: "/m/api/bootstrap" })).json();
-		assert.equal(typeof boot.pluginUpdate, "object");
-		assert.equal(boot.pluginUpdate.state, "unknown");
-		assert.equal(boot.pluginUpdate.reason, "not-checked");
-
+		assert.deepEqual(boot.pluginUpdate, {
+			state: "disabled",
+			reason: "plugin-update-removed",
+			canSelfUpdate: false,
+		});
+		assert.equal(boot.updateTarget, null);
 		const diag = (await request(api, { url: "/m/api/diagnostics" })).json();
-		assert.equal(diag.checks.pluginUpdate.state, "unknown");
+		assert.deepEqual(diag.checks.pluginUpdate, {
+			state: "disabled",
+			reason: "plugin-update-removed",
+			canSelfUpdate: false,
+		});
+		assert.equal(diag.checks.updateTarget, "none");
+		assert.equal(diag.updateTarget, null);
 	});
 });
 
-test("POST /plugin-update：GET 不接受（只允许明确触发）", async () => {
+test("#272 自更新路由兼容：GET/POST check、prepare、log、POST 均按方法返回 410", async () => {
 	await withHarness(async ({ api }) => {
-		const r = await request(api, { url: "/m/api/plugin-update" });
-		assert.equal(r.status, 405);
+		const cases = [
+			{ url: "/m/api/plugin-update/check", method: "GET" },
+			{ url: "/m/api/plugin-update/check", method: "POST" },
+			{ url: "/m/api/plugin-update/check?checkId=old-check", method: "GET" },
+			{ url: "/m/api/plugin-update/prepare", method: "POST" },
+			{ url: "/m/api/plugin-update/log?opId=op-1&afterSeq=0", method: "GET" },
+			{ url: "/m/api/plugin-update", method: "POST" },
+		];
+		for (const c of cases) {
+			const r = await request(api, c);
+			assert.equal(r.status, 410, `${c.method} ${c.url}`);
+			assert.equal(r.json().error, "plugin-update-removed");
+			assert.equal(typeof r.json().detail, "string");
+		}
 	});
 });
 
-test("POST /plugin-update：来源关闭 → 503；来源非法 → 400（fail-closed，不动本机）", async () => {
+test("#272 自更新路由：未认证仍 401；非法方法仍 405", async () => {
 	await withHarness(async ({ api }) => {
-		const off = await request(api, { url: "/m/api/plugin-update", method: "POST" });
-		assert.equal(off.status, 503);
-		assert.equal(off.json().error, "update-source-off");
-	}, { pluginUpdateManifest: "off" });
-
-	await withHarness(async ({ api }) => {
-		const invalid = await request(api, { url: "/m/api/plugin-update", method: "POST" });
-		assert.equal(invalid.status, 400);
-		assert.equal(invalid.json().error, "update-source-invalid");
-	}, { pluginUpdateManifest: "http://insecure.host/m.json" });
+		const unauth = await request(api, { url: "/m/api/plugin-update/check", headers: { "x-mobile-token": "" } });
+		assert.equal(unauth.status, 401);
+		assert.equal(unauth.json().error, "auth-required");
+		const wrongMethod = await request(api, { url: "/m/api/plugin-update", method: "GET" });
+		assert.equal(wrongMethod.status, 405);
+		const wrongMethodLog = await request(api, { url: "/m/api/plugin-update/log", method: "POST" });
+		assert.equal(wrongMethodLog.status, 405);
+	});
 });
 
-test("POST /plugin-update：拿不到 profile 目录 → 409，绝不动文件（R3）", async () => {
-	// 测试树的祖先里没有声明本插件依赖的 package.json，因此 profile 解析为空——
-	// 这正是"不确定就先拒绝"的路径（比盲目改文件安全）。
+test("#272 自更新路由 410 不写事务/锁/文件（读 body 前即返回）", async () => {
 	await withHarness(async ({ api }) => {
 		const r = await request(api, { url: "/m/api/plugin-update", method: "POST" });
-		assert.equal(r.status, 409);
-		assert.equal(r.json().error, "profile-not-found");
-	}, { pluginUpdateManifest: "https://my.host/update/manifest.json" }, { pluginUpdates: { profileDir: "" } });
+		assert.equal(r.status, 410);
+		const { existsSync } = await import("node:fs");
+		assert.equal(existsSync(join(testHome, ".dsh", "mobile-remote", "plugin-update-transaction.json")), false);
+		assert.equal(existsSync(join(testHome, ".dsh", "mobile-remote", "plugin-update.lock.d")), false);
+	});
 });
 
-test("POST /plugin-update：本机形态不支持自重启 → 409（在做任何改动之前就拒绝）", async () => {
-	// 形态判定读进程环境（本仓库的测试就跑在 systemd 服务里），所以这里显式清掉相关变量，
-	// 让它稳定落到 unsupported；同时给一个真实的 profile 目录，好走到能力判定这一步。
-	const saved = {
-		INVOCATION_ID: process.env.INVOCATION_ID,
-		DSH_PROFILE: process.env.DSH_PROFILE,
-		DSH_WEB_FOREGROUND: process.env.DSH_WEB_FOREGROUND,
-	};
-	delete process.env.INVOCATION_ID;
-	delete process.env.DSH_PROFILE;
-	delete process.env.DSH_WEB_FOREGROUND;
-	const dir = await mkdtemp(join(tmpdir(), "plugin-profile-"));
-	try {
-		await writeFile(join(dir, "package.json"), JSON.stringify({
-			name: "web-profile",
-			dependencies: { "dsh-mobile-remote": "file:/somewhere" },
-		}));
-		await withHarness(async ({ api }) => {
-			const r = await request(api, { url: "/m/api/plugin-update", method: "POST" });
-			assert.equal(r.status, 409);
-			assert.equal(r.json().error, "restart-unsupported");
-		}, { pluginUpdateManifest: "https://my.host/update/manifest.json", updateProfileDir: dir });
-	} finally {
-		for (const [k, v] of Object.entries(saved)) {
-			if (v === undefined) delete process.env[k];
-			else process.env[k] = v;
+test("#272 自更新路由收到畸形/非 JSON body 仍 410，不进入 400 解析", async () => {
+	await withHarness(async ({ api }) => {
+		for (const url of [
+			"/m/api/plugin-update/check",
+			"/m/api/plugin-update/prepare",
+			"/m/api/plugin-update",
+		]) {
+			const r = await request(api, { url, method: "POST", rawBody: "{not-json" });
+			assert.equal(r.status, 410, `${url} malformed body`);
+			assert.equal(r.json().error, "plugin-update-removed");
 		}
-		await rm(dir, { recursive: true, force: true });
+	});
+});
+
+test("#272 bootstrap 不再触发插件自更新检查（无出网）", async () => {
+	const originalFetch = globalThis.fetch;
+	let fetches = 0;
+	globalThis.fetch = async () => {
+		fetches += 1;
+		throw new Error("bootstrap/diagnostics must not fetch plugin updates");
+	};
+	try {
+		await withHarness(async ({ api }) => {
+			assert.equal((await request(api, { url: "/m/api/bootstrap" })).status, 200);
+			assert.equal((await request(api, { url: "/m/api/diagnostics" })).status, 200);
+			assert.equal(fetches, 0, "bootstrap/diagnostics 不得访问网络/更新检查");
+		});
+	} finally {
+		globalThis.fetch = originalFetch;
 	}
 });

@@ -526,7 +526,10 @@ String _dshErrorHint(String kind) => switch (kind) {
       'timeout' => L10n.t('电脑端响应超时，请稍后重试', 'The computer timed out; try again later'),
       'forbidden' => L10n.t('请确认电脑端允许当前连接查看，或重新扫码连接', 'Check that this connection is allowed to view it, or reconnect from the QR code'),
       'auth' => L10n.t('请在电脑端重新获取二维码后扫码连接', 'Scan a fresh QR code from the computer to reconnect'),
-      'unsupported' => L10n.t('请升级电脑端插件或 DSH 后再试', 'Update the desktop plugin or DSH and try again'),
+      'unsupported' => L10n.t(
+        '请在电脑端 DSH 插件页更新 dsh-mobile-remote（或升级 DSH）后再试',
+        'Update dsh-mobile-remote on the desktop DSH Plugins page (or upgrade DSH), then try again',
+      ),
       'preset-not-found' => L10n.t('该预设可能已在电脑端删除，请返回预设列表刷新', 'The preset may have been removed on the computer; go back and refresh the list'),
       'rate' => L10n.t('稍后再试', 'Try again later'),
       'server' => L10n.t('电脑端处理失败，请稍后重试', 'The computer failed; try again later'),
@@ -7021,7 +7024,10 @@ class _AgentPresetsSectionState extends State<_AgentPresetsSection> {
               key: const ValueKey('dsh-agent-unavailable'),
               icon: Icons.smart_toy_outlined,
               title: L10n.t('当前电脑不支持查看 Agent 预设', 'This computer does not support viewing Agent presets'),
-              hint: L10n.t('电脑端可能未提供预设清单；请升级电脑端插件或 DSH。', 'The desktop may not expose a preset roster; update the desktop plugin or DSH.'),
+              hint: L10n.t(
+                '电脑端可能未提供预设清单；请在电脑端 DSH 插件页更新 dsh-mobile-remote 或升级 DSH。',
+                'The desktop may not expose a preset roster; update dsh-mobile-remote on the desktop DSH Plugins page or upgrade DSH.',
+              ),
             ),
           ] else if (rows.isEmpty) ...[
             const SizedBox(height: 24),

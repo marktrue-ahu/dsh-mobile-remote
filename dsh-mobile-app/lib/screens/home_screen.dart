@@ -308,7 +308,7 @@ class _HomeScreenState extends State<HomeScreen>
             onDismiss: () => store.clearUpdateCandidate(),
           ),
         // 两端版本不一致：温和提示、不阻断（ADR 0019：版本号只决定提示文案）。
-        // App 落后 → 引导去看更新；插件落后 → 说明要去电脑上更新插件。
+        // App 落后 → 引导去看更新；插件落后 → 引导到电脑端 DSH 插件页。
         if (store.alignmentVisible)
           _AlignmentBanner(
             alignment: store.alignment,
@@ -612,8 +612,8 @@ class _AlignmentBanner extends StatelessWidget {
     final pluginBehind = alignment.state == AlignmentState.pluginOutdated;
     final text = pluginBehind
         ? L10n.t(
-            '电脑端插件 v${alignment.pluginVersion} 落后于 App v${alignment.appVersion}：请在电脑上更新插件并重启',
-            'Desktop plugin v${alignment.pluginVersion} is behind App v${alignment.appVersion} — update the plugin on your computer',
+            '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+            'Update dsh-mobile-remote on the desktop DSH Plugins page, then retry',
           )
         : L10n.t(
             '电脑端插件 v${alignment.pluginVersion} 比 App v${alignment.appVersion} 新：请把 App 更新到同版本',
@@ -640,8 +640,9 @@ class _AlignmentBanner extends StatelessWidget {
               child: Text(
                 text,
                 style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: ink2),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
+                // 插件落后的行动指引较长：320dp + 2.0x 下不得截断；App 侧短文案保留 2 行。
+                maxLines: pluginBehind ? null : 2,
+                overflow: pluginBehind ? TextOverflow.visible : TextOverflow.ellipsis,
               ),
             ),
             if (!pluginBehind && onUpdateApp != null)

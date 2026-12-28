@@ -2,6 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -212,6 +213,43 @@ test("升级成功/需重启：宿主事务结果透传，不需手工 npm", asy
 		assert.deepEqual({ name: received.name, version: received.version }, { name: "dsh-up", version: "1.1.0" });
 		assert.equal(typeof received.options.requestId, "string");
 		assert.equal("spec" in received.options, false, "registry 升级不接受 App 传 Git spec");
+  } finally { h.clean(); }
+});
+
+test("#272 当前连接插件不可在手机升级：清单 canUpdate:false，POST 更新 409 且不取锁/不调用宿主", async () => {
+	let updateCalls = 0;
+	const currentName = "@marktrue/dsh-mobile-remote";
+	const h = await inventory({
+		async listBundles() {
+			return [
+				bundle(currentName, { version: "3.3.0", update: "registry" }),
+				bundle("dsh-other", { version: "1.0.0", update: "registry" }),
+				bundle("dsh-git", { version: "1.0.0", update: "git" }),
+			];
+		},
+		async updateBundle() {
+			updateCalls += 1;
+			throw new Error("current plugin update must not reach the host manager");
+		},
+	});
+	try {
+		const inventoryBody = (await call(h.route, "/m/api/plugin-inventory")).body;
+		const current = inventoryBody.plugins.find((p) => p.packageName === currentName);
+		assert.equal(current.current, true);
+		assert.equal(current.updateKind, "registry", "updateKind 仍如实反映宿主能力");
+		assert.equal(current.management.canUpdate, false, "当前连接插件对手机只读");
+		const other = inventoryBody.plugins.find((p) => p.packageName === "dsh-other");
+		assert.equal(other.management.canUpdate, true);
+		assert.equal(inventoryBody.plugins.find((p) => p.packageName === "dsh-git").management.canUpdate, false);
+
+		const blocked = await call(h.route, "/m/api/plugin-inventory/update", {
+			method: "POST",
+			body: { name: currentName, version: "3.4.0" },
+		});
+		assert.equal(blocked.status, 409);
+		assert.deepEqual(blocked.body, { ok: false, error: "current-plugin-update-desktop-required" });
+		assert.equal(updateCalls, 0, "409 必须在调用宿主 updateBundle 之前返回");
+		assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, "409 不得创建共享 mutation lock");
 	} finally { h.clean(); }
 });
 

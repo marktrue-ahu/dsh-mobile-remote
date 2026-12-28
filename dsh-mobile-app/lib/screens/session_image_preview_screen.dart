@@ -469,8 +469,8 @@ class _SessionImagePreviewScreenState extends State<SessionImagePreviewScreen> {
       'Images must stay inside this session workspace',
     ),
     ImagePreviewErrorKind.verificationUnavailable => L10n.t(
-      '请更新电脑端插件后重试',
-      'Update the host plugin and retry',
+      '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+      'Update dsh-mobile-remote on the desktop DSH Plugins page, then retry',
     ),
     ImagePreviewErrorKind.unknown => L10n.t(
       '可点重试；仍失败可下载原图',

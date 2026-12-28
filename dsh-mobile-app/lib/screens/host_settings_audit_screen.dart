@@ -54,8 +54,14 @@ String _auditErrorHint(String kind) => switch (kind) {
   'denied' => L10n.t('请检查电脑端插件状态后重试', 'Check the plugin on the computer and retry'),
   'rate' => L10n.t('请稍后重试', 'Try again later'),
   'offline' => L10n.t('请检查连接后重试', 'Check the connection and retry'),
-  'invalid' => L10n.t('请升级电脑端插件或稍后重试', 'Update the plugin on the computer or retry later'),
-  'unsupported' => L10n.t('请升级电脑端插件后重试', 'Update the plugin on the computer and retry'),
+  'invalid' => L10n.t(
+    '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试，或稍后再试',
+    'Update dsh-mobile-remote on the desktop DSH Plugins page and retry, or try again later',
+  ),
+  'unsupported' => L10n.t(
+    '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+    'Update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+  ),
   'unavailable' => L10n.t('电脑端审计存储不可用，请检查电脑端后重试', 'Audit storage is unavailable on the computer; check it and retry'),
   _ => L10n.t('请稍后重试', 'Try again later'),
 };

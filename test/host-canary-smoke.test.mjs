@@ -660,7 +660,7 @@ test('installed host identity and complete plugin tree must match', async t => {
 test('profile uses shipped bundles and explicitly safe mobile settings', () => {
   const {manifest,patch} = profileFiles('test-token');
   assert.deepEqual(manifest.dsh.profile.bundles,['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']);
-  assert.deepEqual(patch[0].insert[0], {id:'mobile-remote',name:'@marktrue/dsh-mobile-remote',config:{path:'/m',authToken:'test-token',pluginUpdateManifest:'off',lanBridge:{enabled:false},pushUrls:[]}});
+  assert.deepEqual(patch[0].insert[0], {id:'mobile-remote',name:'@marktrue/dsh-mobile-remote',config:{path:'/m',authToken:'test-token',lanBridge:{enabled:false},pushUrls:[]}});
 });
 
 test('install worker materializes the plugin into the persistent profile tree', () => {

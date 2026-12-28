@@ -554,7 +554,7 @@ export function hostedDockerAdapter({runnerEnv,uid,gid,signal,invoke}) {
 export function profileFiles(token) {
   return {
     manifest: {name:'dsh-canary-profile',private:true,dsh:{profile:{bundles:['@deepseek-ai/dsh-base','@deepseek-ai/dsh-web-app']}}},
-    patch: [{insert:[{id:'mobile-remote',name:'@marktrue/dsh-mobile-remote',config:{path:'/m',authToken:token,pluginUpdateManifest:'off',lanBridge:{enabled:false},pushUrls:[]}}]}],
+    patch: [{insert:[{id:'mobile-remote',name:'@marktrue/dsh-mobile-remote',config:{path:'/m',authToken:token,lanBridge:{enabled:false},pushUrls:[]}}]}],
   };
 }
 const ownedRoots = new Set();

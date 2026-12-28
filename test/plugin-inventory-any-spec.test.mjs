@@ -14,6 +14,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +62,7 @@ const CONFIG = {
   warmUpOnStart: false, pushUrls: [], pushCooldownMs: 1, doneGraceMs: 1, pushContent: "minimal",
   rateLimit: {}, lanBridge: { enabled: false, port: 3080, host: "127.0.0.1" }, approvalMode: "mobile",
 };
+const CURRENT_PLUGIN = "@marktrue/dsh-mobile-remote";
 
 class FakeResponse extends EventEmitter {
   constructor() { super(); this.headersSent = false; this.chunks = []; }
@@ -105,7 +107,7 @@ async function createHarness({ pluginManager, pluginInventory } = {}) {
     inject() {},
   };
   const dispose = apply(ctx, CONFIG);
-  return { route: routes.find((r) => r.path === "/m/api").handler, clean() { dispose?.(); } };
+  return { route: routes.find((r) => r.path === "/m/api").handler, profileDir, clean() { dispose?.(); } };
 }
 
 async function call(route, url, { method = "GET", body } = {}) {
@@ -277,6 +279,24 @@ test("inspect：四种拒绝原因都有稳定 problem（App 据此出文案）"
   }
 });
 
+test("#272 inspect：真实宿主 already-installed 拒绝当前插件 → 409，不落到通用 refused 200", async () => {
+  const h = await inspectingHarness({
+    inspect: () => ({
+      status: "refused",
+      problem: "already-installed",
+      reason: `${CURRENT_PLUGIN} is already installed`,
+    }),
+  });
+  try {
+    const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/inspect", {
+      method: "POST", body: { spec: `${CURRENT_PLUGIN}@3.5.0` },
+    });
+    assert.equal(status, 409);
+    assert.deepEqual(body, { ok: false, error: "current-plugin-update-desktop-required" });
+    assert.equal(raw.includes(CURRENT_PLUGIN), false, "409 不回显 spec/包名");
+  } finally { h.clean(); }
+});
+
 test("inspect：旧宿主无 inspect() → 200 + supported:false（不是 404/500）", async () => {
   const legacy = await createHarness({
     pluginManager: { async listBundles() { return []; } },
@@ -433,6 +453,70 @@ test("install{spec}：预校验拒绝时在开装前拒掉，且不回显 spec",
     assert.equal(body.problem, "not-a-bundle");
     assert.equal(raw.includes("/home/mark/notabundle"), false);
     assert.equal(h.seen.installs.length, 0, "预校验拒绝后不得调用 installBundle");
+  } finally { h.clean(); }
+});
+
+test("install{spec}：inspect 可靠解析出当前插件名 → 409；解析不到名称时不臆造拦截", async () => {
+  const current = "@marktrue/dsh-mobile-remote";
+  const h = await inspectingHarness({
+    inspect: () => ({ status: "accepted", kind: "registry", name: current, version: "3.4.0", bundle: true }),
+  });
+  try {
+    const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { spec: `${current}@3.4.0` },
+    });
+    assert.equal(status, 409);
+    assert.deepEqual(body, { ok: false, error: "current-plugin-update-desktop-required" });
+    assert.equal(h.seen.installs.length, 0, "可靠解析出当前插件时不得调用 installBundle");
+  } finally { h.clean(); }
+
+  // git/tarball 形态宿主 inspect 可能没有 name（真实解析器即如此）：不猜名称、不阻断其它插件，
+  // 该残余风险由 docs/09 §2.8 记录。
+  const unresolved = await inspectingHarness({
+    inspect: () => ({ status: "accepted", kind: "git", host: "github.com" }),
+  });
+  try {
+    const { status, body } = await call(unresolved.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { spec: "github:user/dsh-plugin" },
+    });
+    assert.equal(status, 200);
+    const op = await waitOp(unresolved.route, body.operation.opId);
+    assert.equal(op.status, "succeeded");
+    assert.equal(unresolved.seen.installs.length, 1);
+  } finally { unresolved.clean(); }
+});
+
+test("#272 install{spec}：真实宿主先以 already-installed 拒绝当前插件 → 409，零 installBundle/零锁", async () => {
+  const h = await inspectingHarness({
+    inspect: () => ({
+      status: "refused",
+      problem: "already-installed",
+      reason: `${CURRENT_PLUGIN} is already installed`,
+    }),
+  });
+  try {
+    const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { spec: `${CURRENT_PLUGIN}@3.5.0` },
+    });
+    assert.equal(status, 409);
+    assert.deepEqual(body, { ok: false, error: "current-plugin-update-desktop-required" });
+    assert.equal(h.seen.installs.length, 0, "当前插件不得调用 installBundle");
+    assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, "409 不得创建共享 mutation lock");
+    assert.equal(raw.includes(CURRENT_PLUGIN), false, "409 不回显 spec/包名");
+  } finally { h.clean(); }
+});
+
+test("#272 install{name}：当前连接插件 → 409，零 installBundle/零锁", async () => {
+  const h = await inspectingHarness();
+  try {
+    const { status, body, raw } = await call(h.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { name: CURRENT_PLUGIN },
+    });
+    assert.equal(status, 409);
+    assert.deepEqual(body, { ok: false, error: "current-plugin-update-desktop-required" });
+    assert.equal(h.seen.installs.length, 0, "当前插件不得调用 installBundle");
+    assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, "409 不得创建共享 mutation lock");
+    assert.equal(raw.includes(CURRENT_PLUGIN), false, "409 不回显包名");
   } finally { h.clean(); }
 });
 

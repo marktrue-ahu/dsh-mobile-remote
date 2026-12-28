@@ -3,6 +3,8 @@
 // 下载、校验、签名、安装等有副作用的步骤在调用方（updater / UI）完成。
 import 'package:flutter/foundation.dart';
 
+import 'l10n.dart';
+
 /// 版本号：`major.minor.patch` + 可选 `+build`。
 @immutable
 class AppVersion {
@@ -233,7 +235,7 @@ ReleaseSnapshot? normalizedReleaseFromManifest(Map<String, dynamic> manifest, {
     'app': artifact(manifest['app'], appUrl), 'plugin': artifact(manifest['plugin'], pluginUrl)});
 }
 
-/// 宿主下发的**发布定位**（bootstrap 的 `currentRelease` / `updateTarget`，§5.3）。
+/// 宿主下发的**发布定位**（bootstrap 的 `currentRelease`，§5.3；旧 `updateTarget` 键保留恒 null，不再消费）。
 ///
 /// App 只消费宿主给出的完整快照与固定地址：`release.app.url` / `release.plugin.url`
 /// 都必须是手机可达的宿主地址；固定目标的下载 query 由宿主拼好，App 不自行构造。
@@ -260,19 +262,17 @@ class ReleasePointer {
 
 /// **当前发布**的健康确认（bootstrap 的 `currentReleaseHealth`，§5.3）。
 ///
-/// “健康”不是文件指针或哈希相同的别名：既不可是在飞/回滚事务，也要以本实例实际
-/// 运行内容为准。缺失（旧宿主）时 App 按“运行内容 + 无矛盾事务”兜底判定。
+/// “健康”不是文件指针或哈希相同的别名：以本实例实际运行内容为准。
+/// 缺失（旧宿主）时 App 按“运行内容与激活发布匹配”兜底判定。
 @immutable
 class ReleaseHealth {
   const ReleaseHealth({
     required this.state,
     this.runningContentSha256 = '',
     this.instanceId = '',
-    this.transactionOpId = '',
-    this.transactionGeneration = 0,
   });
 
-  /// `confirmed` / `waiting` / `failed`；空串表示宿主未给出该字段。
+  /// `confirmed` / `waiting`；空串表示宿主未给出该字段。
   final String state;
 
   /// 本实例**实际运行**的插件内容标识（不是磁盘字节）。
@@ -281,38 +281,17 @@ class ReleaseHealth {
   /// 服务实例身份：换实例后旧健康结论不能冒充新的。
   final String instanceId;
 
-  /// 关联事务身份与代际（在飞/回滚矛盾判据）。
-  final String transactionOpId;
-  final int transactionGeneration;
-
   bool get confirmed => state == 'confirmed';
   bool get waiting => state == 'waiting';
-  bool get failed => state == 'failed' || state == 'error';
 
   static ReleaseHealth? fromJson(Object? value) {
     if (value is! Map) return null;
     final state = ((value['state'] as String?) ?? '').toLowerCase();
     if (state.isEmpty && value['runningContentSha256'] is! String) return null;
-    final tx = value['transaction'];
-    var opId = '';
-    var generation = 0;
-    if (tx is Map) {
-      opId = (tx['opId'] as String?) ?? '';
-      final g = tx['generation'];
-      if (g is int) {
-        generation = g;
-      } else if (g is num) {
-        generation = g.toInt();
-      } else if (g is String) {
-        generation = int.tryParse(g) ?? 0;
-      }
-    }
     return ReleaseHealth(
       state: state,
       runningContentSha256: (((value['runningContentSha256'] as String?) ?? '')).toLowerCase(),
       instanceId: (value['instanceId'] as String?) ?? '',
-      transactionOpId: opId,
-      transactionGeneration: generation,
     );
   }
 }
@@ -346,11 +325,17 @@ class AppArtifactDiagnostic {
 String? fixedArtifactUrlIssue(ReleaseSnapshot release) {
   final uri = Uri.tryParse(release.app.url);
   if (uri == null || uri.host.isEmpty || !const {'http', 'https'}.contains(uri.scheme) || uri.userInfo.isNotEmpty) {
-    return '固定发布缺少可下载的绝对地址；请重新检查两端版本或升级电脑端插件';
+    return L10n.t(
+      '固定发布缺少可下载的绝对地址；请重新检查两端版本，或到电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+      'The fixed release is missing an absolute download URL. Re-check both versions, or update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+    );
   }
   final host = uri.host.toLowerCase();
   if (host == 'github.com' || host.endsWith('.github.com') || host == 'githubusercontent.com' || host.endsWith('.githubusercontent.com')) {
-    return '该固定快照仍指向外部 Release 资产地址（旧流程）；新版 App 只从电脑端固定目标下载，请重新检查两端版本或升级电脑端插件';
+    return L10n.t(
+      '该固定快照仍指向外部 Release 资产地址（旧流程）；新版 App 只从电脑端固定目标下载，请重新检查两端版本，或到电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+      'This fixed snapshot still points to an external Release asset (old flow); this app only downloads from the desktop fixed target. Re-check both versions, or update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+    );
   }
   return null;
 }

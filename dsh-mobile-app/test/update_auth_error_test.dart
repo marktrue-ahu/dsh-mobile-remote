@@ -29,7 +29,6 @@ Map<String, dynamic> releaseJson() => {
 
 Map<String, dynamic> bootstrapJson() => {
       'plugin': {'version': '3.2.0', 'contentSha256': oldHash, 'instanceId': 'inst-0'},
-      'pluginUpdate': {'state': 'unknown', 'canSelfUpdate': false, 'transaction': null},
     };
 
 void main() {
@@ -55,24 +54,6 @@ void main() {
       final e = ApiException('电脑端认证未配置，已拒绝访问', status: 401);
       expect(authFixHint(e), contains('状态目录'));
     });
-  });
-
-  test('提交插件更新遇到 401 auth-not-configured → 专门文案（不是"结果待确认/通用失败"）', () async {
-    final client = Api(client: MockClient((_) async => http.Response(
-      jsonEncode({'error': 'auth-not-configured', 'detail': '认证未配置'}),
-      401,
-      headers: {'content-type': 'application/json; charset=utf-8'},
-    )))..baseUrl = hostBase;
-    final store = AppStore(apiClient: client);
-    addTearDown(store.dispose);
-    await store.loadPrefs();
-
-    await store.beginPluginUpdate();
-    expect(store.pluginUpdateJournal, isNull, reason: '明确的 401 不本地保留"待确认"意图');
-    expect(store.pluginUpdateNotice, contains('状态目录'));
-    expect(store.pluginUpdateNotice, contains('权限'));
-    expect(store.pluginUpdateNotice, isNot(contains('结果待确认')));
-    expect(store.pluginUpdateNotice, isNot(contains('网络')));
   });
 
   test('检查主机清单遇到 401 auth-not-configured → 检查结果给重扫提示', () async {

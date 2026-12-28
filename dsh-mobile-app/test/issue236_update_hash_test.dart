@@ -4,7 +4,6 @@ import 'dart:convert';
 
 import 'package:dsh_mobile_app/api.dart';
 import 'package:dsh_mobile_app/main.dart' show RootScreen;
-import 'package:dsh_mobile_app/plugin_update_resume.dart';
 import 'package:dsh_mobile_app/screens/home_screen.dart';
 import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
@@ -22,7 +21,6 @@ const oldHash = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const pluginHash = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
 const remoteAppHash = 'cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc';
 const oldInstalledHash = 'dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd';
-const journalKey = 'dsh_mr_plugin_update_journal';
 
 Map<String, dynamic> releaseJson({
   String appVersion = '3.4.3+84',
@@ -70,17 +68,11 @@ Map<String, dynamic> bootstrapJson({
       'contentSha256': loaded,
       'instanceId': 'inst-1',
     },
-    'pluginUpdate': {
-      'state': 'up-to-date',
-      'canSelfUpdate': true,
-      'release': rel,
-    },
     'currentRelease': {'releaseId': 'r1', 'release': rel},
     'currentReleaseHealth': {
       'state': 'confirmed',
       'runningContentSha256': loaded,
       'instanceId': 'inst-1',
-      'transaction': {'opId': 'op-fixed', 'generation': 1},
     },
   };
 }
@@ -109,33 +101,9 @@ Api makeClient({Map<String, dynamic>? bootstrap, List<String>? paths}) {
   return client;
 }
 
-String savedJournal({
-  String phase = UpdatePhase.appPending,
-  String appVersion = '3.4.3+84',
-  String pluginVersion = '3.4.3-alpha.3',
-  String appSha = remoteAppHash,
-}) => jsonEncode({
-  'opId': 'op-fixed',
-  'targetVersion': pluginVersion,
-  'targetContentSha256': pluginHash,
-  'startedAt': DateTime.now().toUtc().toIso8601String(),
-  'phase': phase,
-  'appVersion': appVersion,
-  'release': releaseJson(
-    appVersion: appVersion,
-    pluginVersion: pluginVersion,
-    appSha: appSha,
-  ),
-});
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
-
-  setUp(() {
-    SharedPreferences.setMockInitialValues({});
-  });
-
-  // ── 纯判定 ────────────────────────────────────────────────────────────
+  setUp(() => SharedPreferences.setMockInitialValues({}));
 
   group('#236 verdictForContentHash / 预发布通道判定', () {
     final local = parseAppVersion('3.4.3+84')!;
@@ -382,216 +350,6 @@ void main() {
     });
   });
 
-  // ── 同版本候选：下载/安装/安装后内容确认 ──────────────────────────────
-
-  group('#236 同版本候选与安装后确认', () {
-    Future<AppStore> storeWith({
-      required Api client,
-      required Future<AppVersion?> Function() localVersion,
-      required Future<String?> Function() installedHash,
-      UpdateInstaller? installer,
-      DateTime Function()? clock,
-    }) async {
-      final store = AppStore(
-        apiClient: client,
-        localVersion: localVersion,
-        installedApkSha256: installedHash,
-        installer: installer,
-        clock: clock,
-      );
-      addTearDown(store.dispose);
-      await store.loadPrefs();
-      client.absorbUpdateState(bootstrapJson());
-      return store;
-    }
-
-    test('同版本候选：gate/containsCandidate 走通；取消不误判成功，hash 未变/读不到保留待装', () async {
-      final client = makeClient();
-      final release = releaseOf();
-      final candidate = release.candidate;
-      String? installedHash = oldInstalledHash;
-      var installCalls = 0;
-      final store = await storeWith(
-        client: client,
-        localVersion: () async => parseAppVersion('3.4.3+84'),
-        installedHash: () async => installedHash,
-        installer: (c, {onProgress, onStage, cancel}) async {
-          installCalls++;
-          expect(c.sha256, remoteAppHash, reason: '候选必须携带远端 sha');
-          return 'cancelled';
-        },
-      );
-      store.setUpdateCandidate(candidate);
-
-      // 同版本但 sha 不同的候选是合法候选；sha 不匹配的旧候选被 gate 拒绝。
-      expect(store.appUpdateGate(candidate).allowed, isTrue);
-      final wrongSha = UpdateCandidate(
-        version: candidate.version,
-        downloadUrl: candidate.downloadUrl,
-        sizeBytes: candidate.sizeBytes,
-        sha256: 'e' * 64,
-        source: candidate.source,
-        release: candidate.release,
-      );
-      expect(store.appUpdateGate(wrongSha).allowed, isFalse);
-      expect(await store.installAppUpdate(wrongSha), isNotNull);
-      expect(installCalls, 0);
-
-      // 用户取消安装器：保留 journal/candidate，不能清理或误判已更新。
-      expect(await store.installAppUpdate(candidate), 'cancelled');
-      expect(installCalls, 1);
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.pluginUpdateJournal!.phase, UpdatePhase.appPending);
-      expect(store.updateCandidate?.sha256, remoteAppHash);
-      expect(store.updateCandidate, isNotNull);
-      expect(store.pluginUpdateNotice, contains('已取消'));
-
-      // 安装器取消后按旧 hash 确认：旧逻辑仅凭版本相等会误判完成；新逻辑必须保留。
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull, reason: '已安装内容仍是旧 APK，不得判完成');
-      expect(store.updateCandidate, isNotNull, reason: '保留候选供重试');
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-      expect(store.pluginUpdateNotice, contains('重试'));
-      expect(store.pluginUpdateNotice, isNot(contains('两端已更新')));
-      expect(store.appUpdateGate(candidate).allowed, isTrue, reason: '健康配对仍允许用户重试');
-
-      // hash 读取失败：同样保留待装。
-      installedHash = null;
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.updateCandidate, isNotNull);
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-      expect(store.pluginUpdateNotice, isNot(contains('两端已更新')));
-    });
-
-    test('同版本候选：安装器返回后 hash 不同保留；系统安装完成（hash 相同且插件健康）才 done', () async {
-      final client = makeClient();
-      final release = releaseOf();
-      final candidate = release.candidate;
-      String? installedHash = oldInstalledHash;
-      final store = await storeWith(
-        client: client,
-        localVersion: () async => parseAppVersion('3.4.3+84'),
-        installedHash: () async => installedHash,
-        installer: (c, {onProgress, onStage, cancel}) async => null,
-      );
-      store.setUpdateCandidate(candidate);
-      expect(await store.installAppUpdate(candidate), isNull);
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.pluginUpdateJournal!.phase, UpdatePhase.appPending);
-      expect(store.updateCandidate, isNotNull);
-      expect(store.pluginUpdateNotice, contains('已拉起安装器'));
-
-      // 安装器已拉起但系统安装尚未完成：hash 仍是旧内容 → 保留记录，不误判。
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.updateCandidate, isNotNull);
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-      expect(store.pluginUpdateNotice, isNot(contains('两端已更新')));
-
-      // 系统安装完成：已安装 APK 内容与固定快照一致且插件健康 → done/清 journal/candidate。
-      installedHash = remoteAppHash;
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNull);
-      expect(store.updateCandidate, isNull);
-      expect(store.pluginUpdateNotice, contains('两端已更新到 v3.4.3+84'));
-    });
-
-    test('重启后确认：带 journal 启动，hash 相同且健康 → 收尾；hash 不同 → 保留', () async {
-      // 模拟安装器返回后 App 被杀/重开：journal 已持久化。
-      SharedPreferences.setMockInitialValues({journalKey: savedJournal()});
-      final client = makeClient();
-      String? installedHash = oldInstalledHash;
-      final store = AppStore(
-        apiClient: client,
-        localVersion: () async => parseAppVersion('3.4.3+84'),
-        installedApkSha256: () async => installedHash,
-      );
-      addTearDown(store.dispose);
-      await store.loadPrefs();
-      expect(store.pluginUpdateJournal, isNotNull);
-      client.absorbUpdateState(bootstrapJson());
-
-      // 未真正装上新内容（同版本、旧 hash）：保留记录，不误判完成。
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.updateCandidate?.sha256, remoteAppHash);
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-
-      // 真正装上新内容后重新确认：done 并清理。
-      installedHash = remoteAppHash;
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNull);
-      expect(store.updateCandidate, isNull);
-      expect(store.pluginUpdateNotice, contains('两端已更新到 v3.4.3+84'));
-    });
-
-    test('普通版本更新保持原语义：版本到目标且 hash 相同/插件健康才完成', () async {
-      SharedPreferences.setMockInitialValues({
-        journalKey: savedJournal(
-          appVersion: '3.4.3+84',
-          pluginVersion: '3.4.3',
-        ),
-      });
-      final client = makeClient(bootstrap: bootstrapJson(
-        release: releaseJson(pluginVersion: '3.4.3'),
-        pluginVersion: '3.4.3',
-      ));
-      String? installedHash = oldInstalledHash;
-      final store = AppStore(
-        apiClient: client,
-        localVersion: () async => parseAppVersion('3.4.3+84'),
-        installedApkSha256: () async => installedHash,
-      );
-      addTearDown(store.dispose);
-      await store.loadPrefs();
-      client.absorbUpdateState(bootstrapJson(
-        release: releaseJson(pluginVersion: '3.4.3'),
-        pluginVersion: '3.4.3',
-      ));
-
-      // 正常版本更新同样必须确认内容哈希（不得仅凭 compareAppVersion == 0）。
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-
-      installedHash = remoteAppHash;
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNull);
-      expect(store.updateCandidate, isNull);
-      expect(store.pluginUpdateNotice, contains('两端已更新到 v3.4.3+84'));
-    });
-
-    test('同版本候选：安装失败保留记录并提示可重试，不误判完成', () async {
-      final client = makeClient();
-      final release = releaseOf();
-      final candidate = release.candidate;
-      final store = await storeWith(
-        client: client,
-        localVersion: () async => parseAppVersion('3.4.3+84'),
-        installedHash: () async => oldInstalledHash,
-        installer: (c, {onProgress, onStage, cancel}) async => '下载失败：boom',
-      );
-      store.setUpdateCandidate(candidate);
-      expect(await store.installAppUpdate(candidate), '下载失败：boom');
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.pluginUpdateJournal!.phase, UpdatePhase.appPending);
-      expect(store.updateCandidate?.sha256, remoteAppHash);
-      expect(store.pluginUpdateNotice, contains('App 更新失败'));
-      expect(store.pluginUpdateNotice, contains('保留'));
-      expect(store.pluginUpdateNotice, contains('重试'));
-      expect(store.pluginUpdateNotice, isNot(contains('两端已更新')));
-
-      // 失败后重试仍可进入安装（gate 未锁死），hash 未变时确认仍保留待装。
-      await store.markAppUpdateConfirmed();
-      expect(store.pluginUpdateJournal, isNotNull);
-      expect(store.pluginUpdateNotice, contains('安装尚未完成'));
-      expect(store.appUpdateGate(candidate).allowed, isTrue);
-    });
-  });
-
-  // ── 自动静默检查：守卫/去重/失败静默/写入候选 ─────────────────────────
-
   group('#236 自动静默检查 autoCheckAppUpdate', () {
     test('未配置连接 / 已销毁 / 手动检查中 → 不执行、不读 hash', () async {
       var hashReads = 0;
@@ -693,7 +451,6 @@ void main() {
       final client = makeClient();
       client.absorbUpdateState({
         'plugin': {'version': '0.0.0', 'contentSha256': ''},
-        'pluginUpdate': {'state': 'up-to-date', 'canSelfUpdate': true},
       });
       final store = AppStore(
         apiClient: client,
@@ -823,6 +580,7 @@ void main() {
     });
   });
 }
+
 
 /// 仅用于验证 RootScreen 的触发接线：不触网、直接记录调用。
 class _TriggerStore extends AppStore {

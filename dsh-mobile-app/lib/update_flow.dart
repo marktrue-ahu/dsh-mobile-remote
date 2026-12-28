@@ -2,7 +2,6 @@
 // 手动「检查更新」与首页「有新版本」横幅共用此流程。
 import 'package:flutter/material.dart';
 import '../l10n.dart';
-import '../plugin_update_resume.dart';
 import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
@@ -10,68 +9,33 @@ import '../update_core.dart';
 import '../updater.dart';
 
 /// 对给定候选执行完整更新流（spec：确认 → 下载 → 校验 → 签名预检 → 安装）。
-/// Installer launch never clears the fixed candidate/journal; a restarted App verifies version/build.
-/// 所有 App 更新入口的**唯一门禁**（F8）：无论从首页横幅、设置页版本行还是「检查更新」
-/// 进来，都先经过这里——避免某一条路径绕开"插件先行"，把 App 升到需要新端点插件的版本。
-/// 两端编排的前置检查（F8/R9）：插件未对齐就先处理插件，返回是否允许继续装 App。
+/// 所有 App 更新入口的唯一门禁：无论从首页横幅、设置页版本行还是「检查更新」
+/// 进来，都先经过这里——避免某一条路径绕开固定发布/内容/健康核对，把 App 升到不匹配的版本。
+/// 两端编排的前置检查：固定发布/插件内容/健康未对齐时阻止 App 升级并引导到电脑端 DSH 插件页。
 Future<bool> ensurePluginAlignedFirst(BuildContext context, AppStore store, [UpdateCandidate? candidate]) async {
   final gate = store.appUpdateGate(candidate);
   if (gate.allowed) return true;
   switch (gate.reason) {
-    case 'plugin-update-in-progress':
-      if (store.pluginUpdateJournal?.phase == UpdatePhase.appPending) {
-        // F13：App 半边长期停在"更新进行中"时，必须给取消/重查出口，不能死锁。
-        final exited = await _stuckUpdateExit(context, store);
-        if (exited && context.mounted) {
-          final notice = store.pluginUpdateNotice;
-          if (notice != null && notice.isNotEmpty) showToast(context, notice);
-        }
-      } else {
-        showToast(context, L10n.t('电脑端插件正在更新，完成后会自动继续', 'Desktop plugin is updating — this continues automatically'));
-      }
-      return false;
-    case 'plugin-update-failed':
-    case 'plugin-update-available':
+    case 'plugin-content-mismatch':
       showToast(context, L10n.t(
-        '请先在设置页检查电脑端插件目标版本并确认更新',
-        'First check and confirm the desktop plugin target in Settings',
+        '电脑端插件与这次 App 发布不一致或版本过旧；请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+        'The desktop plugin does not match this app release or is outdated — update dsh-mobile-remote on the desktop DSH Plugins page, then retry',
       ));
       return false;
-    case 'plugin-update-guidance':
-      showToast(context, L10n.t('电脑端插件需按指引更新（设置页可见）', 'Desktop plugin needs a manual update — see Settings'));
+    case 'plugin-health-unconfirmed':
+      showToast(context, L10n.t(
+        '电脑端插件健康尚未确认，APK 不会先装；请稍后重试或检查电脑端 DSH 插件页',
+        'Desktop plugin health is not confirmed yet; the APK will not be installed first — retry shortly or check the desktop DSH Plugins page',
+      ));
       return false;
-    case 'plugin-transaction-pending':
-      showToast(context, L10n.t('电脑端插件更新尚未确认，请稍后再试', 'Desktop plugin update is not confirmed yet — try again shortly'));
-      return false;
-    case 'plugin-check-unavailable':
+    case 'plugin-release-unconfirmed':
     default:
-      // W3：检查没做成时**不**说成"无需更新"，也不放行 App 更新
-      showToast(context, L10n.t('无法确认该发布的插件目标；请在设置页重试或按电脑端插件指引升级。旧组合仍可正常使用', 'Cannot confirm this release’s plugin target. Retry or follow the desktop plugin guide in Settings; existing features remain usable'));
+      showToast(context, L10n.t(
+        '无法确认这次 App 发布的电脑端插件目标；请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试。旧组合仍可正常使用',
+        'Cannot confirm the desktop plugin target for this release — update dsh-mobile-remote on the desktop DSH Plugins page, then retry. Existing features remain usable',
+      ));
       return false;
   }
-}
-
-/// 接续失败出口（F13）：目标改变、过期、失败或另一事务回滚导致长期停在
-/// "更新进行中"时，允许取消旧目标并按电脑端**当前状态**重新检查。
-Future<bool> _stuckUpdateExit(BuildContext context, AppStore store) async {
-  final choice = await showDialog<String>(
-    context: context,
-    builder: (ctx) => AlertDialog(
-      title: Text(L10n.t('更新仍在进行中', 'Update still pending')),
-      content: Text(L10n.t(
-        '这条更新记录还没有成功证明。可以继续等待，或者取消旧目标并按电脑端当前状态重新检查（不会自动降级 App）。',
-        'This update record has no success proof yet. Keep waiting, or cancel the old target and re-check against the current desktop state '
-            '(the app is never downgraded automatically).',
-      )),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(ctx, 'wait'), child: Text(L10n.t('继续等待', 'Keep waiting'))),
-        TextButton(onPressed: () => Navigator.pop(ctx, 'cancel'), child: Text(L10n.t('取消并重新检查', 'Cancel and re-check'))),
-      ],
-    ),
-  );
-  if (choice != 'cancel') return false;
-  await store.cancelUpdateAndRecheck();
-  return true;
 }
 
 Future<void> runUpdateFlow(

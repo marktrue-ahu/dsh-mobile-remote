@@ -108,6 +108,7 @@ PluginInventory inventory({
 PluginInfo installedPlugin({
   String name = 'dsh-up',
   bool canUpdate = true,
+  bool current = false,
   String updateKind = 'registry',
 }) => PluginInfo(
   id: name,
@@ -115,6 +116,7 @@ PluginInfo installedPlugin({
   packageName: name,
   version: '1.0.0',
   health: const PluginHealth(state: 'ok'),
+  current: current,
   canUpdate: canUpdate,
   updateKind: updateKind,
 );
@@ -133,19 +135,28 @@ Future<void> pumpScreen(
   required PluginInventory data,
   required PluginInventoryActions actions,
   VoidCallback? onRefreshAll,
+  Size surfaceSize = const Size(390, 844),
+  TextScaler textScaler = TextScaler.noScaling,
+  Brightness brightness = Brightness.light,
+  String? language,
 }) async {
   SharedPreferences.setMockInitialValues({});
   final store = AppStore();
   await store.loadPrefs();
+  if (language != null) L10n.lang = language;
   store.api.baseUrl = 'http://192.168.1.20:3080';
   store.api.hostIdentity = 'host-1';
   store.connState = 'connected';
   var calls = 0;
-  await tester.binding.setSurfaceSize(const Size(390, 844));
+  await tester.binding.setSurfaceSize(surfaceSize);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
-      theme: DshTheme.forSkin(DshSkin.dsh, Brightness.light),
+      theme: DshTheme.forSkin(DshSkin.dsh, brightness),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: textScaler),
+        child: child!,
+      ),
       home: PluginInventoryScreen(
         store: store,
         actions: actions,
@@ -258,6 +269,85 @@ void main() {
     // 重启只提示，不提供按钮。
     expect(find.widgetWithText(FilledButton, '重启'), findsNothing);
     expect(find.widgetWithText(TextButton, '重启'), findsNothing);
+  });
+
+  testWidgets('#272 当前连接插件只读：即使旧宿主报 canUpdate 也不提供检查/升级', (tester) async {
+    final fake = FakeActions(
+      installOp: operation(action: 'update', status: 'running', name: 'dsh-mobile-remote'),
+      pollOp: operation(action: 'update', status: 'succeeded', name: 'dsh-mobile-remote'),
+    );
+    await pumpScreen(
+      tester,
+      data: inventory(plugins: [
+        installedPlugin(name: 'dsh-mobile-remote', current: true),
+      ]),
+      actions: fake.actions,
+    );
+    await tester.tap(find.text('dsh-mobile-remote'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('当前连接插件请在电脑端 DSH 插件页更新。'),
+      findsOneWidget,
+    );
+    expect(find.text('检查更新'), findsNothing);
+    expect(find.widgetWithText(TextButton, '升级'), findsNothing);
+    expect(find.widgetWithText(FilledButton, '升级'), findsNothing);
+  });
+
+  test('#272 当前插件 409 错误码有明确文案', () {
+    final zh = pluginOperationErrorText('current-plugin-update-desktop-required');
+    expect(zh, contains('电脑端 DSH 插件页'));
+    L10n.lang = 'en';
+    final en = pluginOperationErrorText('current-plugin-update-desktop-required');
+    expect(en.toLowerCase(), contains('desktop dsh plugins page'));
+    L10n.lang = 'zh';
+  });
+
+  testWidgets('#272 当前插件只读提示英文/320dp/2.0x/深色无溢出，隐藏通用更新说明', (
+    tester,
+  ) async {
+    addTearDown(() => L10n.lang = 'zh');
+    final fake = FakeActions(
+      installOp: operation(action: 'update', status: 'running', name: 'dsh-mobile-remote'),
+      pollOp: operation(action: 'update', status: 'succeeded', name: 'dsh-mobile-remote'),
+    );
+    await pumpScreen(
+      tester,
+      data: inventory(plugins: [
+        installedPlugin(name: 'dsh-mobile-remote', current: true),
+      ]),
+      actions: fake.actions,
+      surfaceSize: const Size(320, 720),
+      textScaler: const TextScaler.linear(2.0),
+      brightness: Brightness.dark,
+      language: 'en',
+    );
+    expect(
+      find.byKey(const ValueKey('plugin-official-cards-unavailable')),
+      findsOneWidget,
+      reason: '官方插件卡片不可用分支在 320dp/2.0x/深色下可见',
+    );
+    expect(tester.takeException(), isNull, reason: 'list screen at 320/2.0x/dark');
+    await tester.scrollUntilVisible(
+      find.text('dsh-mobile-remote'),
+      160,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'after scrolling to current plugin');
+    await tester.tap(find.text('dsh-mobile-remote'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'after opening detail sheet');
+    expect(
+      find.text('Update the current-connection plugin on the desktop DSH Plugins page.'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Only configured desktop sources are used'),
+      findsNothing,
+    );
+    expect(find.text('Check for updates'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('失败自动回滚/恢复失败/取消都以真实结果可见', (tester) async {
