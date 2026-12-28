@@ -107,19 +107,27 @@ function apiRouteOf(routes) {
 	return routes.find((route) => route.kind === "prefix" && route.path === "/m/api");
 }
 
-function request(route, { url, headers = {}, method = "GET" }) {
+function request(route, { url, headers = {}, method = "GET", rawBody }) {
+	const listeners = new Map();
 	const req = {
 		method,
 		url,
 		headers: { host: "127.0.0.1:3080", "x-mobile-token": AUTH_TOKEN, ...headers },
 		socket: { remoteAddress: "127.0.0.1" },
-		on() {
+		on(event, handler) {
+			listeners.set(event, handler);
 			return this;
 		},
 	};
 	const res = new MockResponse();
 	const finished = once(res, "finish");
 	route.handler(req, res);
+	if (rawBody !== undefined) {
+		setImmediate(() => {
+			listeners.get("data")?.(Buffer.from(rawBody));
+			listeners.get("end")?.();
+		});
+	}
 	return finished.then(() => ({
 		status: res.statusCode,
 		json: () => JSON.parse(res.body().toString("utf8")),
@@ -290,19 +298,34 @@ test("#272 自更新路由 410 不写事务/锁/文件（读 body 前即返回�
 	});
 });
 
-test("#272 bootstrap 不再触发插件自更新检查（无出网）", async () => {
-	let updateFetches = 0;
-	const runtime = {
-		pluginUpdates: {
-			fetchImpl: async () => {
-				updateFetches += 1;
-				throw new Error("bootstrap must not fetch plugin updates");
-			},
-		},
-	};
+test("#272 自更新路由收到畸形/非 JSON body 仍 410，不进入 400 解析", async () => {
 	await withHarness(async ({ api }) => {
-		assert.equal((await request(api, { url: "/m/api/bootstrap" })).status, 200);
-		assert.equal((await request(api, { url: "/m/api/bootstrap" })).status, 200);
-		assert.equal(updateFetches, 0);
-	}, {}, runtime);
+		for (const url of [
+			"/m/api/plugin-update/check",
+			"/m/api/plugin-update/prepare",
+			"/m/api/plugin-update",
+		]) {
+			const r = await request(api, { url, method: "POST", rawBody: "{not-json" });
+			assert.equal(r.status, 410, `${url} malformed body`);
+			assert.equal(r.json().error, "plugin-update-removed");
+		}
+	});
+});
+
+test("#272 bootstrap 不再触发插件自更新检查（无出网）", async () => {
+	const originalFetch = globalThis.fetch;
+	let fetches = 0;
+	globalThis.fetch = async () => {
+		fetches += 1;
+		throw new Error("bootstrap/diagnostics must not fetch plugin updates");
+	};
+	try {
+		await withHarness(async ({ api }) => {
+			assert.equal((await request(api, { url: "/m/api/bootstrap" })).status, 200);
+			assert.equal((await request(api, { url: "/m/api/diagnostics" })).status, 200);
+			assert.equal(fetches, 0, "bootstrap/diagnostics 不得访问网络/更新检查");
+		});
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
 });

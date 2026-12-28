@@ -84,7 +84,9 @@ class AppStore extends ChangeNotifier {
     void Function(String stage)? onStage,
     UpdateCancelToken? cancel,
   }) async {
-    if (_installingApp) return 'App 更新已在进行中';
+    if (_installingApp) {
+      return L10n.t('App 更新已在进行中', 'An app update is already in progress');
+    }
     if (!appUpdateGate(candidate).allowed) {
       return _gateBlockedMessage(candidate);
     }
@@ -94,11 +96,16 @@ class AppStore extends ChangeNotifier {
     if (!appUpdateGate(candidate).allowed) {
       return _gateBlockedMessage(candidate);
     }
-    final release = candidate.release;
+    // 门禁与安装必须使用同一份固定发布：候选可能没有内嵌 release（门禁由
+    // currentRelease 放行），此时安装也必须回落到同一个 currentRelease。
+    final release = _fixedReleaseFor(candidate);
     final outcome = await checkFixedAppUpdate(release);
     if (outcome.error != null) return outcome.error;
     if (outcome.verdict != UpdateVerdict.updateAvailable || release == null) {
-      return '固定目标不比本机 App 新，不会重装或降级';
+      return L10n.t(
+        '固定目标不比本机 App 新，不会重装或降级',
+        'The fixed target is not newer than this app; it will not reinstall or downgrade',
+      );
     }
     // 复核期间状态可能变化：下载前再确认一次。
     if (!appUpdateGate(candidate).allowed) {
@@ -124,7 +131,10 @@ class AppStore extends ChangeNotifier {
                 final err = await _refreshUpdateStateForInstall();
                 if (err != null) return err;
                 if (!appUpdateGate(candidate).allowed) {
-                  return '插件状态已变化，已取消 App 安装；请重试确认';
+                  return L10n.t(
+                    '插件状态已变化，已取消 App 安装；请重试确认',
+                    'Plugin state changed; the app installation was cancelled. Retry to confirm',
+                  );
                 }
                 return null;
               },
@@ -139,13 +149,25 @@ class AppStore extends ChangeNotifier {
     final gate = appUpdateGate(candidate);
     switch (gate.reason) {
       case 'plugin-release-unconfirmed':
-        return '无法确认固定发布与电脑端插件内容，已取消安装；请检查电脑端插件与更新目录后重试';
+        return L10n.t(
+          '无法确认固定发布与电脑端插件内容，已取消安装；请检查电脑端插件与更新目录后重试',
+          'Cannot confirm the fixed release or the desktop plugin content; installation cancelled. Check the desktop plugin and update directory, then retry',
+        );
       case 'plugin-content-mismatch':
-        return '电脑端插件与这次 App 发布不一致，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试';
+        return L10n.t(
+          '电脑端插件与这次 App 发布不一致，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+          'The desktop plugin does not match this app release. Update dsh-mobile-remote on the desktop DSH Plugins page, then retry',
+        );
       case 'plugin-health-unconfirmed':
-        return '电脑端插件健康尚未确认，APK 不会先装；请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试';
+        return L10n.t(
+          '电脑端插件健康尚未确认，APK 不会先装；请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+          'Desktop plugin health is not confirmed yet; the APK will not be installed first. Update dsh-mobile-remote on the desktop DSH Plugins page, then retry',
+        );
       default:
-        return '插件状态已变化，已取消 App 安装；请重试确认';
+        return L10n.t(
+          '插件状态已变化，已取消 App 安装；请重试确认',
+          'Plugin state changed; the app installation was cancelled. Retry to confirm',
+        );
     }
   }
 
@@ -155,9 +177,17 @@ class AppStore extends ChangeNotifier {
       await api.refreshUpdateState();
       return null;
     } catch (e) {
-      return authFixHint(e) ?? '无法复核电脑端当前状态（$e），已取消本次安装；请在连接恢复后重试';
+      return authFixHint(e) ??
+          L10n.t(
+            '无法复核电脑端当前状态（$e），已取消本次安装；请在连接恢复后重试',
+            'Cannot re-check the desktop state ($e); this installation was cancelled. Reconnect and retry',
+          );
     }
   }
+
+  /// 门禁与安装共用的固定发布解析：候选内嵌 release 优先，否则回落 currentRelease。
+  ReleaseSnapshot? _fixedReleaseFor(UpdateCandidate? candidate) =>
+      candidate?.release ?? api.currentRelease?.release;
 
   bool _disposed = false;
 
@@ -333,7 +363,7 @@ class AppStore extends ChangeNotifier {
   /// 内容匹配即允许（与旧行为一致）。
   UpdateGate appUpdateGate([UpdateCandidate? candidate]) {
     final selected = candidate ?? updateCandidate;
-    final release = selected?.release ?? api.currentRelease?.release;
+    final release = _fixedReleaseFor(selected);
     if (release == null) {
       return const UpdateGate(false, 'plugin-release-unconfirmed');
     }
@@ -353,8 +383,9 @@ class AppStore extends ChangeNotifier {
           health.runningContentSha256 != loaded) {
         return const UpdateGate(false, 'plugin-health-unconfirmed');
       }
+      // 只要宿主给出了 health 实例身份，就必须与当前连接实例一致；
+      // 客户端实例缺失时不能默认放行（旧宿主完全不提供 health 时走缺失分支）。
       if (health.instanceId.isNotEmpty &&
-          api.pluginInstanceId.isNotEmpty &&
           health.instanceId != api.pluginInstanceId) {
         return const UpdateGate(false, 'plugin-health-unconfirmed');
       }
@@ -370,9 +401,12 @@ class AppStore extends ChangeNotifier {
     ReleaseSnapshot? release,
   ) async {
     if (release == null) {
-      return const UpdateCheckOutcome(
+      return UpdateCheckOutcome(
         verdict: UpdateVerdict.upToDate,
-        error: '缺少固定发布快照，请先更新电脑端插件或按设置页指引升级（仍可继续使用旧插件）',
+        error: L10n.t(
+          '缺少固定发布快照，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试（旧组合仍可继续使用）',
+          'Missing fixed release snapshot. Update dsh-mobile-remote on the desktop DSH Plugins page, then retry (existing combinations remain usable)',
+        ),
       );
     }
     // 来源接线守卫（F19）：固定快照的下载定位必须是宿主固定目标，外部资产地址不再使用。

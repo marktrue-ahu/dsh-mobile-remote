@@ -88,8 +88,14 @@ String _errorHint(String kind) => switch (kind) {
   'denied' => L10n.t('请检查电脑端插件状态后重试', 'Check the plugin on the computer and retry'),
   'rate' => L10n.t('请稍后重试', 'Try again later'),
   'offline' => L10n.t('请检查连接后重试', 'Check the connection and retry'),
-  'invalid' => L10n.t('请升级电脑端插件或稍后重试', 'Update the plugin on the computer or retry later'),
-  'unsupported' => L10n.t('请升级电脑端插件后重试', 'Update the plugin on the computer and retry'),
+  'invalid' => L10n.t(
+    '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试，或稍后再试',
+    'Update dsh-mobile-remote on the desktop DSH Plugins page and retry, or try again later',
+  ),
+  'unsupported' => L10n.t(
+    '请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+    'Update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+  ),
   'gone' => L10n.t('该设置命名空间可能已被移除或禁用，请返回列表', 'This settings namespace may have been removed or disabled; return to the list'),
   _ => L10n.t('请稍后重试', 'Try again later'),
 };

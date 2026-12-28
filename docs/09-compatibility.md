@@ -191,8 +191,10 @@
 
 - 旧自更新路由 `GET/POST /plugin-update/check`、`POST /plugin-update/prepare`、`GET /plugin-update/log`、`POST /plugin-update` 保留登记并受原鉴权/跨站/限流/方法门控；合法方法在读取 body 前返回 **410 `plugin-update-removed`**，不写锁/事务/文件、不调用宿主；未认证仍 401、非法方法仍 405。
 - `bootstrap`/`diagnostics` 的 `pluginUpdate` 固定为 `{state:"disabled",reason:"plugin-update-removed",canSelfUpdate:false}`；`updateTarget` 恒 `null`；`currentReleaseHealth` 为 `{runningContentSha256,instanceId,state:"confirmed"|"waiting"}`（无 `transaction`）；`checks.updateTarget="none"`。
+- 手机端对齐提示（首页 banner、设置页版本尾注、缺少固定发布/门禁拒绝文案）统一指向「电脑端 DSH 插件页更新 dsh-mobile-remote 后重试」，不再使用旧的「设置页更新/升级电脑端插件」可操作指引；健康 `instanceId` 非空时必须与当前连接实例一致。
 - App APK 更新保留全部闭环（`/update/manifest|apk|plugin`、`currentRelease`、`currentReleaseHealth`、`appArtifact`、`alignment`、自动检查/横幅/下载/校验/签名/安装）。`appUpdateGate` 只看固定发布、已加载内容哈希与 health；`installAppUpdate` 下载前/拉起安装器前 refresh 并重跑门禁。
 - **行为差异（无跨重启待安装记录）**：移除 App 侧 `pluginUpdateJournal`/resume 后不再保存安装待确认/两端更新接续记录；安装未完成或取消时由下一次自动检查按同一固定候选重新提示（同版本内容更新仍由本机 APK SHA-256 判定）。不新增仅 App 的待安装 journal。
+- **安装 spec 残余**：`POST /plugin-inventory/install {name}` 对当前连接插件返回 409；`{spec}` 路径在现代宿主 `inspect()` 能解析出包名（registry/path）时也返回 409。DSH 当前 `inspect()` 对 git/tarball 形态不返回包名、旧宿主也可能没有 `inspect()`，插件侧无法可靠识别 spec 指向哪个包，因此不猜测拦截；这些形态下用手机 `install {spec}` 替换当前插件仍是残余风险（UI 不提供该入口，当前插件页只读），需在后续专用适配/宿主提供包名解析后封堵。
 
 **新旧组合矩阵**：
 

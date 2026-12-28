@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import {
   acquireMutationLock, inspectMutationLock, MUTATION_LOCK_BUSY, MUTATION_LOCK_UNKNOWN,
   mutationHostIdentity, pluginMutationLockPath, readMutationLock, reconcileMutationLock,
-  releaseFinishedMutationLock, releaseMutationLock, transferMutationLock,
+  releaseFinishedMutationLock, releaseMutationLock,
 } from '../lib/plugins/plugin-mutation-lock.js';
 
 let testHome;
@@ -65,12 +65,14 @@ test('错误 lease 不能被释放：锁记录被替换后结果视为未知', a
   assert.equal(releaseMutationLock(first).ok, true);
 });
 
-test('转交监督器后锁保留且查询给出人工恢复流程；不凭 PID 自动解锁', async () => {
+test('旧版监督器 scope 遗留锁保持 running；不凭 PID 自动解锁', async () => {
   const dir = await profile('supervisor');
-  const grant = acquireMutationLock({ profileDir: dir, action: 'update', name: '@marktrue/dsh-mobile-remote', opId: 'sup-1' });
-  const transferred = transferMutationLock(grant, { opId: 'sup-1' });
-  assert.equal(transferred.ok, true);
-  assert.equal(transferred.record.scope, 'self-update-supervisor');
+  const grant = acquireMutationLock({
+    profileDir: dir, action: 'update', name: '@marktrue/dsh-mobile-remote', opId: 'sup-1',
+    scope: 'self-update-supervisor',
+  });
+  assert.equal(grant.ok, true);
+  assert.equal(grant.record.scope, 'self-update-supervisor');
   const view = inspectMutationLock({ profileDir: dir });
   assert.equal(view.lock.lock.state, 'running');
   assert.equal(view.recovery, null);

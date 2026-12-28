@@ -3,6 +3,8 @@
 // 下载、校验、签名、安装等有副作用的步骤在调用方（updater / UI）完成。
 import 'package:flutter/foundation.dart';
 
+import 'l10n.dart';
+
 /// 版本号：`major.minor.patch` + 可选 `+build`。
 @immutable
 class AppVersion {
@@ -233,7 +235,7 @@ ReleaseSnapshot? normalizedReleaseFromManifest(Map<String, dynamic> manifest, {
     'app': artifact(manifest['app'], appUrl), 'plugin': artifact(manifest['plugin'], pluginUrl)});
 }
 
-/// 宿主下发的**发布定位**（bootstrap 的 `currentRelease` / `updateTarget`，§5.3）。
+/// 宿主下发的**发布定位**（bootstrap 的 `currentRelease`，§5.3；旧 `updateTarget` 键保留恒 null，不再消费）。
 ///
 /// App 只消费宿主给出的完整快照与固定地址：`release.app.url` / `release.plugin.url`
 /// 都必须是手机可达的宿主地址；固定目标的下载 query 由宿主拼好，App 不自行构造。
@@ -323,11 +325,17 @@ class AppArtifactDiagnostic {
 String? fixedArtifactUrlIssue(ReleaseSnapshot release) {
   final uri = Uri.tryParse(release.app.url);
   if (uri == null || uri.host.isEmpty || !const {'http', 'https'}.contains(uri.scheme) || uri.userInfo.isNotEmpty) {
-    return '固定发布缺少可下载的绝对地址；请重新检查两端版本或升级电脑端插件';
+    return L10n.t(
+      '固定发布缺少可下载的绝对地址；请重新检查两端版本，或到电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+      'The fixed release is missing an absolute download URL. Re-check both versions, or update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+    );
   }
   final host = uri.host.toLowerCase();
   if (host == 'github.com' || host.endsWith('.github.com') || host == 'githubusercontent.com' || host.endsWith('.githubusercontent.com')) {
-    return '该固定快照仍指向外部 Release 资产地址（旧流程）；新版 App 只从电脑端固定目标下载，请重新检查两端版本或升级电脑端插件';
+    return L10n.t(
+      '该固定快照仍指向外部 Release 资产地址（旧流程）；新版 App 只从电脑端固定目标下载，请重新检查两端版本，或到电脑端 DSH 插件页更新 dsh-mobile-remote 后重试',
+      'This fixed snapshot still points to an external Release asset (old flow); this app only downloads from the desktop fixed target. Re-check both versions, or update dsh-mobile-remote on the desktop DSH Plugins page and retry',
+    );
   }
   return null;
 }

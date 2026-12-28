@@ -436,6 +436,36 @@ test("install{spec}：预校验拒绝时在开装前拒掉，且不回显 spec",
   } finally { h.clean(); }
 });
 
+test("install{spec}：inspect 可靠解析出当前插件名 → 409；解析不到名称时不臆造拦截", async () => {
+  const current = "@marktrue/dsh-mobile-remote";
+  const h = await inspectingHarness({
+    inspect: () => ({ status: "accepted", kind: "registry", name: current, version: "3.4.0", bundle: true }),
+  });
+  try {
+    const { status, body } = await call(h.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { spec: `${current}@3.4.0` },
+    });
+    assert.equal(status, 409);
+    assert.deepEqual(body, { ok: false, error: "current-plugin-update-desktop-required" });
+    assert.equal(h.seen.installs.length, 0, "可靠解析出当前插件时不得调用 installBundle");
+  } finally { h.clean(); }
+
+  // git/tarball 形态宿主 inspect 可能没有 name（真实解析器即如此）：不猜名称、不阻断其它插件，
+  // 该残余风险由 docs/09 §2.8 记录。
+  const unresolved = await inspectingHarness({
+    inspect: () => ({ status: "accepted", kind: "git", host: "github.com" }),
+  });
+  try {
+    const { status, body } = await call(unresolved.route, "/m/api/plugin-inventory/install", {
+      method: "POST", body: { spec: "github:user/dsh-plugin" },
+    });
+    assert.equal(status, 200);
+    const op = await waitOp(unresolved.route, body.operation.opId);
+    assert.equal(op.status, "succeeded");
+    assert.equal(unresolved.seen.installs.length, 1);
+  } finally { unresolved.clean(); }
+});
+
 test("install{spec}：旧宿主无 inspect() 不阻断安装（installBundle 自己会校验）", async () => {
   const installs = [];
   const pluginManager = {

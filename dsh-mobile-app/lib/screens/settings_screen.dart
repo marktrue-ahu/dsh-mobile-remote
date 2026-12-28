@@ -2279,7 +2279,7 @@ class _SettingsScreenState extends State<SettingsScreen>
       AlignmentState.appOutdated =>
         ' · ${L10n.t('App 需更新', 'App needs update')}',
       AlignmentState.pluginOutdated =>
-        ' · ${L10n.t('插件需更新', 'plugin needs update')}',
+        ' · ${L10n.t('插件需更新：请在电脑端 DSH 插件页更新 dsh-mobile-remote', 'plugin needs update: update dsh-mobile-remote on the desktop DSH Plugins page')}',
       AlignmentState.unknown => ' · ${L10n.t('对齐无法判定', 'alignment unknown')}',
     };
   }

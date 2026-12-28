@@ -89,8 +89,8 @@ class UsageDetailViewState extends State<UsageDetailView> {
             'Some usage sources failed to refresh and were hidden',
           ),
         'outdated' => L10n.t(
-            '电脑端插件版本过旧，请升级 dsh-mobile-remote 后重启桌面端',
-            'The desktop plugin is outdated. Upgrade dsh-mobile-remote and restart the desktop app',
+            '电脑端插件版本过旧，请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试（可能需重启/重载）',
+            'The desktop plugin is outdated. Update dsh-mobile-remote on the desktop DSH Plugins page and retry (a restart/reload may be needed)',
           ),
         'failed' => L10n.t('额度查询失败，请稍后重试', 'Usage query failed. Try again later'),
         _ => null,

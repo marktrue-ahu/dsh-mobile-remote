@@ -135,19 +135,28 @@ Future<void> pumpScreen(
   required PluginInventory data,
   required PluginInventoryActions actions,
   VoidCallback? onRefreshAll,
+  Size surfaceSize = const Size(390, 844),
+  TextScaler textScaler = TextScaler.noScaling,
+  Brightness brightness = Brightness.light,
+  String? language,
 }) async {
   SharedPreferences.setMockInitialValues({});
   final store = AppStore();
   await store.loadPrefs();
+  if (language != null) L10n.lang = language;
   store.api.baseUrl = 'http://192.168.1.20:3080';
   store.api.hostIdentity = 'host-1';
   store.connState = 'connected';
   var calls = 0;
-  await tester.binding.setSurfaceSize(const Size(390, 844));
+  await tester.binding.setSurfaceSize(surfaceSize);
   addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
-      theme: DshTheme.forSkin(DshSkin.dsh, Brightness.light),
+      theme: DshTheme.forSkin(DshSkin.dsh, brightness),
+      builder: (context, child) => MediaQuery(
+        data: MediaQuery.of(context).copyWith(textScaler: textScaler),
+        child: child!,
+      ),
       home: PluginInventoryScreen(
         store: store,
         actions: actions,
@@ -292,6 +301,48 @@ void main() {
     final en = pluginOperationErrorText('current-plugin-update-desktop-required');
     expect(en.toLowerCase(), contains('desktop dsh plugins page'));
     L10n.lang = 'zh';
+  });
+
+  testWidgets('#272 当前插件只读提示英文/320dp/2.0x/深色无溢出，隐藏通用更新说明', (
+    tester,
+  ) async {
+    addTearDown(() => L10n.lang = 'zh');
+    final fake = FakeActions(
+      installOp: operation(action: 'update', status: 'running', name: 'dsh-mobile-remote'),
+      pollOp: operation(action: 'update', status: 'succeeded', name: 'dsh-mobile-remote'),
+    );
+    await pumpScreen(
+      tester,
+      data: inventory(plugins: [
+        installedPlugin(name: 'dsh-mobile-remote', current: true),
+      ]),
+      actions: fake.actions,
+      surfaceSize: const Size(320, 720),
+      textScaler: const TextScaler.linear(2.0),
+      brightness: Brightness.dark,
+      language: 'en',
+    );
+    expect(tester.takeException(), isNull, reason: 'list screen at 320/2.0x/dark');
+    await tester.scrollUntilVisible(
+      find.text('dsh-mobile-remote'),
+      160,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'after scrolling to current plugin');
+    await tester.tap(find.text('dsh-mobile-remote'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull, reason: 'after opening detail sheet');
+    expect(
+      find.text('Update the current-connection plugin on the desktop DSH Plugins page.'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('Only configured desktop sources are used'),
+      findsNothing,
+    );
+    expect(find.text('Check for updates'), findsNothing);
+    expect(tester.takeException(), isNull);
   });
 
   testWidgets('失败自动回滚/恢复失败/取消都以真实结果可见', (tester) async {

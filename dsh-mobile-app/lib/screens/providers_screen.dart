@@ -125,8 +125,8 @@ class _ProvidersScreenState extends State<ProvidersScreen> {
                             Expanded(
                               child: Text(
                                 L10n.t(
-                                  '当前版本已关闭旧模型写入/探测入口，仅保留浏览；请在电脑端 DSH 设置中修改，或升级电脑端插件后使用专用编辑通道。',
-                                  'Legacy model write/probe entry is disabled in this version; browsing only. Change models in DSH settings on the computer, or update the desktop plugin to use the dedicated editor.',
+                                  '当前版本已关闭旧模型写入/探测入口，仅保留浏览；请在电脑端 DSH 设置中修改，或到电脑端 DSH 插件页更新 dsh-mobile-remote 后使用专用编辑通道。',
+                                  'Legacy model write/probe entry is disabled in this version; browsing only. Change models in DSH settings on the computer, or update dsh-mobile-remote on the desktop DSH Plugins page to use the dedicated editor.',
                                 ),
                                 style: TextStyle(fontSize: 11.5, color: ink2, height: 1.45),
                               ),

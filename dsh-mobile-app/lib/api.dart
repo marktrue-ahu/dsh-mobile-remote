@@ -793,14 +793,14 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
       server: align is Map ? Map<String, dynamic>.from(align) : null,
     );
     applyCapabilities(d['capabilities']);
-    // 正在运行的内容标识 + 插件自更新状态 + 三角色发布快照：接续/门禁/App 安装的依据
+    // 正在运行的内容标识 + 三角色发布快照（currentRelease/health/appArtifact）：门禁/App 安装的依据
     _absorbUpdateFields(d);
   }
 
   /// 只吸收与**两端更新**有关的字段（bootstrap / 诊断响应同构）。
   ///
   /// 与 [absorbBootstrap] 分开是为了让"下载前/拉起安装器前重新读取当前状态"（§5.9）
-  /// 不触发接续回调（否则会在安装中途递归推进 journal）。
+  /// 只刷新当前发布/健康/制品状态，不触发完整 bootstrap 回调。
   void absorbUpdateState(Map<String, dynamic> d) => _absorbUpdateFields(d);
 
   void _absorbUpdateFields(Map<String, dynamic> d) {

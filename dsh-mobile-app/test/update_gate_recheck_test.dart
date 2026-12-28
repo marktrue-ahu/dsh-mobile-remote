@@ -3,6 +3,7 @@
 import 'dart:convert';
 
 import 'package:dsh_mobile_app/api.dart';
+import 'package:dsh_mobile_app/l10n.dart';
 import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/update_core.dart';
 import 'package:dsh_mobile_app/updater.dart';
@@ -147,6 +148,8 @@ void main() {
       bootstrapJson(health: healthJson(state: 'failed')),
       bootstrapJson(health: healthJson(running: oldHash)),
       bootstrapJson(instanceId: 'inst-2', health: healthJson(instanceId: 'inst-1')),
+      // 宿主给出 health 实例身份、但客户端没有插件实例身份时也不得放行。
+      bootstrapJson(instanceId: '', health: healthJson(instanceId: 'inst-1')),
     ]) {
       final store = await storeWith(data);
       final gate = store.appUpdateGate(candidate);
@@ -237,5 +240,39 @@ void main() {
     final candidate = (await Updater.check(store)).candidate!;
     expect(await store.installAppUpdate(candidate), isNull);
     expect(installs, 1);
+  });
+
+  test('候选无内嵌 release 时门禁与安装共用 currentRelease（不会在安装阶段丢目标）', () async {
+    var installs = 0;
+    final store = await storeWith(
+      bootstrapJson(),
+      onInstall: () => installs++,
+    );
+    final release = ReleaseSnapshot.fromJson(releaseJson())!;
+    final candidate = UpdateCandidate(
+      version: release.app.version,
+      downloadUrl: release.app.url,
+      sizeBytes: release.app.size,
+      sha256: release.app.sha256,
+      source: 'host',
+      release: null,
+    );
+    final gate = store.appUpdateGate(candidate);
+    expect(gate.allowed, isTrue);
+    expect(await store.installAppUpdate(candidate), isNull);
+    expect(installs, 1);
+  });
+
+  test('门禁拒绝与缺少固定发布文案在英文界面走 L10n（不显示中文）', () async {
+    addTearDown(() => L10n.lang = 'zh');
+    final store = await storeWith(bootstrapJson(loaded: oldHash));
+    L10n.lang = 'en';
+    final candidate = ReleaseSnapshot.fromJson(releaseJson())!.candidate;
+    final blocked = await store.installAppUpdate(candidate);
+    expect(blocked, contains('desktop DSH Plugins page'));
+    expect(blocked, isNot(contains('电脑端')));
+    final missing = await store.checkFixedAppUpdate(null);
+    expect(missing.error, contains('desktop DSH Plugins page'));
+    expect(missing.error, isNot(contains('电脑端')));
   });
 }

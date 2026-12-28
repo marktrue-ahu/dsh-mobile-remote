@@ -328,6 +328,39 @@ void main() {
       expect(find.text('最新'), findsWidgets);
     });
 
+    testWidgets('#272 无扫描目标且仅当前插件可升级：点击给出空态提示，不伪造扫描结果', (
+      tester,
+    ) async {
+      var calls = 0;
+      final actions = PluginInventoryActions(
+        checkVersions: (_) async {
+          calls += 1;
+          return current();
+        },
+        install: (_) async => PluginOperation(opId: 'op', action: 'install', name: 'x'),
+        upgrade: (_, _) async => PluginOperation(opId: 'op', action: 'update', name: 'x'),
+        uninstall: (_) async => PluginOperation(opId: 'op', action: 'uninstall', name: 'x'),
+        toggle: (_, _) async => PluginOperation(opId: 'op', action: 'toggle', name: 'x'),
+        restartHost: () async => '',
+        poll: (_) async => PluginOperation(opId: 'op', action: 'install', name: 'x'),
+        cancel: (_) async => 'cancelled',
+      );
+      await pump(
+        tester,
+        inventory([plugin('dsh-mobile-remote', canUpdate: true, current: true)]),
+        actions: actions,
+      );
+      await tester.tap(find.byKey(const ValueKey('plugin-check-all')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(calls, 0, reason: '当前插件被排除，不得发起检查请求');
+      expect(
+        find.textContaining('当前连接插件请在电脑端 DSH 插件页更新'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('可更新'), findsNothing);
+    });
+
     testWidgets('检查全部更新不创建安装事务、不自动安装', (tester) async {
       var installCalls = 0;
       var upgradeCalls = 0;

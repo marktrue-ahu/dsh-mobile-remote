@@ -13,6 +13,7 @@ import '../l10n.dart';
 import '../plugin_inventory.dart';
 import '../store.dart';
 import '../theme.dart';
+import '../toast.dart';
 import 'host_settings_v2_screen.dart';
 import 'plugin_install_source_screen.dart';
 import 'plugin_management_widgets.dart';
@@ -503,12 +504,12 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
                   : const Icon(Icons.system_update_alt, size: 20),
-              onPressed: canScan ? _startScan : null,
+              onPressed: canScan ? _checkAllUpdates : null,
             )
           else
             FilledButton.tonalIcon(
               key: const ValueKey('plugin-check-all'),
-              onPressed: canScan ? _startScan : null,
+              onPressed: canScan ? _checkAllUpdates : null,
               icon: _scan.running
                   ? const SizedBox(
                       width: 14,
@@ -761,6 +762,26 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     // 市场里可能装过插件：返回后对齐清单与能力。
     await _refresh();
     unawaited((widget.refreshAll ?? widget.store.refreshAll)());
+  }
+
+  /// 按钮入口：没有可检查的插件时给出明确反馈（尤其只有当前连接插件可升级但被排除）。
+  void _checkAllUpdates() {
+    final inventory = _inventory;
+    if (inventory == null) return;
+    if (pluginUpdateScanCandidates(inventory).isEmpty) {
+      final hasCurrent = inventory.plugins.any((plugin) => plugin.current);
+      showToast(
+        context,
+        hasCurrent
+            ? L10n.t(
+                '没有可检查更新的插件；当前连接插件请在电脑端 DSH 插件页更新',
+                'No plugins to check for updates; update the current-connection plugin on the desktop DSH Plugins page',
+              )
+            : L10n.t('没有可检查更新的插件', 'No plugins to check for updates'),
+      );
+      return;
+    }
+    _startScan();
   }
 
   /// 开始「检查全部更新」：只查 `canUpdate` 的行，Git 来源跳过、不创建任何宿主事务。
@@ -2289,18 +2310,20 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
               style: TextStyle(fontSize: 12, color: DshColors.danger(context)),
             ),
         ],
-        const SizedBox(height: 8),
-        Text(
-          L10n.t(
-            '仅使用电脑端已配置的渠道；失败由宿主事务处理；重启必须显式确认，绝不自动重启。',
-            'Only configured desktop sources are used; the host handles failures; restarts require explicit confirmation and never happen automatically.',
+        if (!plugin.current) ...[
+          const SizedBox(height: 8),
+          Text(
+            L10n.t(
+              '仅使用电脑端已配置的渠道；失败由宿主事务处理；重启必须显式确认，绝不自动重启。',
+              'Only configured desktop sources are used; the host handles failures; restarts require explicit confirmation and never happen automatically.',
+            ),
+            style: TextStyle(
+              fontSize: 11.5,
+              height: 1.4,
+              color: DshColors.ink3(context),
+            ),
           ),
-          style: TextStyle(
-            fontSize: 11.5,
-            height: 1.4,
-            color: DshColors.ink3(context),
-          ),
-        ),
+        ],
         const SizedBox(height: 12),
         TextButton(
           onPressed: plugin.canUninstall
@@ -2476,7 +2499,12 @@ class _OfficialPluginCardsSection extends StatelessWidget {
               children: [
                 const SizedBox(height: 18, width: 18, child: CircularProgressIndicator(strokeWidth: 2)),
                 const SizedBox(width: 8),
-                Text(L10n.t('正在读取官方插件配置…', 'Loading official plugin configuration…'), style: TextStyle(fontSize: 12, color: ink2)),
+                Expanded(
+                  child: Text(
+                    L10n.t('正在读取官方插件配置…', 'Loading official plugin configuration…'),
+                    style: TextStyle(fontSize: 12, color: ink2),
+                  ),
+                ),
               ],
             ),
           )
@@ -2518,21 +2546,29 @@ class _OfficialPluginCardsSection extends StatelessWidget {
               borderRadius: BorderRadius.circular(10),
               border: Border.all(color: DshColors.line(context)),
             ),
-            child: Row(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                Icon(Icons.lock_outline, size: 16, color: ink2),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    L10n.t('官方插件配置暂不可用（只读）。请在电脑端查看，或重试读取。', 'Official plugin configuration is unavailable (read-only). View it on the computer or retry.'),
-                    style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
-                  ),
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Icon(Icons.lock_outline, size: 16, color: ink2),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        L10n.t('官方插件配置暂不可用（只读）。请在电脑端查看，或重试读取。', 'Official plugin configuration is unavailable (read-only). View it on the computer or retry.'),
+                        style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
+                      ),
+                    ),
+                  ],
                 ),
-                TextButton(
-                  key: const ValueKey('plugin-official-cards-retry'),
-                  onPressed: onRetry,
-                  child: Text(L10n.t('重试官方卡片', 'Retry official cards')),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton(
+                    key: const ValueKey('plugin-official-cards-retry'),
+                    onPressed: onRetry,
+                    child: Text(L10n.t('重试官方卡片', 'Retry official cards')),
+                  ),
                 ),
               ],
             ),

@@ -644,8 +644,8 @@ class _AgentPanelScreenState extends State<AgentPanelScreen>
           'Shared task board is not supported on this computer',
         ),
         detail: L10n.t(
-          '请把电脑端插件更新到包含任务板的版本。',
-          'Update the computer-side plugin to a version with task boards.',
+          '请在电脑端 DSH 插件页把 dsh-mobile-remote 更新到包含任务板的版本后重试。',
+          'Update dsh-mobile-remote on the desktop DSH Plugins page to a version with task boards, then retry.',
         ),
       );
     }
