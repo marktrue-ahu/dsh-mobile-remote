@@ -1372,11 +1372,16 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 | `path` | 必填；会话 cwd 内的工作区路径（词法前缀 + realpath containment） |
 
 - 仅接受普通图片文件（png/jpeg/gif/webp；扩展名与 magic 必须一致）；目录/FIFO/device/空文件拒绝；**末级符号链接拒绝**。
-- 安全读取（Linux）：`open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` → `fstat` → `/proc/self/fd/<fd>` 实际路径 containment（cwd + 登记工作区）→ 有界 `readSync` → `close`；不再按路径二次 `stat/readFileSync`。**非 Linux/无 O_NOFOLLOW/无 procfs 返回 `501 image-verification-unavailable`，不回退到不安全读取。**
+- 安全读取（句柄绑定，绝不按路径重读）：
+  - **Linux**：`open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` → `fstat` → `/proc/self/fd/<fd>` 实际路径 containment（cwd + 登记工作区）→ 有界 `readSync` → `close`；无 `O_NOFOLLOW` / 无 procfs 返回 `501 image-verification-unavailable`。
+  - **Windows（#278 C）**：经可选依赖 `koffi` 调用 `CreateFileW`（仅本地盘绝对路径，`FILE_FLAG_OPEN_REPARSE_POINT`；拒绝 UNC、设备名、ADS/流、尾点/尾空格、`\\?\`/`\\.\` 别名与保留设备名）→ `GetFileType` 必须为磁盘 → `GetFileInformationByHandle` 属性 `0x410` 拒绝 → `GetFinalPathNameByHandleW` 校验规范路径（去 `\\?\`，拒 UNC/额外冒号/空/超界）→ 同一句柄 `ReadFile`；失败路径必须 `CloseHandle`。
+  - **macOS（#278 C）**：`O_RDONLY|O_NOFOLLOW|O_NONBLOCK` 打开 → `fcntl(F_GETPATH)` 取实际路径（严格 UTF-8 解码）；缺 `O_NOFOLLOW`、`fcntl` 失败、空路径或非法 UTF-8 均 fail-closed。
+  - **缺失/失败**：缺 `koffi`、平台不支持、原生加载/路径查询失败 → `501 image-verification-unavailable`，**绝不回退为按路径 `stat/readFile` 读取**。
 - 上限：8 MiB / 8192px 单边 / 40 MP；超限 `413 image-too-large`；类型不符/无法解析尺寸 `415 unsupported-image-type`；越界/工作区未授权 `403 path-outside-workspace`；不存在 `404 image-not-found`；错误不泄露主机路径。
 - 响应：`200` 图片字节 + `content-type` + 强 ETag；`HEAD` 同 headers 无 body；`If-None-Match` 命中 `304`；`cache-control: private, max-age=86400`；`x-content-type-options: nosniff`。POST/其它方法 `405`。
 - App：只对工作区本地路径调用此端点；`http(s)` 图片本轮不自动加载（显示 alt/占位），避免第三方请求；本地图片失败显示 alt + 可读原因。
-- App 文件预览 Markdown 本地图片（GitLab #276 A）：`session_files_screen` 与 `turn_file_preview_screen` 的 Markdown 文本预览透传 `imageLoader`/`imageUserAction`（`git_file_viewer` → `renderMarkdownBlocks`）；相对图片按文档目录解析，legacy 走本端点并复用 #98 consent 交互（**首次 `consent-required` 自动弹窗**；取消/失效后不自动重弹，用户点「授权读取」/`imageUserAction` 才重新触发）；`session_files_screen` 的关联检出根预览走 §6.33 的 `/session-image`（`rootId` + 根内归一化相对路径，不接受 consent）；`turn_file_preview_screen` 无根坐标，轮末坐标模式按脱敏 `display` 走 legacy（非 cwd 内 basename 限制见 docs/09），`absolutePath` 模式无 session/root 坐标不加载本地图片。客户端图片引用**仅解码一次**并拒绝绝对路径/盘符/冒号/NUL/`?`/`#`/scheme/解码后前导分隔符；内部 `%2F`/`%5C` 解码一次为普通相对路径分隔符（不二次解码，不构成绝对路径）；根模式归一化并拒绝跳出根，legacy 允许前导 `..` 交宿主 consent。`session_files_screen` 以预览 generation/当前预览坐标作为每次图片请求的守卫：关闭/切换/预览不可用即递增 generation 并清空图片缓存，迟到的授权弹窗/响应失效；helper 随页面存活以保留本页会话内已获授权，页面销毁时 dispose（`turn_file_preview_screen` 随页面 dispose）。每次请求捕获当前 `connectionEpoch`，旧代在途响应失效，换连接后新请求/新预览可加载；客户端二次校验 8 MiB 上限。不新增或修改 `/workspace-image`、`/session-image`、`/session-files` 服务端契约，不迁移上游内联图片文件浏览/PDF。
+- App 文件预览 Markdown 本地图片（GitLab #276 A）：`session_files_screen` 与 `turn_file_preview_screen` 的 Markdown 文本预览透传 `imageLoader`/`imageUserAction`（`git_file_viewer` → `renderMarkdownBlocks`）；相对图片按文档目录解析，legacy 走本端点并复用 #98 consent 交互（**首次 `consent-required` 自动弹窗**；取消/失效后不自动重弹，用户点「授权读取」/`imageUserAction` 才重新触发）；`session_files_screen` 的关联检出根预览走 §6.33 的 `/session-image`（`rootId` + 根内归一化相对路径，不接受 consent）；`turn_file_preview_screen` 无根坐标，轮末坐标模式按脱敏 `display` 走 legacy（非 cwd 内 basename 限制见 docs/09），`absolutePath` 模式无 session/root 坐标不加载本地图片。客户端图片引用**仅解码一次**并拒绝绝对路径/盘符/冒号/NUL/`?`/`#`/scheme/解码后前导分隔符；内部 `%2F`/`%5C` 解码一次为普通相对路径分隔符（不二次解码，不构成绝对路径）；根模式归一化并拒绝跳出根，legacy 允许前导 `..` 交宿主 consent。`session_files_screen` 以预览 generation/当前预览坐标作为每次图片请求的守卫：关闭/切换/预览不可用即递增 generation 并清空图片缓存，迟到的授权弹窗/响应失效；helper 随页面存活以保留本页会话内已获授权，页面销毁时 dispose（`turn_file_preview_screen` 随页面 dispose）。每次请求捕获当前 `connectionEpoch`，旧代在途响应失效，换连接后新请求/新预览可加载；客户端二次校验 8 MiB 上限。A 切片本身不新增/修改图片端点；C（#278）仅给 legacy `/workspace-image`（含 consent）增加 Windows/macOS 原生句柄校验并把 consent 收敛到同一 verifier，`/session-image` 与 `/session-files` 契约及平台门禁不变（仍仅 Linux）。不迁移上游内联图片文件浏览/PDF。
+- `POST /m/api/workspace-image/consent`：`{sessionId, path, scope:"once"|"session-directory"}`。末级 symlink 仍先以 `lstat` 预检返回 `415 unsupported-image-symlink`（安全边界由句柄校验承担）；随后经与 GET 相同的 verifier 以 `consent:{scope:"once", realPath}` 打开并校验实际路径、读取字节，不再按路径 `stat/readFileSync` 重开。授权记录只写 `verified.actualPath`；`session-directory` 拒绝跨平台根（`dirname(realDir) === realDir`）、home 根与登记工作区根（`403 consent-root-not-allowed`）；根外/类型/大小/像素限制与 GET 一致。
 - GitLab #233：这仍是**旧协议**端点（`path` 相对会话 cwd，需 cwd 位于已登记工作区）。关联检出根内图片改走 `GET/HEAD /m/api/session-image`（§6.33，`sessionId + rootId + 根相对路径`，不接受 `consentId`）；带 `rootId` 的本端点直接 `400 bad-request`。
 
 #### 6.19.9 Git 只读端点错误码
@@ -1394,7 +1399,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 | 409 | `graph-stale` / `graph-tip-invalid` / `graph-focus-not-found` | 快照/tip 已变化 / all focus 扫描未命中 |
 | 413 | `git-output-too-large` / `payload-too-large` / `image-too-large` | Git 输出/请求体超限；图片超 8 MiB/8192px/40MP |
 | 415 | `unsupported-image-type` | 图片扩展名/magic 不符或尺寸不可解析 |
-| 501 | `image-verification-unavailable` | 当前平台无法提供 fd 级安全校验（Windows/macOS/无 procfs） |
+| 501 | `image-verification-unavailable` | 平台或原生绑定无法提供句柄级安全校验（Windows/macOS 缺 `koffi`、Linux 无 `O_NOFOLLOW`/无 procfs 等），fail-closed 不回退路径读取 |
 | 504 | `graph-timeout` | graph 25s deadline（任意阶段） |
 | 431 | —（HTTP） | GET URL 过长；新 App 在能力允许时自动改 POST 重试一次 |
 | 503 | `git-provider-unavailable` / `provider-incompatible` | provider 不可用 / 旧 provider 不支持所需方法 |
@@ -2085,7 +2090,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 禁止：NUL、绝对路径、盘符、UNC、反斜杠、冒号、空段、`.`/`..`、`.git` 任一段（含大小写与 Windows 尾点/空格别名）；**不得先 normalize 消去危险段**；用 `path.relative` 段边界校验包含关系，不用字符串前缀。
 - 只允许所选 canonical root；**逐段 lstat 拒符号链接/junction**（目录列表也不跟随链接取属性，符号链接条目直接不列出）；`realpath` 复核包含并排除 `.git`。隐藏文件开关只影响列表过滤，`.git` 永远禁止。
 - 文件读取与图片读取复用句柄守卫（`openVerifiedContainedFile` 同源约束）：从根目录 fd 起逐段用 `/proc/self/fd/<parent>/<seg>` + `O_NOFOLLOW|O_DIRECTORY` 打开并校验身份/实际路径，末段 `O_NOFOLLOW|O_NONBLOCK` 打开、`fstat` 必须普通文件、打开 fd 的真实路径与身份复核；流式读取绑定同一 fd。目录列举同样绑定已验证目录 fd（`/proc/self/fd/N` 枚举、子项 nofollow、回包前复验身份/路径）。换向/身份不符/无法验证一律拒绝。
-- 平台不支持可靠句柄校验（非 Linux、无 procfs、无 `O_NOFOLLOW`/`O_DIRECTORY`）时：不宣告 `checkoutRoots` 能力位，四个端点返回 `503 file-roots-unavailable`，不回退为路径读取。
+- 平台不支持可靠句柄校验（非 Linux、无 procfs、无 `O_NOFOLLOW`/`O_DIRECTORY`）时：不宣告 `checkoutRoots` 能力位，四个端点返回 `503 file-roots-unavailable`，不回退为路径读取。**#278 C 的 Windows/macOS 原生句柄只作用于 legacy `/workspace-image`（含 consent），不改变本节 `/session-image` / checkout roots 的 Linux-only 门禁。**
 
 #### 6.33.4 旧路由隔离与兼容
 
