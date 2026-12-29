@@ -885,6 +885,16 @@ class ConnectionManager {
     final oldProfiles = List<ConnectionProfile>.of(profiles);
     final oldActive = activeProfileId;
     final oldGeneration = generation;
+    final oldDescriptor = prefs.getString(_kNativeDescriptor);
+    final oldScope = ProfileNamespace.scope;
+    final oldMigrationState = migrationState;
+    final oldConnectionError = connectionStateError;
+    final oldApiBaseUrl = api.baseUrl;
+    final oldApiPath = api.path;
+    final oldApiProfileId = api.profileId;
+    final oldApiHostIdentity = api.hostIdentity;
+    final oldApiBaseUrls = List<String>.of(api.baseUrls);
+    final oldApiGeneration = api.connectionGeneration;
     final beginTxn = <String, dynamic>{
       'phase': 'begin',
       'newProfileId': profile.id,
@@ -911,6 +921,7 @@ class ConnectionManager {
     }
     await addProfileGate?.call();
     var tokenAttempted = false;
+    var switchAttempted = false;
     try {
       tokenAttempted = true;
       await credentials.writeToken(profile.id, token);
@@ -923,6 +934,7 @@ class ConnectionManager {
       profiles.add(profile);
       await (persistOverride ?? _saveProfiles)();
       if (switchNow) {
+        switchAttempted = true;
         final stage = await stageSwitch(
           profile.id,
           allowInsecure: insecureConfirmed,
@@ -967,21 +979,82 @@ class ConnectionManager {
           tokenDeleted = false;
         }
       }
+      // switchNow:true 时 _commitSwitchUnlocked 已写 descriptor、激活 Keystore、
+      // 替换 Api/ProfileNamespace 并持久化 active/generation；若随后 commit marker
+      // 写失败，必须把这一层也回滚，否则档案已删而 Api/descriptor 仍指向失败的新连接。
+      var switchRestored = true;
+      if (switchAttempted) {
+        var descriptorRestored = true;
+        try {
+          if (oldDescriptor != null) {
+            await prefs.setString(_kNativeDescriptor, oldDescriptor);
+          } else {
+            await prefs.remove(_kNativeDescriptor);
+          }
+        } catch (_) {
+          descriptorRestored = false;
+        }
+        var activeRestored = true;
+        try {
+          final oldProfile = oldProfiles
+              .where((p) => p.id == oldActive)
+              .firstOrNull;
+          final oldToken = oldActive.isEmpty
+              ? null
+              : await credentials.readToken(oldActive);
+          if (oldActive.isNotEmpty &&
+              oldProfile != null &&
+              oldToken != null &&
+              oldToken.isNotEmpty) {
+            await credentials.activate(oldActive);
+            final status = await credentials.status();
+            if (status.activeProfileId != oldActive || !status.hasToken) {
+              throw StateError('active-restore-failed');
+            }
+            api.applyConnection(
+              base: oldProfile.primaryBase,
+              connectionPath: oldProfile.path,
+              connectionToken: oldToken,
+              profile: oldProfile.id,
+              hostIdentity: oldProfile.hostId,
+              urls: oldProfile.baseUrls,
+              generation: oldGeneration,
+            );
+          } else {
+            await credentials.deactivate();
+            api.invalidateConnection();
+            api.baseUrl = oldApiBaseUrl;
+            api.path = oldApiPath;
+            api.profileId = oldApiProfileId;
+            api.hostIdentity = oldApiHostIdentity;
+            api.baseUrls = List<String>.of(oldApiBaseUrls);
+            api.connectionGeneration = oldApiGeneration;
+            api.token = '';
+          }
+        } catch (_) {
+          activeRestored = false;
+          api.token = '';
+        }
+        ProfileNamespace.setScope(oldScope);
+        switchRestored = descriptorRestored && activeRestored;
+      }
       final restored = await _restoreProfilesSnapshot(
         oldProfiles,
         oldActive,
         oldGeneration,
         usePersistOverride: true,
       );
-      final markerCleared = restored && tokenDeleted
+      final markerCleared = restored && tokenDeleted && switchRestored
           ? await _clearAddTxn(prefs)
           : false;
-      if (!restored || !tokenDeleted || !markerCleared) {
+      if (!restored || !tokenDeleted || !switchRestored || !markerCleared) {
         throw const ConnectionSwitchException(
           'add-cleanup-incomplete',
           '添加连接失败且清理未完成；重启后将自动修复，请稍后重试',
         );
       }
+      migrationState = oldMigrationState;
+      connectionStateError = oldConnectionError;
       rethrow;
     }
   }
@@ -1077,6 +1150,19 @@ class ConnectionManager {
     final oldGeneration = txn['generation'] is int
         ? txn['generation'] as int
         : 0;
+    // 切换已提交（addProfile(switchNow:true) 的 _commitSwitchUnlocked 已把
+    // active/generation 持久化到 newId），仅 commit marker 尚未写入时崩溃：
+    // 新档案/token/descriptor 是已生效连接，只清 marker，绝不能回滚或删 token。
+    if (newId.isNotEmpty &&
+        currentGeneration > oldGeneration &&
+        currentActive == newId &&
+        currentProfiles.any((p) => p.id == newId)) {
+      final cleared = await _clearAddTxn(prefs);
+      if (!cleared) {
+        connectionStateError = '上次连接事务已完成，但清理标记失败；请重试恢复';
+      }
+      return true;
+    }
     var tokenDeleted = true;
     if (newId.isNotEmpty) {
       try {

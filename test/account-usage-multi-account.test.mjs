@@ -1966,3 +1966,66 @@ test("#113 OpenCode 设置不可读时旧快照立即失效（fail-closed）", a
 	readable = false;
 	assert.equal((await cache.get()).calls, 2, "设置读取失败必须使旧快照失效");
 });
+
+test("#113 账号切换清除强刷 debounce：切换后 2 秒内 get(true) 仍必须重查", async () => {
+	let current = 1_000_000_000_000;
+	let active = "A";
+	let calls = 0;
+	const cache = createAccountUsageCache({
+		accountScope: async () => active,
+		query: async () => ({ failedCount: 0, id: active, calls: ++calls }),
+		now: () => current,
+	});
+	assert.equal((await cache.get(true)).calls, 1); // A 强刷，lastForcedAt=t0
+	active = "B";
+	assert.equal((await cache.get()).calls, 2, "切 B 后普通 get 填 B 缓存");
+	current += 1_000; // 仍在旧 lastForcedAt 的 2 秒防连点窗口内
+	const forced = await cache.get(true);
+	assert.equal(forced.id, "B");
+	assert.equal(forced.calls, 3, "scope 变化必须重置 lastForcedAt，2 秒内强刷也重查");
+});
+
+test("#113 旧账号 in-flight 先返回不得清空新账号 in-flight：第三个 get 复用 B", async () => {
+	let active = "A";
+	let calls = 0;
+	let resolveA;
+	let resolveB;
+	const gateA = new Promise((resolve) => { resolveA = resolve; });
+	const gateB = new Promise((resolve) => { resolveB = resolve; });
+	let enteredAResolve;
+	let enteredBResolve;
+	const enteredA = new Promise((resolve) => { enteredAResolve = resolve; });
+	const enteredB = new Promise((resolve) => { enteredBResolve = resolve; });
+	const cache = createAccountUsageCache({
+		accountScope: async () => active,
+		query: async () => {
+			calls++;
+			const mine = active;
+			if (mine === "A") {
+				enteredAResolve();
+				await gateA;
+			} else {
+				enteredBResolve();
+				await gateB;
+			}
+			return { failedCount: 0, id: mine, calls };
+		},
+	});
+	const first = cache.get();
+	await enteredA;
+	active = "B";
+	const second = cache.get();
+	await enteredB;
+	// A 先返回，但 B 仍在飞：A 的 finally 只能清理 A 自己的 in-flight。
+	resolveA();
+	assert.equal((await first).id, "A");
+	const third = cache.get();
+	await Promise.resolve();
+	await Promise.resolve();
+	assert.equal(calls, 2, "第三个 get 必须复用 B 的 in-flight，不能新起查询");
+	resolveB();
+	const [b, c] = await Promise.all([second, third]);
+	assert.equal(b.id, "B");
+	assert.equal(c.id, "B");
+	assert.equal(calls, 2);
+});
