@@ -106,6 +106,7 @@ graph TB
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |
 | App 设置 | 用量与额度（DeepSeek / Codex / OpenCode Go）、充值/DeepSeek 金额预警、默认预设、深色模式、诊断、重新配置 |
 | App 会话文件浏览（#233） | `session_file_roots.dart` 根 DTO/展示名/选择结果转换；`session_files_controller.dart` 双读链（旧单根 cwd 协议 / 新 `{rootId, relativePath}` 根坐标协议）与根切换/回退/迟到响应丢弃；`screens/session_files_screen.dart` 多根切换字段+内联列表、只读提示、失效回退错误条；下载记录 v2 按 `{hostId,sessionId,rootId,relativePath}` 隔离断点；图片缓存按 rootId 隔离 |
+| App 文件预览本地 Markdown 图片（#276 A） | `preview_markdown_images.dart`：复用 `WorkspaceImageCache` 与 `md.dart` 的 loader/action；按文档目录解析相对图；legacy `/workspace-image`（#98 consent 授权交互）与 #233 根 `/session-image`（`rootId` + 根内归一化相对路径，拒绝跳出根）；路径拒绝绝对/盘符/NUL/`?`/`#` 等，客户端二次 8 MiB 上限、连接代次/销毁使迟到请求失效；`git_file_viewer` 透传 `imageLoader`/`imageUserAction`，仅 Markdown 文本预览分支注入；`turn_file_preview` 的 `absolutePath` 模式不加载；不迁移上游内联图片文件浏览/PDF，不改 host API |
 | 桌面客户端模块（`client.js`） | dsh 设置页「连接移动端设备」：拉取 `/m/api/qr-config` 展示二维码 |
 
 ## 5. 核心时序

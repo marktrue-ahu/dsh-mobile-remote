@@ -18,6 +18,7 @@ import '../git_browser_controller.dart';
 import '../image_preview_logic.dart';
 import '../l10n.dart';
 import '../logger.dart';
+import '../preview_markdown_images.dart';
 import '../resumable_download.dart';
 import '../session_file_download.dart';
 import '../session_file_roots.dart';
@@ -111,6 +112,9 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   late final SessionFilesController _c;
   late final bool _ownsController;
   late final GitReadApi _gitApi;
+  late final PreviewMarkdownImages _previewMarkdownImages;
+  String? _previewMarkdownKey;
+  int _previewMarkdownGeneration = 0;
 
   /// 宿主是否支持文件提交历史（capability `fileHistory` 且会话在仓库内）。
   bool _fileHistoryAvailable = false;
@@ -140,6 +144,13 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
         );
     _ownsController = widget.controller == null;
     _gitApi = widget.gitReadApi ?? api;
+    _previewMarkdownImages = PreviewMarkdownImages(
+      api: _c.apiClient,
+      sessionId: widget.sessionId,
+      connectionEpoch: _c.apiClient.connectionEpoch,
+      contextProvider: () => context,
+      stillWanted: () => mounted,
+    );
     _c.addListener(_onChange);
     _c.open();
     unawaited(_probeFileHistory());
@@ -395,13 +406,41 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
   @override
   void dispose() {
     _c.removeListener(_onChange);
+    _previewMarkdownImages.dispose();
     if (_ownsDownloader) _downloader?.dispose();
     if (_ownsController) _c.dispose();
     super.dispose();
   }
 
   void _onChange() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _syncPreviewMarkdownImages();
+    setState(() {});
+  }
+
+  /// issue #276 A：预览 generation 与缓存生命周期。
+  ///
+  /// helper 随页面存活（保留本页会话内的目录授权）；关闭预览/切换文件时递增
+  /// generation 并清空图片缓存，使旧预览的迟到响应与授权弹窗失效。每个 loader
+  /// 闭包携带自己的 generation/当前预览坐标，授权前 helper 会再次校验。
+  void _syncPreviewMarkdownImages() {
+    final coordinates =
+        _c.stage == BrowseStage.preview && _c.preview is PreviewText
+            ? _markdownImageCoordinates()
+            : null;
+    if (coordinates == null) {
+      if (_previewMarkdownKey != null) {
+        _previewMarkdownKey = null;
+        _previewMarkdownGeneration += 1;
+        _previewMarkdownImages.clearCache();
+      }
+      return;
+    }
+    final key = '${coordinates.rootId ?? ''}\u0000${coordinates.documentPath}';
+    if (_previewMarkdownKey == key) return;
+    _previewMarkdownKey = key;
+    _previewMarkdownGeneration += 1;
+    _previewMarkdownImages.clearCache();
   }
 
   /// 页面内部还有"上一层"可回吗（预览中，或已下钻到子目录）。
@@ -1579,11 +1618,34 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
     if (v is! PreviewText) {
       return const Center(child: CircularProgressIndicator());
     }
+    final imageCoords = _markdownImageCoordinates();
+    final previewGeneration = _previewMarkdownGeneration;
+    final previewKey = _previewMarkdownKey;
+    bool imageRequestStillWanted() =>
+        mounted &&
+        _previewMarkdownGeneration == previewGeneration &&
+        _previewMarkdownKey == previewKey &&
+        _c.stage == BrowseStage.preview &&
+        _c.preview is PreviewText;
     return GitFileViewer(
       key: const Key('sf-preview'),
       mode: GitFileViewerMode.content,
       path: _c.previewPath,
       content: v.text,
+      imageLoader: imageCoords == null || previewKey == null
+          ? null
+          : _previewMarkdownImages.loaderFor(
+              documentPath: imageCoords.documentPath,
+              rootId: imageCoords.rootId,
+              requestGuard: imageRequestStillWanted,
+            ),
+      imageUserAction: imageCoords == null || previewKey == null
+          ? null
+          : _previewMarkdownImages.userActionFor(
+              documentPath: imageCoords.documentPath,
+              rootId: imageCoords.rootId,
+              requestGuard: imageRequestStillWanted,
+            ),
       encodingLabel: v.encodingLabel,
       truncated: v.truncated,
       truncatedMessage: L10n.t(
@@ -1594,6 +1656,23 @@ class _SessionFilesScreenState extends State<SessionFilesScreen> {
       topActions: [..._historyActions(), ..._previewDownloadActions()],
       keys: const GitFileViewerKeys(prefix: 'sf-preview', modePrefix: 'sf'),
     );
+  }
+
+  /// issue #276 A：Markdown 文件预览的本地图片坐标。
+  ///
+  /// 根模式使用 `selectedRootId + 根内相对路径`；legacy 使用 cwd 相对文档路径
+  /// （`/workspace-image`）。无法映射到这两种坐标时不注入 loader，避免猜路径。
+  ({String documentPath, String? rootId})? _markdownImageCoordinates() {
+    if (!isMarkdownPath(_c.previewPath)) return null;
+    if (_c.checkoutMode) {
+      final rootId = _c.selectedRootId;
+      final documentPath = normalizeSessionRelativePath(_c.previewPath);
+      if (rootId.isEmpty || documentPath == null) return null;
+      return (documentPath: documentPath, rootId: rootId);
+    }
+    final documentPath = relativePathWithinRoot(_c.root, _c.previewPath);
+    if (documentPath == null || documentPath.isEmpty) return null;
+    return (documentPath: documentPath, rootId: null);
   }
 
   Widget _previewBackButton() => IconButton(

@@ -383,6 +383,16 @@
 | 预期 | ① 预览页唯一入口：右上角「下载」（Tooltip），不再需要先去「+」菜单判断；② 保存成功有 toast，Android 10+ 落到系统下载位置，失败明确报错不静默；③ 文件浏览预览页也有同一按钮；④ 图片正常显示；二进制/GB18030 显示**文件信息卡**（类型、大小、修改时间、前 64 字节 hexdump、下载按钮），不再只有一句「无法预览」；⑤「+」菜单下载保留，作为第二条路（大文件断点续传）；⑥ 只取前缀（≤256 KiB）不整块读入内存，信息卡只复制前 64 字节；⑦ 失败给出错误与重试，不假装成功 |
 | 回归 | 文本/图片正常预览、`sf-preview` / `sf-preview-back` / `sf-history` / `turn-file-preview` 等既有键与导航语义不变；`flutter test` 全绿 |
 
+### F-44 文件预览 Markdown 本地图片（issue #276 A，v3.5）
+
+| 项目 | 内容 |
+|---|---|
+| 前置 | 手机与插件 ≥3.5.0；准备含相对图片的 `docs/README.md`（如 `![图](img.png)`）与 `docs/img.png`；另准备一个指向 `../outside.png` 的 Markdown 与工作区外图片（legacy，另配同目录第二张图片）；准备一个 #233 关联检出根内的同结构 Markdown 图片与含长文本/底部图片的 Markdown（用于真实滚动重建） |
+| 步骤 | ① 会话文件浏览 → 进入 `README.md` 预览（Markdown 模式），观察图片；② 切到「源码」再切回「预览」，确认图片仍可加载；③ 在 `turn_file_preview` 打开轮末 Markdown（展示路径为 `docs/README.md`），重复①；④ 从「工具卡绝对路径」打开 Markdown（`absolutePath` 模式）；⑤ legacy 下预览 `../outside.png` 引用：首次自动弹授权 → 取消 → 点「授权读取」→ 选「仅此次」；配合长 Markdown 把图片滚离视口再滚回，确认不自动重弹；⑥ 选择「本会话允许此目录」后滚到同目录第二张图片；另测已有 consent 失效后滚到同目录图片并手动重新授权；⑦ 在关联检出根内重复①；⑧ 图片请求未返回时退出预览、再点开另一个 Markdown 文件；⑨ 页面打开期间换连接（epoch 递增）后重新打开 Markdown 预览；⑩ 320dp、2.0x、英文、深色下重复①；⑪ 使用 `http(s)` 图片、绝对路径/盘符、NUL/`?`/`#`、根模式下跳出根的 `..` 引用 |
+| 预期 | ① 相对图片按文档目录解析并经 `/workspace-image`（legacy）或 `/session-image`（根协议 `rootId`+根内相对路径，仅 session_files 根模式）加载；未知路径/图片不存在/非图/超限显示 alt + 可读原因；② 预览/源码切换后不重复请求同一图片；③ 轮末坐标模式同样加载，但非 cwd 内 basename/`~/…` 展示可能 404 或落到 cwd 同名图片（已记录限制）；④ `absolutePath` 无 session/root 坐标时不发起图片请求，显示「当前页面无法加载本地图片」；⑤ 首次 `consent-required` 自动弹窗；取消后不自动重弹，真实滚动重建（图片 State 重建并重跑加载）仍不重弹；点「授权读取」才重新弹授权，授权后带 `consentId` 重试并显示图片；⑥ `session-directory` 后同目录后续图片复用 consent 不重复弹窗；已有 consent 失效时移除授权、自动路径不弹窗，手动重新授权后成功；⑦ 根模式不携带 `consentId`，`..` 归一化在根内、跳出根被拒绝；⑧ 退出预览/切换文件后旧预览迟到的 `consent-required` 不弹窗、不影响当前预览；⑨ 换 epoch 后新预览正常加载，旧代在途响应不复用不显示；⑩ 无溢出；⑪ 危险引用不发起请求，`http(s)` 不自动加载；8 MiB 上限由宿主与客户端双重校验 |
+| 自动化 | `dsh-mobile-app/test/preview_markdown_images_test.dart`（路径解析/拒绝、内部 `%2F/%5C` 一次解码、legacy/根请求、8 MiB、非图/HTTP、在途代次失效与换连接后新请求、dispose）；`issue276_preview_screens_test.dart`（两页 Markdown 图片、根协议、consent-required 取消后真实滚动重建不重弹、consent-invalid 首次与已有 consent 失效、session-directory 同目录复用、absolutePath 不加载、退出/切换迟到响应、换 epoch 新预览、英文/320dp/2.0x/深色）；既有 `md_image_test`、`chat_markdown_image_test`、`issue98_image_consent_ui_test`、`issue157_*`、`turn_file_preview_test`、`git_file_viewer_test` 回归 |
+| 未验证/边界 | 真机与真实宿主端到端、真实 LAN/TLS 与本地 0.4.0 宿主验收未在本切片自动化中执行；轮末非 cwd 文件脱敏 `display`（basename/`~/…`）可能解析到 cwd 同名图片或 404，`/turn-file` 无根坐标、本批不扩端点，保持 documented 限制；不含 PDF 预览、Windows/macOS 原生句柄、上游内联图片文件浏览/`previewMedia`；真实截图/软键盘/TalkBack 未验证 |
+
 ### F-41 任务完成/失败系统通知（issue #96 第 3 条，v3.4）
 
 | 项目 | 内容 |
