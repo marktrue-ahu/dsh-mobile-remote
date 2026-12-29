@@ -4,6 +4,9 @@ import { EventEmitter } from "node:events";
 import { apply } from "../lib/index.js";
 
 const SEEDED_ERROR = new Error("seeded session constructor seed must equal its inherited prefix");
+const WRAPPED_SEEDED_ERROR = Object.assign(new Error("stored session is corrupt", {
+	cause: new Error("seeded session constructor seed must equal its inherited prefix or mark its inherited cut"),
+}), { code: "SESSION_QUERY_CORRUPT_SESSION" });
 
 const CONFIG = {
 	path: "/m",
@@ -154,6 +157,44 @@ test("/history：SESSION_QUERY_CORRUPT_SESSION → 500 session-corrupt", async (
 	}
 });
 
+test("/history：wrapped corrupt（cause 非 seeded）→ 500 session-corrupt，不误降级", async () => {
+	const calls = [];
+	const nonSeeded = Object.assign(new Error("stored session is corrupt", {
+		cause: new Error("disk block checksum mismatch"),
+	}), { code: "SESSION_QUERY_CORRUPT_SESSION" });
+	const harness = createHarness({ query: {
+		readSession: async () => { throw nonSeeded; },
+		readSurface: async () => { calls.push("readSurface"); return { events: [surfaceEvent] }; },
+	} });
+	try {
+		const { status, body } = await history(harness.route, "s");
+		assert.equal(status, 500);
+		assert.equal(body.error, "session-corrupt");
+		assert.deepEqual(calls, [], "非 seeded corrupt 不得走 seeded 降级");
+	} finally {
+		harness.clean();
+	}
+});
+
+test("/history：SESSION_QUERY_SESSION_NOT_FOUND 即使带 seeded cause 也优先 404", async () => {
+	const calls = [];
+	const notFound = Object.assign(new Error("session not found", { cause: SEEDED_ERROR }), {
+		code: "SESSION_QUERY_SESSION_NOT_FOUND",
+	});
+	const harness = createHarness({ query: {
+		readSession: async () => { throw notFound; },
+		readSurface: async () => { calls.push("readSurface"); return { events: [surfaceEvent] }; },
+	} });
+	try {
+		const { status, body } = await history(harness.route, "s");
+		assert.equal(status, 404);
+		assert.equal(body.error, "session-not-found");
+		assert.deepEqual(calls, []);
+	} finally {
+		harness.clean();
+	}
+});
+
 test("/history：普通读取错误 → 500 session-read-failed（不再伪装 404）", async () => {
 	const harness = createHarness({ query: {
 		readSession: async () => { throw new Error("replay exploded"); },
@@ -167,10 +208,11 @@ test("/history：普通读取错误 → 500 session-read-failed（不再伪装 4
 	}
 });
 
-test("/history：已知 seeded 核心缺陷 + readSurface → 200 degraded/current-surface", async () => {
+for (const [label, error] of [["plain", SEEDED_ERROR], ["wrapped cause", WRAPPED_SEEDED_ERROR]]) {
+test(`/history：已知 seeded 核心缺陷（${label}）+ readSurface → 200 degraded/current-surface`, async () => {
 	const calls = [];
 	const harness = createHarness({ query: {
-		readSession: async (id) => { calls.push(["readSession", id]); throw SEEDED_ERROR; },
+		readSession: async (id) => { calls.push(["readSession", id]); throw error; },
 		readSurface: async (id) => { calls.push(["readSurface", id]); return { events: [surfaceEvent] }; },
 	} });
 	try {
@@ -185,6 +227,7 @@ test("/history：已知 seeded 核心缺陷 + readSurface → 200 degraded/curre
 		harness.clean();
 	}
 });
+}
 
 test("/history：seeded 缺陷但 readSurface 也失败 → 500 session-read-failed", async () => {
 	const harness = createHarness({ query: {
@@ -347,10 +390,11 @@ function dormantAgents(sessionId, resumeCalls) {
 	};
 }
 
-test("/send：seeded 缺陷时用 listEvents/readEvent 恢复历史配置（model/agent preset 保持）", async () => {
+for (const [label, error] of [["plain", SEEDED_ERROR], ["wrapped cause", WRAPPED_SEEDED_ERROR]]) {
+test(`/send：seeded 缺陷（${label}）时用 listEvents/readEvent 恢复历史配置（model/agent preset 保持）`, async () => {
 	const resumeCalls = [];
 	const query = {
-		readSession: async () => { throw SEEDED_ERROR; },
+		readSession: async () => { throw error; },
 		// issue #165：本用例断言的是「配置**恢复成功**时不降级」，因此必须提供可核验的
 		// session lifecycle header。282a445（#162 review P2）起，seeded 回退拿不到可信
 		// header 时会如实降级（即便 listEvents/readEvent 成功）—— 那种场景由
@@ -385,6 +429,7 @@ test("/send：seeded 缺陷时用 listEvents/readEvent 恢复历史配置（mode
 		harness.clean();
 	}
 });
+}
 
 test("/send：seeded 缺陷且宿主无 listEvents/readEvent → 默认配置 + configDegraded 标记", async () => {
 	const resumeCalls = [];

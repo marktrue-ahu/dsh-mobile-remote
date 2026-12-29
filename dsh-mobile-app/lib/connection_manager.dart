@@ -273,7 +273,13 @@ class ConnectionManager {
 
   /// 首次升级迁移：base/urls 元数据 + Keystore token + 原生描述符全部成功后才删旧 token。
   Future<void> _migrateLegacy(SharedPreferences prefs) async {
-    final base = (prefs.getString(_kLegacyBase) ?? '').trim();
+    // 早期安装可能把挂载路径也写进了 base；先归一成无路径 base + 独立 path，
+    // 否则默认 path='/m' 会与旧 base 的 '/m' 拼成 '/m/m'。
+    final legacy = Api.forProbe(
+      (prefs.getString(_kLegacyBase) ?? '').trim(),
+      '',
+    );
+    final base = legacy.baseUrl;
     final legacyToken = prefs.getString(_kLegacyToken) ?? '';
     if (base.isEmpty && legacyToken.isEmpty) {
       migrationState = 'empty';
@@ -287,7 +293,8 @@ class ConnectionManager {
     final id = ConnectionProfile.newId();
     final urls = prefs.getStringList(_kLegacyUrls) ?? const [];
     final normalized = <String>[base];
-    for (final value in urls) {
+    for (final url in urls) {
+      final value = Api.forProbe(url, '').baseUrl;
       if (value.isNotEmpty &&
           value != base &&
           normalized.length < 8 &&
@@ -299,7 +306,7 @@ class ConnectionManager {
       id: id,
       displayName: _legacyName(base),
       baseUrls: normalized,
-      path: prefs.getString(_kLegacyPath) ?? '/m',
+      path: prefs.getString(_kLegacyPath) ?? legacy.path,
       tlsPolicy: base.startsWith('https://')
           ? ProfileTlsPolicy.https
           : ProfileTlsPolicy.httpPrivate,
@@ -349,6 +356,23 @@ class ConnectionManager {
     if (profile == null) {
       throw const ConnectionSwitchException('profile-not-found', '连接档案不存在');
     }
+    return _stageProfile(
+      profile,
+      allowHostChange: allowHostChange,
+      allowInsecure: allowInsecure,
+      tokenOverride: tokenOverride,
+    );
+  }
+
+  /// 对传入的（可能尚未写入 `profiles` 的）档案只读探测，不改共享列表/凭据/Api。
+  /// 代数是**探测开始时**的 generation + 1；若期间有提交，commitSwitch 会拒绝过期探测。
+  Future<StagedConnectionSwitch> _stageProfile(
+    ConnectionProfile profile, {
+    bool allowHostChange = false,
+    required bool allowInsecure,
+    String? tokenOverride,
+  }) async {
+    final nextGeneration = generation + 1;
     final token = tokenOverride ?? await credentials.readToken(profile.id);
     if (token == null || token.isEmpty) {
       throw const ConnectionSwitchException(
@@ -423,7 +447,7 @@ class ConnectionManager {
       token: token,
       hostId: resolvedHostId,
       instanceId: instanceId,
-      generation: generation + 1,
+      generation: nextGeneration,
       bootstrap: bootstrap,
     );
   }
@@ -491,6 +515,11 @@ class ConnectionManager {
       _serialized(() => _commitSwitchUnlocked(stage));
 
   Future<void> _commitSwitchUnlocked(StagedConnectionSwitch stage) async {
+    // 过期探测（期间已有其它提交/档案已删除）不得提交；必须在锁内先校验。
+    if (stage.generation != generation + 1 ||
+        !profiles.any((p) => p.id == stage.profile.id)) {
+      throw const ConnectionSwitchException('stale-switch', '连接已变化，请重新选择');
+    }
     final profile = stage.profile;
     final prefs = await _store;
     final oldDescriptor = prefs.getString(_kNativeDescriptor);
@@ -856,6 +885,16 @@ class ConnectionManager {
     final oldProfiles = List<ConnectionProfile>.of(profiles);
     final oldActive = activeProfileId;
     final oldGeneration = generation;
+    final oldDescriptor = prefs.getString(_kNativeDescriptor);
+    final oldScope = ProfileNamespace.scope;
+    final oldMigrationState = migrationState;
+    final oldConnectionError = connectionStateError;
+    final oldApiBaseUrl = api.baseUrl;
+    final oldApiPath = api.path;
+    final oldApiProfileId = api.profileId;
+    final oldApiHostIdentity = api.hostIdentity;
+    final oldApiBaseUrls = List<String>.of(api.baseUrls);
+    final oldApiGeneration = api.connectionGeneration;
     final beginTxn = <String, dynamic>{
       'phase': 'begin',
       'newProfileId': profile.id,
@@ -882,6 +921,7 @@ class ConnectionManager {
     }
     await addProfileGate?.call();
     var tokenAttempted = false;
+    var switchAttempted = false;
     try {
       tokenAttempted = true;
       await credentials.writeToken(profile.id, token);
@@ -894,6 +934,7 @@ class ConnectionManager {
       profiles.add(profile);
       await (persistOverride ?? _saveProfiles)();
       if (switchNow) {
+        switchAttempted = true;
         final stage = await stageSwitch(
           profile.id,
           allowInsecure: insecureConfirmed,
@@ -938,21 +979,82 @@ class ConnectionManager {
           tokenDeleted = false;
         }
       }
+      // switchNow:true 时 _commitSwitchUnlocked 已写 descriptor、激活 Keystore、
+      // 替换 Api/ProfileNamespace 并持久化 active/generation；若随后 commit marker
+      // 写失败，必须把这一层也回滚，否则档案已删而 Api/descriptor 仍指向失败的新连接。
+      var switchRestored = true;
+      if (switchAttempted) {
+        var descriptorRestored = true;
+        try {
+          if (oldDescriptor != null) {
+            await prefs.setString(_kNativeDescriptor, oldDescriptor);
+          } else {
+            await prefs.remove(_kNativeDescriptor);
+          }
+        } catch (_) {
+          descriptorRestored = false;
+        }
+        var activeRestored = true;
+        try {
+          final oldProfile = oldProfiles
+              .where((p) => p.id == oldActive)
+              .firstOrNull;
+          final oldToken = oldActive.isEmpty
+              ? null
+              : await credentials.readToken(oldActive);
+          if (oldActive.isNotEmpty &&
+              oldProfile != null &&
+              oldToken != null &&
+              oldToken.isNotEmpty) {
+            await credentials.activate(oldActive);
+            final status = await credentials.status();
+            if (status.activeProfileId != oldActive || !status.hasToken) {
+              throw StateError('active-restore-failed');
+            }
+            api.applyConnection(
+              base: oldProfile.primaryBase,
+              connectionPath: oldProfile.path,
+              connectionToken: oldToken,
+              profile: oldProfile.id,
+              hostIdentity: oldProfile.hostId,
+              urls: oldProfile.baseUrls,
+              generation: oldGeneration,
+            );
+          } else {
+            await credentials.deactivate();
+            api.invalidateConnection();
+            api.baseUrl = oldApiBaseUrl;
+            api.path = oldApiPath;
+            api.profileId = oldApiProfileId;
+            api.hostIdentity = oldApiHostIdentity;
+            api.baseUrls = List<String>.of(oldApiBaseUrls);
+            api.connectionGeneration = oldApiGeneration;
+            api.token = '';
+          }
+        } catch (_) {
+          activeRestored = false;
+          api.token = '';
+        }
+        ProfileNamespace.setScope(oldScope);
+        switchRestored = descriptorRestored && activeRestored;
+      }
       final restored = await _restoreProfilesSnapshot(
         oldProfiles,
         oldActive,
         oldGeneration,
         usePersistOverride: true,
       );
-      final markerCleared = restored && tokenDeleted
+      final markerCleared = restored && tokenDeleted && switchRestored
           ? await _clearAddTxn(prefs)
           : false;
-      if (!restored || !tokenDeleted || !markerCleared) {
+      if (!restored || !tokenDeleted || !switchRestored || !markerCleared) {
         throw const ConnectionSwitchException(
           'add-cleanup-incomplete',
           '添加连接失败且清理未完成；重启后将自动修复，请稍后重试',
         );
       }
+      migrationState = oldMigrationState;
+      connectionStateError = oldConnectionError;
       rethrow;
     }
   }
@@ -1048,6 +1150,19 @@ class ConnectionManager {
     final oldGeneration = txn['generation'] is int
         ? txn['generation'] as int
         : 0;
+    // 切换已提交（addProfile(switchNow:true) 的 _commitSwitchUnlocked 已把
+    // active/generation 持久化到 newId），仅 commit marker 尚未写入时崩溃：
+    // 新档案/token/descriptor 是已生效连接，只清 marker，绝不能回滚或删 token。
+    if (newId.isNotEmpty &&
+        currentGeneration > oldGeneration &&
+        currentActive == newId &&
+        currentProfiles.any((p) => p.id == newId)) {
+      final cleared = await _clearAddTxn(prefs);
+      if (!cleared) {
+        connectionStateError = '上次连接事务已完成，但清理标记失败；请重试恢复';
+      }
+      return true;
+    }
     var tokenDeleted = true;
     if (newId.isNotEmpty) {
       try {
@@ -1102,7 +1217,7 @@ class ConnectionManager {
     final secure = normalized.startsWith('https://');
     final current = active;
     if (current == null) {
-      final created = await addProfile(
+      await addProfile(
         displayName: _legacyName(normalized),
         baseUrl: normalized,
         token: token,
@@ -1111,14 +1226,8 @@ class ConnectionManager {
             ? ProfileTlsPolicy.https
             : ProfileTlsPolicy.httpPrivate,
         insecureConfirmed: !secure && allowInsecure,
-        switchNow: false,
+        switchNow: true,
       );
-      final staged = await stageSwitch(
-        created.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: token,
-      );
-      await commitSwitch(staged);
       return;
     }
     final updated = current.copyWith(
@@ -1127,19 +1236,12 @@ class ConnectionManager {
       tlsPolicy: secure ? ProfileTlsPolicy.https : ProfileTlsPolicy.httpPrivate,
       insecureConfirmed: !secure && allowInsecure,
     );
-    // 先按新 token 探测，失败时旧档案/Api/token 完全不动；临时副本必须 finally 还原。
-    final index = profiles.indexWhere((p) => p.id == current.id);
-    final StagedConnectionSwitch staged;
-    try {
-      if (index >= 0) profiles[index] = updated;
-      staged = await stageSwitch(
-        current.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: token,
-      );
-    } finally {
-      if (index >= 0) profiles[index] = current;
-    }
+    // 先按新 token 探测，失败时旧档案/Api/token 完全不动；不临时替换共享 profiles。
+    final staged = await _stageProfile(
+      updated,
+      allowInsecure: allowInsecure,
+      tokenOverride: token,
+    );
     // token/profile 的持久化与回滚统一交给 commitSwitch，失败不覆盖旧 token。
     await commitSwitch(staged);
   }
@@ -1178,18 +1280,11 @@ class ConnectionManager {
       tlsPolicy: secure ? ProfileTlsPolicy.https : ProfileTlsPolicy.httpPrivate,
       insecureConfirmed: !secure && allowInsecure,
     );
-    final index = profiles.indexWhere((p) => p.id == oldProfile.id);
-    final StagedConnectionSwitch staged;
-    try {
-      if (index >= 0) profiles[index] = updated;
-      staged = await stageSwitch(
-        oldProfile.id,
-        allowInsecure: allowInsecure,
-        tokenOverride: tokenValue,
-      );
-    } finally {
-      if (index >= 0) profiles[index] = oldProfile;
-    }
+    final staged = await _stageProfile(
+      updated,
+      allowInsecure: allowInsecure,
+      tokenOverride: tokenValue,
+    );
     await commitSwitch(staged);
   }
 
