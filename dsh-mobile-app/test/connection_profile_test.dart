@@ -116,6 +116,16 @@ class _FailingActivateStore extends MemoryCredentialStore {
   }
 }
 
+class _RecordingCredentialStore extends MemoryCredentialStore {
+  final writtenIds = <String>{};
+
+  @override
+  Future<void> writeToken(String profileId, String token) async {
+    writtenIds.add(profileId);
+    await super.writeToken(profileId, token);
+  }
+}
+
 Future<void> waitFor(bool Function() condition, {String label = '条件'}) async {
   for (var i = 0; i < 400; i++) {
     if (condition()) return;
@@ -156,6 +166,89 @@ void main() {
     expect(api.baseUrl, 'http://192.168.1.20:3080');
     expect(manager.profileScope, contains(manager.activeProfileId));
     expect(prefs.getString('dsh_native_connection'), isNotNull);
+  });
+
+  test('#99 旧 base/urls 含挂载路径迁移归一：base 去路径、path 正确、probe 不重复 /m/m', () async {
+    SharedPreferences.setMockInitialValues({
+      'dsh_mr_base': 'https://a.example.com/m/',
+      'dsh_mr_token': 'legacy-token',
+      'dsh_mr_urls': [
+        'https://a.example.com/m/',
+        'https://b.example.com/mobile-remote/',
+        'https://b.example.com/mobile-remote',
+        'https://c.example.com:8443/m',
+      ],
+    });
+    final probeUrls = <String>[];
+    final client = MockClient((request) async {
+      probeUrls.add(request.url.toString());
+      return http.Response(
+        '{"ok":true,"plugin":{"hostId":"host-a"}}',
+        200,
+        headers: {'content-type': 'application/json'},
+      );
+    });
+    final api = Api()..baseUrl = '';
+    final manager = ConnectionManager(
+      api: api,
+      credentials: MemoryCredentialStore(),
+      probeClient: client,
+    );
+    await manager.load();
+    final profile = manager.profiles.single;
+    expect(profile.baseUrls, [
+      'https://a.example.com',
+      'https://b.example.com',
+      'https://c.example.com:8443',
+    ]);
+    expect(profile.path, '/m');
+    expect(api.baseUrl, 'https://a.example.com');
+    expect(api.path, '/m');
+    await manager.stageSwitch(profile.id);
+    expect(probeUrls, ['https://a.example.com/m/api/bootstrap']);
+  });
+
+  test('#99 旧 base 含自定义挂载路径且无 dsh_mr_path：path 取旧 base 路径', () async {
+    SharedPreferences.setMockInitialValues({
+      'dsh_mr_base': 'https://a.example.com/remote/',
+      'dsh_mr_token': 'legacy-token',
+    });
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: MemoryCredentialStore(),
+    );
+    await manager.load();
+    final profile = manager.profiles.single;
+    expect(profile.primaryBase, 'https://a.example.com');
+    expect(profile.path, '/remote');
+    expect(manager.api.baseUrl, 'https://a.example.com');
+    expect(manager.api.path, '/remote');
+  });
+
+  test('#99 旧连接为空：不迁移、状态保持 empty', () async {
+    SharedPreferences.setMockInitialValues({});
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: MemoryCredentialStore(),
+    );
+    await manager.load();
+    expect(manager.profiles, isEmpty);
+    expect(manager.migrationState, 'empty');
+  });
+
+  test('#99 旧连接信息不完整：不迁移且旧字段保留', () async {
+    SharedPreferences.setMockInitialValues({
+      'dsh_mr_base': 'https://a.example.com/m/',
+    });
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: MemoryCredentialStore(),
+    );
+    await manager.load();
+    expect(manager.profiles, isEmpty);
+    expect(manager.migrationState, 'legacy-incomplete');
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('dsh_mr_base'), 'https://a.example.com/m/');
   });
 
   test('迁移失败保留旧 token，不把旧明文当活动凭据', () async {
@@ -597,6 +690,172 @@ void main() {
     expect(manager.active!.toJson(), before);
     expect(await creds.readToken(manager.active!.id), 'a-token');
     expect(manager.api.baseUrl, 'https://a.example.com');
+  });
+
+  test('#99 首连探测失败：无档案、无 token、重启仍干净', () async {
+    SharedPreferences.setMockInitialValues({});
+    final creds = _RecordingCredentialStore();
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: creds,
+      probeBootstrap: (_) async => throw StateError('offline'),
+    );
+    await manager.load();
+    await expectLater(
+      manager.connectManual(
+        baseUrl: 'https://offline.example.com/m',
+        token: 'new-token',
+      ),
+      throwsA(isA<ConnectionSwitchException>().having((e) => e.code, 'code', 'probe-failed')),
+    );
+    expect(manager.profiles, isEmpty);
+    expect(manager.activeProfileId, isEmpty);
+    expect(manager.active, isNull);
+    expect(manager.api.token, isEmpty);
+    expect(creds.writtenIds, isNotEmpty);
+    for (final id in creds.writtenIds) {
+      expect(await creds.readToken(id), isNull, reason: '首连失败不得残留 token');
+    }
+    expect(await creds.readActiveToken(), isNull);
+    final prefs = await SharedPreferences.getInstance();
+    expect(prefs.getString('dsh_mr_add_txn'), isNull);
+    final restarted = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: creds,
+    );
+    await restarted.load();
+    expect(restarted.profiles, isEmpty);
+    expect(restarted.active, isNull);
+  });
+
+  test('#99 过期探测不提交：迟到的目标探测不得覆盖期间已完成的切换', () async {
+    SharedPreferences.setMockInitialValues({});
+    final gate = Completer<void>();
+    final entered = Completer<void>();
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: MemoryCredentialStore(),
+      probeBootstrap: (probe) async {
+        if (probe.baseUrl.contains('slow')) {
+          entered.complete();
+          await gate.future;
+        }
+        return {'plugin': {'hostId': probe.baseUrl}};
+      },
+    );
+    await manager.load();
+    final a = await manager.addProfile(
+      displayName: 'slow',
+      baseUrl: 'https://slow.example.com',
+      token: 'a-token',
+    );
+    final b = await manager.addProfile(
+      displayName: 'fast',
+      baseUrl: 'https://fast.example.com',
+      token: 'b-token',
+    );
+    final slow = manager.stageSwitch(a.id);
+    await entered.future;
+    await manager.commitSwitch(await manager.stageSwitch(b.id));
+    gate.complete();
+    await expectLater(
+      manager.commitSwitch(await slow),
+      throwsA(isA<ConnectionSwitchException>().having((e) => e.code, 'code', 'stale-switch')),
+    );
+    expect(manager.activeProfileId, b.id);
+    expect(manager.api.token, 'b-token');
+  });
+
+  test('#99 编辑档案探测期间不替换共享 profiles；失败保留旧档案/旧 token/缓存身份', () async {
+    SharedPreferences.setMockInitialValues({
+      'dsh_mr_base': 'https://a.example.com/m',
+      'dsh_mr_token': 'a-token',
+    });
+    final creds = MemoryCredentialStore();
+    final api = Api()..baseUrl = '';
+    var observedActiveName = '';
+    var observedProfileBase = '';
+    late ConnectionManager manager;
+    manager = ConnectionManager(
+      api: api,
+      credentials: creds,
+      probeBootstrap: (_) async {
+        observedActiveName = manager.active?.displayName ?? '';
+        observedProfileBase = manager.profiles.single.primaryBase;
+        throw StateError('offline');
+      },
+    );
+    await manager.load();
+    final old = manager.active!;
+    final oldScope = manager.profileScope;
+    final oldGeneration = manager.generation;
+    final oldToken = await creds.readToken(old.id);
+    await expectLater(
+      manager.editProfile(
+        old,
+        baseUrl: 'https://changed.example.com/m',
+        token: 'new-token',
+        displayName: 'Renamed',
+      ),
+      throwsA(isA<ConnectionSwitchException>()),
+    );
+    expect(observedActiveName, old.displayName);
+    expect(observedProfileBase, 'https://a.example.com');
+    expect(manager.active!.id, old.id);
+    expect(manager.active!.displayName, old.displayName);
+    expect(manager.active!.primaryBase, 'https://a.example.com');
+    expect(await creds.readToken(old.id), oldToken);
+    expect(manager.api.baseUrl, 'https://a.example.com');
+    expect(manager.api.token, 'a-token');
+    expect(manager.profileScope, oldScope);
+    expect(manager.generation, oldGeneration);
+  });
+
+  test('#99 过期编辑探测不覆盖期间已完成的切换', () async {
+    SharedPreferences.setMockInitialValues({
+      'dsh_mr_base': 'https://a.example.com/m',
+      'dsh_mr_token': 'a-token',
+    });
+    final creds = MemoryCredentialStore();
+    final entered = Completer<void>();
+    final gate = Completer<void>();
+    final manager = ConnectionManager(
+      api: Api()..baseUrl = '',
+      credentials: creds,
+      probeBootstrap: (probe) async {
+        if (probe.baseUrl == 'https://a.example.com') {
+          entered.complete();
+          await gate.future;
+          return {'plugin': {'hostId': 'host-a'}};
+        }
+        return {'plugin': {'hostId': 'host-b'}};
+      },
+    );
+    await manager.load();
+    final a = manager.active!;
+    final b = await manager.addProfile(
+      displayName: 'B',
+      baseUrl: 'https://b.example.com',
+      token: 'b-token',
+    );
+    final edit = manager.editProfile(
+      a,
+      baseUrl: 'https://a.example.com/m',
+      token: 'a2-token',
+      displayName: 'A2',
+    );
+    await entered.future;
+    await manager.commitSwitch(await manager.stageSwitch(b.id));
+    gate.complete();
+    await expectLater(
+      edit,
+      throwsA(isA<ConnectionSwitchException>().having((e) => e.code, 'code', 'stale-switch')),
+    );
+    expect(manager.activeProfileId, b.id);
+    expect(manager.api.token, 'b-token');
+    expect(manager.api.baseUrl, 'https://b.example.com');
+    expect(await creds.readToken(a.id), 'a-token');
+    expect(await creds.readToken(b.id), 'b-token');
   });
 
   test('自定义挂载路径 probe 使用 /mobile-remote，且公网 HTTP 0 请求', () async {
