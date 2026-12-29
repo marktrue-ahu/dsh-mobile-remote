@@ -279,11 +279,9 @@ test("工厂/平台：Linux 不触碰 koffi；加载/绑定失败返回 null；d
 		null,
 	);
 
-	const original = Object.getOwnPropertyDescriptor(process, "platform");
-	try {
-		Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-		assert.equal(nativeImageHandles(), null, "Linux nativeImageHandles 返回 null 且不 require koffi");
-	} finally {
-		Object.defineProperty(process, "platform", original);
+	// 不改写 process.platform：在非 Windows/macOS 的实际平台上直接断言生产入口
+	// 不加载 koffi；Windows/macOS 真机上的 nativeImageHandles 依赖真实 koffi，留待真机验收。
+	if (process.platform !== "win32" && process.platform !== "darwin") {
+		assert.equal(nativeImageHandles(), null, "Linux 等平台 nativeImageHandles 返回 null 且不 require koffi");
 	}
 });

@@ -165,8 +165,9 @@ test("#278 package/lock：optionalDependencies 同时含 carrier alias 与 koffi
 	const carrier = Object.keys(pkg.optionalDependencies ?? {}).find((name) => name.endsWith("-app"));
 	assert.ok(carrier, "package.json 应保留 carrier alias");
 	assert.equal(pkg.optionalDependencies.koffi, "3.5.1");
-	assert.equal(lock.version, pkg.version, "lock 顶层 version 与 package.json 同步");
-	assert.equal(lock.packages[""].version, pkg.version, "lock 根 version 与 package.json 同步");
+	// 不断言 live lock 的 version 与 package.json 相等：prepare-release 只更新
+	// package.json/pubspec/CHANGELOG，不重写 package-lock.json；下次发版 bump 后
+	// 两者会（且允许）暂时不一致，重复断言会在发版时必红。
 	assert.equal(lock.packages[""].optionalDependencies[carrier], pkg.optionalDependencies[carrier]);
 	assert.equal(lock.packages[""].optionalDependencies.koffi, "3.5.1");
 	assert.equal(lock.packages["node_modules/koffi"]?.version, "3.5.1");
