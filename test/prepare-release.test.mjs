@@ -165,11 +165,17 @@ test("#278 package/lock：optionalDependencies 同时含 carrier alias 与 koffi
 	const carrier = Object.keys(pkg.optionalDependencies ?? {}).find((name) => name.endsWith("-app"));
 	assert.ok(carrier, "package.json 应保留 carrier alias");
 	assert.equal(pkg.optionalDependencies.koffi, "3.5.1");
-	// 不断言 live lock 的 version 与 package.json 相等：prepare-release 只更新
+	// 不比较 live package.json 与 lock 的 version/alias：prepare-release 只更新
 	// package.json/pubspec/CHANGELOG，不重写 package-lock.json；下次发版 bump 后
-	// 两者会（且允许）暂时不一致，重复断言会在发版时必红。
-	assert.equal(lock.packages[""].optionalDependencies[carrier], pkg.optionalDependencies[carrier]);
-	assert.equal(lock.packages[""].optionalDependencies.koffi, "3.5.1");
+	// 两者会（且允许）暂时不一致。锁自身一致性：alias 必须对应 lock root version。
+	const lockRoot = lock.packages[""];
+	assert.ok(Object.hasOwn(lockRoot.optionalDependencies, carrier), "lock 根 optionalDependencies 应保留 carrier 键");
+	assert.equal(
+		lockRoot.optionalDependencies[carrier],
+		`npm:${pkg.name}@${lockRoot.version}-app`,
+		"lock 自身 carrier alias 应与 lock root version 一致",
+	);
+	assert.equal(lockRoot.optionalDependencies.koffi, "3.5.1");
 	assert.equal(lock.packages["node_modules/koffi"]?.version, "3.5.1");
 	assert.equal(lock.packages["node_modules/koffi"]?.optional, true);
 	assert.equal(lock.packages["node_modules/koffi"]?.hasInstallScript, true);
