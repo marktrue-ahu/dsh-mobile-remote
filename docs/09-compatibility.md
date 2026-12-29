@@ -207,6 +207,12 @@
 
 **未验证/残余**：真实 DSH 0.4 桌面插件页执行 `updateBundle`、carrier 可选依赖随 DSH 更新落位、Android 真机升级配对、浏览器网络面板与旧 App 历史 journal 超时行为未在本仓库自动化验收中实测；设置审计与 `currentRelease` 相关能力不受本变更影响。
 
+### 2.9 上游回合修复兼容性（#113/#20/#99，GitLab #275）
+
+- **本地账号选择变化使缓存失效（#113）**：`/account-usage` 60 秒快照按本地账号选择 SHA-256 指纹隔离；Codex 账号切换/登出、OpenCode 账号启用/停用或设置不可读时下一次请求立即重查，旧代 in-flight 不回填；Codex 读取异常/非数组返回 null，设置不可读进入错误态摘要，均 fail-closed 不返回旧快照；指纹不含 OAuth 对象或密钥原文，不改变宿主账号与任何响应字段。旧宿主/旧 App 行为不变。
+- **seeded inherited-prefix 错误包装（#20）**：DSH 可能把 seeded 前缀缺陷包进 `SESSION_QUERY_CORRUPT_SESSION` 的 cause 链；`/history` 降级与 `/send`、`/session-config` 的休眠配置事件回退改按 cause 链识别 seeded 标记，避免误判 corrupt；非 seeded corrupt 仍按 corrupt/failed，`SESSION_QUERY_SESSION_NOT_FOUND` 优先 404。旧宿主若直接抛顶层 seeded message 仍被识别（向后兼容）。
+- **旧连接迁移归一与首连回滚（#99）**：旧 `dsh_mr_base`/`dsh_mr_urls` 迁移时去路径归一/去重（≤8），`path` 显式 `dsh_mr_path` 优先、否则取旧 base 路径（默认 `/m`），避免旧值含 `/m/` 时拼出 `/m/m`；首连探测失败不留下档案或 token，已有 active 失败保留旧档案/Api/token/缓存身份；过期探测/切换由 generation CAS（`stale-switch`）拒绝。旧 prefs 不完整/为空保持原 `legacy-incomplete`/`empty` 状态。
+
 ### 2.x 本地 Markdown 图片（issue #95）
 
 `/m/api/workspace-image` 仅在宿主为 Linux、具备 `O_NOFOLLOW` 与 procfs 时可用；Windows/macOS 返回 `501 image-verification-unavailable`，App 不自动回退到路径读取，而是显示 alt/明确占位。HTTP(S) Markdown 图片本轮不自动加载。该限制是安全边界的一部分，不是可静默降级的体验差异。

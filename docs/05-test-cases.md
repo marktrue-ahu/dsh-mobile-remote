@@ -203,7 +203,7 @@
 |---|---|
 | 前置 | 安装并登录 `dsh-codex-connect`，保存至少一个 Codex 账户 |
 | 步骤 | 请求 `/m/api/account-usage`，切换 dsh-codex-connect 活动账户后再次刷新 |
-| 预期 | `sources` 含 `codex`；仅显示当前活动账户的 displayName/maskedEmail 与有效主/附加配额窗口、Credits/个人上限（若接口返回）；不返回 OAuth token；活动账户切换后下一次刷新跟随新账户 |
+| 预期 | `sources` 含 `codex`；仅显示当前活动账户的 displayName/maskedEmail 与有效主/附加配额窗口、Credits/个人上限（若接口返回）；不返回 OAuth token；活动账户切换后下一次请求（含 60 秒缓存内）立即失效并按新账户重新查询（#113） |
 
 ### F-26 OpenCode Go 套餐窗口
 
@@ -225,7 +225,7 @@
 | 项目 | 内容 |
 |---|---|
 | 步骤 | 快速连续进入设置和详情页；点击详情页顶部刷新；观察服务端上游请求与 App 显示 |
-| 预期 | 普通进入请求复用 60 秒成功快照且并发请求共享一轮上游查询；手动刷新请求 `?refresh=1` 并发查询全部来源；不产生本地持久化额度文件，不周期轮询上游 |
+| 预期 | 普通进入请求复用 60 秒成功快照且并发请求共享一轮上游查询；本地 Codex/OpenCode 账号选择变化、登出或读取失败后下一次请求立即失效并重新查询（不沿用旧快照）；手动刷新请求 `?refresh=1` 并发查询全部来源；不产生本地持久化额度文件，不周期轮询上游 |
 
 ### F-29 桌面宠物面板三来源区块（#18 用量与额度）
 
@@ -740,3 +740,12 @@
 | 文档与兼容 | `docs/03-api.md` §3.1/§6.25/§6.26/§6.28/§6.28.1，`docs/09-compatibility.md` §2.8 新旧矩阵与 install spec 残余，`docs/02-architecture.md` §14，`docs/07-user-manual.md` 插件本体更新说明（配对载体落位未真机验证）。 |
 | 未验证/边界 | 真实 DSH 0.4 桌面「插件」页 `updateBundle`、carrier 可选依赖随 DSH 更新落位、真实宿主/App 旧组合端到端、Android 真机升级配对与旧 App 历史 journal 超时行为未实测；旧 App 兼容残余与 install spec 无法解析包名风险记录于 `docs/09` §2.8。 |
 
+### 6.24 #275 上游回合四项修复（用量缓存 scope / inherited-prefix cause / 迁移归一 / 首连回滚）
+
+| 范围 | 自动化证据 |
+|---|---|
+| #113 用量缓存账号 scope | `test/account-usage-multi-account.test.mjs`：Codex 账号切换/登出、OpenCode 账号停用使 60 秒快照/2 秒强刷防连点立即失效并重查；旧账号慢 in-flight 不回填新快照、不清空新请求；Codex `accounts()` 抛错/非数组返回 null、OpenCode 设置不可读进入错误态摘要，缓存均 fail-closed 不返回旧快照；既有 TTL / 并发共享 / 来源级失败不缓存 / 账号级失败仍缓存回归通过。`accountUsageScope` 仅输出 64 位 SHA-256 摘要，不保存 OAuth/密钥原文。 |
+| #20 inherited-prefix cause 链 | `test/dormant-session-read.test.mjs`：`/history` 与 `/send` 在顶层 seeded 与「`SESSION_QUERY_CORRUPT_SESSION` 包裹 seeded cause」两种错误下均走降级/配置事件恢复（surface/historyMode、model/agent preset 保持）；非 seeded 包裹 corrupt 仍 `500 session-corrupt` 且不调用 `readSurface`；`SESSION_QUERY_SESSION_NOT_FOUND` 即使带 seeded cause 仍优先 404；`test/dormant-subagent-model.test.mjs` 休眠配置/缓存回归通过。 |
+| #99 迁移归一 | `dsh-mobile-app/test/connection_profile_test.dart`：旧 `dsh_mr_base` 含 `/m/`、`dsh_mr_urls` 含 `/m/`、`/mobile-remote/` 等路径时迁移后 `baseUrls` 去路径归一/去重、`path=/m`、`api.baseUrl/api.path` 正确，`stageSwitch` probe 实际请求仅 `https://a.example.com/m/api/bootstrap`（无 `/m/m`）；自定义旧路径 `/remote/` 且无 `dsh_mr_path` 时 `path=/remote`；空/不完整旧值保持 `empty`/`legacy-incomplete` 且旧字段保留。 |
+| #99 首连回滚/过期探测 | 同文件：首连 `connectManual` probe 失败无档案/无 active/无 token 残留、重启仍干净且无 add txn marker；已有 active 的 `connectManual`/`editProfile` 探测失败保留旧档案/旧 token/Api/scope/generation，探测期间共享 `profiles` 不被临时替换；`stageSwitch`/`editProfile` 迟到探测在期间已有切换提交后以 `stale-switch` 拒绝，不覆盖新 active/token；既有 `issue16_connection_race_test.dart`、`issue163_add_profile_transaction_test.dart`（addProfile marker/回滚/并发）与 `issue208_migration_write_result_test.dart` 回归通过。 |
+| 文档与边界 | `docs/02-architecture.md` §12/§14、`docs/03-api.md` §3.5/§6.16、`docs/07-user-manual.md`、`docs/09-compatibility.md` §2.9 已同步；仅移植这 4 项，不含 #97/#60 等其它上游功能；未新增依赖。真实宿主账号切换 + 计时缓存端到端、真实 App 旧 prefs 真机迁移、真机网络探测失败/并发切换未在设备上实测。 |

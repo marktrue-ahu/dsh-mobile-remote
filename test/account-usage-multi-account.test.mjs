@@ -25,6 +25,7 @@ import {
 import {
 	OPENCODE_ACCOUNT_TIMEOUT_MS,
 	OPENCODE_MULTI_ACCOUNT_BUDGET_MS,
+	accountUsageScope,
 	queryAccountUsage,
 	queryCodexUsage,
 	queryDeepSeekUsage,
@@ -1861,4 +1862,107 @@ test("#230 缓存：并发请求共享 in-flight；异常不缓存；强刷期�
 	assert.equal(calls, 2);
 	await assert.rejects(() => cache.get(true), /boom/);
 	assert.equal(calls, 3, "异常不缓存，下次重试");
+});
+
+test("#113 本地账号选择变化使缓存失效：Codex 切换/登出/异常、OpenCode 停用", async () => {
+	let selected = "A";
+	let enabled = true;
+	let accountsThrow = false;
+	let accountsShape = "array";
+	let calls = 0;
+	const deps = {
+		loadCodexConnect: async () => ({
+			OpenAICodexCredentialStore: class {
+				async accounts() {
+					if (accountsThrow) throw new Error("unreadable");
+					if (accountsShape === "object") return { A: true };
+					return selected ? ["A", "B"].map((accountKey) => ({
+						accountKey,
+						active: accountKey === selected,
+						displayName: SECRET_A,
+						maskedEmail: `${accountKey.toLowerCase()}***@example.com`,
+					})) : [];
+				}
+			},
+		}),
+	};
+	const scope = () => accountUsageScope(makeCtx({ settings: settingsWithRows([
+		["opencode-go", { accounts: [{ id: "a", name: "a", apiKeyEnv: "OPENCODE_A", enabled }] }],
+	]) }), deps);
+	const cache = createAccountUsageCache({
+		accountScope: scope,
+		query: async () => ({ failedCount: 0, selected, calls: ++calls }),
+	});
+	assert.match(await scope(), /^[0-9a-f]{64}$/, "scope 只输出摘要，不保存账号/凭据原文");
+	const first = await cache.get(true);
+	assert.equal(first.calls, 1);
+	assert.equal((await cache.get()).calls, 1, "选择未变时复用快照");
+	selected = "B";
+	assert.equal((await cache.get(true)).selected, "B", "账号切换后强刷 debounce 一并清除，必须重查");
+	assert.equal(calls, 2);
+	selected = "";
+	assert.equal((await cache.get()).selected, "");
+	assert.equal(calls, 3, "登出立即失效缓存");
+	enabled = false;
+	assert.equal((await cache.get()).calls, 4, "OpenCode 停用变更立即失效缓存");
+	accountsThrow = true;
+	assert.equal(await scope(), null, "Codex 账号读取异常返回 null");
+	assert.equal((await cache.get()).calls, 5, "scope 异常不得返回旧快照");
+	accountsThrow = false;
+	accountsShape = "object";
+	assert.equal(await scope(), null, "非数组账号列表返回 null");
+	assert.equal((await cache.get()).calls, 6, "非数组账号列表也不得返回旧快照");
+});
+
+test("#113 旧账号的慢响应不能改写新账号快照或清空新请求", async () => {
+	let active = "A";
+	let enteredResolve;
+	const entered = new Promise((resolve) => { enteredResolve = resolve; });
+	let slowResolve;
+	const slow = new Promise((resolve) => { slowResolve = resolve; });
+	let calls = 0;
+	const cache = createAccountUsageCache({
+		accountScope: async () => active,
+		query: async () => {
+			calls++;
+			if (active === "A") {
+				enteredResolve();
+				await slow;
+				return { failedCount: 0, id: "A" };
+			}
+			return { failedCount: 0, id: "B" };
+		},
+	});
+	const first = cache.get();
+	await entered;
+	active = "B";
+	assert.equal((await cache.get()).id, "B");
+	slowResolve();
+	assert.equal((await first).id, "A");
+	assert.equal((await cache.get()).id, "B");
+	assert.equal(calls, 2);
+});
+
+test("#113 OpenCode 设置不可读时旧快照立即失效（fail-closed）", async () => {
+	let readable = true;
+	let calls = 0;
+	const ctx = {
+		get: (name) => (name === "settings" ? {
+			describe: () => {
+				if (!readable) throw new Error("settings unreadable");
+				return [{
+					ns: "opencode-go",
+					value: { accounts: [{ id: "a", name: "a", apiKeyEnv: "OPENCODE_A", enabled: true }] },
+				}];
+			},
+		} : undefined),
+	};
+	const deps = { loadCodexConnect: async () => { throw new Error("codex missing"); } };
+	const cache = createAccountUsageCache({
+		accountScope: () => accountUsageScope(ctx, deps),
+		query: async () => ({ failedCount: 0, calls: ++calls }),
+	});
+	assert.equal((await cache.get()).calls, 1);
+	readable = false;
+	assert.equal((await cache.get()).calls, 2, "设置读取失败必须使旧快照失效");
 });
