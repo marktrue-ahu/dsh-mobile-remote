@@ -158,6 +158,8 @@ class GitFileViewer extends StatefulWidget {
     this.leading,
     this.topActions = const <Widget>[],
     this.rawAddedContent = false,
+    this.imageLoader,
+    this.imageUserAction,
     this.keys = const GitFileViewerKeys(),
   });
 
@@ -183,6 +185,12 @@ class GitFileViewer extends StatefulWidget {
 
   /// 内容/差异是否被安全上限截断。
   final bool truncated;
+
+  /// issue #276 A：Markdown 预览中本地相对图片的 loader（仅文本内容预览使用）。
+  final MarkdownImageLoader? imageLoader;
+
+  /// issue #276 A：用户主动点击图片占位「授权读取/重试」时使用的 action。
+  final MarkdownImageUserAction? imageUserAction;
 
   /// 截断提示文案；为空时按模式给默认提示。
   final String? truncatedMessage;
@@ -759,7 +767,12 @@ class _GitFileViewerState extends State<GitFileViewer>
           padding: const EdgeInsets.only(bottom: 4),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
-            children: renderMarkdownBlocks(_markdownChunks[i], ctx),
+            children: renderMarkdownBlocks(
+              _markdownChunks[i],
+              ctx,
+              imageLoader: widget.imageLoader,
+              imageUserAction: widget.imageUserAction,
+            ),
           ),
         ),
       );

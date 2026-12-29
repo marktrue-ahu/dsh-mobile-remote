@@ -19,6 +19,7 @@ import '../download.dart';
 import '../file_info.dart';
 import '../file_preview.dart';
 import '../l10n.dart';
+import '../preview_markdown_images.dart';
 import '../session_files_logic.dart';
 import '../theme.dart';
 import '../turn_file_actions.dart';
@@ -85,12 +86,32 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
   /// issue #97：下载进行中（右上角按钮转圈 + 防重复触发）。
   bool _downloading = false;
 
+  /// issue #276 A：仅轮末记录坐标模式持有；absolutePath 无 session/root 坐标，
+  /// 不加载本地 Markdown 图片。
+  PreviewMarkdownImages? _previewMarkdownImages;
+
   bool get _isImage => isPreviewableImageName(widget.name);
 
   @override
   void initState() {
     super.initState();
+    final coordinate = widget.coordinate;
+    if (coordinate != null) {
+      _previewMarkdownImages = PreviewMarkdownImages(
+        api: widget.api,
+        sessionId: coordinate.sessionId,
+        connectionEpoch: widget.api.connectionEpoch,
+        contextProvider: () => context,
+        stillWanted: () => mounted,
+      );
+    }
     _load();
+  }
+
+  @override
+  void dispose() {
+    _previewMarkdownImages?.dispose();
+    super.dispose();
   }
 
   Future<DownloadPrefix> _prefix(int maxBytes) {
@@ -230,11 +251,19 @@ class _TurnFilePreviewScreenState extends State<TurnFilePreviewScreen> {
       return _infoBody();
     }
     final text = verdict as PreviewText;
+    final imageLoader = isMarkdownPath(widget.display)
+        ? _previewMarkdownImages?.loaderFor(documentPath: widget.display)
+        : null;
+    final imageUserAction = isMarkdownPath(widget.display)
+        ? _previewMarkdownImages?.userActionFor(documentPath: widget.display)
+        : null;
     return GitFileViewer(
       key: const Key('turn-file-preview'),
       mode: GitFileViewerMode.content,
       path: widget.display,
       content: text.text,
+      imageLoader: imageLoader,
+      imageUserAction: imageUserAction,
       encodingLabel: text.encodingLabel,
       truncated: text.truncated,
       truncatedMessage: L10n.t(

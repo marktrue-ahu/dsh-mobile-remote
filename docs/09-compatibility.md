@@ -211,6 +211,8 @@
 
 `/m/api/workspace-image` 仅在宿主为 Linux、具备 `O_NOFOLLOW` 与 procfs 时可用；Windows/macOS 返回 `501 image-verification-unavailable`，App 不自动回退到路径读取，而是显示 alt/明确占位。HTTP(S) Markdown 图片本轮不自动加载。该限制是安全边界的一部分，不是可静默降级的体验差异。
 
+**文件预览（#276 A）**：`session_files_screen` 与 `turn_file_preview_screen` 的 Markdown 文本预览现在显示相对本地图片。legacy 预览走 `/workspace-image`（按文档目录解析为 cwd 相对路径；工作区外沿用 #98 consent 交互，取消后「授权读取」可再次触发）；#233 宿主进入关联检出读链时走 `/session-image`（`rootId` + 根内归一化相对路径，不传 `consentId`，跳出根在客户端拒绝）。旧宿主无 `checkoutRoots` 时保持 legacy 单根路径；`turn_file_preview` 的绝对路径模式（无 session/root 坐标）保持不加载本地 Markdown 图片。轮末坐标模式只有服务端脱敏的 `display` 作为文档路径：对于展示为 basename/`~/…` 的非 cwd 内文件，相对图片可能无法可靠解析（`/turn-file` 不提供根坐标；本切片不扩端点）。单图客户端二次 8 MiB 上限；连接代次变化/页面销毁使迟到请求失效。服务端 `/workspace-image`、`/session-image`、`/session-files` 契约不变；不迁移上游内联图片文件浏览/`previewMedia`、PDF 或 Windows/macOS 句柄方案。
+
 ## 3. Android 多品牌适配
 
 App 为 Flutter 原生 APK（`com.dsh.remote`），渲染后端为 **Impeller（Vulkan，自动回退 OpenGLES）**。

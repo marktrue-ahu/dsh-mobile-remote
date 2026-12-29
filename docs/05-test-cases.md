@@ -383,6 +383,16 @@
 | 预期 | ① 预览页唯一入口：右上角「下载」（Tooltip），不再需要先去「+」菜单判断；② 保存成功有 toast，Android 10+ 落到系统下载位置，失败明确报错不静默；③ 文件浏览预览页也有同一按钮；④ 图片正常显示；二进制/GB18030 显示**文件信息卡**（类型、大小、修改时间、前 64 字节 hexdump、下载按钮），不再只有一句「无法预览」；⑤「+」菜单下载保留，作为第二条路（大文件断点续传）；⑥ 只取前缀（≤256 KiB）不整块读入内存，信息卡只复制前 64 字节；⑦ 失败给出错误与重试，不假装成功 |
 | 回归 | 文本/图片正常预览、`sf-preview` / `sf-preview-back` / `sf-history` / `turn-file-preview` 等既有键与导航语义不变；`flutter test` 全绿 |
 
+### F-44 文件预览 Markdown 本地图片（issue #276 A，v3.5）
+
+| 项目 | 内容 |
+|---|---|
+| 前置 | 手机与插件 ≥3.5.0；准备含相对图片的 `docs/README.md`（如 `![图](img.png)`）与 `docs/img.png`；另准备一个指向 `../outside.png` 的 Markdown 与工作区外图片（legacy）；准备一个 #233 关联检出根内的同结构 Markdown 图片 |
+| 步骤 | ① 会话文件浏览 → 进入 `README.md` 预览（Markdown 模式），观察图片；② 切到「源码」再切回「预览」，确认图片仍可加载；③ 在 `turn_file_preview` 打开轮末 Markdown（展示路径为 `docs/README.md`），重复①；④ 从「工具卡绝对路径」打开 Markdown（`absolutePath` 模式）；⑤ legacy 下预览 `../outside.png` 引用：首次弹授权 → 取消 → 点「授权读取」→ 选「仅此次」；⑥ 在关联检出根内重复①；⑦ 断网/换连接后回预览；⑧ 320dp、2.0x、英文、深色下重复①；⑨ 使用 `http(s)` 图片、绝对路径/盘符、NUL/`?`/`#`、根模式下跳出根的 `..` 引用 |
+| 预期 | ① 相对图片按文档目录解析并经 `/workspace-image`（legacy）或 `/session-image`（根协议 `rootId`+根内相对路径）加载；未知路径/图片不存在/非图/超限显示 alt + 可读原因；② 预览/源码切换后不重复请求同一图片；③ 轮末坐标模式同样加载；④ `absolutePath` 无 session/root 坐标时不发起图片请求，显示「当前页面无法加载本地图片」；⑤ legacy 取消后不自动重复弹窗，点「授权读取」才重新弹授权，授权后带 `consentId` 重试并显示图片；`consent-invalid` 自动路径不弹窗、手动授权才继续；⑥ 根模式不携带 `consentId`，`..` 归一化在根内、跳出根被拒绝；⑦ 连接代次变化/页面销毁后迟到图片请求不复用、不显示旧图；⑧ 无溢出；⑨ 危险引用不发起请求，`http(s)` 不自动加载；8 MiB 上限由宿主与客户端双重校验 |
+| 自动化 | `dsh-mobile-app/test/preview_markdown_images_test.dart`（路径解析/拒绝、legacy/根请求、8 MiB、非图/HTTP、代次/销毁）、`issue276_preview_screens_test.dart`（两页 Markdown 图片、根协议、consent-required/consent-invalid、absolutePath 不加载、英文/320dp/2.0x/深色）；既有 `md_image_test`、`chat_markdown_image_test`、`issue98_image_consent_ui_test`、`issue157_*`、`turn_file_preview_test`、`git_file_viewer_test` 回归 |
+| 未验证/边界 | 真机与真实宿主端到端、真实 LAN/TLS 与本地 0.4.0 宿主验收未在本切片自动化中执行；不含 PDF 预览、Windows/macOS 原生句柄、上游内联图片文件浏览/`previewMedia`；真实截图/软键盘/TalkBack 未验证 |
+
 ### F-41 任务完成/失败系统通知（issue #96 第 3 条，v3.4）
 
 | 项目 | 内容 |
@@ -739,4 +749,3 @@
 | 重启能力保留 | `test/host-restart.test.mjs`：`detectRestartForm` 平台/systemd/环境/命令行/选项值边界；`isDshWebCommandLine`/`respawnCommandOf`；`buildRestartScript` systemd/前台 respawn/unsupported；`runRestart` 注入 spawn、unref 与失败分类。`test/plugin-mutation-lock.test.mjs` 旧版监督器 scope 遗留锁仍按进程身份查询/释放。 |
 | 文档与兼容 | `docs/03-api.md` §3.1/§6.25/§6.26/§6.28/§6.28.1，`docs/09-compatibility.md` §2.8 新旧矩阵与 install spec 残余，`docs/02-architecture.md` §14，`docs/07-user-manual.md` 插件本体更新说明（配对载体落位未真机验证）。 |
 | 未验证/边界 | 真实 DSH 0.4 桌面「插件」页 `updateBundle`、carrier 可选依赖随 DSH 更新落位、真实宿主/App 旧组合端到端、Android 真机升级配对与旧 App 历史 journal 超时行为未实测；旧 App 兼容残余与 install spec 无法解析包名风险记录于 `docs/09` §2.8。 |
-

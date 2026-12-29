@@ -1375,6 +1375,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 上限：8 MiB / 8192px 单边 / 40 MP；超限 `413 image-too-large`；类型不符/无法解析尺寸 `415 unsupported-image-type`；越界/工作区未授权 `403 path-outside-workspace`；不存在 `404 image-not-found`；错误不泄露主机路径。
 - 响应：`200` 图片字节 + `content-type` + 强 ETag；`HEAD` 同 headers 无 body；`If-None-Match` 命中 `304`；`cache-control: private, max-age=86400`；`x-content-type-options: nosniff`。POST/其它方法 `405`。
 - App：只对工作区本地路径调用此端点；`http(s)` 图片本轮不自动加载（显示 alt/占位），避免第三方请求；本地图片失败显示 alt + 可读原因。
+- App 文件预览 Markdown 本地图片（GitLab #276 A）：`session_files_screen` 与 `turn_file_preview_screen` 的 Markdown 文本预览透传 `imageLoader`/`imageUserAction`（`git_file_viewer` → `renderMarkdownBlocks`）；相对图片按文档目录解析，legacy 走本端点并复用 #98 consent 交互（`/workspace-image/consent`，用户主动点「授权读取」触发），关联检出根走 §6.33 的 `/session-image`（`rootId` + 根内归一化相对路径，不接受 consent）；`turn_file_preview_screen` 的 `absolutePath` 模式无 session/root 坐标时不加载本地图片。客户端拒绝绝对路径/盘符/冒号/NUL/`?`/`#`/scheme 等图片引用，根模式拒绝跳出根（legacy 允许前导 `..` 交宿主 consent），客户端二次校验 8 MiB 上限，连接代次变化/销毁使迟到请求失效；不新增或修改 `/workspace-image`、`/session-image`、`/session-files` 服务端契约，不迁移上游内联图片文件浏览/PDF。
 - GitLab #233：这仍是**旧协议**端点（`path` 相对会话 cwd，需 cwd 位于已登记工作区）。关联检出根内图片改走 `GET/HEAD /m/api/session-image`（§6.33，`sessionId + rootId + 根相对路径`，不接受 `consentId`）；带 `rootId` 的本端点直接 `400 bad-request`。
 
 #### 6.19.9 Git 只读端点错误码
