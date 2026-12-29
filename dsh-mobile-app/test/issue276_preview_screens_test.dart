@@ -7,6 +7,7 @@
 //   consent-invalid 交互；absolutePath 模式无 session/root 坐标不加载本地图片；
 // - 两个页面英文 / 320dp / 2.0x / 深色无溢出。
 
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
@@ -65,6 +66,11 @@ class _TurnBackend {
   final List<Uri> imageRequests = [];
   final List<Map<String, dynamic>> consentBodies = [];
   final List<String> allPaths = [];
+  final Set<String> _issuedConsents = {};
+  final Set<String> _revokedConsents = {};
+  int _consentSeq = 0;
+
+  void revokeAllConsents() => _revokedConsents.addAll(_issuedConsents);
 
   late final Api api = Api(client: MockClient(_handle))
     ..baseUrl = 'http://preview276.test'
@@ -80,9 +86,11 @@ class _TurnBackend {
     if (path == '/m/api/workspace-image/consent') {
       final body = jsonDecode(request.body) as Map<String, dynamic>;
       consentBodies.add(body);
+      final consentId = 'consent-${++_consentSeq}';
+      _issuedConsents.add(consentId);
       return _json({
         'ok': true,
-        'consentId': 'consent-1',
+        'consentId': consentId,
         'scope': body['scope'],
         'expiresAt': '2099-01-01T00:00:00Z',
       });
@@ -98,11 +106,17 @@ class _TurnBackend {
         }, imageErrorStatus);
       }
       final consentId = request.url.queryParameters['consentId'];
-      if (requireConsent && consentId != 'consent-1') {
-        return _json({
-          'ok': false,
-          'error': consentInvalid ? 'consent-invalid' : 'consent-required',
-        }, 403);
+      if (requireConsent) {
+        if (consentId == null || consentId.isEmpty) {
+          return _json({
+            'ok': false,
+            'error': consentInvalid ? 'consent-invalid' : 'consent-required',
+          }, 403);
+        }
+        if (!_issuedConsents.contains(consentId) ||
+            _revokedConsents.contains(consentId)) {
+          return _json({'ok': false, 'error': 'consent-invalid'}, 403);
+        }
       }
       return http.Response.bytes(
         _png,
@@ -115,10 +129,21 @@ class _TurnBackend {
 }
 
 class _FilesBackend {
-  _FilesBackend({this.checkout = false, this.requireConsent = false});
+  _FilesBackend({
+    this.checkout = false,
+    this.requireConsent = false,
+    List<String>? files,
+    Map<String, String>? markdownFiles,
+  }) : files = files ?? const ['README.md', 'pic.png'],
+       markdownFiles =
+           markdownFiles ?? const {'README.md': '# 文档\n\n![图](pic.png)\n'};
 
   final bool checkout;
   final bool requireConsent;
+  final List<String> files;
+  final Map<String, String> markdownFiles;
+  Completer<http.Response>? imageGate;
+  String? imageGatePath;
   final List<String> dirRequests = [];
   final List<String> fileRequests = [];
   final List<Uri> imageRequests = [];
@@ -164,7 +189,7 @@ class _FilesBackend {
         'path': rel,
         'parent': null,
         'dirs': <String>[],
-        'files': ['README.md', 'pic.png'],
+        'files': files,
       });
     }
     if (path == '/m/api/directories') {
@@ -174,7 +199,7 @@ class _FilesBackend {
         'ok': true,
         'path': dir,
         'dirs': <String>[],
-        'files': ['README.md', 'pic.png'],
+        'files': files,
         'sep': '/',
       });
     }
@@ -182,18 +207,23 @@ class _FilesBackend {
       final rootId = q['rootId'] ?? '';
       final rel = q['path'] ?? '';
       fileRequests.add('$rootId|$rel');
-      if (rootId != 'root-r1' || rel != 'README.md') {
+      final markdown = markdownFiles[rel];
+      if (rootId != 'root-r1' || markdown == null) {
         return _json({'error': 'file-not-found'}, 404);
       }
-      return _markdownResponse('# 文档\n\n![图](pic.png)\n');
+      return _markdownResponse(markdown);
     }
     if (path == '/m/api/files') {
-      final rel = q['path'] ?? '';
+      final rawRel = q['path'] ?? '';
+      final rel = rawRel.startsWith('$_rootPath/')
+          ? rawRel.substring(_rootPath.length + 1)
+          : rawRel;
       fileRequests.add(rel);
-      if (rel != 'README.md') {
+      final markdown = markdownFiles[rel];
+      if (markdown == null) {
         return _json({'error': 'file-not-found'}, 404);
       }
-      return _markdownResponse('# 文档\n\n![图](pic.png)\n');
+      return _markdownResponse(markdown);
     }
     if (path == '/m/api/workspace-image/consent') {
       final body = jsonDecode(request.body) as Map<String, dynamic>;
@@ -220,6 +250,11 @@ class _FilesBackend {
     }
     if (path == '/m/api/workspace-image') {
       imageRequests.add(request.url);
+      final gate = imageGate;
+      if (gate != null &&
+          (imageGatePath == null || imageGatePath == q['path'])) {
+        return gate.future;
+      }
       final consentId = q['consentId'];
       if (requireConsent && consentId != 'consent-1') {
         return _json({'error': 'consent-required'}, 403);
@@ -355,6 +390,42 @@ Future<void> _openFile(WidgetTester tester, String name) async {
 GitFileViewer _viewer(WidgetTester tester, String key) =>
     tester.widget<GitFileViewer>(find.byKey(Key(key)));
 
+String _tallMarkdown({
+  required String top,
+  required String bottom,
+  int paragraphs = 160,
+}) {
+  final filler = List.generate(
+    paragraphs,
+    (i) => '段落 ${i.toString().padLeft(3, '0')}：${'填充文本内容 ' * 20}',
+  ).join('\n\n');
+  return '$top\n\n$filler\n\n$bottom\n';
+}
+
+ScrollableState _markdownScrollable(WidgetTester tester, String listKey) {
+  final list = find.byKey(Key(listKey));
+  expect(list, findsOneWidget);
+  final scrollable = find
+      .descendant(of: list, matching: find.byType(Scrollable))
+      .first;
+  return tester.state<ScrollableState>(scrollable);
+}
+
+Future<void> _jumpMarkdown(
+  WidgetTester tester,
+  String listKey, {
+  required bool bottom,
+}) async {
+  var state = _markdownScrollable(tester, listKey);
+  state.position.jumpTo(bottom ? state.position.maxScrollExtent : 0);
+  await _settle(tester);
+  if (bottom) {
+    state = _markdownScrollable(tester, listKey);
+    state.position.jumpTo(state.position.maxScrollExtent);
+    await _settle(tester);
+  }
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   setUp(() {
@@ -384,21 +455,37 @@ void main() {
       },
     );
 
-    testWidgets('consent-required：自动弹窗、取消后「授权读取」再触发授权并加载', (tester) async {
-      final backend = _TurnBackend(requireConsent: true);
+    testWidgets('consent-required：取消后真实滚动重建不自动重弹，手动「授权读取」再授权并加载', (
+      tester,
+    ) async {
+      final backend = _TurnBackend(
+        requireConsent: true,
+        markdown: _tallMarkdown(top: '# 文档', bottom: '![图](pics/a.png)'),
+      );
       await _pumpTurn(tester, backend);
+      await _jumpMarkdown(tester, 'turn-file-preview-md', bottom: true);
       expect(find.byKey(const Key('image-consent-dialog')), findsOneWidget);
+      expect(backend.imageRequests, hasLength(1));
       await tester.tap(find.byKey(const Key('image-consent-cancel')));
       await _settle(tester);
       expect(find.byKey(const Key('image-consent-dialog')), findsNothing);
       expect(find.byKey(const Key('markdown-image-retry')), findsOneWidget);
       expect(find.byType(Image), findsNothing);
-      await tester.pump(const Duration(seconds: 1));
+
+      // 真正滚离再滚回：md 的图片 State 被重建并重新自动加载；先前取消必须仍然生效。
+      await _jumpMarkdown(tester, 'turn-file-preview-md', bottom: false);
+      await _jumpMarkdown(tester, 'turn-file-preview-md', bottom: true);
+      expect(
+        backend.imageRequests.length,
+        greaterThan(1),
+        reason: '必须真实重建并重跑图片加载',
+      );
       expect(
         find.byKey(const Key('image-consent-dialog')),
         findsNothing,
         reason: '取消后重建不得自动再弹窗',
       );
+      expect(find.byKey(const Key('markdown-image-retry')), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('markdown-image-retry')));
       await _settle(tester);
@@ -412,11 +499,10 @@ void main() {
       expect(backend.consentBodies, hasLength(1));
       expect(backend.consentBodies.single['path'], 'docs/pics/a.png');
       expect(backend.consentBodies.single['scope'], 'once');
-      expect(backend.imageRequests.map((u) => u.queryParameters['consentId']), [
-        null,
-        null,
+      expect(
+        backend.imageRequests.last.queryParameters['consentId'],
         'consent-1',
-      ]);
+      );
       expect(find.byType(Image), findsOneWidget);
     });
 
@@ -435,6 +521,84 @@ void main() {
       await _settle(tester);
       expect(backend.consentBodies.single['path'], 'docs/pics/a.png');
       expect(find.byType(Image), findsOneWidget);
+    });
+
+    testWidgets('session-directory 授权：同目录后续图片复用 consent 不重复弹窗', (tester) async {
+      final backend = _TurnBackend(
+        requireConsent: true,
+        markdown: _tallMarkdown(
+          top: '![A](pics/a.png)',
+          bottom: '![B](pics/b.png)',
+        ),
+      );
+      await _pumpTurn(tester, backend);
+      expect(find.byKey(const Key('image-consent-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('image-consent-directory')));
+      await _settle(tester);
+      expect(backend.consentBodies, hasLength(1));
+      expect(backend.consentBodies.single['scope'], 'session-directory');
+      expect(backend.consentBodies.single['path'], 'docs/pics/a.png');
+      expect(find.byKey(const Key('image-consent-dialog')), findsNothing);
+      expect(find.byType(Image), findsOneWidget);
+
+      await _jumpMarkdown(tester, 'turn-file-preview-md', bottom: true);
+      expect(find.byKey(const Key('image-consent-dialog')), findsNothing);
+      final bRequests = backend.imageRequests
+          .where((u) => u.queryParameters['path'] == 'docs/pics/b.png')
+          .toList();
+      expect(bRequests, hasLength(1));
+      expect(bRequests.single.queryParameters['consentId'], 'consent-1');
+      expect(backend.consentBodies, hasLength(1), reason: '同目录后续图片不重复授权');
+      expect(find.byType(Image), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('已有 consent 失效：自动路径不弹窗，移除后手动重新授权成功', (tester) async {
+      L10n.lang = 'en';
+      final backend = _TurnBackend(
+        requireConsent: true,
+        markdown: _tallMarkdown(
+          top: '![A](pics/a.png)',
+          bottom: '![B](pics/b.png)',
+        ),
+      );
+      await _pumpTurn(tester, backend);
+      expect(find.byKey(const Key('image-consent-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('image-consent-directory')));
+      await _settle(tester);
+      expect(backend.consentBodies, hasLength(1));
+      expect(find.byType(Image), findsOneWidget);
+      backend.revokeAllConsents();
+
+      await _jumpMarkdown(tester, 'turn-file-preview-md', bottom: true);
+      final bRequests = backend.imageRequests
+          .where((u) => u.queryParameters['path'] == 'docs/pics/b.png')
+          .toList();
+      expect(bRequests, hasLength(1));
+      expect(bRequests.single.queryParameters['consentId'], 'consent-1');
+      expect(
+        find.byKey(const Key('image-consent-dialog')),
+        findsNothing,
+        reason: '已有 consent 失效后自动路径不弹窗',
+      );
+      expect(find.textContaining('authorization expired'), findsOneWidget);
+      expect(find.byKey(const Key('markdown-image-retry')), findsOneWidget);
+      expect(find.byType(Image), findsNothing);
+
+      await tester.tap(find.byKey(const Key('markdown-image-retry')));
+      await _settle(tester);
+      expect(find.byKey(const Key('image-consent-dialog')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('image-consent-once')));
+      await _settle(tester);
+      expect(backend.consentBodies, hasLength(2));
+      expect(backend.consentBodies.last['path'], 'docs/pics/b.png');
+      expect(backend.consentBodies.last['scope'], 'once');
+      final bAfter = backend.imageRequests
+          .where((u) => u.queryParameters['path'] == 'docs/pics/b.png')
+          .toList();
+      expect(bAfter.last.queryParameters['consentId'], 'consent-2');
+      expect(find.byType(Image), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
 
     testWidgets('非图 HTTP 错误：md 显示可读原因与重试占位', (tester) async {
@@ -564,6 +728,81 @@ void main() {
       );
       await _openFile(tester, 'README.md');
       expect(find.byType(Image), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('退出预览后迟到 consent-required 不弹窗', (tester) async {
+      final gate = Completer<http.Response>();
+      final backend = _FilesBackend()
+        ..imageGate = gate
+        ..imageGatePath = 'pic.png';
+      await _pumpFiles(tester, backend);
+      await _openFile(tester, 'README.md');
+      expect(backend.imageRequests, hasLength(1));
+      expect(find.byKey(const Key('sf-preview')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('sf-preview-back')));
+      await _settle(tester);
+      expect(find.byKey(const Key('sf-listing')), findsOneWidget);
+      expect(find.byKey(const Key('sf-preview')), findsNothing);
+
+      gate.complete(_json({'ok': false, 'error': 'consent-required'}, 403));
+      await _settle(tester);
+      expect(find.byKey(const Key('image-consent-dialog')), findsNothing);
+      expect(find.byKey(const Key('sf-listing')), findsOneWidget);
+      expect(find.byKey(const Key('sf-preview')), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('切换文件后旧预览迟到响应不干扰', (tester) async {
+      final gate = Completer<http.Response>();
+      final backend =
+          _FilesBackend(
+              files: ['README.md', 'notes.md', 'pic.png'],
+              markdownFiles: {
+                'README.md': '# A\n\n![A](pic.png)\n',
+                'notes.md': '# B\n\n没有图片\n',
+              },
+            )
+            ..imageGate = gate
+            ..imageGatePath = 'pic.png';
+      await _pumpFiles(tester, backend);
+      await _openFile(tester, 'README.md');
+      expect(backend.imageRequests, hasLength(1));
+
+      await tester.tap(find.byKey(const Key('sf-preview-back')));
+      await _settle(tester);
+      await _openFile(tester, 'notes.md');
+      expect(find.textContaining('没有图片'), findsOneWidget);
+
+      gate.complete(_json({'ok': false, 'error': 'consent-required'}, 403));
+      await _settle(tester);
+      expect(find.byKey(const Key('image-consent-dialog')), findsNothing);
+      expect(find.textContaining('没有图片'), findsOneWidget);
+      expect(find.byKey(const Key('sf-preview')), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('换连接 epoch 后新预览正常加载', (tester) async {
+      final backend = _FilesBackend();
+      await _pumpFiles(tester, backend);
+      await _openFile(tester, 'README.md');
+      expect(backend.imageRequests, hasLength(1));
+      expect(find.byType(Image), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('sf-preview-back')));
+      await _settle(tester);
+      backend.api.invalidateConnection();
+      backend.api
+        ..checkoutRootsSupported = false
+        ..sessionRelativeFilesSupported = true
+        ..filesImagePreviewSupported = true;
+
+      await _openFile(tester, 'README.md');
+      expect(backend.imageRequests, hasLength(2));
+      expect(find.byType(Image), findsOneWidget);
+      expect(find.textContaining('图片加载失败'), findsNothing);
+      expect(find.textContaining('Failed to load image'), findsNothing);
       expect(tester.takeException(), isNull);
     });
   });

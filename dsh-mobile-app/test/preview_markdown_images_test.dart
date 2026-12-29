@@ -356,38 +356,38 @@ void main() {
   });
 
   group('生命周期', () {
-    test('连接代次变化：旧 loader 不发起请求；在途响应失效且不缓存', () async {
+    test('连接代次变化：在途响应失效；换连接后新请求用新代次正常加载', () async {
+      final requests = <Uri>[];
+      final started = Completer<void>();
+      final gate = Completer<http.Response>();
       final api = _api(
-        MockClient((request) async => http.Response.bytes(_png, 200)),
+        MockClient((request) async {
+          requests.add(request.url);
+          if (requests.length == 1) {
+            started.complete();
+            return gate.future;
+          }
+          return http.Response.bytes(
+            _png,
+            200,
+            headers: {'content-type': 'image/png'},
+          );
+        }),
       );
       final images = _images(api, connectionEpoch: api.connectionEpoch);
       addTearDown(images.dispose);
-      api.invalidateConnection();
-      await expectLater(
-        images.load('a.png', documentPath: 'docs/guide.md'),
-        throwsFormatException,
-      );
-
-      // 在途请求：响应回来后不得回填/返回旧代结果。
-      final started = Completer<void>();
-      final gate = Completer<http.Response>();
-      final api2 = _api(
-        MockClient((request) async {
-          started.complete();
-          return gate.future;
-        }),
-      );
-      final images2 = _images(api2, connectionEpoch: api2.connectionEpoch);
-      addTearDown(images2.dispose);
-      final pending = images2.load('a.png', documentPath: 'docs/guide.md');
+      final pending = images.load('a.png', documentPath: 'docs/guide.md');
       await started.future;
-      api2.invalidateConnection();
+      api.invalidateConnection();
       gate.complete(http.Response.bytes(_png, 200));
       await expectLater(pending, throwsA(isA<StateError>()));
-      await expectLater(
-        images2.load('a.png', documentPath: 'docs/guide.md'),
-        throwsFormatException,
-      );
+
+      // 换连接后同一 helper 的新请求捕获当前 epoch 并可正常加载；旧代结果不缓存。
+      final fresh = await images.load('a.png', documentPath: 'docs/guide.md');
+      expect(fresh.bytes, _png);
+      expect(requests, hasLength(2));
+      await images.load('a.png', documentPath: 'docs/guide.md');
+      expect(requests, hasLength(2), reason: '新代命中缓存，不重复请求');
     });
 
     test('dispose：在途响应失效，后续调用抛 disposed，不残留缓存', () async {

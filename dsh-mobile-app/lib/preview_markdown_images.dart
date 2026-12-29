@@ -165,17 +165,22 @@ class PreviewMarkdownImages {
   PreviewMarkdownImages({
     required this.api,
     required this.sessionId,
-    required this.connectionEpoch,
+    required int connectionEpoch,
     BuildContext Function()? contextProvider,
     bool Function()? stillWanted,
     WorkspaceImageCache? cache,
   }) : _contextProvider = contextProvider,
        _stillWanted = stillWanted ?? (() => true),
-       _cache = cache ?? WorkspaceImageCache();
+       _cache = cache ?? WorkspaceImageCache() {
+    _connectionEpoch = connectionEpoch;
+  }
 
   final Api api;
   final String sessionId;
-  final int connectionEpoch;
+
+  /// 初始连接代次；每次请求发起时重新捕获当前 `api.connectionEpoch`，换连接后
+  /// 清理旧缓存/授权并允许新请求，同时使旧代在途响应失效。
+  late int _connectionEpoch;
   final BuildContext Function()? _contextProvider;
   final bool Function() _stillWanted;
   final WorkspaceImageCache _cache;
@@ -185,24 +190,36 @@ class PreviewMarkdownImages {
   bool _consentDialogOpen = false;
   bool _disposed = false;
 
-  bool get _alive =>
-      !_disposed && api.connectionEpoch == connectionEpoch && _stillWanted();
+  bool _isAliveFor(int epoch, bool Function()? requestGuard) =>
+      !_disposed &&
+      _connectionEpoch == epoch &&
+      api.connectionEpoch == epoch &&
+      _stillWanted() &&
+      (requestGuard == null || requestGuard());
 
   MarkdownImageLoader loaderFor({
     required String documentPath,
     String? rootId,
+    bool Function()? requestGuard,
   }) =>
-      (source) => load(source, documentPath: documentPath, rootId: rootId);
+      (source) => load(
+        source,
+        documentPath: documentPath,
+        rootId: rootId,
+        requestGuard: requestGuard,
+      );
 
   MarkdownImageUserAction userActionFor({
     required String documentPath,
     String? rootId,
+    bool Function()? requestGuard,
   }) =>
       (source) => load(
         source,
         documentPath: documentPath,
         rootId: rootId,
         userInitiated: true,
+        requestGuard: requestGuard,
       );
 
   Future<MarkdownImageData> load(
@@ -210,23 +227,27 @@ class PreviewMarkdownImages {
     required String documentPath,
     String? rootId,
     bool userInitiated = false,
+    bool Function()? requestGuard,
   }) async {
-    _ensureUsable();
+    _ensureNotDisposed();
+    if (sessionId.isEmpty) {
+      throw ApiException('no-session', code: 'session-not-found');
+    }
     final target = resolvePreviewMarkdownImageTarget(
       documentPath: documentPath,
       source: source,
       rootId: rootId,
     );
+    final requestEpoch = _beginRequestEpoch();
+    _ensureEpochForRequest(requestEpoch, requestGuard);
     final key = ProfileNamespace.key(
-      'preview-md-image|$sessionId|${rootId ?? ''}|$target',
+      'preview-md-image|$sessionId|${rootId ?? ''}|$requestEpoch|$target',
     );
-    final declineKey = '$sessionId\u0000${rootId ?? ''}\u0000$target';
+    final declineKey = _declineKey(requestEpoch, target);
     var consentId = rootId == null ? _consentIdFor(target) : '';
 
     Future<Uint8List> fetch() async {
-      if (!_alive) {
-        throw const FormatException(_invalidImageReference);
-      }
+      _ensureEpochForRequest(requestEpoch, requestGuard);
       final WorkspaceImageData data;
       if (rootId != null) {
         data = await api.sessionImage(
@@ -253,11 +274,17 @@ class PreviewMarkdownImages {
 
     if (userInitiated) _consentDeclined.remove(declineKey);
     try {
-      final bytes = await _cache.load(key, fetch, stillWanted: () => _alive);
-      _ensureUsable();
+      final bytes = await _cache.load(
+        key,
+        fetch,
+        stillWanted: () => _isAliveFor(requestEpoch, requestGuard),
+      );
+      _ensureEpochForRequest(requestEpoch, requestGuard);
       _consentDeclined.remove(declineKey);
       return MarkdownImageData(bytes: bytes);
     } on ApiException catch (error) {
+      // 预览已关闭/切换、连接代次已变或 helper 已销毁：迟到错误不再触发授权。
+      if (!_isAliveFor(requestEpoch, requestGuard)) rethrow;
       if (rootId != null ||
           (error.code != 'consent-required' &&
               error.code != 'consent-invalid')) {
@@ -270,33 +297,57 @@ class PreviewMarkdownImages {
         _consentDeclined.add(declineKey);
       }
       if (!userInitiated && _consentDeclined.contains(declineKey)) rethrow;
-      final issued = await _ensureConsent(target);
-      if (issued == null) {
+      final issued = await _ensureConsent(target, requestEpoch, requestGuard);
+      if (issued == null || !_isAliveFor(requestEpoch, requestGuard)) {
         _consentDeclined.add(declineKey);
         rethrow;
       }
       consentId = issued;
-      final bytes = await _cache.load(key, fetch, stillWanted: () => _alive);
-      _ensureUsable();
+      final bytes = await _cache.load(
+        key,
+        fetch,
+        stillWanted: () => _isAliveFor(requestEpoch, requestGuard),
+      );
+      _ensureEpochForRequest(requestEpoch, requestGuard);
       _consentDeclined.remove(declineKey);
       return MarkdownImageData(bytes: bytes);
     }
   }
 
-  void _ensureUsable() {
+  void _ensureNotDisposed() {
     if (_disposed) {
       throw StateError('preview-markdown-images-disposed');
     }
-    if (api.connectionEpoch != connectionEpoch) {
-      // 与上游 documentImages 的失效口径一致：旧连接代次不再发起/返回图片。
-      throw const FormatException(_invalidImageReference);
+  }
+
+  /// 连接代次在每次请求发起时捕获；若已换连接，清空旧连接的缓存与授权状态。
+  int _beginRequestEpoch() {
+    final current = api.connectionEpoch;
+    if (current != _connectionEpoch) {
+      _connectionEpoch = current;
+      _consents.clear();
+      _consentPrompts.clear();
+      _consentDeclined.clear();
+      _cache.clear();
     }
-    if (sessionId.isEmpty) {
-      throw ApiException('no-session', code: 'session-not-found');
+    return current;
+  }
+
+  void _ensureEpochForRequest(int epoch, bool Function()? requestGuard) {
+    _ensureNotDisposed();
+    if (!_stillWanted() || (requestGuard != null && !requestGuard())) {
+      throw StateError('preview-markdown-images-stale');
+    }
+    if (api.connectionEpoch != epoch || _connectionEpoch != epoch) {
+      // 旧连接代次的在途响应不再发出/返回图片。
+      throw const FormatException(_invalidImageReference);
     }
   }
 
-  String _consentKey(String target) => '$sessionId\u0000$target';
+  String _declineKey(int epoch, String target) =>
+      '$epoch\u0000$sessionId\u0000$target';
+
+  String _consentKey(int epoch, String target) => '$epoch\u0000$target';
 
   String _requestDir(String target) {
     final normalized = target.replaceAll('\\', '/');
@@ -335,20 +386,32 @@ class PreviewMarkdownImages {
     _consents.removeWhere((consent) => consent.consentId == consentId);
   }
 
-  Future<String?> _ensureConsent(String target) {
-    final key = _consentKey(target);
+  Future<String?> _ensureConsent(
+    String target,
+    int requestEpoch,
+    bool Function()? requestGuard,
+  ) {
+    final key = _consentKey(requestEpoch, target);
     return _consentPrompts.putIfAbsent(key, () async {
       try {
-        return await _promptConsent(target);
+        return await _promptConsent(target, requestEpoch, requestGuard);
       } finally {
         _consentPrompts.remove(key);
       }
     });
   }
 
-  Future<String?> _promptConsent(String target) async {
+  Future<String?> _promptConsent(
+    String target,
+    int requestEpoch,
+    bool Function()? requestGuard,
+  ) async {
     final provider = _contextProvider;
-    if (provider == null || !_alive || _consentDialogOpen) return null;
+    if (provider == null ||
+        !_isAliveFor(requestEpoch, requestGuard) ||
+        _consentDialogOpen) {
+      return null;
+    }
     final ctx = provider();
     if (!ctx.mounted) return null;
     _consentDialogOpen = true;
@@ -394,7 +457,10 @@ class PreviewMarkdownImages {
           ],
         ),
       );
-      if (!_alive || !ctx.mounted || choice == null || choice == 'cancel') {
+      if (!_isAliveFor(requestEpoch, requestGuard) ||
+          !ctx.mounted ||
+          choice == null ||
+          choice == 'cancel') {
         return null;
       }
       try {
@@ -403,12 +469,15 @@ class PreviewMarkdownImages {
           path: target,
           scope: choice,
         );
+        if (!_isAliveFor(requestEpoch, requestGuard) || !ctx.mounted) {
+          return null;
+        }
         final consentId = (issued['consentId'] ?? '').toString();
         if (consentId.isEmpty) return null;
         final expiresAt = DateTime.tryParse(
           (issued['expiresAt'] ?? '').toString(),
         );
-        _consentDeclined.remove(_consentKey(target));
+        _consentDeclined.remove(_declineKey(requestEpoch, target));
         _consents.add(
           _PreviewImageConsent(
             consentId: consentId,
@@ -420,7 +489,7 @@ class PreviewMarkdownImages {
         );
         return consentId;
       } on ApiException catch (error) {
-        if (_alive && ctx.mounted) {
+        if (_isAliveFor(requestEpoch, requestGuard) && ctx.mounted) {
           showToast(
             ctx,
             '${L10n.t('无法授权读取图片：', 'Could not authorize image: ')}${error.code ?? error.message}',
@@ -431,6 +500,12 @@ class PreviewMarkdownImages {
     } finally {
       _consentDialogOpen = false;
     }
+  }
+
+  /// 预览关闭/切换时清空当前图片字节缓存（保留本页会话内已获授权，供后续预览复用）。
+  void clearCache() {
+    if (_disposed) return;
+    _cache.clear();
   }
 
   void dispose() {
