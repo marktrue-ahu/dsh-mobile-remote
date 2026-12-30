@@ -21,7 +21,7 @@
 | GET | `/m/api/update/apk` | 按 manifest 指定文件流式下发 APK（服务端先按 manifest 的 sha256 校验再下发） | 是 |
 | POST | `/m/api/send` | 向指定/默认 agent 注入消息（v2.7.2 支持 `mode: "steer"` 插队） | 是 |
 | GET | `/m/api/queue` | 排队消息列表（对齐 PC 端 Queue Dock；`placement: "queued"` 可插话、`"steering"` 不可，v2.7.2） | 是 |
-| POST | `/m/api/messages` | 排队消息操作：`{ sessionId, itemId, action: { kind: "edit"|"remove"|"steer", content? } }`（转发内核 `session.updateQueue`；错误码如 `queue-item-not-found`/`steer-unavailable` 透传，v2.7.2） | 是 |
+| POST | `/m/api/messages` | 排队消息操作：`{ sessionId, itemId, action: { kind: "edit"|"remove"|"steer", content? } }`（转发内核 `session.updateQueue`；内核 `session/queue-item-not-found` 归一为 `queue-item-not-found`，`steer-unavailable` 等错误码透传，v2.7.2 / #283） | 是 |
 | GET | `/m/api/sessions` | 会话列表 | 是 |
 | GET | `/m/api/history` | 指定会话的 Conversation timeline 历史（按 seq 分页） | 是 |
 | GET | `/m/api/event-detail` | 单个 Visible event 无损详情（按 seq） | 是 |
@@ -192,6 +192,14 @@
 
 **查询参数**：`sessionId`、`attachmentId`（均必填，来自 SSE/history 摘要的 `images[].attachmentId`）。
 **响应**：`200` 原始字节（`Content-Type` 按 `mediaType`，`Cache-Control: private, max-age=3600`，`x-attachment-meta` 带 width/height/bytes/name）；`400` 缺参；`404 attachment-not-found`；其他错误透传。鉴权与其他端点一致（`x-mobile-token`/cookie）。
+
+### 3.2d 排队消息同步与校准（issue #283，`GET /api/queue`、`POST /api/messages`、`mobile/queue`）
+
+- **快照来源**：`GET /api/queue?sessionId=` 与 `mobile/queue` 帧的 `rows` 同构、同源（`queueRowsOf`）：内核 `agent.inbox.nextTurn`（`placement:"queued"`）、`nextStep` 中非用户来源（`"context"`）与用户来源（`"steering"`），再加插件 `heldQueue` 行（`placement:"queued"`）。`rows` 为空表示队列已清空。
+- **宿主广播（#283）**：`onSessionEvent` 收到 `event.type === "agent/inbox/spliced"` 时按会话**微任务合并**重推 `mobile/queue`（同一 tick 多次 splice 只推一次；不阻塞事件回调、不进入移动时间线），确保读到 `Session.append` 后已折叠的 `agent.inbox`；广播按会话对**相同 rows 快照去重**，不会与 `releaseHeld`/held 操作广播叠加重复，也不会触发事件循环。内核插入、认领（纯删除 splice）、移除/取消、清空都会产生快照更新；held→followup→inbox→claim 的迁移最终必发空快照清 dock。`releaseHeld` / held 编辑删除插队仍保留同步广播。
+- **错误码**：`rpcError` 将内核 `session/queue-item-not-found` 归一为 `queue-item-not-found`（`session/not-found`→`session-not-found` 保持不变；其它 code 原样透传，status 仍按 400/502/504 等规则）。App 同时识别 `queue-item-not-found`、`session/queue-item-not-found` 及 detail 中的明确兜底文案 `queued item is no longer pending`（仅匹配该短语，不误伤其它错误），按「已被 agent 认领或已不在队列」语义提示，不回显英文原文；其它错误仍走通用失败提示。
+- **App 帧/REST 校准（#283）**：store 维护每会话单调 `frameVersion`。`mobile/queue` 帧到达使版本 +1 并应用；`GET /api/queue` 发起前记录 `expectedFrameVersion`，响应返回时若版本已变（期间有更新帧）则丢弃旧 REST，保持帧优先；否则应用 REST（即使此前收到过帧，空快照也可以清掉陈旧行）。`removeQueueRow` 立即从本地镜像摘除已确认不在队列的行并递增版本，使在飞旧 REST 不能把行写回；切换连接清空队列镜像与版本。聊天页 `_refreshQueue` 使用该版本，并以 store 当前队列决定是否继续 20s 兜底轮询。
+- **未验证**：真实 DSH 0.4 `Session.append`/投影与 `session/event` 监听器执行顺序、真实 SSE 帧时序、真机弱网/断线重连端到端未实测；当前以 fake agent/event 与 MockClient/Widget 契约测试验证。
 ### 3.3 GET /m/api/sessions
 
 **规划中的扩展响应示例**（当前 v3.1.5 仅返回原有字段，仍按 `lastActivity ?? createdAt` 排序；以下新增字段与排序规则待实现）
@@ -351,7 +359,7 @@
 | `notifications/changed` | 通知记录增删（如移动端删除后），客户端刷新列表与角标 |
 | `mobile/notify` | `{ notification: { id, kind, sessionId, title, detail, time } }`——插件"真结束"判定后推送的通知（completed / failed / needs-answer），桌面宠物/App 与通知中心同源渲染（v2.7.2） |
 | `mobile/frame` | 内核瞬态帧（问询/审批）。`frame` 字段为 `question/requested`（含 `rpcId`、`questions[]`）、`question/resolved`（`questionRpcId`）、`approval/requested`（`rpcId`、`approvalId`、`toolName`、`reason?`）、`approval/resolved`（`approvalId`）。**`approvalId` 标识一次实际审批请求**：同一 `callId` 的 pre-execute 与 sandbox escalation 是两个不同 `approvalId`，`callId` 仅作关联（issue #60 R16）；`$events` 路径的 `rpcId` 使用稳定的 `eventId`。**App 断线重连时服务端补发挂起的待答帧**（`pendingFrames` 回放） |
-| `mobile/queue` | `{ sessionId, rows: [{ id, text, placement }] }`——内核队列快照（`agent/inbox/spliced` 即时镜像，v3.0.2）：认领/删除/编辑实时反映，App 端 dock 以此为权威源（`placement`: `queued` / `steering` / `context`，与 GET /queue 同款形状）；断线重连时 mux 回放当前队列 |
+| `mobile/queue` | `{ sessionId, rows: [{ id, text, placement }] }`——内核 inbox + 插件 held 队列快照（`agent/inbox/spliced` 即时镜像，v3.0.2 / #283）：插入/认领/删除/编辑/清空（含 held→inbox→claim 迁移）实时反映，App 端 dock 以帧为权威源（`placement`: `queued` / `steering` / `context`，与 GET /queue 同款形状）；同 tick splice 合并、相同快照去重；App 另用 GET /queue 按 frameVersion 校准（见 §3.2d），不再依赖 mux 回放 |
 | `attention/snapshot` | `{ version: 1, pending: [{ kind, sessionId, identity }] }`——在断线重连的 `mobile/frame` 挂起帧回放**之后**、同一有序 SSE 流上追加的**完整待办快照边界**（v3.3）。App 只据此撤销该宿主已不在 pending 中的业务通知，不得凭超时猜测待办已结束；旧宿主无此帧时保留既有行为 |
 | `git/changed`（v3.3） | Git 改动通知帧：至少包含 `{ repositoryId }`，可带 `changeKinds`（`index`/`head`） |
 
@@ -364,6 +372,7 @@
 |---|---|---|
 | 400 | `bad-request` | JSON 解析失败 / 缺参 / 参数类型错误 |
 | 400 | `empty-text` | send 的 text 为空 |
+| 400 | `queue-item-not-found` | `POST /api/messages` 编辑/删除/插话时队列项已被认领或不再排队（内核 `session/queue-item-not-found` 归一；另兼容 detail `queued item is no longer pending`） |
 | 401 | `auth-required` | 未提供有效凭证 |
 | 401 | `bad-token` | 登录口令错误 |
 | 429 | `rate-limited` | 登录失败超限（v2.6，仅 authToken 启用时；响应带 `Retry-After` 头，默认 60s 后恢复） |
