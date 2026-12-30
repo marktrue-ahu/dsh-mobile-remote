@@ -136,6 +136,9 @@ class CurrentPluginUpgradeController {
   bool _opHintInFlight = false;
   bool _deadlineHit = false;
   bool _timeoutInstalledHint = false;
+  bool _baselineReady = false;
+  Object? _pendingPostError;
+  String? _pendingPostOpId;
 
   bool get active => _active;
   CurrentPluginUpgradeView get view => _snapshot();
@@ -166,6 +169,9 @@ class CurrentPluginUpgradeController {
     _opHintInFlight = false;
     _deadlineHit = false;
     _timeoutInstalledHint = false;
+    _baselineReady = false;
+    _pendingPostError = null;
+    _pendingPostOpId = null;
     _emit();
     if (targetVersion.isEmpty) {
       _probing = false;
@@ -211,6 +217,17 @@ class CurrentPluginUpgradeController {
       return;
     }
 
+    _baselineReady = true;
+    if (_paused) {
+      // 基线期间切到后台：记录基线但不启动 POST/定时器，等回前台再开始。
+      _emit();
+      return;
+    }
+    _startWaitingAfterBaseline(gen);
+  }
+
+  void _startWaitingAfterBaseline(int gen) {
+    if (!_isActive(gen) || _paused || _startedAt != null) return;
     // POST 与定时器同时启动：不等待 POST settle 才排第一个 10 秒探测。
     _startedAt = now();
     _deadlineHit = false;
@@ -231,6 +248,11 @@ class CurrentPluginUpgradeController {
       final op = await post;
       if (!_isActive(gen)) return;
       final id = op.opId.trim();
+      if (_paused) {
+        // 后台不写结果；回前台时先落 opId 再做探测/提示查询。
+        _pendingPostOpId = id;
+        return;
+      }
       if (id.isNotEmpty) _opId = id;
       // 200 只表示已接受；operation.status/restartRequired 不作为成功依据。
     } catch (e) {
@@ -239,6 +261,15 @@ class CurrentPluginUpgradeController {
   }
 
   void _handlePostError(int gen, Object error) {
+    if (!_isActive(gen)) return;
+    if (_paused) {
+      _pendingPostError = error;
+      return;
+    }
+    _applyPostError(gen, error);
+  }
+
+  void _applyPostError(int gen, Object error) {
     if (!_isActive(gen)) return;
     if (error is ApiException && error.status != null && error.status! >= 400) {
       _errorCode = error.code ?? '';
@@ -337,11 +368,26 @@ class CurrentPluginUpgradeController {
     if (status == 200) {
       final version = result.version.trim();
       final host = result.hostId.trim();
-      if (_baselineHostId.isNotEmpty &&
-          host.isNotEmpty &&
-          host != _baselineHostId) {
-        _finish(gen, CurrentPluginUpgradeResult.connectionChanged);
-        return;
+      if (_baselineHostId.isNotEmpty) {
+        if (host.isNotEmpty && host != _baselineHostId) {
+          _finish(gen, CurrentPluginUpgradeResult.connectionChanged);
+          return;
+        }
+        // 基线明确有 hostId、本次 200 却缺 hostId：不能证明还是同一主机，
+        // 不按版本判成功/不符，按无结论继续等待（最终探测仍无结论则结算）。
+        if (host.isEmpty) {
+          _confirmedOldInstance = false;
+          if (!_needsRestart) {
+            _interrupted = true;
+            _stage = CurrentPluginUpgradeStage.disconnected;
+          }
+          if (finalProbe) {
+            _settleFinalWithoutResult(gen);
+            return;
+          }
+          if (!_needsRestart) _emit();
+          return;
+        }
       }
       if (version.isNotEmpty) {
         _actualVersion = version;
@@ -455,7 +501,7 @@ class CurrentPluginUpgradeController {
     } on ApiException catch (e) {
       if (_isSameAttempt(gen)) {
         _opHintInFlight = false;
-        if (e.status == 404) _opHintDone = true;
+        if (e.status == 404 && !_paused) _opHintDone = true;
       }
       return;
     } catch (_) {
@@ -464,6 +510,8 @@ class CurrentPluginUpgradeController {
     }
     if (!_isSameAttempt(gen)) return;
     _opHintInFlight = false;
+    // 后台完成的结果不写入等待状态；回前台后的主探测会在仍是旧实例时重查。
+    if (_paused) return;
     if (!_active || _needsRestart || !_confirmedOldInstance) return;
     if (op.opId.trim() != opId) return;
     if (op.succeeded && op.restartRequired) {
@@ -510,6 +558,21 @@ class CurrentPluginUpgradeController {
   /// 用户「停止等待」：只停本机等待，不调用宿主取消；电脑端升级可能仍在进行。
   void stopWaiting() {
     if (_disposed || !_active) return;
+    if (_needsRestart) {
+      // 新版本已安装/需重启是已确认事实；稍后停止轮询不能覆盖成“已取消”。
+      _cancelTimers();
+      _active = false;
+      _paused = false;
+      _probing = false;
+      _probeToken++;
+      _opHintInFlight = false;
+      _pendingPostError = null;
+      _pendingPostOpId = null;
+      _result = CurrentPluginUpgradeResult.needsRestart;
+      _stage = CurrentPluginUpgradeStage.restartWaiting;
+      _emit();
+      return;
+    }
     _finish(_generation, CurrentPluginUpgradeResult.cancelled);
   }
 
@@ -523,8 +586,14 @@ class CurrentPluginUpgradeController {
 
   /// 切后台：暂停周期探测定时器（不结束等待），墙钟仍计入总预算。
   void pause() {
-    if (_disposed || !_active || _paused || _startedAt == null) return;
+    if (_disposed || !_active || _paused) return;
     _paused = true;
+    if (_startedAt == null) {
+      // 基线探测/延迟启动阶段：保留基线探针使其完成并记录基线，
+      // 但基线完成时不启动 POST/定时器，等 resume 后再开始。
+      _emit();
+      return;
+    }
     _probeToken++;
     _probing = false;
     _cancelTimers();
@@ -536,6 +605,24 @@ class CurrentPluginUpgradeController {
     if (_disposed || !_active || !_paused) return;
     _paused = false;
     final gen = _generation;
+    if (_startedAt == null) {
+      if (_baselineReady) {
+        _startWaitingAfterBaseline(gen);
+      } else {
+        // 基线探测仍在飞；完成后会看到 _paused=false 并正常启动 POST/定时器。
+        _emit();
+      }
+      return;
+    }
+    final pendingId = _pendingPostOpId;
+    _pendingPostOpId = null;
+    if (pendingId != null && pendingId.isNotEmpty) _opId = pendingId;
+    final pendingError = _pendingPostError;
+    _pendingPostError = null;
+    if (pendingError != null) {
+      _applyPostError(gen, pendingError);
+      if (!_isActive(gen)) return;
+    }
     final started = _startedAt;
     if (started == null) return;
     final elapsed = now().difference(started);

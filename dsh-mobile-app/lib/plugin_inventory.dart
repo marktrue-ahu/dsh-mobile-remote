@@ -335,7 +335,9 @@ class PluginRuntimeProbe {
     return PluginRuntimeProbe(
       status: status,
       version: text(p['version']),
-      instanceId: text(p['instanceId'] ?? p['pid']),
+      // 只认宿主显式下发的 plugin.instanceId；旧宿主的 pid 可能长期不变/复用，
+      // 不能当作重载证据（见 #279 审查）。
+      instanceId: text(p['instanceId']),
       hostId: text(p['hostId']),
     );
   }
@@ -1086,8 +1088,8 @@ class PluginSpecError {
           'The desktop refused this installation.',
         ),
         'current-plugin-update-desktop-required' => L10n.t(
-          '当前连接插件不能通过手动安装或替换；请在电脑端 DSH 插件页更新 dsh-mobile-remote。',
-          'The current-connection plugin cannot be installed or replaced manually; update dsh-mobile-remote on the desktop DSH Plugins page.',
+          '当前连接插件不支持手动安装；如需升级请回插件详情使用检查更新。',
+          'The current-connection plugin cannot be installed manually; to update it, go back to the plugin details and check for updates.',
         ),
         _ => L10n.t('安装请求未能提交，请重试。', 'The install request could not be submitted; retry.'),
       },

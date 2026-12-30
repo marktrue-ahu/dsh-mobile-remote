@@ -296,6 +296,11 @@ void main() {
     expect(find.text('检查更新'), findsNothing);
     expect(find.widgetWithText(TextButton, '升级'), findsNothing);
     expect(find.widgetWithText(FilledButton, '升级'), findsNothing);
+    expect(
+      find.textContaining('升级会先卸载它'),
+      findsNothing,
+      reason: '旧宿主只保留只读说明，不在同屏展示可升级时的断线影响提示',
+    );
   });
 
   test('#272 当前插件 409 错误码有明确文案', () {

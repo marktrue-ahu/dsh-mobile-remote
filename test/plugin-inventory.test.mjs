@@ -113,7 +113,7 @@ test("已安装清单：版本/来源/启停/健康/兼容与当前连接标记�
 		const mobile = body.plugins.find((p) => p.packageName === "@marktrue/dsh-mobile-remote");
 		assert.equal(mobile.version, "3.3.0");
 		assert.equal(mobile.current, true);
-		assert.equal(mobile.management.canUpdate, false, "当前连接插件不可在手机升级");
+		assert.equal(mobile.management.canUpdate, false, "当前连接插件非 registry 来源仍不可手机升级");
 		assert.equal(mobile.enabled, true);
 		assert.equal(mobile.health.state, "ok");
 		assert.equal(mobile.compatibility.state, "unknown");

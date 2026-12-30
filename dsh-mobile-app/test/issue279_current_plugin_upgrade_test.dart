@@ -1,5 +1,6 @@
 // #279：恢复 App 插件管理页升级当前连接插件（强确认 → 断线→10s 重连→版本核对）。
 import 'dart:async';
+import 'dart:convert';
 
 import 'package:dsh_mobile_app/api.dart';
 import 'package:dsh_mobile_app/l10n.dart';
@@ -10,6 +11,8 @@ import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 class TestClock {
@@ -244,7 +247,7 @@ Future<void> openCurrentCheckAndTapUpgrade(WidgetTester tester) async {
   await tester.pumpAndSettle();
   await tester.tap(find.text('检查更新'));
   await tester.pumpAndSettle();
-  await tester.tap(find.widgetWithText(TextButton, '升级'));
+  await tester.tap(find.widgetWithText(TextButton, '升级并重连'));
   await tester.pumpAndSettle();
 }
 
@@ -267,9 +270,11 @@ Future<void> openCurrentCheckAndTapUpgradeEn(WidgetTester tester) async {
   await tester.pumpAndSettle();
   await tester.tap(find.text('Check for updates'));
   await tester.pumpAndSettle();
-  await tester.ensureVisible(find.widgetWithText(TextButton, 'Update'));
+  await tester.ensureVisible(
+    find.widgetWithText(TextButton, 'Update and reconnect'),
+  );
   await tester.pumpAndSettle();
-  await tester.tap(find.widgetWithText(TextButton, 'Update'));
+  await tester.tap(find.widgetWithText(TextButton, 'Update and reconnect'));
   await tester.pumpAndSettle();
 }
 
@@ -281,6 +286,38 @@ Future<void> advance(
   env.clock.advance(duration);
   await tester.pump(duration);
   await tester.pump();
+}
+
+/// 停止等待现在需要二次确认：默认焦点「继续等待」，确认后只停本页检测。
+Future<void> stopWaitingAndConfirm(
+  WidgetTester tester, {
+  String? expectedTitle,
+}) async {
+  final stop = find.byKey(const ValueKey('current-upgrade-stop'));
+  await tester.ensureVisible(stop);
+  await tester.pumpAndSettle();
+  await tester.tap(stop);
+  await tester.pumpAndSettle();
+  if (expectedTitle != null) {
+    expect(find.text(expectedTitle), findsOneWidget);
+  }
+  expect(find.byKey(const ValueKey('current-upgrade-stop-cancel')), findsOneWidget);
+  expect(find.byKey(const ValueKey('current-upgrade-stop-confirm')), findsOneWidget);
+  final cancel = tester.widget<TextButton>(
+    find.byKey(const ValueKey('current-upgrade-stop-cancel')),
+  );
+  expect(cancel.autofocus, isTrue, reason: '停止等待二次确认默认焦点继续等待');
+  expect(
+    find.descendant(
+      of: find.byType(AlertDialog),
+      matching: find.textContaining(
+        RegExp(r'只停止本页检测|Stops checking on this page only'),
+      ),
+    ),
+    findsOneWidget,
+  );
+  await tester.tap(find.byKey(const ValueKey('current-upgrade-stop-confirm')));
+  await tester.pumpAndSettle();
 }
 
 void backgroundApp(WidgetTester tester) {
@@ -816,7 +853,7 @@ void main() {
     expect(find.byKey(const ValueKey('current-upgrade-close')), findsOneWidget);
   });
 
-  testWidgets('#279 停止等待：只停本机、不调用宿主取消、文案提示升级可能仍在进行', (tester) async {
+  testWidgets('#279 停止等待：二次确认默认继续等待；确认后只停本机、不调用宿主取消', (tester) async {
     final backend = FakeUpgradeBackend();
     final env = await pumpScreen(tester, backend: backend);
     await openCurrentCheckAndTapUpgrade(tester);
@@ -824,6 +861,12 @@ void main() {
     await tester.pump();
     await tester.tap(find.byKey(const ValueKey('current-upgrade-stop')));
     await tester.pumpAndSettle();
+    expect(find.text('停止等待升级结果？'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('current-upgrade-stop-cancel')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsOneWidget);
+    expect(find.text('已停止等待'), findsNothing);
+    await stopWaitingAndConfirm(tester, expectedTitle: '停止等待升级结果？');
     expect(find.textContaining('已停止等待'), findsWidgets);
     expect(
       find.textContaining('已停止等待；升级可能仍在电脑端进行'),
@@ -1245,8 +1288,7 @@ void main() {
     // 关掉详情 sheet 后停止等待，清理定时器并确认没有新的 POST。
     await tester.tapAt(const Offset(12, 12));
     await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('current-upgrade-stop')));
-    await tester.pumpAndSettle();
+    await stopWaitingAndConfirm(tester);
     expect(backend.upgradeCalls, 1);
     expect(find.textContaining('已停止等待；升级可能仍在电脑端进行'), findsOneWidget);
   });
@@ -1267,6 +1309,7 @@ void main() {
     expect(find.textContaining('可更新 v3.5.0'), findsOneWidget);
     await tester.tap(find.text('dsh-mobile-remote'));
     await tester.pumpAndSettle();
+    expect(find.text('升级并重连'), findsOneWidget);
     await tester.tap(find.byKey(const ValueKey('plugin-detail-upgrade')));
     await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('current-upgrade-confirm')));
@@ -1297,7 +1340,12 @@ void main() {
     await advance(tester, env, const Duration(seconds: 10));
     expect(find.textContaining('版本核对通过：当前运行版本为 v3.5.0'), findsOneWidget);
     expect(find.textContaining('升级成功'), findsOneWidget);
-    expect(find.textContaining('读取失败，请检查连接后重试'), findsOneWidget);
+    expect(
+      find.textContaining('刷新清单失败：读取失败，请检查连接后重试'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('下面可能不是最新清单'), findsNothing,
+        reason: '结果卡可见时不让通用错误条同时出现造成误导');
     expect(find.byKey(const ValueKey('current-upgrade-close')), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
@@ -1370,13 +1418,15 @@ void main() {
     expect(find.textContaining('The new version v$target is installed'), findsOneWidget);
     expect(find.byKey(const ValueKey('current-upgrade-restart')), findsOneWidget);
     expect(tester.takeException(), isNull, reason: 'needsRestart card 320/2.0x/dark/en');
-    await tester.ensureVisible(find.byKey(const ValueKey('current-upgrade-stop')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const ValueKey('current-upgrade-stop')));
-    await tester.pumpAndSettle();
-    expect(find.text('Stopped waiting'), findsOneWidget);
-    expect(find.textContaining('Stopped waiting; the desktop update may still be running'), findsOneWidget);
-    expect(tester.takeException(), isNull, reason: 'cancelled card 320/2.0x/dark/en');
+    await stopWaitingAndConfirm(tester);
+    expect(find.text('Desktop restart required'), findsOneWidget);
+    expect(find.text('Stopped waiting'), findsNothing);
+    expect(find.byKey(const ValueKey('current-upgrade-restart')), findsOneWidget);
+    expect(
+      find.textContaining('Waiting has ended without confirming the restarted running version'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull, reason: 'needsRestart preserved after later 320/2.0x/dark/en');
   });
 
   testWidgets('#279 320dp/2.0x/深色/英文 + 长版本：超时未确认卡片无溢出', (tester) async {
@@ -1433,5 +1483,420 @@ void main() {
     expect(find.textContaining('未能读取当前连接插件版本，未开始升级'), findsOneWidget);
     expect(backend.upgradeCalls, 0);
     expect(find.textContaining('升级成功'), findsNothing);
+  });
+
+  testWidgets('#279 needsRestart 后点「稍后」二次确认：保留 needsRestart/重启入口，不覆盖成取消/失败', (
+    tester,
+  ) async {
+    final backend = FakeUpgradeBackend();
+    backend.onUpgrade = (_, _) async => operation(opId: 'op-1');
+    backend.onPoll = (opId) async =>
+        operation(opId: opId, status: 'succeeded', restartRequired: true);
+    final env = await pumpScreen(
+      tester,
+      backend: backend,
+      restartSupported: true,
+    );
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    await advance(tester, env, const Duration(seconds: 10));
+    await tester.pump();
+    expect(find.text('需要重启电脑端'), findsOneWidget);
+    expect(find.widgetWithText(TextButton, '稍后'), findsOneWidget);
+    final refreshed = env.refreshAllCalls;
+    await stopWaitingAndConfirm(tester, expectedTitle: '停止等待重启核对？');
+    expect(find.text('需要重启电脑端'), findsOneWidget);
+    expect(
+      find.textContaining('新版本 v3.5.0 已安装，当前仍运行 v1.0.0'),
+      findsOneWidget,
+    );
+    expect(
+      find.textContaining('等待已结束，仍未能确认重启后的运行版本'),
+      findsOneWidget,
+    );
+    expect(find.text('已停止等待'), findsNothing);
+    expect(find.textContaining('升级成功'), findsNothing);
+    expect(find.textContaining('升级未达到目标'), findsNothing);
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsNothing);
+    expect(find.byKey(const ValueKey('current-upgrade-close')), findsOneWidget);
+    final restartButton = tester.widget<OutlinedButton>(
+      find.byKey(const ValueKey('current-upgrade-restart')),
+    );
+    expect(restartButton.onPressed, isNotNull, reason: '稍后之后重启入口仍可用');
+    expect(env.refreshAllCalls, refreshed, reason: '稍后不重复结算/刷新');
+    final probes = backend.probeCalls;
+    await advance(tester, env, const Duration(seconds: 30));
+    expect(backend.probeCalls, probes, reason: '稍后后停表');
+    expect(backend.restartCalls, 0, reason: '不得自动重启');
+    await tester.tap(find.byKey(const ValueKey('current-upgrade-restart')));
+    await tester.pumpAndSettle();
+    expect(find.text('重启电脑端宿主？'), findsOneWidget);
+    await tester.tap(find.widgetWithText(FilledButton, '重启'));
+    await tester.pumpAndSettle();
+    expect(backend.restartCalls, 1);
+    expect(find.text('需要重启电脑端'), findsOneWidget);
+    expect(find.textContaining('升级成功'), findsNothing);
+  });
+
+  testWidgets('#279 基线探测期间切后台：完成后不启动 POST/定时器，回前台才开始等待', (tester) async {
+    addTearDown(() => restoreAppLifecycle(tester));
+    final baselineCompleter = Completer<PluginRuntimeProbe>();
+    final backend = FakeUpgradeBackend();
+    backend.onProbe = (call) {
+      if (call == 1) return baselineCompleter.future;
+      return Future.value(
+        const PluginRuntimeProbe(
+          status: 200,
+          version: '3.5.0',
+          instanceId: 'inst-2',
+          hostId: 'host-1',
+        ),
+      );
+    };
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    expect(backend.probeCalls, 1);
+    expect(backend.upgradeCalls, 0);
+    backgroundApp(tester);
+    await tester.pump();
+    baselineCompleter.complete(
+      const PluginRuntimeProbe(
+        status: 200,
+        version: '1.0.0',
+        instanceId: 'inst-1',
+        hostId: 'host-1',
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(backend.upgradeCalls, 0, reason: '基线完成时在后台，不得启动 POST');
+    expect(backend.probeCalls, 1);
+    env.clock.advance(const Duration(seconds: 30));
+    await tester.pump(const Duration(seconds: 30));
+    await tester.pump();
+    expect(backend.upgradeCalls, 0, reason: '后台期间不启动 POST');
+    expect(backend.probeCalls, 1, reason: '后台期间不启动周期探测');
+    foregroundApp(tester);
+    await tester.pump();
+    await tester.pump();
+    expect(backend.upgradeCalls, 1, reason: '回前台才开始 POST');
+    expect(backend.probeCalls, 1, reason: '周期探测仍从 POST 发出后 +10s 开始');
+    await advance(tester, env, const Duration(seconds: 10));
+    expect(backend.probeCalls, 2);
+    expect(find.textContaining('版本核对通过：当前运行版本为 v3.5.0'), findsOneWidget);
+  });
+
+  testWidgets('#279 后台期间 POST 4xx 返回不结束等待，回前台按分类收口', (tester) async {
+    addTearDown(() => restoreAppLifecycle(tester));
+    final pendingPost = Completer<PluginOperation>();
+    final backend = FakeUpgradeBackend();
+    backend.onUpgrade = (_, _) => pendingPost.future;
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    expect(backend.upgradeCalls, 1);
+    backgroundApp(tester);
+    await tester.pump();
+    pendingPost.completeError(
+      ApiException(
+        'busy',
+        status: 409,
+        code: 'plugin-mutation-busy',
+      ),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('正在升级当前连接插件'), findsOneWidget);
+    expect(find.text('升级未开始'), findsNothing, reason: '后台不结束等待');
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsOneWidget);
+    expect(find.byKey(const ValueKey('current-upgrade-close')), findsNothing);
+    foregroundApp(tester);
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('升级未开始'), findsOneWidget);
+    expect(find.textContaining('已有插件安装、升级或卸载正在进行'), findsOneWidget);
+    expect(find.byKey(const ValueKey('current-upgrade-close')), findsOneWidget);
+    expect(find.textContaining('升级成功'), findsNothing);
+    await advance(tester, env, const Duration(seconds: 30));
+    expect(backend.probeCalls, 1, reason: '回前台先按 POST 4xx 收口，不再探测');
+  });
+
+  testWidgets('#279 后台期间 op 提示结果不结束等待，回前台重新探测仍按旧实例重查', (tester) async {
+    addTearDown(() => restoreAppLifecycle(tester));
+    final pendingPoll = Completer<PluginOperation>();
+    final backend = FakeUpgradeBackend();
+    var polls = 0;
+    backend.onUpgrade = (_, _) async => operation(opId: 'op-1');
+    backend.onPoll = (opId) {
+      polls += 1;
+      if (polls == 1) return pendingPoll.future;
+      return Future.value(
+        operation(opId: opId, status: 'succeeded', restartRequired: true),
+      );
+    };
+    backend.onProbe = (call) async => call == 1 || call == 2 || call == 3
+        ? backend.baseline
+        : const PluginRuntimeProbe(
+            status: 200,
+            version: '3.5.0',
+            instanceId: 'inst-2',
+            hostId: 'host-1',
+          );
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    await advance(tester, env, const Duration(seconds: 10));
+    await tester.pump();
+    expect(backend.probeCalls, 2);
+    expect(backend.pollCalls, 1);
+    backgroundApp(tester);
+    await tester.pump();
+    pendingPoll.complete(
+      operation(opId: 'op-1', status: 'succeeded', restartRequired: true),
+    );
+    await tester.pump();
+    await tester.pump();
+    expect(find.text('需要重启电脑端'), findsNothing, reason: '后台不写 op 结果');
+    expect(find.text('正在升级当前连接插件'), findsOneWidget);
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsOneWidget);
+    foregroundApp(tester);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump();
+    expect(backend.probeCalls, 3, reason: '回前台立即探测旧实例并重查 op');
+    expect(backend.pollCalls, 2);
+    expect(find.text('需要重启电脑端'), findsOneWidget);
+    await stopWaitingAndConfirm(tester);
+    expect(find.text('需要重启电脑端'), findsOneWidget);
+  });
+
+  testWidgets('#279 基线有 hostId、探测 200 缺 hostId：不判成功/版本不符，按无结论继续等待', (
+    tester,
+  ) async {
+    final backend = FakeUpgradeBackend();
+    backend.onProbe = (call) async => call == 1
+        ? backend.baseline
+        : call == 2
+        ? const PluginRuntimeProbe(
+            status: 200,
+            version: '3.5.0',
+            instanceId: 'inst-2',
+            hostId: '',
+          )
+        : const PluginRuntimeProbe(
+            status: 200,
+            version: '3.5.0',
+            instanceId: 'inst-2',
+            hostId: 'host-1',
+          );
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    await advance(tester, env, const Duration(seconds: 10));
+    expect(find.textContaining('版本核对通过'), findsNothing);
+    expect(find.textContaining('升级未达到目标'), findsNothing);
+    expect(find.textContaining('连接暂时中断，正在等待重连并核对版本'), findsOneWidget);
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsOneWidget);
+    await advance(tester, env, const Duration(seconds: 10));
+    expect(find.textContaining('版本核对通过：当前运行版本为 v3.5.0'), findsOneWidget);
+  });
+
+  testWidgets('#279 旧宿主 pid 变化不算重载证据：版本不变继续等待，到目标才成功', (tester) async {
+    final oldPid = PluginRuntimeProbe.fromBootstrap({
+      'plugin': {'pid': 100, 'version': '1.0.0', 'hostId': 'host-1'},
+    });
+    final newPid = PluginRuntimeProbe.fromBootstrap({
+      'plugin': {'pid': 200, 'version': '1.0.0', 'hostId': 'host-1'},
+    });
+    final target = PluginRuntimeProbe.fromBootstrap({
+      'plugin': {'pid': 200, 'version': '3.5.0', 'hostId': 'host-1'},
+    });
+    expect(oldPid.instanceId, '');
+    expect(newPid.instanceId, '', reason: 'pid 不能当作 instanceId 重载证据');
+    final backend = FakeUpgradeBackend();
+    backend.onProbe = (call) async => call == 1
+        ? oldPid
+        : call == 2
+        ? newPid
+        : target;
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    await advance(tester, env, const Duration(seconds: 10));
+    expect(find.textContaining('升级未达到目标'), findsNothing);
+    expect(find.byKey(const ValueKey('current-upgrade-stop')), findsOneWidget);
+    await advance(tester, env, const Duration(seconds: 10));
+    expect(find.textContaining('版本核对通过：当前运行版本为 v3.5.0'), findsOneWidget);
+  });
+
+  testWidgets('#279 320x640/2.0x/深色/英文：确认框可滚动且提示勿重复操作；停止等待卡片无溢出', (
+    tester,
+  ) async {
+    addTearDown(() => L10n.lang = 'zh');
+    final backend = FakeUpgradeBackend();
+    await pumpScreen(
+      tester,
+      backend: backend,
+      size: const Size(320, 640),
+      textScale: 2.0,
+      brightness: Brightness.dark,
+      language: 'en',
+    );
+    await openCurrentCheckAndTapUpgradeEn(tester);
+    expect(find.byType(AlertDialog), findsOneWidget);
+    expect(
+      find.textContaining('do not tap again or operate other plugins'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull, reason: 'confirm dialog 320x640/2.0x/dark/en');
+    await tester.tap(find.byKey(const ValueKey('current-upgrade-cancel')));
+    await tester.pumpAndSettle();
+    expect(backend.upgradeCalls, 0);
+    await openCurrentCheckAndTapUpgradeEn(tester);
+    await tester.tap(find.byKey(const ValueKey('current-upgrade-confirm')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 1));
+    expect(find.byKey(const ValueKey('current-upgrade-card')), findsOneWidget);
+    await stopWaitingAndConfirm(tester);
+    expect(find.text('Stopped waiting'), findsOneWidget);
+    expect(
+      find.textContaining('Stopped waiting; the desktop update may still be running'),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull, reason: 'cancelled card 320x640/2.0x/dark/en');
+    expect(backend.upgradeCalls, 1);
+  });
+
+  test('#279 Api.pluginRuntimeProbe：200 解析 version/instanceId/hostId，忽略 pid，不吸收 Store 状态', () async {
+    late http.Request seen;
+    final api = Api(
+      client: MockClient((req) async {
+        seen = req;
+        return http.Response(
+          jsonEncode({
+            'plugin': {
+              'version': ' 3.5.0 ',
+              'instanceId': ' inst-2 ',
+              'hostId': ' host-1 ',
+              'pid': 999,
+            },
+          }),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }),
+    )
+      ..baseUrl = 'http://192.168.1.20:3080'
+      ..token = 'tok-1'
+      ..profileId = 'p1'
+      ..hostIdentity = 'sentinel-host'
+      ..pluginVersion = '9.9.9'
+      ..pluginInstanceId = 'sentinel-inst'
+      ..path = '/m';
+    final probe = await api.pluginRuntimeProbe();
+    expect(seen.method, 'GET');
+    expect(seen.url.path, '/m/api/bootstrap');
+    expect(seen.headers['x-mobile-token'], 'tok-1');
+    expect(probe.status, 200);
+    expect(probe.ok, isTrue);
+    expect(probe.version, '3.5.0');
+    expect(probe.instanceId, 'inst-2');
+    expect(probe.hostId, 'host-1');
+    expect(api.hostIdentity, 'sentinel-host');
+    expect(api.pluginVersion, '9.9.9');
+    expect(api.pluginInstanceId, 'sentinel-inst');
+  });
+
+  test('#279 Api.pluginRuntimeProbe：401/403/500 返回状态与错误码，不抛', () async {
+    for (final (status, code) in [
+      (401, 'auth-required'),
+      (403, 'forbidden'),
+      (500, 'internal-error'),
+    ]) {
+      final api = Api(
+        client: MockClient(
+          (_) async => http.Response(
+            jsonEncode({'error': code}),
+            status,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          ),
+        ),
+      )..baseUrl = 'http://192.168.1.20:3080';
+      final probe = await api.pluginRuntimeProbe();
+      expect(probe.status, status);
+      expect(probe.ok, isFalse);
+      expect(probe.errorCode, code);
+      expect(probe.authInvalid, status == 401 || status == 403);
+    }
+  });
+
+  test('#279 Api.pluginRuntimeProbe：超时/非 JSON 200/缺字段均不抛，仅 pid 不当作 instanceId', () async {
+    final hanging = Api(
+      client: MockClient((_) => Completer<http.Response>().future),
+    )..baseUrl = 'http://192.168.1.20:3080';
+    final timedOut = await hanging.pluginRuntimeProbe(
+      timeout: const Duration(milliseconds: 5),
+    );
+    expect(timedOut.status, isNull);
+    expect(timedOut.ok, isFalse);
+
+    final badJson = Api(
+      client: MockClient(
+        (_) async => http.Response('<html>oops</html>', 200),
+      ),
+    )..baseUrl = 'http://192.168.1.20:3080';
+    final malformed = await badJson.pluginRuntimeProbe();
+    expect(malformed.status, 200);
+    expect(malformed.version, '');
+    expect(malformed.instanceId, '');
+    expect(malformed.hostId, '');
+
+    final missing = Api(
+      client: MockClient(
+        (_) async => http.Response(
+          jsonEncode({'ok': true}),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        ),
+      ),
+    )..baseUrl = 'http://192.168.1.20:3080';
+    final absent = await missing.pluginRuntimeProbe();
+    expect(absent.status, 200);
+    expect(absent.version, '');
+    expect(absent.instanceId, '');
+    expect(absent.hostId, '');
+
+    final pidOnly = PluginRuntimeProbe.fromBootstrap({
+      'plugin': {'version': '1.0.0', 'pid': 123},
+    });
+    expect(pidOnly.version, '1.0.0');
+    expect(pidOnly.instanceId, '');
+    expect(pidOnly.hostId, '');
+  });
+
+  testWidgets('#279 liveRegion 单节点含标题+阶段，不含每秒计时刷新', (tester) async {
+    final handle = tester.ensureSemantics();
+    final backend = FakeUpgradeBackend();
+    final env = await pumpScreen(tester, backend: backend);
+    await openCurrentCheckAndTapUpgrade(tester);
+    await confirmCurrentUpgrade(tester);
+    await tester.pump();
+    await advance(tester, env, const Duration(seconds: 10));
+    await tester.pump();
+    final liveLabel = RegExp(r'正在升级当前连接插件.*仍在线，尚未观察到断开');
+    expect(find.bySemanticsLabel(liveLabel), findsOneWidget);
+    expect(find.bySemanticsLabel(RegExp(r'已等待')), findsNothing);
+    await advance(tester, env, const Duration(seconds: 1));
+    expect(find.bySemanticsLabel(liveLabel), findsOneWidget,
+        reason: '每秒计时应排除在 liveRegion 标签之外');
+    await stopWaitingAndConfirm(tester);
+    handle.dispose();
   });
 }
