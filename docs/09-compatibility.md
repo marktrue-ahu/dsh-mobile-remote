@@ -223,6 +223,8 @@
 
 **#278 未验证**：本仓库仅在 Linux 容器以 fake koffi / fake fs 验证句柄语义与 consent 单 verifier；真实 Windows `CreateFileW`/`GetFinalPathNameByHandleW`/`ReadFile` 与 Koffi 3.5.1 绑定、真实 macOS `fcntl(F_GETPATH)`、`realpathSync.native` 与 native 路径规范一致性、真实 `koffi` 可选依赖安装加载均未实测，不得宣称 Windows/macOS 平台通过。
 
+**PDF 页面预览（#277 B，Android-only）**：轮末文件坐标的 PDF（≤8 MiB）通过 Android 原生隔离服务 `PdfPageService` 渲染单页 PNG；manifest 声明 `exported=false`、`isolatedProcess=true`、`process=":pdf"`，输入/输出经打开即 unlink 的匿名临时 fd 交换，主进程不解析 PDF、不向服务传路径；输入 1..8 MiB、输出 1..12 MiB、原生绑定/渲染 12s 超时、Dart 15s 超时，失败/超时/通道异常回退文件信息卡+下载。非 Android 平台、`turn_file_preview` 的 `absolutePath` 模式与 `session_files_screen` 文件浏览器 PDF 不加载页面（保持信息卡+下载）；不迁移上游 `previewMedia` 内联图片，无新权限/依赖，服务端契约不变。真机/模拟器不可用：`PdfRenderer` 实际解析（加密/损坏/大页/慢页）、隔离服务绑定/断连/进程死亡、旋转/后台恢复、超时与页面销毁、长时翻页 fd/内存行为均未验证；仅完成 Kotlin/Android `assembleDebug` 编译、合并 Manifest 核对与 Dart 层 mock/Widget 验证。
+
 ## 3. Android 多品牌适配
 
 App 为 Flutter 原生 APK（`com.dsh.remote`），渲染后端为 **Impeller（Vulkan，自动回退 OpenGLES）**。

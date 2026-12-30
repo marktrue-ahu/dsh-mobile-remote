@@ -1551,6 +1551,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 **与 `/m/api/files` 的边界**：本端点**不接受客户端指定路径**，路径由服务端从会话记录解析；只允许该记录内的文件（GitLab #16 的收紧方向）。读取失败不泄露主机路径。
 
 - 稳定错误：`400 bad-request`、`404 record-not-found`（事件不存在/不属于该会话/下标越界）、`404 file-not-found`（记录内的文件已被删除）、`503 changes-unavailable`（改动摘要已失效）。
+- **App PDF 页面预览（GitLab #277 B，Android-only，不新增/修改本端点）**：轮末坐标 PDF（≤8 MiB）在 App 取前缀（`previewMediaLimit + 1`）后经 `dsh/files` 的 `pdfPage` 交给 Android 隔离进程 `PdfPageService`（manifest `exported=false`、`isolatedProcess=true`、`process=":pdf"`）内 `PdfRenderer` 渲染单页 PNG（长边 1600）；输入/输出各经打开即 unlink 的匿名 fd 传递，不传路径、不把 PDF 交给主进程解析；输入 1..8 MiB、输出 1..12 MiB、原生绑定/渲染 12s 超时与 Dart 15s 超时；失败/超时/通道异常/输出畸形回退文件信息卡（含下载）。`absolutePath` 无 session/root 坐标与 `session_files_screen` 文件浏览中的 PDF 不加载页面（保持信息卡+下载）；不迁移上游 `previewMedia` 内联图片；无新 host API/权限/依赖。
 
 ### 6.24 工具卡结构化投影（v3.3–v3.4，issue #54 / #66 / #67 / #68，M3 Batch 1–2）
 

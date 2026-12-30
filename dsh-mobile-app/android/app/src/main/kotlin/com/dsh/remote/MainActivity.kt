@@ -24,6 +24,8 @@ import java.util.concurrent.Executors
 class MainActivity : FlutterActivity() {
     private var floatingChannel: MethodChannel? = null
     private var filesChannel: MethodChannel? = null
+    // GitLab #277（#276 B）：进行中的隔离 PDF 页面请求；引擎销毁时取消并清理。
+    private val pdfPageRequests = mutableSetOf<PdfPageRequest>()
     private var iconChannel: MethodChannel? = null
     private var keepAliveChannel: MethodChannel? = null
     private var credentialsChannel: MethodChannel? = null
@@ -101,6 +103,18 @@ class MainActivity : FlutterActivity() {
                     shareFile(uri, mime, result)
                 }
                 // v3.2.3：GB18030 等非 UTF-8 文本交给系统解码（预览用）
+                "pdfPage" -> {
+                    val request = PdfPageRequest(
+                        applicationContext,
+                        fileIoExecutor,
+                        result,
+                    ) { pdfPageRequests.remove(it) }
+                    pdfPageRequests.add(request)
+                    request.start(
+                        call.argument<ByteArray>("bytes"),
+                        call.argument<Int>("page"),
+                    )
+                }
                 "decodeText" -> {
                     val bytes = call.argument<ByteArray>("bytes")
                     val charset = call.argument<String>("charset") ?: "GB18030"
@@ -401,6 +415,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        pdfPageRequests.toList().forEach { it.cancel() }
+        pdfPageRequests.clear()
         downloadBridge?.close()
         downloadBridge = null
         voiceBridge?.dispose()
