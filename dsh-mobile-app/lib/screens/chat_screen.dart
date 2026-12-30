@@ -4437,15 +4437,21 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     final id = _mySessionId ?? widget.store.sessionId;
     if (id == null) return;
     final seq = ++_queueRefreshSeq;
+    final expectedFrameVersion = widget.store.queueFrameVersionOf(id);
     try {
       final q = await _api.queue(id);
       if (!mounted || seq != _queueRefreshSeq) return;
-      // v3.0.0：统一经 store 镜像——帧为权威源（认领/删除即时反映且不落后）；
-      // 无帧可依时（SSE 断线等）REST 结果兜底生效，任务栏即时收敛
-      widget.store.applyQueue(id, q, fromFrame: false);
+      // #283：REST 可校准镜像（帧后也能用空快照清掉陈旧行），但请求期间若
+      // 有新 mobile/queue 帧到达（版本变化）则丢弃旧 REST，保持帧优先。
+      widget.store.applyQueue(
+        id,
+        q,
+        fromFrame: false,
+        expectedFrameVersion: expectedFrameVersion,
+      );
       // v2.7.2 review：dock 可见时周期兜底刷新（PC 端改动/无本会话事件帧时不过期）
       _queuePollTimer?.cancel();
-      if (q.isNotEmpty) {
+      if (widget.store.queueOf(id).isNotEmpty) {
         _queuePollTimer = Timer(const Duration(seconds: 20), () {
           _queuePollTimer = null;
           _refreshQueue();
@@ -4506,13 +4512,13 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
     } catch (e) {
       if (!mounted) return;
       setState(() => _editingQueueId = null);
-      if (e is ApiException && e.code == 'queue-item-not-found') {
+      if (_queueItemGoneError(e)) {
         // v3.0.0：已被 agent 认领（正在执行）——语义化提示，行由帧/REST 刷新移除
         showToast(
           context,
           L10n.t(
-            '该消息已被 agent 处理，无法编辑',
-            'The agent already picked it up — cannot edit',
+            '该消息已被 agent 处理或已不在队列，无法编辑',
+            'The agent already picked it up or it is no longer queued — cannot edit',
           ),
         );
       } else {
@@ -4564,16 +4570,18 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _refreshQueue();
     } catch (e) {
       if (mounted) {
-        if (e is ApiException && e.code == 'queue-item-not-found') {
-          // v3.0.0：已被 agent 认领（正在执行）——内核返回 queue-item-not-found，
-          // 语义化提示 + 即时刷新（帧/REST 会移除该行，不再残留陈旧行）
+        if (_queueItemGoneError(e)) {
+          // #283：内核可能返回 queue-item-not-found / session/queue-item-not-found
+          // 或 "queued item is no longer pending"；按已认领/已不在队列语义提示，
+          // 先立即从本地镜像摘除该行，再刷新校准（不回显英文内核原文）。
           showToast(
             context,
             L10n.t(
-              '该消息已被 agent 开始处理，未能删除',
-              'The agent already picked it up — could not remove',
+              '该消息已被 agent 认领或已不在队列，未能删除',
+              'The agent already picked it up or it is no longer queued — could not remove',
             ),
           );
+          widget.store.removeQueueRow(id, itemId);
         } else {
           showToast(context, '${L10n.t('删除失败：', 'Remove failed: ')}$e');
         }
@@ -4595,15 +4603,14 @@ class _ChatScreenState extends State<ChatScreen> with WidgetsBindingObserver {
       _refreshQueue();
     } catch (e) {
       if (mounted) {
-        if (e is ApiException &&
-            (e.code == 'queue-item-not-found' ||
-                e.code == 'steer-unavailable')) {
+        if (_queueItemGoneError(e) ||
+            (e is ApiException && e.code == 'steer-unavailable')) {
           // v3.0.0：已被处理/当前轮不再接受插话——语义化提示
           showToast(
             context,
             L10n.t(
-              '该消息已被 agent 处理，无法插话',
-              'The agent already picked it up — cannot steer',
+              '该消息已被 agent 处理或已不在队列，无法插话',
+              'The agent already picked it up or it is no longer queued — cannot steer',
             ),
           );
         } else {
@@ -12310,6 +12317,20 @@ class _InjectedBubble extends StatelessWidget {
       ),
     );
   }
+}
+
+/// issue #283：队列项已被认领/已不在排队的稳定识别（含内核旧 code 与 raw detail 兜底）。
+/// 只匹配明确的队列缺失信号，其它错误仍走通用失败提示。
+bool _queueItemGoneError(Object error) {
+  if (error is! ApiException) return false;
+  final code = (error.code ?? '').trim();
+  if (code == 'queue-item-not-found' ||
+      code == 'session/queue-item-not-found') {
+    return true;
+  }
+  return error.message.toLowerCase().contains(
+    'queued item is no longer pending',
+  );
 }
 
 /// issue #101：会触发轮次的代理/团队消息（普通模式显示紧凑触发卡）。

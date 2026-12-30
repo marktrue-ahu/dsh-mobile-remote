@@ -560,23 +560,53 @@ class AppStore extends ChangeNotifier {
       ) ??
       false;
 
-  // ── v3.0.0：会话排队消息镜像（内核 session/queue 帧权威源 + REST 兜底） ──
-  // 修复此前 dock 陈旧问题：帧被丢弃、全靠 400ms 节流 REST + 20s 轮询，排队消息被 agent 认领后
-  // 行残留、删除必然失败。帧到达即写；REST 结果仅在没有帧可依时兜底（帧永远更新，旧快照不覆盖）。
+  // ── v3.0.0：会话排队消息镜像（帧权威 + 可校准 REST） ──
+  // #283：不再用「收到过帧就永久忽略 REST」的布尔标记——认领后如果没有新帧
+  // （或帧丢失），陈旧行会被永久保留。改为每会话单调 frameVersion：
+  // - 帧到达：版本 +1 并应用（帧始终权威）；
+  // - REST 请求发起时记录 expectedFrameVersion；响应期间若有新帧（版本变了）
+  //   则丢弃旧 REST；否则应用 REST（即使以前收到过帧，也能用空快照清掉陈旧行）。
   final Map<String, List<Map<String, dynamic>>> queueBySession = {};
-  final Set<String> _queueFramed = {};
+  final Map<String, int> _queueFrameVersion = {};
   List<Map<String, dynamic>> queueOf(String sessionId) =>
       queueBySession[sessionId] ?? const [];
-  void applyQueue(
+  int queueFrameVersionOf(String sessionId) =>
+      _queueFrameVersion[sessionId] ?? 0;
+  bool applyQueue(
     String sessionId,
     List<Map<String, dynamic>> rows, {
     required bool fromFrame,
+    int? expectedFrameVersion,
   }) {
-    if (!fromFrame && _queueFramed.contains(sessionId)) {
-      return; // 帧为权威源：丢弃迟到的 REST 旧快照
+    final currentVersion = queueFrameVersionOf(sessionId);
+    if (fromFrame) {
+      _queueFrameVersion[sessionId] = currentVersion + 1;
+    } else if (expectedFrameVersion != null &&
+        expectedFrameVersion != currentVersion) {
+      return false; // 请求期间有更新帧到达：丢弃旧 REST，保持帧优先
     }
-    if (fromFrame) _queueFramed.add(sessionId);
     queueBySession[sessionId] = rows;
+    notifyListeners();
+    _emitChatEvent(
+      ChatEvent(
+        type: 'mobile/queue',
+        sessionId: sessionId,
+        data: {'sessionId': sessionId},
+      ),
+    );
+    return true;
+  }
+
+  /// #283：删除接口确认「已不在排队/已被认领」后立即从本地镜像摘除该行；
+  /// 同时递增版本，使错误发生前已在飞的旧 REST 快照不能把它写回来。
+  void removeQueueRow(String sessionId, String itemId) {
+    final current = queueOf(sessionId);
+    final next = current
+        .where((row) => '${row['id'] ?? ''}' != itemId)
+        .toList(growable: false);
+    if (next.length == current.length) return;
+    _queueFrameVersion[sessionId] = queueFrameVersionOf(sessionId) + 1;
+    queueBySession[sessionId] = next;
     notifyListeners();
     _emitChatEvent(
       ChatEvent(
@@ -1861,7 +1891,7 @@ class AppStore extends ChangeNotifier {
     sessionAgentStatus.clear();
     jobsBySession.clear();
     queueBySession.clear();
-    _queueFramed.clear();
+    _queueFrameVersion.clear();
     _pendingQuestionsBySession.clear();
     _pendingApprovalsBySession.clear();
     pendingQuestion = null;
