@@ -1678,6 +1678,27 @@ class Api implements GitReadApi, GitGraphPostApi, GitGraphAllApi, GitTagsApi {
     }
   }
 
+  /// #279：只读 `/api/bootstrap` 运行态探针（当前插件升级的断线重连/版本核对）。
+  ///
+  /// 只返回 `plugin.version`/`instanceId`/`hostId` 与探测状态，不调用 `absorbBootstrap`
+  /// 覆盖 Store 状态；HTTP 错误/无应答返回对应 `status`（null 表示无应答），不抛出。
+  Future<PluginRuntimeProbe> pluginRuntimeProbe({
+    Duration timeout = const Duration(seconds: 8),
+  }) async {
+    try {
+      final data = await getJson(
+        '/api/bootstrap',
+        timeout: timeout,
+        logFailure: false,
+      );
+      return PluginRuntimeProbe.fromBootstrap(data);
+    } on ApiException catch (e) {
+      return PluginRuntimeProbe(status: e.status, errorCode: e.code ?? '');
+    } catch (_) {
+      return const PluginRuntimeProbe();
+    }
+  }
+
   /// #146：检查某个已安装 registry bundle 的可用新版本（只读；不触发安装）。
   ///
   /// #153：`registry` 可选，只影响本次解析的源（不持久化）；响应带逐项源归因。

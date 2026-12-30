@@ -271,7 +271,7 @@ void main() {
     expect(find.widgetWithText(TextButton, '重启'), findsNothing);
   });
 
-  testWidgets('#272 当前连接插件只读：即使旧宿主报 canUpdate 也不提供检查/升级', (tester) async {
+  testWidgets('#279 旧宿主/无探针当前插件只读兼容：不提供检查/升级', (tester) async {
     final fake = FakeActions(
       installOp: operation(action: 'update', status: 'running', name: 'dsh-mobile-remote'),
       pollOp: operation(action: 'update', status: 'succeeded', name: 'dsh-mobile-remote'),
@@ -279,14 +279,18 @@ void main() {
     await pumpScreen(
       tester,
       data: inventory(plugins: [
-        installedPlugin(name: 'dsh-mobile-remote', current: true),
+        installedPlugin(
+          name: 'dsh-mobile-remote',
+          current: true,
+          canUpdate: false,
+        ),
       ]),
       actions: fake.actions,
     );
     await tester.tap(find.text('dsh-mobile-remote'));
     await tester.pumpAndSettle();
     expect(
-      find.text('当前连接插件请在电脑端 DSH 插件页更新。'),
+      find.text('当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新。'),
       findsOneWidget,
     );
     expect(find.text('检查更新'), findsNothing);
@@ -303,7 +307,7 @@ void main() {
     L10n.lang = 'zh';
   });
 
-  testWidgets('#272 当前插件只读提示英文/320dp/2.0x/深色无溢出，隐藏通用更新说明', (
+  testWidgets('#279 旧宿主当前插件只读提示英文/320dp/2.0x/深色无溢出，隐藏通用更新说明', (
     tester,
   ) async {
     addTearDown(() => L10n.lang = 'zh');
@@ -314,7 +318,11 @@ void main() {
     await pumpScreen(
       tester,
       data: inventory(plugins: [
-        installedPlugin(name: 'dsh-mobile-remote', current: true),
+        installedPlugin(
+          name: 'dsh-mobile-remote',
+          current: true,
+          canUpdate: false,
+        ),
       ]),
       actions: fake.actions,
       surfaceSize: const Size(320, 720),
@@ -339,7 +347,9 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull, reason: 'after opening detail sheet');
     expect(
-      find.text('Update the current-connection plugin on the desktop DSH Plugins page.'),
+      find.text(
+        'This desktop does not support updating the current-connection plugin from the phone; update it on the desktop DSH Plugins page.',
+      ),
       findsOneWidget,
     );
     expect(

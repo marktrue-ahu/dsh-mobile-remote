@@ -307,6 +307,43 @@ class PluginInventoryHost {
   String get shortId => id.length <= 12 ? id : id.substring(0, 12);
 }
 
+/// #279：当前连接插件升级流程的只读 `/api/bootstrap` 运行态探针结果。
+///
+/// 只读取 `plugin.version` / `plugin.instanceId` / `plugin.hostId` 与本次探测状态；
+/// 不吸收全局 Store 状态。`status == 200` 表示服务端应答，版本/实例缺失时由等待
+/// 状态机按“无结论”处理；`status == null` 表示无 HTTP 应答（网络/超时等）。
+class PluginRuntimeProbe {
+  final int? status;
+  final String version;
+  final String instanceId;
+  final String hostId;
+  final String errorCode;
+
+  const PluginRuntimeProbe({
+    this.status,
+    this.version = '',
+    this.instanceId = '',
+    this.hostId = '',
+    this.errorCode = '',
+  });
+
+  factory PluginRuntimeProbe.fromBootstrap(Object? json, {int? status = 200}) {
+    if (json is! Map) return PluginRuntimeProbe(status: status);
+    final plugin = json['plugin'];
+    final p = plugin is Map ? plugin : const {};
+    String text(Object? value) => value == null ? '' : '$value'.trim();
+    return PluginRuntimeProbe(
+      status: status,
+      version: text(p['version']),
+      instanceId: text(p['instanceId'] ?? p['pid']),
+      hostId: text(p['hostId']),
+    );
+  }
+
+  bool get ok => status == 200;
+  bool get authInvalid => status == 401 || status == 403;
+}
+
 class PluginInventory {
   final bool supported;
 
@@ -1049,8 +1086,8 @@ class PluginSpecError {
           'The desktop refused this installation.',
         ),
         'current-plugin-update-desktop-required' => L10n.t(
-          '当前连接插件请在电脑端 DSH 插件页更新 dsh-mobile-remote 后重试。',
-          'Update dsh-mobile-remote on the desktop DSH Plugins page, then retry.',
+          '当前连接插件不能通过手动安装或替换；请在电脑端 DSH 插件页更新 dsh-mobile-remote。',
+          'The current-connection plugin cannot be installed or replaced manually; update dsh-mobile-remote on the desktop DSH Plugins page.',
         ),
         _ => L10n.t('安装请求未能提交，请重试。', 'The install request could not be submitted; retry.'),
       },

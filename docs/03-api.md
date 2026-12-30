@@ -1724,7 +1724,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - **启用与健康分离**：`enabled` 保留宿主配置启用事实（即使有兼容/加载错误也不改写为停用）；健康/兼容错误由 `health`/`compatibility` 单独表达。`ok` 仅在**所有 bundle rows 都匹配且 fiberPhase 全为 active**（或独立 entry active）时给出。缺失运行期服务/抛错/空 entries/无匹配（`runtime-unknown`）、`pending|loading|unloading`（`starting`）、`failed`（`failed`）都不得冒充健康。不返回 `diagnostic` 原文。
 - **兼容事实**：只有宿主明确报告 `incompatible-version` 才是 `state:"incompatible"`（`ok:false`，`requirements` ≤4 项）；其余无判定信息一律 `state:"unknown"`、`ok:null`，不得 `ok:true`。
 - **来源本地化**：服务端 `label` 是中文兜底；App 对已知 `kind` 按当前语言映射，未知 kind 才回退 `label`。
-- `current=true` 表示该插件是当前手机连接所依赖的插件；当前连接插件不可在手机升级：即使 `updateKind:"registry"`，`management.canUpdate` 也恒为 `false`（`updateKind` 仍如实反映宿主能力）。App 插件页对当前行显示只读提示「当前连接插件请在电脑端 DSH 插件页更新」，并从「检查全部更新」排除（旧宿主即使报 `canUpdate:true` 也排除）。
+- `current=true` 表示该插件是当前手机连接所依赖的插件；自 #279 起，`update:"registry"` 的当前连接插件恢复 `management.canUpdate:true`（`updateKind:"registry"` 仍如实反映来源；内置/Git 等仍 false），App 插件页可检查/升级当前插件（流程见 §6.26.2）。旧宿主（#272）对 current 仍下发 `canUpdate:false`，App 对新宿主/旧注入无 current 探针时保持兼容只读提示「当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新。」，不发起升级。
 - **`host.restartSupported`（bool，始终下发；issue #156）**：当前宿主形态是否允许手机触发重启（`restartFormOf() !== "unsupported"`）。仅作为能力位，供 App 在 `restartRequired` 时决定是否显示「重启电脑端」；实际重启仍走 `POST /plugin-inventory/restart`（#147，需显式 confirm）。旧宿主缺字段时 App 按 `false` 处理。
 - `updateAvailable` 固定 `null`：更新候选检查属于 #146/#147，本端点不触网检查 registry。
 
@@ -1751,8 +1751,8 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 - `GET /m/api/plugin-inventory/versions?name=<name>&registry=<url>`：检查已安装 registry bundle 的更新。返回 `{status:"listed",installedVersion,versions:[{version,prerelease,deprecated,bundle,incompatible:{requirements}}],omitted,requestedRegistry,answeredRegistry,attempts:[{registry,problem}]}` 或 `{status:"refused",problem,reason,requestedRegistry,answeredRegistry,attempts}`；Git/内置/不可升级 → 409（稳定码 `git-update-desktop-required`/`plugin-not-updatable`）。
 - `POST /m/api/plugin-inventory/install` `{name, registry?}`：仅接受宿主清单里带 `installTarget` 的候选；spec 由宿主决定，`expected` 固定目标版本。返回 `{ok,operation}`。
-- `POST /m/api/plugin-inventory/update` `{name,version, registry?}`：仅接受 `update:"registry"` 的已安装 bundle；App 不能传 `spec`。返回 `{ok,operation}`。当前连接插件（`name === pluginPackageName`）在参数校验后、取共享锁/启动宿主更新前返回 **409 `{ok:false,error:"current-plugin-update-desktop-required"}`**，零副作用；其它插件行为不变。
-- `POST /m/api/plugin-inventory/install` 与 `POST /m/api/plugin-inventory/inspect`：`name` 为当前连接插件时同样 409 `current-plugin-update-desktop-required`；`spec`/预校验路径会先交宿主 `inspect()`——真实 DSH 对已安装的 registry/path 当前插件会**先**返回 `refused('already-installed', '<pkg> is already installed')`，插件从该拒绝短句精确识别包名；兼容宿主返回 `accepted` 且 `name === pluginPackageName` 的形态也识别。命中当前插件时两条路径均在取锁/`installBundle` 前返回 409 `{ok:false,error:"current-plugin-update-desktop-required"}`，零副作用；其它插件的 already-installed 保持原 `spec-refused`/`refused` 语义。git/tarball 或旧宿主 `inspect()` 无法可靠解析当前包名时不臆造拦截，该残余风险见 `docs/09-compatibility.md` §2.8。App `PluginSpecError` 把该 409 映射为「电脑端 DSH 插件页更新 dsh-mobile-remote」指引（中英）；插件页「手动安装」入口存在，提交当前插件 spec 时收到该 409。
+- `POST /m/api/plugin-inventory/update` `{name,version, registry?}`：仅接受 `update:"registry"` 的已安装 bundle；App 不能传 `spec`。返回 `{ok,operation}`。自 #279 起，当前连接插件（`name === pluginPackageName`）不再在入口返回 409：与其它插件一样通过 registry/版本校验后 `admitMutation` 取 profile mutation 锁、异步调用宿主 `manager.updateBundle`，200 只表示**已接受并开始异步更新**（不是结果；`operation.status`/`restartRequired` 不作成功依据），锁在宿主写入 settle 后释放。当前插件升级的断线/重连/版本核对流程与结果语义由 App 按 §6.26.2 执行；旧宿主（#272）对该请求仍可能返回 409 `current-plugin-update-desktop-required`，App 映射为旧宿主升级不支持提示。
+- `POST /m/api/plugin-inventory/install` 与 `POST /m/api/plugin-inventory/inspect`：current 保护保留，`name` 为当前连接插件时仍 409 `current-plugin-update-desktop-required`；`spec`/预校验路径会先交宿主 `inspect()`——真实 DSH 对已安装的 registry/path 当前插件会**先**返回 `refused('already-installed', '<pkg> is already installed')`，插件从该拒绝短句精确识别包名；兼容宿主返回 `accepted` 且 `name === pluginPackageName` 的形态也识别。命中当前插件时两条路径均在取锁/`installBundle` 前返回 409 `{ok:false,error:"current-plugin-update-desktop-required"}`，零副作用；其它插件的 already-installed 保持原 `spec-refused`/`refused` 语义。git/tarball 或旧宿主 `inspect()` 无法可靠解析当前包名时不臆造拦截，该残余风险见 `docs/09-compatibility.md` §2.8。App `PluginSpecError` 把该 409 映射为手动安装/替换语境：「当前连接插件不能通过手动安装或替换；请在电脑端 DSH 插件页更新 dsh-mobile-remote。」（中英）；旧宿主 current 升级 409 在 `pluginOperationErrorText` 中映射为升级语境：「当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新」。插件页「手动安装」入口存在，提交当前插件 spec 时收到该 409。
 - `GET /m/api/plugin-inventory/op?opId=`：轮询操作快照：`status(running|succeeded|failed|cancelled)`、`steps[{key,state}]`、`version/fromVersion`、`restartRequired`、`rolledBack`、`rollbackFailed`、`unchanged`、`outcomeUnknown`、`cancelled`、`errorCode`，以及 issue #153 的源归因 `registries:[url]`、`attempt:{index,total}|null`、`answeredRegistry:url|null`（卸载/启停恒为空/null）。
 - `POST /m/api/plugin-inventory/op/cancel` `{opId}`：委托宿主 `cancelInstall`；返回 `{cancel:"cancelled|too-late|not-running",operation}`。
 
@@ -1770,6 +1770,25 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 - 升级失败：宿主返回 `restore` 时 `rolledBack/rollbackFailed` 如实投影；未进入安装即失败 → `unchanged:true`；成功且 `application:"restart-required"` → `restartRequired:true`（只提示，重启由 #147）。
 - 禁止卸载/启停/重启端点；操作记录 15 分钟过期，不持久化。
 
+#### 6.26.2 当前连接插件升级（#279）
+
+**宿主（仅放开 current 升级，不新增端点/锁/持久化）**：
+
+- 清单 `current=true && update:"registry"` → `management.canUpdate:true`（`updateKind:"registry"`）；`POST /plugin-inventory/update` 不再对 current 返回 409，仍走既有 registry 校验、`admitMutation` 跨手机 profile 锁与 `manager.updateBundle`，`finally` 释放锁后 `finishPluginOperation`。保留 `POST /plugin-inventory/install {name}`、`install {spec}`、`inspect` 与 `startPluginInstallBySpec` 的 current 409/防御（§6.26/§6.28），未认证仍 401，无新匿名入口。
+- `POST /plugin-inventory/update` 的 200 `{ok,operation}` 只表示已接受；`operation.status`/`restartRequired` 不是最终结果。HMR 卸载后旧 `opId` 在新插件内存表中不存在，`GET /plugin-inventory/op?opId=` 返回 404 `plugin-operation-not-found`，属预期且不持久化结果；宿主 Node 闭包在 manager settle 后仍会释放同一 profile 锁。无 HMR 时 `updateBundle` 返回 `application:"restart-required"`，旧插件继续服务、op 可查 `succeeded+restartRequired:true`、运行版本仍是旧版；失败则 op `failed`。成功/失败/restart-required/异常各路径均在 settle 后释放锁。
+- 触发升级仍受既有认证/跨站/限流/方法门控；`POST` 4xx/409/503 等错误响应语义不变（冲突 busy、遗留锁 result-unknown、锁不可用 503 等见 §6.28）。
+
+**App 等待协议（`screens/current_plugin_upgrade.dart` + `plugin_inventory_screen.dart`）**：
+
+- 入口：`PluginInventoryActions.probeCurrentPlugin` 为只读 `GET /api/bootstrap` 探针（默认超时 8s、`logFailure:false`、不吸收 Store）；旧注入无探针或 `plugin.canUpdate:false` 时 current 保持只读兼容提示，不发起升级。批量扫描与候选恢复 current（Git 来源仍跳过；无探针的旧注入由页面过滤保持兼容）。
+- 强确认：正文明确先卸载 `dsh-mobile-remote`、手机连接会断开、升级后每 10 秒检测重连、重连后核对运行版本达到目标 vX；默认焦点取消，取消零请求零计时器。确认后先做基线探测（8s 超时）：非 200/缺 `plugin.version`/超时 → `baselineFailed` 且不发 POST；baseline 运行版本 trim 后已等于目标 → `alreadyAtTarget` 且不发 POST、不记成功。
+- 等待阈值与 POST 分类：POST 发出时同步启动 1s UI ticker 与定时器（首次探测 +10s）；探测间隔 10s、单次超时 8s、同一时刻单飞（tick 遇到在飞请求跳过不排队）、总上限 5 分钟（墙钟，后台也计入；到限前先做最终探测）。POST 4xx/5xx（`ApiException.status != null`）立即 `requestRejected` 并取消定时器；网络异常/超时（无 HTTP 状态）不判失败，继续等待；200 只保存 `opId` 供辅助提示（无 opId/operation 状态显示成功也不得据此判成功）。
+- 探测判定（`/api/bootstrap` 的 `plugin.version`/`instanceId`/`hostId`）：401/403 → `authInvalid`；响应 `hostId` 与基线均非空且不同 → `connectionChanged`；200 且运行版本 trim 后**精确等于**目标 → `success`（唯一成功条件；区分大小写/build metadata，仅 trim）；否则/非 200/超时/缺版本记录探测中断并继续等待；版本 != 目标且满足重载证据（基线与本次 `instanceId` 均非空且不同，或运行版本 != 基线）→ `versionMismatch`（显示实际/目标，不称回滚）；仍是基线旧实例/旧版本 → 继续等待，**单次探测失败不判失败**，旧宿主缺 `instanceId` 时只能凭版本变化或继续等到超时。总超时 → `timeout`（未确认，不断言失败/回滚）；超时后允许一次只读清单对比，若清单已安装 == 目标而运行版本 != 目标仅追加「可能已安装需重启」提示，仍保持 `timeout`。
+- 无 HMR 辅助提示（非权威）：仅在 POST 返回 `opId` 且主探测确认仍是基线实例/旧版本时，best-effort 查询 `GET /plugin-inventory/op?opId=`（5s 超时、单飞、返回 opId 必须匹配、不得阻塞 10s bootstrap 探测）。`status=="succeeded" && restartRequired==true` → `needsRestart`（新版本已安装、仍需重启；不报成功/失败；停止 op 提示查询但继续每 10s 探测，到 5 分钟仍保持 `needsRestart`）；`failed`/`cancelled`（旧实例上）→ `operationFailed`（显示稳定错误码与当前运行版本，不称回滚）；404 `plugin-operation-not-found` 永久忽略；网络/401/403/畸形忽略；`succeeded && !restartRequired`、`overridden`、`running` 不改变等待。进入 `needsRestart` 不自动调用 `POST /plugin-inventory/restart`；`host.restartSupported===true` 时可走既有显式确认重启入口（确认后控制器继续探测），不支持时提示电脑端手动重启；重启后运行版本 == 目标才成功，新实例非目标失败，始终未确认到 5 分钟仍保持 `needsRestart`。
+- 生命周期与并发：等待绑定触发时的 profileId/hostIdentity/token/path，不比较 baseUrl（同宿主候选地址自动轮换继续；仅探针 `hostId` 不匹配或显式连接对象变化才 `connectionChanged`）；页面 dispose/返回取消定时器、递增 generation 并忽略迟到 POST/探测/提示结果，不写迟到 setState；App 进入 `paused`/`hidden` 暂停周期定时器、`resumed` 立即探测并按墙钟结算（超限先做最终探测）；App 被杀不恢复、不自动重试、不新增持久化。等待中禁用 current 检查/升级/启停/卸载、AppBar 扫描/刷新与下拉刷新（不新增跨插件全局锁，其它插件与宿主锁语义不变），重复点击不二次 POST。`stopWaiting` 仅停本机等待（不调用宿主 cancel），提示「升级可能仍在电脑端进行」。
+- 刷新：`success`/`versionMismatch`/`operationFailed`/`needsRestart`/`timeout`/`alreadyAtTarget` 后刷新清单与 Store 并使 current 扫描缓存失效；刷新失败不改写已观察到的结果事实，只显示读取失败。
+- **未验证**：上述状态机由 fake actions 的 Widget/控制器测试验证，仅证明契约语义；真实 DSH 0.4.0-rc.1 的 current HMR 卸载/重装/回滚、旧异步闭包是否可靠释放锁、真实断线时长与地址轮换、非 HMR `restart-required`、真机切后台/杀进程/弱网重连均未实测。
+
 ### 6.27 插件卸载/启停/重启（v3.3，issue #147）
 
 在 §6.26 的安装/升级端点之外，补当前宿主的危险写操作收口；仍只操作当前宿主、不接收任意源。
@@ -1783,7 +1802,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 ### 6.28 跨手机插件写操作互斥（v3.3.2，issue #183）
 
-**保证范围**：同一台电脑上**所有手机端**对其它插件的安装、升级、卸载相互排斥；任一进行中时，其余请求**不进入宿主写事务**。插件启用/停用、电脑端本机的 `dsh plugin` 操作**不在**本保证范围内。插件自更新已移除（`POST /plugin-update*` 仅返回 410，见 §6.28.1）；当前连接插件的升级请求在取锁前即返回 409。
+**保证范围**：同一台电脑上**所有手机端**对插件（含自 #279 起可升级的当前连接插件 registry 升级）的安装、升级、卸载相互排斥；任一进行中时，其余请求**不进入宿主写事务**。插件启用/停用、电脑端本机的 `dsh plugin` 操作**不在**本保证范围内。插件自更新已移除（`POST /plugin-update*` 仅返回 410，见 §6.28.1）。
 
 - **落点**：宿主进程内以 profile 目录（`profileContext.dir` 的 realpath）为锚点，原子独占 `<profileDir>/package.json.mobile-mutation.lock`（`open(..., 'wx')`）。不按插件名、不按按钮禁用、不用 App 本地状态冒充互斥；`name`/`spec` 两条安装路径共用同一把锁。
 - **admission 时机**：在最后一次异步预检（`listBundles`/`inspect`/版本检查）之后、宿主写事务之前**同步**占用；被拒请求只做过只读预检。
@@ -1809,7 +1828,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
   | 锁文件/记录**不可读或不可发布**（权限、写入故障、`open(wx)` 与写入之间的半写窗口） | 503 | `plugin-mutation-lock-unavailable` | `operation:null`、`lock:null`、`recovery:null`，**不声称已有操作**；不登记操作、不调用宿主 |
   | profile 目录不可定位 | 409 | `profile-not-found` | 既有语义，未开始任何操作 |
 
-  这条分类约束 `POST /plugin-inventory/install|update|uninstall`：管理入口遇到 503 时不写事务、不排 worker；遇到 409 时同样不写事务。当前连接插件的升级请求在 admission 之前返回 409 `current-plugin-update-desktop-required`，不取锁、不登记操作、不调用宿主。锁不可读**不得**被表述为「已有插件操作正在进行」——那会编造一个不存在的冲突。
+  这条分类约束 `POST /plugin-inventory/install|update|uninstall`（#279 起 current 的 registry 升级也在 admission 取锁，与其它 update 相同）：管理入口遇到 503 时不写事务、不排 worker；遇到 409 时同样不写事务。`install {name}`/`install {spec}`/`inspect` 对当前插件的 409 `current-plugin-update-desktop-required` 仍发生在 admission 之前，不取锁、不登记操作、不调用宿主。锁不可读**不得**被表述为「已有插件操作正在进行」——那会编造一个不存在的冲突。
 - **HTTP 断线不释放**：锁的生命周期只随宿主写事务 settle 结束，不绑手机连接；重连后仍是 409。
 - **结果未知（`plugin-mutation-result-unknown`）**：宿主进程已重启而遗留锁记录不属于当前进程（pid + `/proc/<pid>/stat` starttime 都不同）时，写入一律 fail-closed。响应仍为 409，`operation.state:"unknown-after-restart"`、`lock.sameHost:false`，`recovery` 给出人工核查步骤。**不得**把这种状态表述为成功或已回滚。
 - **唯一自动结算（只读旧事务）**：自更新已移除，旧版本曾把 lease 交给外部监督器并留下事务文件；插件只在启动、admission 与查询时**只读**该文件，若里面**同一 opId 已写入终态**（`settled`/`rolled-back`/`failed`，ADR 0019），才移除遗留锁。事务非终态（`staging`/`installing`/`restart-pending`/`rolling-back`）或记录对不上时**绝不移除**；不再写入新事务。管理类操作进程内崩溃没有事务可依据 → 保持 fail-closed，交电脑端人工核对。
@@ -1823,7 +1842,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 ### 6.28.1 插件自更新移除与旧客户端兼容（#272）
 
-本插件不再提供自更新：插件更新统一由用户在电脑端 DSH「插件」页完成（宿主 `pluginManager`）。手机端仅保留对**其它插件**的 DSH 原生管理能力；**当前连接插件**在手机端只读（§6.25/§6.26）。
+本插件不再提供自更新：插件更新统一由用户在电脑端 DSH「插件」页完成（宿主 `pluginManager`）。手机端保留 DSH 原生插件管理能力；自 #279 起**当前连接插件**的 registry 升级在手机端恢复（§6.25/§6.26.2，install/inspect 保护保留）。
 
 | 保留的旧路由 | 允许方法 | 响应 |
 |---|---|---|
