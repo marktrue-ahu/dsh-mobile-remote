@@ -433,6 +433,14 @@
 > 仍沿用既有只读信任模型，本参数只影响目录列表的可见性。旧客户端不传该参数即可，契约纯增量，
 > 不新增 capability 位。
 
+### 6.1a GET /m/api/workspaces（GitLab #280，v3.5）
+
+返回 `{ ok: true, workspaces: [{ id, path, title, sessionIds }] }`。`sessionIds` 是内核工作区成员关系（App 会话筛选优先据此归属）；`title` 用于显示；非对象条目跳过。
+
+- **DSH 0.4 路径派生**：0.4 的 Workspace 实体不含 `path`（只有 `id`/`defaultEnvironmentId`/`title`/`sessionIds` 等）。宿主统一经 `workspacePathOf` 解析：旧字段 `path` 为非空字符串时优先（兼容 0.3/旧 fixture），否则调用 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)`。
+- **缺失 fail-closed**：环境缺失/调用抛错/返回空或非字符串时 `path` 返回空串（不伪造），仍保留 `id`/`title`/`sessionIds`，整个 `/workspaces` 响应不失败。App 将空 `path` 视为不可选中（见 docs/02、07、09）。
+- 其他宿主消费者共用同一派生：`POST /m/api/sessions` 未指定 cwd 时首个工作区根、无 session `POST /m/api/files/upload` 的默认目录、`GET /workspace-image` 与 `/workspace-image/consent` 的工作区 roots、`GET /m/api/files` legacy 绝对路径工作区 roots、Git 只读 service/bundled provider 的授权 roots。授权边界不变：仍须 realpath/containment/consent 校验，空路径不授予任何根。
+
 ### 6.2 GET /m/api/catalog
 
 返回 PC 端真实枚举（单一事实源，客户端不硬编码）：
@@ -525,6 +533,7 @@
 
 - `preset` 未传时使用服务端 Agent 预设默认值；`provider` 和 `model` 必须一起指定，未指定时采用内核部署默认选择（包含部署默认强度），不沿用现有会话配置。主动指定新模型而省略 `reasoningEffort` 时采用该模型默认强度；具体等级由内核校验。
 - 新建页模型草稿不修改已有会话。服务端先确定完整模型身份，再创建 agent 并选择模型；选择或附加配置失败时清理新建会话，返回错误而非假报成功。
+- **工作目录**：未显式提供 `cwd` 时按「首个注册工作区根 → 活跃会话 cwd → 进程目录」回退。DSH 0.4 的首个工作区根经统一 helper 从 `environments.mainDirectory(defaultEnvironmentId)` 派生；旧宿主/旧 fixture 仍读 `w.path`。`resolveByPath`/`create` 命中的工作区路径也由同一 helper 取规范路径，用于规范化会话 cwd 并 `attachSession`；派生失败不伪造路径（继续既有回退/失败语义）。
 **响应**：`200 { "ok": true, "sessionId": "session-xyz", "agentId": "session-xyz" }`——客户端随后即可 `POST /api/send` 或订阅 SSE 该会话。
 ### 6.6 GET /m/api/notifications
 
@@ -871,7 +880,7 @@ shell 命令。Slice A 是只读基础；B1/B2 提供受保护的 stage/commit �
 `snapshotId`、绑定的 `tips`、提交页和 `nextCursor`，后续请求必须使用同一快照的不透明游标。
 引用移动、删除、tip 不匹配、仓库变化、游标上下文错误或快照过期返回 `409 graph-stale`，客户端不得
 静默回退到全量图。`commit` 要求 `oid`，`diff` 支持 `kind=working|staged|commit`、`oid/path`。
-越过工作区边界返回 `403 workspace-not-allowed`，非 Git 目录返回 `404 not-git-repository`。
+越过工作区边界返回 `403 workspace-not-allowed`，非 Git 目录返回 `404 not-git-repository`。已注册工作区 roots 在 DSH 0.4 经 #280 统一 helper 从 `environments.mainDirectory(defaultEnvironmentId)` 派生，旧宿主仍读 `path`；Git 只读 service 与 bundled provider 共用该 roots，授权边界不变。
 
 #### Slice B0 操作任务
 
@@ -1064,6 +1073,7 @@ fetch/push 序列化 common domain，pull/sync/abort 同时序列化 common 与 
 **GET `/m/api/files?path=…&sessionId=…`** — 下载会话工作目录内的文件（GitLab #16）
 - 新调用必须带 `sessionId`，`path` 是**该会话 cwd 内的相对路径**：服务端 `realpath` 会话 cwd 后做词法包含校验，再以 `O_RDONLY|O_NOFOLLOW|O_NONBLOCK` 打开句柄、`fstat` 确认普通文件，并用 `/proc/self/fd/<fd>` 的真实路径复核仍在 cwd 内；绝对路径、`..`、symlink 逃逸、目录/设备/FIFO 一律拒绝。读取固定在该 fd 上，`statSync → createReadStream` 之间的换链无法逃出 cwd。
 - **旧调用兼容**：不带 `sessionId` 时只接受**绝对路径**，且必须落在已注册工作区（`workspaceRegistry`）内；不再允许任意宿主路径。新客户端应带 `sessionId` 获得会话级收紧。
+- DSH 0.4 的工作区 roots 经 #280 统一 helper 从 `environments.mainDirectory(defaultEnvironmentId)` 派生（旧宿主/旧 fixture 仍读 `path`）；空/异常路径不进入 roots，越界仍返回 `403 path-outside-workspace`。
 - 稳定错误码：缺 `path`/NUL → `400 bad-request`；相对路径但无 `sessionId` → `400 session-required`；会话不存在 → `404 session-not-found`；会话无 cwd → `404 workspace-not-found`；绝对路径/`..`/编码绕过/symlink 逃逸/越界 → `403 path-outside-workspace`；目标不存在 → `404 file-not-found`；目录/设备/FIFO → `400 not-a-file`；无权限 → `403 file-forbidden`；无工作区可校验 → `403 workspace-not-authorized`。
 - 平台范围：descriptor-relative 保护需 Linux procfs 与 `O_NOFOLLOW`；其它平台一律 `503 files-unavailable`（安全 fail-closed，不回退为路径读取，见 docs/04 §6）
 - 流式下载（App 文件浏览「下载」）与预览使用同一 `sessionId` + cwd 相对路径入口；`Range`/`HEAD`/`ETag` 语义不变（GitLab #138）。
@@ -1080,7 +1090,7 @@ fetch/push 序列化 common domain，pull/sync/abort 同时序列化 common 与 
 请求: { "sessionId": "…(可选)", "name": "README.md", "data": "<base64>" }
 响应: { "ok": true, "path": "F:\\DSH-Outpost\\README.md", "bytes": 1234 }
 ```
-- 目标目录：`sessionId` 对应 agent 的工作目录 → 缺省回退第一个注册工作区根；无法确定 → `404 workspace-not-found`（不再静默写入其它 workspace）
+- 目标目录：`sessionId` 对应 agent 的工作目录 → 缺省回退第一个注册工作区根（DSH 0.4 经 #280 helper 从 `environments.mainDirectory(defaultEnvironmentId)` 派生，旧宿主仍读 `path`）；无法确定 → `503 no-workspace`（无 session 时）或 `404 workspace-not-found`（指定会话时），不再静默写入其它 workspace
 - 上传目标只允许落在 `sessionId` 对应 cwd（缺省回退首个注册工作区根）；文件名黑名单拒绝分隔符/NUL/`.`/`..`。当前上传路径仍按目标路径直接写入，**未**采用下载侧的 descriptor-relative 句柄保护（不在 #16 本次收口范围，后续另议）。
 - `name` 不合法（含 `\ / : * ? " < > |`、`.`/`..`/超 255）→ `400 invalid-name`；同名已存在 → `409 file-exists`；body 上限 64MB → `413 payload-too-large`
 
@@ -1368,7 +1378,7 @@ POST 请求体：`{"sessionId","repositoryId","tips":[...],"limit"?,"snapshotId"
 
 | 参数 | 说明 |
 |---|---|
-| `sessionId` | 必填；会话 cwd 必须位于已登记工作区内 |
+| `sessionId` | 必填；会话 cwd 必须位于已登记工作区内（工作区 roots 在 DSH 0.4 经 #280 helper 派生，旧宿主仍读 `path`） |
 | `path` | 必填；会话 cwd 内的工作区路径（词法前缀 + realpath containment） |
 
 - 仅接受普通图片文件（png/jpeg/gif/webp；扩展名与 magic 必须一致）；目录/FIFO/device/空文件拒绝；**末级符号链接拒绝**。

@@ -411,17 +411,23 @@ Future<void> showNewSessionSheet(
     } catch (_) {}
   }
   if (ws.isNotEmpty) {
-    final selected = store.workspacePath;
+    final selected = store.hasWorkspaceSelection ? store.workspacePath : null;
     Map<String, dynamic>? hit;
-    if (selected != null) {
-      for (final w in ws) {
-        if (AppStore.normPath(w['path'] as String? ?? '') == selected) {
-          hit = w;
-          break;
-        }
+    Map<String, dynamic>? firstUsable;
+    for (final w in ws) {
+      final rawPath = w['path'];
+      final path = rawPath is String ? rawPath : '';
+      if (path.isEmpty) continue;
+      firstUsable ??= w;
+      if (selected != null && AppStore.normPath(path) == selected) {
+        hit = w;
+        break;
       }
     }
-    pendingDir = hit?['path'] as String? ?? ws.first['path'] as String?;
+    // GitLab #280：缺/空 path 的条目不能作为新建会话默认目录；回退到第一个有效路径。
+    final chosen = hit ?? firstUsable;
+    final chosenPath = chosen?['path'];
+    if (chosenPath is String && chosenPath.isNotEmpty) pendingDir = chosenPath;
   }
   if (!context.mounted) return;
 

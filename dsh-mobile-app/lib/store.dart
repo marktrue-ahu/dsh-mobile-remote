@@ -470,6 +470,10 @@ class AppStore extends ChangeNotifier {
   /// 当前选中的工作区路径（null = 全部）。影响会话列表过滤与新建会话默认目录。
   String? workspacePath;
 
+  /// 是否存在有效工作区选中（空路径不算选中，按“全部”处理）。
+  bool get hasWorkspaceSelection =>
+      workspacePath != null && workspacePath!.isNotEmpty;
+
   /// 内核待回答的问询/审批（弹窗数据，与 PC 端同一 pending 通道；断线重连后服务端会补发）。
   QuestionRequest? pendingQuestion;
   ApprovalRequest? pendingApproval;
@@ -837,7 +841,9 @@ class AppStore extends ChangeNotifier {
       );
     }
     final savedWs = prefs.getString(_scopedKey(_kWorkspace));
-    workspacePath = savedWs == null ? null : _normPath(savedWs);
+    final normalizedWs = savedWs == null ? null : _normPath(savedWs);
+    workspacePath =
+        normalizedWs == null || normalizedWs.isEmpty ? null : normalizedWs;
     // 会话本地缓存：App 打开瞬间先显示上次的列表，后台静默刷新（解决"进去要等一会才有数据"）
     try {
       final raw = prefs.getString(_scopedKey(_kSessCache));
@@ -966,7 +972,11 @@ class AppStore extends ChangeNotifier {
 
   /// 切换当前工作区（null = 全部）。
   Future<void> setWorkspace(String? path) async {
-    workspacePath = path == null ? null : _normPath(path);
+    final normalized = path == null ? null : _normPath(path);
+    // GitLab #280：空路径不是有效的“某个工作区”，忽略而不是保存空串
+    // （旧宿主缺 path 时避免把所有空路径条目误判为同一个选中项）。
+    if (path != null && (normalized == null || normalized.isEmpty)) return;
+    workspacePath = normalized;
     notifyListeners();
     await _persistPrefs(_kWorkspace, workspacePath);
   }
@@ -1270,13 +1280,19 @@ class AppStore extends ChangeNotifier {
     return c == p || c.startsWith('$p\\');
   }
 
+  /// 工作区条目的有效路径（非字符串/空串视为缺失；不把空串当路径匹配）。
+  static String _workspaceEntryPath(Map<String, dynamic> w) {
+    final path = w['path'];
+    return path is String && path.isNotEmpty ? path : '';
+  }
+
   /// 会话是否属于某工作区：优先内核成员关系（sessionIds，与 PC 端分组一致）；
   /// 旧版插件无该字段时回退 cwd 前缀匹配。
   bool _inWorkspace(Session s, Map<String, dynamic> w) {
     final ids = w['sessionIds'];
     if (ids is List) return ids.any((id) => id.toString() == s.id);
-    final path = w['path'];
-    if (path is String && path.isNotEmpty) return _cwdIn(s.cwd, path);
+    final path = _workspaceEntryPath(w);
+    if (path.isNotEmpty) return _cwdIn(s.cwd, path);
     return false;
   }
 
@@ -1286,7 +1302,10 @@ class AppStore extends ChangeNotifier {
     if (workspaces.isEmpty) return null;
     for (final w in workspaces) {
       if (_inWorkspace(s, w)) {
-        return (w['title'] as String?) ?? (w['path'] as String?) ?? '工作区';
+        final title = w['title'];
+        if (title is String && title.isNotEmpty) return title;
+        final path = _workspaceEntryPath(w);
+        return path.isNotEmpty ? path : '工作区';
       }
     }
     return '未分组';
@@ -1294,9 +1313,10 @@ class AppStore extends ChangeNotifier {
 
   /// 当前选中的工作区条目（未选/找不到时为 null = 全部）。
   Map<String, dynamic>? _selectedWorkspace() {
-    if (workspacePath == null) return null;
+    if (!hasWorkspaceSelection) return null;
     for (final w in workspaces) {
-      if (_normPath(w['path'] as String? ?? '') == workspacePath) return w;
+      final path = _workspaceEntryPath(w);
+      if (path.isNotEmpty && _normPath(path) == workspacePath) return w;
     }
     return null;
   }
@@ -1362,13 +1382,14 @@ class AppStore extends ChangeNotifier {
 
   /// 当前工作区的显示名（无工作区/全部时为 null）。
   String? get workspaceTitle {
-    if (workspacePath == null) return null;
+    if (!hasWorkspaceSelection) return null;
     for (final w in workspaces) {
-      if (_normPath(w['path'] as String? ?? '') == workspacePath) {
+      final path = _workspaceEntryPath(w);
+      if (path.isNotEmpty && _normPath(path) == workspacePath) {
         // v3.1.1(issue #5)：展示原始路径（WSL 上不再出现归一后的 `\home\user` 形态）
-        return (w['title'] as String?) ??
-            (w['path'] as String?) ??
-            workspacePath;
+        final title = w['title'];
+        if (title is String && title.isNotEmpty) return title;
+        return path;
       }
     }
     return workspacePath;
@@ -1705,7 +1726,10 @@ class AppStore extends ChangeNotifier {
       // 已选工作区不再存在时回退到"全部"
       if (workspacePath != null &&
           !workspaces.any(
-            (w) => _normPath(w['path'] as String? ?? '') == workspacePath,
+            (w) {
+              final path = _workspaceEntryPath(w);
+              return path.isNotEmpty && _normPath(path) == workspacePath;
+            },
           )) {
         workspacePath = null;
       }
