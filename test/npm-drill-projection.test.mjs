@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { projectCarrier } from "../tools/release/lib/npm-drill/projection.mjs";
+import { parsePnpmLockCarrierAlias } from "../tools/release/lib/npm-drill/layout.mjs";
 
 function sha256(buffer) {
 	return createHash("sha256").update(buffer).digest("hex");
@@ -78,4 +79,26 @@ test("projectCarrier rewrites carrier package metadata together with projected m
 	assert.equal(manifest.app.version, "9.9.123+26");
 	assert.equal(manifest.plugin.version, "9.9.123");
 	assert.equal(manifest.plugin.contentSha256, pluginProject.contentSha256);
+});
+
+test("#278 parsePnpmLockCarrierAlias：optionalDependencies 同时含 koffi 与 carrier alias 仍通过", () => {
+	const lockText = [
+		"lockfileVersion: '9.0'",
+		"snapshots:",
+		"  '@marktrue/dsh-mobile-remote@3.5.0':",
+		"    optionalDependencies:",
+		"      '@marktrue/dsh-mobile-remote-app': '@marktrue/dsh-mobile-remote@3.5.0-app'",
+		"      koffi: 3.5.1",
+		"",
+	].join("\n");
+	const parsed = parsePnpmLockCarrierAlias(lockText, {
+		pluginName: "@marktrue/dsh-mobile-remote",
+		pluginVersion: "3.5.0",
+		carrierAlias: "@marktrue/dsh-mobile-remote-app",
+	});
+	assert.equal(parsed.ok, true, JSON.stringify(parsed));
+	assert.deepEqual(parsed.mapping, {
+		"@marktrue/dsh-mobile-remote-app": "@marktrue/dsh-mobile-remote@3.5.0-app",
+		koffi: "3.5.1",
+	});
 });

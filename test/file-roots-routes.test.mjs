@@ -1080,6 +1080,28 @@ test("平台 fail-closed：非 Linux/无 procfs 不宣告 checkoutRoots、不开
 	assert.equal(filesCapabilityObject(base, { supported: true }).checkoutRoots, 1);
 });
 
+test("#278 非 Linux：/session-image 仍 503，checkoutRoots 能力位不宣告", async () => {
+	const harness = createHarness();
+	const original = Object.getOwnPropertyDescriptor(process, "platform");
+	try {
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		assert.equal(checkoutRootsSupported(), false, "checkout roots 仍仅 Linux + procfs");
+		assert.equal(
+			filesCapabilityObject({ version: 1, sessionRelative: true, imagePreview: true }).checkoutRoots,
+			undefined,
+			"非 Linux 不宣告 checkoutRoots",
+		);
+		const res = await call(harness.route, {
+			url: imageUrl({ sessionId: "s1", rootId: "cwd", path: "pic.png" }),
+		});
+		assert.equal(res.status, 503);
+		assert.equal(res.body.error, "file-roots-unavailable");
+	} finally {
+		Object.defineProperty(process, "platform", original);
+		harness.clean();
+	}
+});
+
 test("断连：session-files 流式响应中途销毁不崩、不泄漏文件描述符", async () => {
 	const fx = makeRepoFixture();
 	const big = Buffer.alloc(1024 * 1024, 0x61);

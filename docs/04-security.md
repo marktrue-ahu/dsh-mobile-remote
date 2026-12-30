@@ -87,7 +87,7 @@
 
 ### 工作区图片端点（`/m/api/workspace-image`，issue #95）
 
-该端点比通用文件传输更窄：只允许当前会话 cwd 内、cwd 属于已登记工作区的普通图片，且使用 **fd 绑定**读取：`open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` 后以 `fstat` 与 `/proc/self/fd/<fd>` 的实际路径做 cwd/工作区 containment，再 `readSync(fd)` 有界读取并 `finally close`；不再按路径二次 `stat`/`readFileSync`。末级 symlink 被 `O_NOFOLLOW` 拒绝，中间目录换链由 fd 实际路径校验拒绝。非 Linux/无 procfs/无 O_NOFOLLOW 一律 `501 image-verification-unavailable`，**fail-closed，不回退**。
+该端点比通用文件传输更窄：只允许当前会话 cwd 内（或经 consent 授权的工作区外路径）、cwd 属于已登记工作区的普通图片，且使用**句柄绑定**读取：Linux 用 `open(O_RDONLY|O_NOFOLLOW|O_NONBLOCK)` + `fstat` + `/proc/self/fd/<fd>` 实际路径做 cwd/工作区 containment；Windows 经可选 `koffi` 用 `CreateFileW`（仅本地盘、拒 UNC/设备/ADS/重解析点）+ `GetFileType`/`GetFileInformationByHandle`/`GetFinalPathNameByHandleW` + 同一句柄 `ReadFile`；macOS 用 `O_NOFOLLOW` + `fcntl(F_GETPATH)`；读取有界并在 `finally close`。授权申请（`/workspace-image/consent`）也经同一 verifier，不再按路径二次 `stat`/`readFileSync` 重开。末级 symlink 被 `O_NOFOLLOW`/重解析点拒绝，中间目录换链由句柄实际路径校验拒绝。缺 `koffi`、无 procfs、无 `O_NOFOLLOW` 或原生失败一律 `501 image-verification-unavailable`，**fail-closed，不回退路径读取**；`/session-image` 与 #233 checkout roots 仍仅 Linux + procfs。
 
 已知/接受边界：hardlink 与 bind-mount 的同用户场景不在本端点威胁模型内；8 MiB/8192px/40MP 上限；HEAD 仍完整读取以生成强 ETag。通用文件下载 `/files` 已按 #16 收紧；上传与目录选择器的边界见上节，三者不可混用。
 
@@ -180,6 +180,7 @@
   - **上传（`/m/api/files/upload`）**：只允许写入 `sessionId` 对应 cwd（缺省首个注册工作区根）并拒绝文件名分隔符/NUL；本次未采用下载侧的 descriptor-relative 句柄保护，属于已知残余边界。
   - **目录选择器**（`/m/api/directories`）仍保留**任意路径浏览**（新建会话需跨盘选工作目录），不适用工作区包含语义。
   - **信任边界不变**：已认证用户可以 `POST /sessions {cwd}` 注册新工作目录，因此工作区/会话包含校验不能防御「先注册更大目录」；它降低的是误用/口令泄露后的直接任意文件读取面，不替代宿主 OS 身份、沙箱与可信传输。
+- **工作区图片句柄校验（#278 C）**：legacy `/workspace-image` 与 `/workspace-image/consent` 只读取自已打开并验证的句柄；Linux 用 `O_NOFOLLOW` + procfs，Windows 用 `CreateFileW` + `GetFinalPathNameByHandleW`（仅本地盘，拒 UNC/设备名/ADS/流/重解析点/尾点空格/`\\?\` 别名，属性 `0x410` 拒），macOS 用 `O_NOFOLLOW` + `fcntl(F_GETPATH)`；经可选依赖 `koffi` 在 win32/darwin 懒加载（Linux 不加载）。缺绑定、平台不支持或原生失败返回 `501 image-verification-unavailable`，绝不回退路径读取；consent 不再按路径 `stat/readFileSync` 重开，授权与读取共用同一 verifier。`/session-image` 与 #233 checkout roots 仍仅 Linux + procfs。真实 Windows/macOS 与 `koffi` 安装加载未验证。
 - **第三方推送通道脱敏（v2.6）**：Server酱/ntfy/Bark/generic 等推送默认只收到「事件类型 + 会话短码」（`pushContent: minimal`），会话标题/错误详情等核心内容默认不出本机；仅显式配置 `pushContent: standard` 后外发——第三方服务不可信。
 - **用量与额度投影（v3.1.5）**：`/m/api/account-usage` 只返回成功来源的余额/配额、脱敏 Codex 账户标签和汇总失败数；DeepSeek/OpenCode Go 密钥与 Codex OAuth token 永不进入响应、App 日志或持久化文件。OpenCode Go 只请求固定官方 HTTPS 端点；Codex 启用代理但代理不可用时拒绝直连。服务端只保留 60 秒进程内快照，单来源失败不回退到过期数据。
 - **桌面宠物 overlay 面板脱敏（沿用 ADR 0008）**：桌面宠物是 **`TYPE_APPLICATION_OVERLAY` 系统级浮层**，可能出现在锁屏、他人可见、或覆盖其它应用之上。因此面板的用量与额度区块只展示来源标题、金额文字与配额细条/颜色；**不显示账户身份（displayName/maskedEmail）**、不显示任何聚合或换算数值；配额窗口永不相加。数据仅按需获取（展开面板时，客户端节流）、失败沿用旧值并标注相对时间，不新增后台轮询或持久化。

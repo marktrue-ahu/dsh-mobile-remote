@@ -7,7 +7,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { apply, openVerifiedWorkspaceImage } from "../lib/index.js";
@@ -257,6 +257,41 @@ function fakeFs({
 	};
 }
 
+/** 原生句柄分支（Windows/macOS）的 Linux 可测 fake fs：只有 pathOf 存在即走 native 分支。 */
+function fakeNativeFs({
+	opened = [],
+	closed = [],
+	pathOfError = null,
+	actualPath = "/ws/project/pic.png",
+	openError = null,
+	stat = { file: true, size: PNG_1X1.length },
+	read = null,
+	source = PNG_1X1,
+} = {}) {
+	return {
+		opened,
+		closed,
+		openSync: (...args) => {
+			opened.push(args);
+			if (openError) throw openError;
+			return { h: 11, size: stat.size };
+		},
+		fstatSync: () => ({ size: stat.size, isFile: () => stat.file }),
+		pathOf: () => {
+			if (pathOfError) throw pathOfError;
+			return actualPath;
+		},
+		readSync: (fd, buf, offset, length) => {
+			if (read) return read(fd, buf, offset, length);
+			const take = Math.min(length, source.length - offset);
+			if (take <= 0) return 0;
+			source.copy(buf, offset, offset, offset + take);
+			return take;
+		},
+		closeSync: (fd) => closed.push(fd?.h ?? fd),
+	};
+}
+
 function verify(fs, overrides = {}) {
 	return openVerifiedWorkspaceImage({
 		candidateLex: "/ws/project/pic.png",
@@ -265,6 +300,18 @@ function verify(fs, overrides = {}) {
 		expectedType: "image/png",
 		fs,
 		platform: fs.platform,
+		...overrides,
+	});
+}
+
+function verifyNative(fs, overrides = {}) {
+	return openVerifiedWorkspaceImage({
+		candidateLex: "/ws/project/pic.png",
+		cwdReal: "/ws/project",
+		workspaceRoots: ["/ws"],
+		expectedType: "image/png",
+		platform: "win32",
+		fs,
 		...overrides,
 	});
 }
@@ -334,6 +381,139 @@ test("openVerifiedWorkspaceImage：成功读满 bytes 并 close；不在登记�
 	const outside = fakeFs({ actualPath: "/other/project/pic.png" });
 	assert.equal(verify(outside).status, 403);
 	assert.deepEqual(outside.closed, [7]);
+});
+
+test("#278 native：单参数 open、pathOf 校验、读满 bytes 并 close；missing native 501 不 open", () => {
+	const fs = fakeNativeFs();
+	const result = verifyNative(fs);
+	assert.equal(result.ok, true);
+	assert.deepEqual(result.bytes, PNG_1X1);
+	assert.equal(result.actualPath, "/ws/project/pic.png");
+	assert.deepEqual(fs.opened, [["/ws/project/pic.png"]], "native openSync 只收路径一个参数");
+	assert.deepEqual(fs.closed, [11]);
+
+	const noPathOf = fakeFs({ platform: "win32" });
+	const missing = verify(noPathOf);
+	assert.equal(missing.status, 501);
+	assert.equal(missing.code, "image-verification-unavailable");
+	assert.deepEqual(noPathOf.opened, [], "native 缺失时不得 open/读取路径");
+
+	let nativeCalls = 0;
+	const nativeMissing = openVerifiedWorkspaceImage({
+		candidateLex: "/ws/project/pic.png",
+		cwdReal: "/ws/project",
+		workspaceRoots: ["/ws"],
+		expectedType: "image/png",
+		platform: "win32",
+		nativeHandles: () => { nativeCalls += 1; return null; },
+	});
+	assert.equal(nativeMissing.status, 501);
+	assert.equal(nativeCalls, 1);
+
+	const injectedFs = fakeNativeFs();
+	const injected = openVerifiedWorkspaceImage({
+		candidateLex: "/ws/project/pic.png",
+		cwdReal: "/ws/project",
+		workspaceRoots: ["/ws"],
+		expectedType: "image/png",
+		platform: "win32",
+		nativeHandles: () => injectedFs,
+	});
+	assert.equal(injected.ok, true);
+	assert.deepEqual(injectedFs.opened, [["/ws/project/pic.png"]]);
+	assert.deepEqual(injectedFs.closed, [11]);
+});
+
+test("#278 native：越界/扩展名/consent 不匹配 → 403 且 close", () => {
+	const cases = [
+		[verifyNative, { actualPath: "/other/project/pic.png" }, 403, "path-outside-workspace"],
+		[verifyNative, { actualPath: "/ws/other/pic.png" }, 403, "path-outside-workspace"],
+		[verifyNative, { actualPath: "/ws/project/pic.jpg" }, 403, "path-outside-workspace"],
+		[verifyNative, { consent: { scope: "once", realPath: "/ws/project/pic.png" } }, undefined, undefined],
+		[verifyNative, { actualPath: "/other/pic.png", consent: { scope: "once", realPath: "/ws/project/pic.png" } }, 403, "consent-invalid"],
+		[verifyNative, { actualPath: "/other/pic.png", consent: { scope: "session-directory", realDir: "/other" } }, undefined, undefined],
+		[verifyNative, { actualPath: "/other/pic.png", consent: { scope: "session-directory", realDir: "/other/sub" } }, 403, "consent-invalid"],
+		[verifyNative, { actualPath: "/other/pic.png", consent: { scope: "bogus" } }, 403, "consent-invalid"],
+	];
+	for (const [fn, overrides, status, code] of cases) {
+		const fs = fakeNativeFs(overrides.actualPath ? { actualPath: overrides.actualPath } : {});
+		const result = fn(fs, overrides);
+		if (status === undefined) {
+			assert.equal(result.ok, true, JSON.stringify(overrides));
+		} else {
+			assert.equal(result.status, status, JSON.stringify(overrides));
+			assert.equal(result.code, code, JSON.stringify(overrides));
+		}
+		assert.deepEqual(fs.closed, [11], `close 必须调用：${JSON.stringify(overrides)}`);
+	}
+});
+
+test("#278 native：open/fstat/pathOf/read 错误与大小门禁 fail-closed，全部 close 无泄漏", () => {
+	for (const code of ["EACCES", "ELOOP", "EPERM"]) {
+		const fs = fakeNativeFs({ openError: Object.assign(new Error("denied"), { code }) });
+		const result = verifyNative(fs);
+		assert.equal(result.status, 403, code);
+		assert.equal(result.code, "path-outside-workspace", code);
+		assert.deepEqual(fs.closed, [], "open 失败无句柄可关");
+	}
+	const missing = fakeNativeFs({ openError: Object.assign(new Error("gone"), { code: "ENOENT" }) });
+	assert.equal(verifyNative(missing).status, 404);
+	assert.deepEqual(missing.closed, []);
+
+	for (const [stat, status] of [
+		[{ file: false, size: 10 }, 404],
+		[{ file: true, size: 0 }, 404],
+		[{ file: true, size: 8 * 1024 * 1024 + 1 }, 413],
+	]) {
+		const fs = fakeNativeFs({ stat });
+		const result = verifyNative(fs);
+		assert.equal(result.status, status);
+		assert.deepEqual(fs.closed, [11]);
+	}
+
+	const pathFailed = fakeNativeFs({ pathOfError: new Error("no-final-path") });
+	const pathResult = verifyNative(pathFailed);
+	assert.equal(pathResult.status, 501);
+	assert.equal(pathResult.code, "image-verification-unavailable");
+	assert.deepEqual(pathFailed.closed, [11]);
+
+	const readFailed = fakeNativeFs({ read: () => { throw new Error("io"); } });
+	assert.equal(verifyNative(readFailed).status, 404);
+	assert.deepEqual(readFailed.closed, [11]);
+	const readZero = fakeNativeFs({ read: () => 0 });
+	assert.equal(verifyNative(readZero).status, 404);
+	assert.deepEqual(readZero.closed, [11]);
+
+	// 部分读：按 chunk 累加直到读完，最终字节完整。
+	let chunks = 0;
+	const partial = fakeNativeFs({
+		read: (fd, buf, offset, length) => {
+			const take = Math.min(length, 16);
+			if (take <= 0 || offset >= PNG_1X1.length) return 0;
+			const n = Math.min(take, PNG_1X1.length - offset);
+			PNG_1X1.copy(buf, offset, offset, offset + n);
+			chunks += 1;
+			return n;
+		},
+	});
+	const partialResult = verifyNative(partial);
+	assert.equal(partialResult.ok, true);
+	assert.deepEqual(partialResult.bytes, PNG_1X1);
+	assert.ok(chunks > 1);
+	assert.deepEqual(partial.closed, [11]);
+});
+
+test("#278 consent 路由：只经 verifier 句柄读取，不按路径 stat/readFile 重开", () => {
+	const source = readFileSync(new URL("../lib/index.js", import.meta.url), "utf8");
+	const start = source.indexOf('if (rest === "/workspace-image/consent")');
+	const end = source.indexOf('if (rest === "/workspace-image")', start);
+	assert.ok(start >= 0 && end > start, "应能定位 consent 路由块");
+	const consentRoute = source.slice(start, end);
+	assert.equal(consentRoute.includes("statSync(realTarget)"), false, "consent 不得按路径 stat");
+	assert.equal(consentRoute.includes("readFileSync(realTarget)"), false, "consent 不得按路径 readFile");
+	assert.ok(consentRoute.includes('consent: { scope: "once", realPath: realTarget }'));
+	assert.ok(consentRoute.includes("realPath: verified.actualPath"));
+	assert.ok(consentRoute.includes("dirname(realDir) === realDir"));
 });
 
 

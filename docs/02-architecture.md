@@ -94,6 +94,7 @@ graph TB
 
 | 电脑端设置只读发现（#231/#245） | `lib/settings/host-settings-v2.js` + `lib/index.js`：`/host-settings/v2/{capabilities,namespaces,describe}` 动态发现所有 volatile 命名空间（含 `autoGenerate:false`），能力握手/分页游标/字段投影/脱敏（secret 只给配置状态、hidden/业务对象/未知形状占位、路径 URL 凭据逐字段擦除）；旧 `/host-settings` 固定白名单只读端点保持兼容；T7 只读基础，写入扩展见上一行 |
 | 会话文件浏览·关联检出（#233） | `lib/session/session-file-roots.js` + `lib/index.js`：从会话 cwd 用宿主可信 Git 发现主检出/链接工作树（含仓库外），根 id 不透明、每次读取重验；`/file-roots`、`/session-directories`、`/session-files`、`/session-image` 只读端点；目录/文件/图片读取走句柄绑定路径守卫（逐段 lstat 拒符号链接、`/proc/self/fd` 身份复核、同 fd 读取）；旧 `/directories`、`/files`、`/workspace-image` 不接 rootId |
+| 工作区图片原生句柄校验（#278 C+D） | 新增 `lib/image-handle.js`：可选依赖 `koffi` 在 win32/darwin 分支延迟加载（Linux 不加载），导出 `nativeImageHandles`/`buildNativeImageHandles`/`createWindowsImageHandles`/`createMacImageHandles`；Windows `CreateFileW`（仅本地盘、`FILE_FLAG_OPEN_REPARSE_POINT`，拒 UNC/设备/ADS/尾点空格/`\\?\` 别名）+ `GetFileType`+`GetFileInformationByHandle`（属性 0x410 拒）+ `GetFinalPathNameByHandleW`+`ReadFile`，macOS `O_NOFOLLOW|O_NONBLOCK`+`fcntl(F_GETPATH)`，失败路径关闭句柄。`lib/index.js` `openVerifiedWorkspaceImage` 非 Linux 接入 native 句柄、Linux 保留 `O_NOFOLLOW`+procfs；`/workspace-image` 与 consent 的 realpath 统一 `realpathSync.native`；consent 删除路径 `stat/readFileSync` 重开，改用同一 verifier（只消费 `verified.bytes`、记录 `verified.actualPath`、`dirname(realDir) === realDir` 跨平台根判断），`lstat` 仅保留末级 symlink 415 预检；缺绑定/平台不支持/验证失败 501 `image-verification-unavailable` fail-closed 不回退路径读取。`/session-image`、`/session-files`、`session-file-roots` 保持 Linux-only；`package.json` optionalDependencies 保留 carrier alias 并加精确 `koffi:3.5.1`，lock 同步 root/平台可选包，prepare-release/npm-drill 回归断言配对保留 koffi。真实 Windows/macOS/koffi 安装未验证 |
 
 ### 4.2 客户端（`dsh-mobile-app` Flutter + `lib/client.js` 桌面模块）
 | 模块 | 职责 |
@@ -106,8 +107,9 @@ graph TB
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |
 | App 设置 | 用量与额度（DeepSeek / Codex / OpenCode Go）、充值/DeepSeek 金额预警、默认预设、深色模式、诊断、重新配置 |
 | App 会话文件浏览（#233） | `session_file_roots.dart` 根 DTO/展示名/选择结果转换；`session_files_controller.dart` 双读链（旧单根 cwd 协议 / 新 `{rootId, relativePath}` 根坐标协议）与根切换/回退/迟到响应丢弃；`screens/session_files_screen.dart` 多根切换字段+内联列表、只读提示、失效回退错误条；下载记录 v2 按 `{hostId,sessionId,rootId,relativePath}` 隔离断点；图片缓存按 rootId 隔离 |
-| App 文件预览本地 Markdown 图片（#276 A） | `preview_markdown_images.dart`：复用 `WorkspaceImageCache` 与 `md.dart` 的 loader/action；按文档目录解析相对图；legacy `/workspace-image`（#98 consent 授权交互）与 #233 根 `/session-image`（`rootId` + 根内归一化相对路径，拒绝跳出根）；路径拒绝绝对/盘符/NUL/`?`/`#` 等，客户端二次 8 MiB 上限、连接代次/销毁使迟到请求失效；`git_file_viewer` 透传 `imageLoader`/`imageUserAction`，仅 Markdown 文本预览分支注入；`turn_file_preview` 的 `absolutePath` 模式不加载；不迁移上游内联图片文件浏览/PDF，不改 host API |
+| App 文件预览本地 Markdown 图片（#276 A） | `preview_markdown_images.dart`：复用 `WorkspaceImageCache` 与 `md.dart` 的 loader/action；按文档目录解析相对图；legacy `/workspace-image`（#98 consent 授权交互）与 #233 根 `/session-image`（`rootId` + 根内归一化相对路径，拒绝跳出根）；路径拒绝绝对/盘符/NUL/`?`/`#` 等，客户端二次 8 MiB 上限、连接代次/销毁使迟到请求失效；`git_file_viewer` 透传 `imageLoader`/`imageUserAction`，仅 Markdown 文本预览分支注入；`turn_file_preview` 的 `absolutePath` 模式不加载；不迁移上游内联图片文件浏览/PDF；#278 C 仅增强 legacy `/workspace-image` 宿主句柄校验，不改 App 协议 |
 | App 轮末文件 PDF 预览（#277 B） | Android `PdfPageService.kt`：manifest `exported=false`/`isolatedProcess=true`/`process=":pdf"`，隔离进程内 `PdfRenderer` 渲染单页 PNG（长边 1600）；主进程只经打开即 unlink 的匿名临时 fd 交换输入/输出，不传路径/PDF 字节给服务；输入 1..8 MiB、输出 1..12 MiB、绑定/渲染 12s 超时、失败返回空、无新权限/依赖；`MainActivity` `pdfPage` 请求绑定/超时/解绑/引擎销毁取消清理；`media_preview.dart` 的 `PdfPreview`/`isPdf`（15s 超时、首屏/翻页/缩放/fallback）仅接入 `turn_file_preview` 轮末坐标 PDF 分支（前缀 ≤8 MiB+1，超限/失败回退信息卡+下载）；`absolutePath` 与 `session_files` 文件浏览器 PDF 不加载（保留信息卡+下载）；不改 `session_files_controller`/`previewMedia` 内联图片；真机/模拟器行为未验证 |
+
 | 桌面客户端模块（`client.js`） | dsh 设置页「连接移动端设备」：拉取 `/m/api/qr-config` 展示二维码 |
 
 ## 5. 核心时序
@@ -289,7 +291,7 @@ sequenceDiagram
 - `lib/session/session-file-roots.js`（新增 helper，纯 Node + `node:child_process`/`node:fs`）：
   - 根发现：以 canonical 会话 cwd 运行受控 Git（固定参数、`shell:false`、清理覆盖环境、禁 pager/可选锁/fsmonitor、不绕过 safe.directory；单条 2s/1MiB、总预算 6s、并发 ≤4、可取消；同会话同轮在途发现合并，不缓存已完成结果）；严格解析 `worktree list --porcelain -z`；逐候选做真实目录/可读可遍历/重查 `show-toplevel`/common-dir/`.git` 回指校验；产出 `cwd` 根 + 主根 + 链接根（含 detached/locked，跳过 prunable/缺失/不可读）。根 id = base64url(SHA256(规范元组))，不含分支/序号，是选择器不是授权令牌。
   - 根内安全浏览：`validateBrowseRelativePath`（单次解码后拒残余编码、绝对/盘符/反斜杠/冒号/空段/`.`/`..`/`.git` 别名）；`openBoundDirectory` / `listBrowseDirectory` / `openBrowseFile` / `readOpenedFileBytes`（逐段 lstat + `O_NOFOLLOW|O_DIRECTORY` 打开子目录，核对 fstat 身份与 `/proc/self/fd/N` 实际路径；目录列举经已验证目录 fd 枚举、子项 nofollow、回包前复验身份/路径；文件读取绑定同一打开 fd 流式输出；图片从同一 fd 有界读取）。
-  - 平台门控：仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 宣告 `files.checkoutRoots=1` 并开放端点；其它平台 fail-closed（`503 file-roots-unavailable`）。
+  - 平台门控：仅 Linux + procfs + `O_NOFOLLOW`/`O_DIRECTORY` 宣告 `files.checkoutRoots=1` 并开放端点；其它平台 fail-closed（`503 file-roots-unavailable`）。#278 C 的 Windows/macOS 原生句柄只作用于 legacy `/workspace-image`，不改本节 `/session-image`/checkout roots 的 Linux-only 门禁。
 - `lib/index.js` 接入：
   - `FILES_CAPABILITIES` 经 `filesCapabilityObject` 附带 `checkoutRoots: 1`（bootstrap 与 SSE hello 共用）。
   - `resolveSessionFileContext` 复用既有会话解析（live/dormant/corrupt/read-failed/workspace-not-found）并 canonicalize cwd；`resolveBrowseRoot` 每次读取重解会话与根成员资格（`cwd` 只重验 cwd；其它根只核验「目标 + 当前」）。
