@@ -139,6 +139,13 @@
                 <category android:name="android.intent.category.LAUNCHER"/>
             </intent-filter>
         </activity-alias>
+        <!-- GitLab #277（#276 B）：PDF 页面渲染运行在隔离进程（无应用权限），
+             主进程只经匿名 fd 交换输入/输出；不新增权限。 -->
+        <service
+            android:name=".PdfPageService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":pdf" />
         <!-- 悬浮球常驻服务（v2.7） -->
         <service
             android:name=".FloatingBubbleService"

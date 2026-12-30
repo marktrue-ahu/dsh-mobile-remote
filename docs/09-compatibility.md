@@ -219,6 +219,8 @@
 
 **文件预览（#276 A）**：`session_files_screen` 与 `turn_file_preview_screen` 的 Markdown 文本预览显示相对本地图片。legacy 预览走 `/workspace-image`（按文档目录解析为 cwd 相对路径；工作区外沿用 #98 consent 交互：首次 `consent-required` 自动弹授权，取消后「授权读取」可再次触发）；`session_files_screen` 进入 #233 关联检出读链时走 `/session-image`（`rootId` + 根内归一化相对路径，不传 `consentId`，跳出根在客户端拒绝）。旧宿主无 `checkoutRoots` 时保持 legacy 单根路径。`session_files_screen` 以预览 generation/当前预览坐标守卫每次图片请求：关闭/切换/预览不可用即递增 generation 并清空图片缓存（迟到授权/响应失效），helper 随页面存活以保留本页会话内目录授权、页面销毁时 dispose；`turn_file_preview_screen` 随页面 dispose。每次请求捕获当前连接代次，旧代在途响应失效，换连接后新请求/新预览可加载。`turn_file_preview` 的绝对路径模式（无 session/root 坐标）不加载本地 Markdown 图片。**轮末 basename/脱敏 display 限制**：轮末坐标模式只有服务端脱敏的 `display` 作为文档路径；当非 cwd 内文件被展示为 basename（或 `~/…`）时，按 cwd 相对解析既可能 404，也可能**解析到 cwd 下同名图片**（错误图片）。`/turn-file` 不提供根坐标，无法可靠区分「cwd 顶层文件」与「cwd 外同名 basename」；本批不新增 host API、不做猜测性 fail-closed，保持该 documented 限制（建议在文件浏览中查看此类文件的相对图片）。单图客户端二次 8 MiB 上限；服务端 `/workspace-image`、`/session-image`、`/session-files` 契约不变；不迁移上游内联图片文件浏览/`previewMedia`、PDF 或 Windows/macOS 句柄方案。
 
+**PDF 页面预览（#277 B，Android-only）**：轮末文件坐标的 PDF（≤8 MiB）通过 Android 原生隔离服务 `PdfPageService` 渲染单页 PNG；manifest 声明 `exported=false`、`isolatedProcess=true`、`process=":pdf"`，输入/输出经打开即 unlink 的匿名临时 fd 交换，主进程不解析 PDF、不向服务传路径；输入 1..8 MiB、输出 1..12 MiB、原生绑定/渲染 12s 超时、Dart 15s 超时，失败/超时/通道异常回退文件信息卡+下载。非 Android 平台、`turn_file_preview` 的 `absolutePath` 模式与 `session_files_screen` 文件浏览器 PDF 不加载页面（保持信息卡+下载）；不迁移上游 `previewMedia` 内联图片，无新权限/依赖，服务端契约不变。真机/模拟器不可用：`PdfRenderer` 实际解析（加密/损坏/大页/慢页）、隔离服务绑定/断连/进程死亡、旋转/后台恢复、超时与页面销毁、长时翻页 fd/内存行为均未验证；仅完成 Kotlin/Android `assembleDebug` 编译、合并 Manifest 核对与 Dart 层 mock/Widget 验证。
+
 ## 3. Android 多品牌适配
 
 App 为 Flutter 原生 APK（`com.dsh.remote`），渲染后端为 **Impeller（Vulkan，自动回退 OpenGLES）**。

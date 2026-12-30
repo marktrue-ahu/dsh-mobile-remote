@@ -393,6 +393,16 @@
 | 自动化 | `dsh-mobile-app/test/preview_markdown_images_test.dart`（路径解析/拒绝、内部 `%2F/%5C` 一次解码、legacy/根请求、8 MiB、非图/HTTP、在途代次失效与换连接后新请求、dispose）；`issue276_preview_screens_test.dart`（两页 Markdown 图片、根协议、consent-required 取消后真实滚动重建不重弹、consent-invalid 首次与已有 consent 失效、session-directory 同目录复用、absolutePath 不加载、退出/切换迟到响应、换 epoch 新预览、英文/320dp/2.0x/深色）；既有 `md_image_test`、`chat_markdown_image_test`、`issue98_image_consent_ui_test`、`issue157_*`、`turn_file_preview_test`、`git_file_viewer_test` 回归 |
 | 未验证/边界 | 真机与真实宿主端到端、真实 LAN/TLS 与本地 0.4.0 宿主验收未在本切片自动化中执行；轮末非 cwd 文件脱敏 `display`（basename/`~/…`）可能解析到 cwd 同名图片或 404，`/turn-file` 无根坐标、本批不扩端点，保持 documented 限制；不含 PDF 预览、Windows/macOS 原生句柄、上游内联图片文件浏览/`previewMedia`；真实截图/软键盘/TalkBack 未验证 |
 
+### F-45 轮末文件 PDF 页面预览（issue #277 B，Android，v3.5）
+
+| 项目 | 内容 |
+|---|---|
+| 前置 | Android 手机与插件 ≥3.5.0；准备多页 PDF（≤8 MiB）、超过 8 MiB 的 PDF、损坏/加密 PDF、一个绝对路径打开的 PDF 与会话文件浏览中的 PDF |
+| 步骤 | ① 会话轮末文件打开多页 PDF，等待首屏；② 点下一页到末页，再点上一页；③ 双指缩放页面；④ 打开 >8 MiB PDF；⑤ 打开损坏/加密 PDF 或断网/通道异常时重复①；⑥ 在 `turn_file_preview` 的「绝对路径」入口打开 PDF；⑦ 在「会话文件」浏览器点 PDF；⑧ 英文/320dp/2.0x/深色下重复①②；⑨ 连续快速翻页或返回上一页后重开 |
+| 预期 | ① 显示 `1 / N`，页面按长边 1600 的隔离进程渲染 PNG 展示，下载按钮仍在；② 翻页更新页码与图像，首页「上一页」、末页「下一页」禁用；③ 缩放不改变页数与下载；④ 不调用 PDF 渲染通道，回退文件信息卡并提示超过 8 MiB，可下载；⑤ 失败/超时/通道异常回退文件信息卡（含「PDF preview unavailable」提示）并保留下载；⑥ absolutePath PDF 不调用隔离通道，保持信息卡+下载；⑦ 文件浏览器 PDF 仍为信息卡+下载，不内联渲染；⑧ 页面、页码与下载入口无溢出；⑨ 迟到/旧页响应被丢弃（Dart 请求代次与页面销毁守卫），不覆盖当前页、不抛异常 |
+| 自动化 | `dsh-mobile-app/test/issue277_pdf_preview_test.dart`：`PdfPreview` 首屏/翻页/末页/边界按钮、null/异常/缺字段/非法页数/非图/空图/超输出上限、空字节/超 8MiB 源字节、15s 超时、销毁后迟到响应；`turn_file_preview` 轮末坐标 PDF、通道失败 fallback、>8MiB fallback、absolutePath 不加载、英文/320dp/2.0x/深色。既有 `turn_file_preview_test`、`md_image_test`、`issue157_*`、`issue233_*`、`preview_file_download_test` 回归。Android：`./gradlew :app:assembleDebug` 编译通过；合并 Manifest 核对 `PdfPageService` `exported=false`/`isolatedProcess=true`/`process=":pdf"`、无新增权限；日志与合并 Manifest 留证 |
+| 未验证/边界（真机/模拟器不可用） | `PdfRenderer` 真实解析/加密/损坏/大页/慢页、隔离服务绑定与进程死亡、12s/15s 超时在真机上的表现、旋转/后台恢复/页面销毁、孤立进程崩溃不拖垮主进程、系统安装/内存/长时间翻页 fd 泄漏均未验证；容器无可用模拟器时未跑 instrumentation。仅验证 Kotlin/Android 编译、合并 Manifest 与 Dart mock channel/Widget 层；不声称真机通过 |
+
 ### F-41 任务完成/失败系统通知（issue #96 第 3 条，v3.4）
 
 | 项目 | 内容 |
