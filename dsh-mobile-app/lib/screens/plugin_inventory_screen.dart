@@ -15,6 +15,7 @@ import '../store.dart';
 import '../theme.dart';
 import '../toast.dart';
 import 'host_settings_v2_screen.dart';
+import 'current_plugin_upgrade.dart';
 import 'plugin_install_source_screen.dart';
 import 'plugin_management_widgets.dart';
 import 'plugin_market_screen.dart';
@@ -77,6 +78,10 @@ class PluginInventoryActions {
   /// issue #175 P3：插件市场（`null` = 入口不显示）。
   final PluginMarketActions? market;
 
+  /// #279：当前连接插件升级专用的只读 `/api/bootstrap` 运行态探针
+  /// （`null` = 旧注入/旧测试不支持，当前插件保持只读兼容）。
+  final Future<PluginRuntimeProbe> Function()? probeCurrentPlugin;
+
   const PluginInventoryActions({
     required this.checkVersions,
     required this.install,
@@ -94,6 +99,7 @@ class PluginInventoryActions {
     this.inspectSpec,
     this.installBySpec,
     this.market,
+    this.probeCurrentPlugin,
   });
 
   factory PluginInventoryActions.fromApi(Api api) => PluginInventoryActions(
@@ -123,6 +129,7 @@ class PluginInventoryActions {
     installBySpec: (spec, registry) =>
         api.pluginInstallBySpec(spec, registry: registry),
     market: PluginMarketActions.fromApi(api),
+    probeCurrentPlugin: () => api.pluginRuntimeProbe(),
   );
 
   /// issue #175 P2：宿主/注入方是否支持「手动安装任意 spec」。
@@ -131,6 +138,9 @@ class PluginInventoryActions {
 
   /// issue #175 P3：是否显示市场入口。
   bool get supportsMarket => market != null;
+
+  /// #279：是否支持当前连接插件的断线重连/版本核对升级流程。
+  bool get supportsCurrentUpgrade => probeCurrentPlugin != null;
 
   /// 检查更新（有 `*At` 钩子时带源，否则退回无源版本）。
   Future<PluginVersionCheck> checkVersionsWith(
@@ -185,8 +195,8 @@ String pluginOperationErrorText(String code) {
       'This plugin cannot be updated from the phone',
     ),
     'current-plugin-update-desktop-required' => L10n.t(
-      '当前连接插件请在电脑端 DSH 插件页更新',
-      'Update the current-connection plugin on the desktop DSH Plugins page',
+      '当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新',
+      'This desktop does not support updating the current-connection plugin from the phone; update it on the desktop DSH Plugins page',
     ),
     'git-update-desktop-required' => L10n.t(
       'Git 来源的升级请在电脑端进行',
@@ -303,6 +313,8 @@ class PluginInventoryScreen extends StatefulWidget {
   final Future<PluginInventory> Function()? loader;
   final PluginInventoryActions? actions;
   final Future<void> Function()? refreshAll;
+  /// #279：等待状态机时钟（测试可注入；生产默认 `DateTime.now`）。
+  final DateTime Function()? now;
 
   /// #263 A1：官方插件配置卡片只读摘要加载器（默认走宿主只读端点；测试可注入）。
   final Future<Map<String, dynamic>> Function()? officialCardsLoader;
@@ -317,13 +329,49 @@ class PluginInventoryScreen extends StatefulWidget {
     this.refreshAll,
     this.officialCardsLoader,
     this.officialTargetsLoader,
+    this.now,
   });
 
   @override
   State<PluginInventoryScreen> createState() => _PluginInventoryScreenState();
 }
 
-class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
+/// #279：触发升级时的连接归属快照。比较档案/宿主身份/口令/挂载路径，但不比较
+/// baseUrl（同一宿主候选地址自动轮换应继续等待）。
+class _CurrentConnectionBinding {
+  final String profileId;
+  final String hostIdentity;
+  final String token;
+  final String path;
+  const _CurrentConnectionBinding({
+    required this.profileId,
+    required this.hostIdentity,
+    required this.token,
+    required this.path,
+  });
+
+  factory _CurrentConnectionBinding.capture(Api api) => _CurrentConnectionBinding(
+    profileId: api.profileId.trim(),
+    hostIdentity: api.hostIdentity.trim(),
+    token: api.token.trim(),
+    path: api.path.trim(),
+  );
+
+  bool hasChanged(Api api) {
+    if (profileId.isNotEmpty && api.profileId.trim() != profileId) return true;
+    if (hostIdentity.isNotEmpty &&
+        api.hostIdentity.trim().isNotEmpty &&
+        api.hostIdentity.trim() != hostIdentity) {
+      return true;
+    }
+    if (token.isNotEmpty && api.token.trim() != token) return true;
+    if (path.isNotEmpty && api.path.trim() != path) return true;
+    return false;
+  }
+}
+
+class _PluginInventoryScreenState extends State<PluginInventoryScreen>
+    with WidgetsBindingObserver {
   PluginInventory? _inventory;
   String? _error;
   bool _loading = true;
@@ -347,6 +395,13 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   PluginUpdateScanController? _scanner;
   PluginUpdateScan _scan = const PluginUpdateScan();
 
+  /// #279：当前连接插件升级的本地等待/结果（不持久化；页面销毁即失效）。
+  CurrentPluginUpgradeController? _currentUpgradeController;
+  CurrentPluginUpgradeView? _currentUpgrade;
+  final FocusNode _currentUpgradeCardFocus = FocusNode(
+    debugLabel: 'current-plugin-upgrade-card',
+  );
+
   /// #263 A1：官方插件配置卡片（只读摘要；独立加载/失败，不阻塞插件清单）。
   Map<String, dynamic>? _officialCards;
   Map<String, dynamic>? _officialTargets;
@@ -364,6 +419,11 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   void dispose() {
     _operationTimer?.cancel();
     _scanner?.cancel();
+    widget.store.removeListener(_onStoreChanged);
+    WidgetsBinding.instance.removeObserver(this);
+    _currentUpgradeController?.dispose();
+    _currentUpgradeController = null;
+    _currentUpgradeCardFocus.dispose();
     _searchController.dispose();
     super.dispose();
   }
@@ -371,7 +431,24 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    widget.store.addListener(_onStoreChanged);
     _refresh();
+  }
+
+  bool get _currentUpgradeActive => _currentUpgrade?.active == true;
+
+  void _onStoreChanged() {
+    _currentUpgradeController?.checkConnectionChanged();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.hidden) {
+      _currentUpgradeController?.pause();
+    } else if (state == AppLifecycleState.resumed) {
+      _currentUpgradeController?.resume();
+    }
   }
 
   Future<void> _loadOfficialCards() async {
@@ -464,7 +541,10 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
         MediaQuery.sizeOf(context).width <= 340 ||
         MediaQuery.textScalerOf(context).scale(1) >= 1.4 ||
         (L10n.lang == 'en' && MediaQuery.sizeOf(context).width < 420);
-    final canScan = _inventory?.supported == true && !_scan.running;
+    final canScan =
+        _inventory?.supported == true &&
+        !_scan.running &&
+        !_currentUpgradeActive;
     return Scaffold(
       appBar: AppBar(
         title: Text(
@@ -529,14 +609,27 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
                     child: CircularProgressIndicator(strokeWidth: 2),
                   )
                 : const Icon(Icons.refresh),
-            onPressed: _loading ? null : _refresh,
+            onPressed: _loading || _currentUpgradeActive ? null : _refresh,
           ),
         ],
       ),
       body: SafeArea(
         child: AnimatedBuilder(
           animation: widget.store,
-          builder: (context, _) => _buildBody(context),
+          builder: (context, _) {
+            final body = _buildBody(context);
+            final card = _buildCurrentUpgradeCard(context);
+            if (card == null) return body;
+            return Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                  child: card,
+                ),
+                Expanded(child: body),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -764,33 +857,34 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     unawaited((widget.refreshAll ?? widget.store.refreshAll)());
   }
 
-  /// 按钮入口：没有可检查的插件时给出明确反馈（尤其只有当前连接插件可升级但被排除）。
+  /// 按钮入口：没有可检查的插件时给出明确反馈。
   void _checkAllUpdates() {
     final inventory = _inventory;
-    if (inventory == null) return;
-    if (pluginUpdateScanCandidates(inventory).isEmpty) {
-      final hasCurrent = inventory.plugins.any((plugin) => plugin.current);
+    if (inventory == null || _currentUpgradeActive) return;
+    if (_scanCandidates(inventory).isEmpty) {
       showToast(
         context,
-        hasCurrent
-            ? L10n.t(
-                '没有可检查更新的插件；当前连接插件请在电脑端 DSH 插件页更新',
-                'No plugins to check for updates; update the current-connection plugin on the desktop DSH Plugins page',
-              )
-            : L10n.t('没有可检查更新的插件', 'No plugins to check for updates'),
+        L10n.t('没有可检查更新的插件', 'No plugins to check for updates'),
       );
       return;
     }
     _startScan();
   }
 
+  /// #279：当前插件只有在注入了运行态探针时才进入扫描；旧注入/旧测试保持只读兼容。
+  List<PluginInfo> _scanCandidates(PluginInventory inventory) =>
+      pluginUpdateScanCandidates(
+        inventory,
+      ).where((p) => !p.current || _actions.supportsCurrentUpgrade).toList();
+
   /// 开始「检查全部更新」：只查 `canUpdate` 的行，Git 来源跳过、不创建任何宿主事务。
   void _startScan() {
     final inventory = _inventory;
-    if (inventory == null) return;
+    if (inventory == null || _currentUpgradeActive) return;
     _scanner?.cancel();
     final controller = PluginUpdateScanController(
       checkVersions: _actions.checkVersionsWith,
+      include: (p) => !p.current || _actions.supportsCurrentUpgrade,
       onUpdate: (scan) {
         if (!mounted) return;
         setState(() => _scan = scan);
@@ -807,6 +901,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
 
   /// 单项重试：只在完成后的 banner 里点失败行触发；不创建宿主事务。
   void _rescanOne(String name) {
+    if (_currentUpgradeActive) return;
     final inventory = _inventory;
     final plugin = inventory?.plugins.where((p) => p.name == name).firstOrNull;
     if (plugin == null) return;
@@ -921,6 +1016,14 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     PluginInfo plugin,
     PluginVersionInfo version,
   ) async {
+    if (plugin.current) {
+      if (!plugin.canUpdate || !_actions.supportsCurrentUpgrade) return;
+      if (_currentUpgradeActive) return;
+      final ok = await _confirmCurrentUpgrade(plugin, version);
+      if (!ok || !mounted) return;
+      _beginCurrentUpgrade(plugin, version);
+      return;
+    }
     final ok = await _confirm(
       title: L10n.t(
         '升级「${plugin.displayName}」',
@@ -938,7 +1041,177 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     await _runAction(() => _actions.upgrade(plugin.name, version.version));
   }
 
+  /// #279：当前连接插件专用的强确认（默认焦点取消；明确卸载/断线/10 秒/版本核对）。
+  Future<bool> _confirmCurrentUpgrade(
+    PluginInfo plugin,
+    PluginVersionInfo version,
+  ) async {
+    final target = version.version.trim();
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(
+          L10n.t(
+            '升级当前连接插件「${plugin.name}」？',
+            'Update the current-connection plugin “${plugin.name}”?',
+          ),
+          style: const TextStyle(fontSize: 16),
+        ),
+        content: Text(
+          L10n.t(
+            '升级会先卸载 ${plugin.name}，手机连接将随之断开。升级开始后，App 每 10 秒检测一次重连，并在重连后核对运行版本；只有运行版本达到 v$target 才视为成功。\n'
+                '升级期间请保持电脑端 DSH 运行；请不要重复点击或进行其他插件操作。',
+            'Updating removes ${plugin.name} first, so the phone connection will drop. After the update starts, the app checks for reconnection every 10 seconds and verifies the running version; only reaching v$target counts as success.\n'
+                'Keep the desktop DSH running during the update; do not tap again or operate other plugins.',
+          ),
+          style: const TextStyle(fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('current-upgrade-cancel'),
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(L10n.t('取消', 'Cancel')),
+          ),
+          FilledButton(
+            key: const ValueKey('current-upgrade-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(L10n.t('升级并重连', 'Update and reconnect')),
+          ),
+        ],
+      ),
+    );
+    return result == true;
+  }
+
+  void _beginCurrentUpgrade(PluginInfo plugin, PluginVersionInfo version) {
+    final probe = _actions.probeCurrentPlugin;
+    if (probe == null) return;
+    _currentUpgradeController?.dispose();
+    final binding = _CurrentConnectionBinding.capture(widget.store.api);
+    final controller = CurrentPluginUpgradeController(
+      pluginName: plugin.name,
+      targetVersion: version.version,
+      probe: probe,
+      postUpdate: (name, target) => _actions.upgradeWith(name, target),
+      pollOperation: _actions.poll,
+      readInstalledVersion: _readInstalledVersionForCurrent,
+      connectionChanged: () => binding.hasChanged(widget.store.api),
+      onChanged: _onCurrentUpgradeChanged,
+      onSettled: _onCurrentUpgradeSettled,
+      now: widget.now ?? DateTime.now,
+    );
+    _currentUpgradeController = controller;
+    if (mounted) {
+      setState(() {
+        _currentUpgrade = null;
+        _error = null;
+      });
+    }
+    controller.begin();
+  }
+
+  Future<String?> _readInstalledVersionForCurrent(String name) async {
+    try {
+      final inventory = await _load();
+      final row = inventory.plugins
+          .where((p) => p.name == name || p.packageName == name)
+          .firstOrNull;
+      return row?.version.trim();
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _onCurrentUpgradeChanged(CurrentPluginUpgradeView view) {
+    if (!mounted) return;
+    final previous = _currentUpgrade;
+    setState(() => _currentUpgrade = view);
+    final nowResult = view.result;
+    final focusChanged =
+        (previous == null && view.active) ||
+        (nowResult != null && previous?.result != nowResult);
+    if (focusChanged) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || _currentUpgradeController == null) return;
+        if (_currentUpgradeCardFocus.hasFocus) return;
+        _currentUpgradeCardFocus.requestFocus();
+      });
+    }
+  }
+
+  void _onCurrentUpgradeSettled(
+    CurrentPluginUpgradeResult result,
+    String pluginName,
+  ) {
+    if (!mounted) return;
+    // 成功/失败/需重启/超时/已运行目标版本都重拉清单与 Store，并使 current 扫描结果失效；
+    // 刷新失败不回滚已观察到的事实。
+    if (result == CurrentPluginUpgradeResult.success ||
+        result == CurrentPluginUpgradeResult.versionMismatch ||
+        result == CurrentPluginUpgradeResult.operationFailed ||
+        result == CurrentPluginUpgradeResult.needsRestart ||
+        result == CurrentPluginUpgradeResult.timeout ||
+        result == CurrentPluginUpgradeResult.alreadyAtTarget) {
+      _invalidateScanResult(pluginName);
+      unawaited(_refresh());
+      unawaited((widget.refreshAll ?? widget.store.refreshAll)());
+    }
+  }
+
+  void _stopCurrentUpgrade() {
+    _currentUpgradeController?.stopWaiting();
+  }
+
+  Future<void> _requestStopCurrentUpgrade() async {
+    final view = _currentUpgrade;
+    if (view == null || !view.active) return;
+    final needsRestart = view.result == CurrentPluginUpgradeResult.needsRestart;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        scrollable: true,
+        title: Text(
+          needsRestart
+              ? L10n.t('停止等待重启核对？', 'Stop waiting for restart verification?')
+              : L10n.t('停止等待升级结果？', 'Stop waiting for the update result?'),
+          style: const TextStyle(fontSize: 16),
+        ),
+        content: Text(
+          L10n.t(
+            '只停止本页检测，不取消电脑端升级；升级可能仍在电脑端进行。请稍后刷新或在电脑端 DSH 插件页核对。',
+            'Stops checking on this page only; the desktop update is not cancelled and may still be running. Refresh later or check the desktop DSH Plugins page.',
+          ),
+          style: const TextStyle(fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('current-upgrade-stop-cancel'),
+            autofocus: true,
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(L10n.t('继续等待', 'Keep waiting')),
+          ),
+          FilledButton(
+            key: const ValueKey('current-upgrade-stop-confirm'),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(L10n.t('停止等待', 'Stop waiting')),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) _stopCurrentUpgrade();
+  }
+
+  void _dismissCurrentUpgrade() {
+    if (_currentUpgradeActive) return;
+    _currentUpgradeController?.dispose();
+    _currentUpgradeController = null;
+    if (mounted) setState(() => _currentUpgrade = null);
+  }
+
   Future<void> _startUninstall(PluginInfo plugin) async {
+    if (plugin.current && _currentUpgradeActive) return;
     final current = plugin.current;
     final ok = await _confirm(
       title: L10n.t(
@@ -964,6 +1237,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
 
   Future<void> _startToggle(PluginInfo plugin, bool enabled) async {
     if (!plugin.canToggle) return;
+    if (plugin.current && _currentUpgradeActive) return;
     if (plugin.current) {
       final ok = await _confirm(
         title: enabled
@@ -1157,6 +1431,22 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     }
   }
 
+  Widget? _buildCurrentUpgradeCard(BuildContext context) {
+    final view = _currentUpgrade;
+    if (view == null) return null;
+    return _CurrentPluginUpgradeCard(
+      view: view,
+      restartSupported: _inventory?.host.restartSupported == true,
+      restartPending: _restartPending,
+      restartError: _restartError,
+      focusNode: _currentUpgradeCardFocus,
+      onStop: _requestStopCurrentUpgrade,
+      onClose: _dismissCurrentUpgrade,
+      onRestart: _restartHost,
+      refreshError: _error,
+    );
+  }
+
   Widget _buildBody(BuildContext context) {
     final inventory = _inventory;
     if (_loading && inventory == null) return const _CenterLoading();
@@ -1181,9 +1471,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
     // 三 Tab 只在宿主**每一行**都给了 category 时启用；否则退回原来的单列表。
     final categorized = inventory.hasCategories;
     final selectedTab = _tab;
-    return RefreshIndicator(
-      onRefresh: _refresh,
-      child: ListView(
+    final list = ListView(
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 14, 16, 24),
         children: [
@@ -1223,7 +1511,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
               actionLabel: L10n.t('重试', 'Retry'),
               onAction: _refresh,
             ),
-          if (_error != null)
+          if (_error != null && _currentUpgrade == null)
             _InlineNotice(
               icon: Icons.warning_amber_outlined,
               text: L10n.t(
@@ -1304,8 +1592,11 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             ),
           ),
         ],
-      ),
-    );
+      );
+    // #279：当前插件升级等待/结果期间禁用下拉刷新（保留滚动与其它内容）。
+    return _currentUpgradeActive
+        ? list
+        : RefreshIndicator(onRefresh: _refresh, child: list);
   }
 
   /// 某 Tab 下（过滤搜索/HIDDEN 后）的已安装行。
@@ -1432,6 +1723,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             onUninstall: _startUninstall,
             scanResult: _scan.results[plugin.name],
             onRetryScan: _rescanOne,
+            currentUpgradeWaiting: _currentUpgradeActive,
           ),
         );
       }
@@ -1492,6 +1784,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
           onUninstall: _startUninstall,
           scanResult: _scan.results[plugin.name],
           onRetryScan: _rescanOne,
+          currentUpgradeWaiting: _currentUpgradeActive,
         ),
     ];
   }
@@ -1533,6 +1826,7 @@ class _PluginInventoryScreenState extends State<PluginInventoryScreen> {
             onUninstall: _startUninstall,
             scanResult: _scan.results[plugin.name],
             onRetryScan: _rescanOne,
+            currentUpgradeWaiting: _currentUpgradeActive,
           ),
         );
       }
@@ -1600,6 +1894,441 @@ class _CenterLoading extends StatelessWidget {
   );
 }
 
+
+class _CurrentPluginUpgradeCard extends StatelessWidget {
+  final CurrentPluginUpgradeView view;
+  final bool restartSupported;
+  final bool restartPending;
+  final String? restartError;
+  final String? refreshError;
+  final FocusNode focusNode;
+  final VoidCallback onStop;
+  final VoidCallback onClose;
+  final VoidCallback onRestart;
+
+  const _CurrentPluginUpgradeCard({
+    required this.view,
+    required this.restartSupported,
+    required this.restartPending,
+    required this.restartError,
+    this.refreshError,
+    required this.focusNode,
+    required this.onStop,
+    required this.onClose,
+    required this.onRestart,
+  });
+
+  String _stageLabel() => switch (view.stage) {
+    CurrentPluginUpgradeStage.submitting => L10n.t('提交中', 'Submitting'),
+    CurrentPluginUpgradeStage.stillOnline => L10n.t(
+      '仍在线，尚未观察到断开',
+      'Still online; no disconnect observed',
+    ),
+    CurrentPluginUpgradeStage.disconnected => L10n.t(
+      '已断开，等待重连',
+      'Disconnected; waiting to reconnect',
+    ),
+    CurrentPluginUpgradeStage.reconnected => L10n.t(
+      '已重连，核对运行版本',
+      'Reconnected; verifying the running version',
+    ),
+    CurrentPluginUpgradeStage.restartWaiting => L10n.t(
+      '等待重启',
+      'Waiting for restart',
+    ),
+  };
+
+  String _title() {
+    return switch (view.result) {
+      null => L10n.t(
+        '正在升级当前连接插件',
+        'Updating the current-connection plugin',
+      ),
+      CurrentPluginUpgradeResult.success => L10n.t(
+        '升级成功',
+        'Update succeeded',
+      ),
+      CurrentPluginUpgradeResult.versionMismatch => L10n.t(
+        '升级未达到目标',
+        'Update did not reach the target',
+      ),
+      CurrentPluginUpgradeResult.operationFailed => L10n.t(
+        '升级操作未成功',
+        'Update operation did not succeed',
+      ),
+      CurrentPluginUpgradeResult.requestRejected => L10n.t(
+        '升级未开始',
+        'Update not started',
+      ),
+      CurrentPluginUpgradeResult.baselineFailed => L10n.t(
+        '升级未开始',
+        'Update not started',
+      ),
+      CurrentPluginUpgradeResult.alreadyAtTarget => L10n.t(
+        '无需升级',
+        'No update needed',
+      ),
+      CurrentPluginUpgradeResult.needsRestart => L10n.t(
+        '需要重启电脑端',
+        'Desktop restart required',
+      ),
+      CurrentPluginUpgradeResult.timeout => L10n.t(
+        '未能确认升级结果',
+        'Update result unconfirmed',
+      ),
+      CurrentPluginUpgradeResult.cancelled => L10n.t(
+        '已停止等待',
+        'Stopped waiting',
+      ),
+      CurrentPluginUpgradeResult.connectionChanged => L10n.t(
+        '连接已切换',
+        'Connection changed',
+      ),
+      CurrentPluginUpgradeResult.authInvalid => L10n.t(
+        '无法验证升级结果',
+        'Could not verify the update',
+      ),
+    };
+  }
+
+  IconData _icon() {
+    return switch (view.result) {
+      null => Icons.system_update_alt,
+      CurrentPluginUpgradeResult.success => Icons.check_circle_outline,
+      CurrentPluginUpgradeResult.versionMismatch ||
+      CurrentPluginUpgradeResult.operationFailed ||
+      CurrentPluginUpgradeResult.requestRejected => Icons.error_outline,
+      CurrentPluginUpgradeResult.needsRestart => Icons.restart_alt,
+      CurrentPluginUpgradeResult.alreadyAtTarget => Icons.info_outline,
+      _ => Icons.info_outline,
+    };
+  }
+
+  Color _tone(BuildContext context) {
+    if (view.result == null) return DshColors.brand(context);
+    return switch (view.result!) {
+      CurrentPluginUpgradeResult.success => DshColors.ok(context),
+      CurrentPluginUpgradeResult.versionMismatch ||
+      CurrentPluginUpgradeResult.operationFailed ||
+      CurrentPluginUpgradeResult.requestRejected => DshColors.danger(context),
+      CurrentPluginUpgradeResult.needsRestart => DshColors.warn(context),
+      _ => DshColors.ink2(context),
+    };
+  }
+
+  String _displayVersion(String value) =>
+      value.trim().isEmpty ? L10n.t('未知版本', 'unknown') : value.trim();
+
+  List<String> _lines() {
+    final result = view.result;
+    final target = view.targetVersion;
+    final actual = _displayVersion(view.actualVersion);
+    final errorText = view.errorCode.trim().isEmpty
+        ? ''
+        : pluginOperationErrorText(view.errorCode);
+    final lines = <String>[];
+    if (result == null) {
+      lines.add(
+        L10n.t(
+          '每 10 秒检测重连；重连后核对运行版本（目标 v$target）。',
+          'Checking for reconnection every 10 seconds and verifying the running version (target v$target).',
+        ),
+      );
+      if (view.stage == CurrentPluginUpgradeStage.disconnected) {
+        lines.add(
+          L10n.t(
+            '连接暂时中断，正在等待重连并核对版本…',
+            'Connection interrupted; waiting to reconnect and verify the running version…',
+          ),
+        );
+      } else if (view.stage == CurrentPluginUpgradeStage.reconnected) {
+        lines.add(
+          L10n.t(
+            '已重新连接，但当前插件仍在运行旧实例；继续等待…',
+            'Reconnected, but the plugin is still running the old instance; continuing to wait…',
+          ),
+        );
+      }
+      return lines;
+    }
+    switch (result) {
+      case CurrentPluginUpgradeResult.success:
+        lines.add(
+          L10n.t(
+            '版本核对通过：当前运行版本为 v$target。',
+            'Version verified: running v$target.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.versionMismatch:
+        lines.add(
+          L10n.t(
+            '当前运行版本为 v$actual，目标版本为 v$target。可关闭本卡后在插件详情重试，或到电脑端 DSH 插件页核对。',
+            'The running version is v$actual; target is v$target. Dismiss this card to retry from the plugin details, or check the desktop DSH Plugins page.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.operationFailed:
+        lines.add(
+          L10n.t(
+            '电脑端升级操作未成功${errorText.isEmpty ? '' : '（$errorText）'}；当前运行版本为 v$actual，目标版本为 v$target。未确认已回滚，请在电脑端核对。',
+            'The desktop update operation did not succeed${errorText.isEmpty ? '' : ' ($errorText)'}; the running version is v$actual, target is v$target. Rollback is not confirmed; verify on the desktop.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.requestRejected:
+        lines.add(
+          L10n.t(
+            '升级未开始：${view.errorCode.trim().isEmpty ? '电脑端拒绝了升级请求' : errorText}',
+            'Update not started: ${view.errorCode.trim().isEmpty ? 'the desktop refused the update request' : errorText}',
+          ),
+        );
+      case CurrentPluginUpgradeResult.baselineFailed:
+        lines.add(
+          L10n.t(
+            '未能读取当前连接插件版本，未开始升级。',
+            'Could not read the current-connection plugin version; the update was not started.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.alreadyAtTarget:
+        lines.add(
+          L10n.t(
+            '当前已运行目标版本 v$target，无需升级。',
+            'Already running the target version v$target; no update needed.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.needsRestart:
+        lines.add(
+          L10n.t(
+            '新版本 v$target 已安装，当前仍运行 v$actual；需要重启电脑端 DSH 后生效。',
+            'The new version v$target is installed, while v$actual is still running; restart the desktop DSH to apply it.',
+          ),
+        );
+        if (view.active) {
+          lines.add(
+            L10n.t(
+              '重启后会继续每 10 秒检测运行版本；只有运行版本达到 v$target 才算成功。',
+              'After restart, the app keeps checking the running version every 10 seconds; only reaching v$target counts as success.',
+            ),
+          );
+        } else {
+          lines.add(
+            L10n.t(
+              '等待已结束，仍未能确认重启后的运行版本；请重启电脑端 DSH 后在插件页刷新核对。',
+              'Waiting has ended without confirming the restarted running version; restart the desktop DSH and refresh the plugin page to verify.',
+            ),
+          );
+        }
+      case CurrentPluginUpgradeResult.timeout:
+        lines.add(
+          L10n.t(
+            '等待超时，未能确认升级结果。升级可能仍在电脑端进行；请关闭本卡后刷新插件页，或在电脑端 DSH 插件页核对。',
+            'Timed out without confirming the update result. The update may still be running on the desktop; dismiss this card and refresh the plugin page, or check the desktop DSH Plugins page.',
+          ),
+        );
+        if (view.timeoutInstalledHint) {
+          lines.add(
+            L10n.t(
+              '插件清单显示已安装 v$target，但当前运行版本仍为 v$actual；新版本可能已安装，需重启 DSH 后在插件页刷新核对。',
+              'The plugin list shows v$target installed while v$actual is still running; the new version may be installed — restart DSH and refresh the plugin page to verify.',
+            ),
+          );
+        }
+      case CurrentPluginUpgradeResult.cancelled:
+        lines.add(
+          L10n.t(
+            '已停止等待；升级可能仍在电脑端进行。请关闭本卡后刷新插件页，或在电脑端 DSH 插件页核对。',
+            'Stopped waiting; the desktop update may still be running. Dismiss this card and refresh the plugin page, or check the desktop DSH Plugins page.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.connectionChanged:
+        lines.add(
+          L10n.t(
+            '连接已切换，已停止等待本次升级结果；请在当前连接刷新核对。',
+            'The connection changed; stopped waiting for this update. Refresh on the current connection to verify.',
+          ),
+        );
+      case CurrentPluginUpgradeResult.authInvalid:
+        lines.add(
+          L10n.t(
+            '当前连接认证失效，请重新连接后核对。',
+            'Authentication for the current connection failed; reconnect and verify.',
+          ),
+        );
+    }
+    return lines;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final tone = _tone(context);
+    final active = view.active;
+    final needsRestart = view.result == CurrentPluginUpgradeResult.needsRestart;
+    final ink2 = DshColors.ink2(context);
+    final liveLabel = active ? '${_title()} · ${_stageLabel()}' : _title();
+    return Focus(
+      focusNode: focusNode,
+      child: Container(
+        key: const ValueKey('current-upgrade-card'),
+        padding: const EdgeInsets.fromLTRB(12, 10, 8, 10),
+        decoration: BoxDecoration(
+          color: DshColors.surface(context),
+          borderRadius: BorderRadius.circular(10),
+          border: Border.all(color: tone.withValues(alpha: 0.55)),
+        ),
+        child: ConstrainedBox(
+            constraints: BoxConstraints(
+              maxHeight: MediaQuery.sizeOf(context).height * 0.42,
+            ),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.only(right: 4),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.only(top: 2),
+                        child: Icon(_icon(), size: 18, color: tone),
+                      ),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Semantics(
+                          liveRegion: true,
+                          header: true,
+                          label: liveLabel,
+                          child: ExcludeSemantics(
+                            child: Text(
+                              _title(),
+                              style: const TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (!active)
+                        IconButton(
+                          key: const ValueKey('current-upgrade-close'),
+                          tooltip: L10n.t('关闭', 'Dismiss'),
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.close, size: 18),
+                          onPressed: onClose,
+                        )
+                      else
+                        const SizedBox(width: 8),
+                    ],
+                  ),
+                  for (final line in _lines())
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, left: 26),
+                      child: Text(
+                        line,
+                        style: TextStyle(fontSize: 12, height: 1.4, color: ink2),
+                      ),
+                    ),
+                  if (active)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, left: 26),
+                      child: ExcludeSemantics(
+                        child: Text(
+                          L10n.t(
+                            '阶段：${_stageLabel()} · 已等待 ${view.elapsed.inSeconds} 秒',
+                            'Stage: ${_stageLabel()} · Waited ${view.elapsed.inSeconds}s',
+                          ),
+                          style: TextStyle(fontSize: 11.5, color: ink2),
+                        ),
+                      ),
+                    ),
+                  if (!active && refreshError != null)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4, left: 26),
+                      child: Text(
+                        L10n.t(
+                          '刷新清单失败：$refreshError。已核对结果以本卡为准。',
+                          'Refreshing the plugin list failed: $refreshError. The verified result above still stands.',
+                        ),
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.4,
+                          color: DshColors.danger(context),
+                        ),
+                      ),
+                    ),
+                  if (needsRestart) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, left: 16),
+                      child: restartSupported
+                          ? OutlinedButton(
+                              key: const ValueKey('current-upgrade-restart'),
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(48, 48),
+                              ),
+                              onPressed: restartPending ? null : onRestart,
+                              child: Text(
+                                restartPending
+                                    ? L10n.t('正在重启…', 'Restarting…')
+                                    : L10n.t('重启电脑端', 'Restart desktop'),
+                              ),
+                            )
+                          : Text(
+                              L10n.t(
+                                '请在电脑端手动重启 DSH；重启后继续等待版本核对。',
+                                'Restart DSH manually on the desktop; version verification continues afterwards.',
+                              ),
+                              style: TextStyle(fontSize: 12, color: ink2),
+                            ),
+                    ),
+                    if (restartError != null)
+                      Padding(
+                        padding: const EdgeInsets.only(top: 4, left: 26),
+                        child: Text(
+                          restartError!,
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: DshColors.danger(context),
+                          ),
+                        ),
+                      ),
+                  ],
+                  if (active) ...[
+                    Padding(
+                      padding: const EdgeInsets.only(top: 6, left: 16),
+                      child: TextButton(
+                        key: const ValueKey('current-upgrade-stop'),
+                        style: TextButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                        ),
+                        onPressed: onStop,
+                        child: Text(
+                          needsRestart
+                              ? L10n.t('稍后', 'Later')
+                              : L10n.t('停止等待', 'Stop waiting'),
+                        ),
+                      ),
+                    ),
+                    Padding(
+                      padding: const EdgeInsets.only(left: 26),
+                      child: Text(
+                        L10n.t(
+                          '只停止本页检测，不取消电脑端升级；升级可能仍在电脑端进行。',
+                          'Stops checking on this page only; the desktop update may still be running.',
+                        ),
+                        style: TextStyle(fontSize: 11.5, color: ink2),
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+    );
+  }
+}
 
 class _OperationBanner extends StatelessWidget {
   final PluginOperation operation;
@@ -1997,6 +2726,9 @@ class _PluginDetailSheet extends StatefulWidget {
   /// 传进来后详情页直接显示升级入口，不必再点一次「检查更新」。
   final PluginUpdateCheckResult? scanResult;
 
+  /// #279：当前连接插件升级等待中时禁用其检查/升级/启停/卸载入口。
+  final bool currentUpgradeWaiting;
+
   const _PluginDetailSheet({
     required this.plugin,
     required this.actions,
@@ -2004,6 +2736,7 @@ class _PluginDetailSheet extends StatefulWidget {
     required this.onToggle,
     required this.onUninstall,
     this.scanResult,
+    this.currentUpgradeWaiting = false,
   });
 
   @override
@@ -2029,6 +2762,7 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
   bool get _reusedScan => _scanSeeded != null && identical(_check, _scanSeeded);
 
   Future<void> _checkUpdates() async {
+    if (widget.plugin.current && widget.currentUpgradeWaiting) return;
     setState(() {
       _checking = true;
       _error = null;
@@ -2071,6 +2805,10 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
   @override
   Widget build(BuildContext context) {
     final plugin = widget.plugin;
+    final currentLocked = plugin.current && widget.currentUpgradeWaiting;
+    final toggleEnabled = plugin.canToggle && !currentLocked;
+    final currentLegacyReadOnly = plugin.current &&
+        (!plugin.canUpdate || !widget.actions.supportsCurrentUpgrade);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -2108,6 +2846,36 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
             L10n.t('当前连接', 'Current connection'),
             L10n.t('是', 'Yes'),
           ),
+        if (plugin.current && !currentLegacyReadOnly)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              L10n.t(
+                '这是当前手机连接所依赖的插件；升级会先卸载它，手机连接会断开，随后自动探测重连并核对运行版本。',
+                'This plugin carries the current phone connection; updating removes it first, disconnects the phone, then probes for reconnection and verifies the running version.',
+              ),
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: DshColors.ink2(context),
+              ),
+            ),
+          ),
+        if (currentLocked)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 8),
+            child: Text(
+              L10n.t(
+                '当前连接插件正在升级，请等待重连与版本核对完成。',
+                'The current-connection plugin is updating; wait for reconnection and version verification.',
+              ),
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.4,
+                color: DshColors.warn(context),
+              ),
+            ),
+          ),
         const Divider(height: 18),
         Row(
           children: [
@@ -2126,7 +2894,12 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    plugin.canToggle
+                    currentLocked
+                        ? L10n.t(
+                            '正在升级当前连接插件，暂不可操作',
+                            'Updating the current-connection plugin; temporarily unavailable',
+                          )
+                        : plugin.canToggle
                         ? L10n.t(
                             '切换后由宿主事务生效',
                             'The host transaction applies the change',
@@ -2134,7 +2907,7 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                         : pluginManagementReasonText(plugin.toggleReasonCode),
                     style: TextStyle(
                       fontSize: 11.5,
-                      color: plugin.canToggle
+                      color: toggleEnabled
                           ? DshColors.ink3(context)
                           : DshColors.ink2(context),
                     ),
@@ -2142,7 +2915,7 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                 ],
               ),
             ),
-            plugin.canToggle
+            toggleEnabled
                 ? Semantics(
                     container: true,
                     toggled: plugin.enabled,
@@ -2177,11 +2950,11 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
           ],
         ),
         const Divider(height: 18),
-        if (plugin.current)
+        if (currentLegacyReadOnly)
           Text(
             L10n.t(
-              '当前连接插件请在电脑端 DSH 插件页更新。',
-              'Update the current-connection plugin on the desktop DSH Plugins page.',
+              '当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新。',
+              'This desktop does not support updating the current-connection plugin from the phone; update it on the desktop DSH Plugins page.',
             ),
             style: TextStyle(fontSize: 12, color: DshColors.ink2(context)),
           )
@@ -2204,7 +2977,7 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
         else ...[
           if (_check == null)
             OutlinedButton.icon(
-              onPressed: _checking ? null : _checkUpdates,
+              onPressed: _checking || currentLocked ? null : _checkUpdates,
               icon: _checking
                   ? const SizedBox(
                       width: 14,
@@ -2239,17 +3012,19 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                 alignment: Alignment.centerLeft,
                 child: FilledButton.icon(
                   key: const ValueKey('plugin-detail-upgrade'),
-                  onPressed: () {
+                  onPressed: currentLocked ? null : () {
                     final target = _check!.usableVersions.first;
                     Navigator.of(context).pop();
                     unawaited(widget.onUpgrade(plugin, target));
                   },
                   icon: const Icon(Icons.system_update_alt, size: 17),
                   label: Text(
-                    L10n.t(
-                      '升级到 v${_check!.usableVersions.first.version}',
-                      'Update to v${_check!.usableVersions.first.version}',
-                    ),
+                    plugin.current
+                        ? L10n.t('升级并重连', 'Update and reconnect')
+                        : L10n.t(
+                            '升级到 v${_check!.usableVersions.first.version}',
+                            'Update to v${_check!.usableVersions.first.version}',
+                          ),
                   ),
                 ),
               ),
@@ -2289,18 +3064,25 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
                           ),
                         )
                       else
-                        TextButton(
-                          onPressed: () {
-                            Navigator.of(context).pop();
-                            unawaited(widget.onUpgrade(plugin, version));
-                          },
-                          child: Text(L10n.t('升级', 'Update')),
+                        Flexible(
+                          child: TextButton(
+                            onPressed: currentLocked ? null : () {
+                              Navigator.of(context).pop();
+                              unawaited(widget.onUpgrade(plugin, version));
+                            },
+                            child: Text(
+                              plugin.current
+                                  ? L10n.t('升级并重连', 'Update and reconnect')
+                                  : L10n.t('升级', 'Update'),
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
                         ),
                     ],
                   ),
                 ),
             TextButton(
-              onPressed: _checking ? null : _checkUpdates,
+              onPressed: _checking || currentLocked ? null : _checkUpdates,
               child: Text(L10n.t('重新检查', 'Check again')),
             ),
           ],
@@ -2326,7 +3108,7 @@ class _PluginDetailSheetState extends State<_PluginDetailSheet> {
         ],
         const SizedBox(height: 12),
         TextButton(
-          onPressed: plugin.canUninstall
+          onPressed: plugin.canUninstall && !currentLocked
               ? () {
                   Navigator.of(context).pop();
                   unawaited(widget.onUninstall(plugin));
@@ -3204,6 +3986,9 @@ class _PluginRow extends StatelessWidget {
   final PluginUpdateCheckResult? scanResult;
   final ValueChanged<String>? onRetryScan;
 
+  /// #279：当前插件升级等待中时禁用当前插件详情操作。
+  final bool currentUpgradeWaiting;
+
   const _PluginRow({
     required this.plugin,
     required this.actions,
@@ -3212,6 +3997,7 @@ class _PluginRow extends StatelessWidget {
     required this.onUninstall,
     this.scanResult,
     this.onRetryScan,
+    this.currentUpgradeWaiting = false,
   });
 
   String get _versionLabel => plugin.version.isEmpty
@@ -3259,6 +4045,7 @@ class _PluginRow extends StatelessWidget {
         onUninstall: onUninstall,
         // issue #174：把本行已知的扫描结果带进详情页，避免再检查一次。
         scanResult: scanResult,
+        currentUpgradeWaiting: currentUpgradeWaiting,
       ),
     ]);
   }

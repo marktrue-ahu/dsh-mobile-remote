@@ -31,14 +31,16 @@ class FakeResponse extends EventEmitter {
 	destroy() { this.destroyed = true; this.emit("close"); }
 }
 class FakeRequest extends EventEmitter {
-	constructor(url, method = "GET", body) {
+	constructor(url, method = "GET", body, headers = null) {
 		super(); this.url = url; this.method = method; this.body = body;
-		this.headers = {
-			host: "127.0.0.1",
-			"x-mobile-token": CONFIG.authToken,
-			"content-type": "application/json",
-			...(body === undefined ? {} : { "content-length": String(Buffer.byteLength(JSON.stringify(body))) }),
-		};
+		this.headers = headers === null
+			? {
+				host: "127.0.0.1",
+				"x-mobile-token": CONFIG.authToken,
+				"content-type": "application/json",
+				...(body === undefined ? {} : { "content-length": String(Buffer.byteLength(JSON.stringify(body))) }),
+			}
+			: { ...headers };
 		this.socket = { remoteAddress: "127.0.0.1" }; this.complete = true; this.readable = true; this.destroyed = false;
 	}
 	on(event, handler) {
@@ -79,8 +81,8 @@ async function createHarness({ pluginManager, pluginInventory, runtime } = {}) {
 	};
 }
 
-async function call(route, url, { method = "GET", body } = {}) {
-	const req = new FakeRequest(url, method, body);
+async function call(route, url, { method = "GET", body, headers = null } = {}) {
+	const req = new FakeRequest(url, method, body, headers);
 	const res = new FakeResponse();
 	const finished = new Promise((resolve) => res.once("finish", resolve));
 	route(req, res);
@@ -216,9 +218,11 @@ test("升级成功/需重启：宿主事务结果透传，不需手工 npm", asy
   } finally { h.clean(); }
 });
 
-test("#272 当前连接插件不可在手机升级：清单 canUpdate:false，POST 更新 409 且不取锁/不调用宿主", async () => {
-	let updateCalls = 0;
+test("#279 当前连接插件可升级：清单 canUpdate:true，POST 更新取锁并调用 manager.updateBundle", async () => {
 	const currentName = "@marktrue/dsh-mobile-remote";
+	let release;
+	const gate = new Promise((resolve) => { release = resolve; });
+	let received;
 	const h = await inventory({
 		async listBundles() {
 			return [
@@ -227,9 +231,10 @@ test("#272 当前连接插件不可在手机升级：清单 canUpdate:false，PO
 				bundle("dsh-git", { version: "1.0.0", update: "git" }),
 			];
 		},
-		async updateBundle() {
-			updateCalls += 1;
-			throw new Error("current plugin update must not reach the host manager");
+		async updateBundle(name, version, options) {
+			received = { name, version, options };
+			await gate;
+			return { from: "3.3.0", to: version, step: "install", result: { application: "applied", changed: true, version, stage: "install", target: `${name}@${version}` } };
 		},
 	});
 	try {
@@ -237,20 +242,111 @@ test("#272 当前连接插件不可在手机升级：清单 canUpdate:false，PO
 		const current = inventoryBody.plugins.find((p) => p.packageName === currentName);
 		assert.equal(current.current, true);
 		assert.equal(current.updateKind, "registry", "updateKind 仍如实反映宿主能力");
-		assert.equal(current.management.canUpdate, false, "当前连接插件对手机只读");
+		assert.equal(current.management.canUpdate, true, "当前连接插件 registry 恢复可升级");
 		const other = inventoryBody.plugins.find((p) => p.packageName === "dsh-other");
 		assert.equal(other.management.canUpdate, true);
 		assert.equal(inventoryBody.plugins.find((p) => p.packageName === "dsh-git").management.canUpdate, false);
 
-		const blocked = await call(h.route, "/m/api/plugin-inventory/update", {
+		const started = await call(h.route, "/m/api/plugin-inventory/update", {
 			method: "POST",
 			body: { name: currentName, version: "3.4.0" },
 		});
-		assert.equal(blocked.status, 409);
-		assert.deepEqual(blocked.body, { ok: false, error: "current-plugin-update-desktop-required" });
-		assert.equal(updateCalls, 0, "409 必须在调用宿主 updateBundle 之前返回");
-		assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, "409 不得创建共享 mutation lock");
+		assert.equal(started.status, 200, JSON.stringify(started.body));
+		assert.equal(started.body.operation.action, "update");
+		assert.equal(started.body.operation.name, currentName);
+		assert.equal(started.body.operation.targetVersion, "3.4.0");
+		// updateBundle 已进入（被 gate 挂起）：共享 mutation 锁已持有。
+		for (let i = 0; i < 100 && received === undefined; i++) await new Promise((r) => setTimeout(r, 5));
+		assert.ok(received, "必须调用宿主 manager.updateBundle");
+		assert.equal(received.name, currentName);
+		assert.equal(received.version, "3.4.0");
+		assert.equal(typeof received.options.requestId, "string");
+		assert.equal(received.options.requestId, started.body.operation.opId);
+		assert.equal("spec" in received.options, false, "升级不接受 App 传 spec");
+		assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), true, "更新进行中必须持有共享 mutation 锁");
+
+		// 锁被占用期间，另一个 mutation（另一插件/current）稳定 409 busy。
+		const busy = await call(h.route, "/m/api/plugin-inventory/update", { method: "POST", body: { name: "dsh-other", version: "2.0.0" } });
+		assert.equal(busy.status, 409);
+		assert.equal(busy.body.error, "plugin-mutation-busy");
+
+		release();
+		const done = await waitOp(h.route, started.body.operation.opId);
+		assert.equal(done.status, "succeeded");
+		assert.equal(done.action, "update");
+		assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, "settle 后必须释放锁");
+		// 旧 opId 不会持久化到新插件实例：新 harness 查不到（404）。
+		const h2 = await inventory({ async listBundles() { return []; } });
+		try {
+			const gone = await call(h2.route, `/m/api/plugin-inventory/op?opId=${encodeURIComponent(started.body.operation.opId)}`);
+			assert.equal(gone.status, 404);
+			assert.equal(gone.body.error, "plugin-operation-not-found");
+		} finally { h2.clean(); }
 	} finally { h.clean(); }
+});
+
+test("#279 当前插件更新：未认证仍 401；install/inspect 的 current 保护仍 409", async () => {
+	const currentName = "@marktrue/dsh-mobile-remote";
+	const h = await inventory({
+		async listBundles() { return [bundle(currentName, { version: "3.3.0", update: "registry" })]; },
+		async updateBundle() { throw new Error("must not run"); },
+		async inspect() { return { status: "refused", problem: "already-installed", reason: `${currentName} is already installed` }; },
+	});
+	try {
+		const unauth = await call(h.route, "/m/api/plugin-inventory/update", {
+			method: "POST",
+			body: { name: currentName, version: "3.4.0" },
+			headers: { host: "127.0.0.1", "content-type": "application/json" },
+		});
+		assert.equal(unauth.status, 401);
+		assert.equal(unauth.body.error, "auth-required");
+		const installByName = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { name: currentName } });
+		assert.equal(installByName.status, 409);
+		assert.equal(installByName.body.error, "current-plugin-update-desktop-required");
+		const inspect = await call(h.route, "/m/api/plugin-inventory/inspect", { method: "POST", body: { spec: `${currentName}@3.4.0` } });
+		assert.equal(inspect.status, 409);
+		assert.deepEqual(inspect.body, { ok: false, error: "current-plugin-update-desktop-required" });
+		const installBySpec = await call(h.route, "/m/api/plugin-inventory/install", { method: "POST", body: { spec: `${currentName}@3.4.0` } });
+		assert.equal(installBySpec.status, 409);
+		assert.deepEqual(installBySpec.body, { ok: false, error: "current-plugin-update-desktop-required" });
+	} finally { h.clean(); }
+});
+
+test("#279 当前插件更新锁：成功/失败/restart-required settle 后释放，后续 mutation 可进入", async () => {
+	const currentName = "@marktrue/dsh-mobile-remote";
+	for (const mode of ["success", "failed", "restart-required"]) {
+		let release;
+		const gate = new Promise((resolve) => { release = resolve; });
+		const calls = [];
+		const h = await inventory({
+			async listBundles() { return [bundle(currentName, { version: "3.3.0", update: "registry" }), bundle("dsh-other", { version: "1.0.0", update: "registry" })]; },
+			async updateBundle(name, version) {
+				calls.push({ name, version });
+				if (calls.length === 1) await gate;
+				if (mode === "failed") {
+					return { from: "3.3.0", to: version, step: "install", result: { application: "failed", changed: false, error: { code: "operation-error" }, stage: "install", target: `${name}@${version}` } };
+				}
+				return { from: "3.3.0", to: version, step: "install", result: { application: mode === "restart-required" ? "restart-required" : "applied", changed: true, version, stage: "install", target: `${name}@${version}` } };
+			},
+		});
+		try {
+			const started = await call(h.route, "/m/api/plugin-inventory/update", { method: "POST", body: { name: currentName, version: "3.4.0" } });
+			assert.equal(started.status, 200, mode);
+			release();
+			const done = await waitOp(h.route, started.body.operation.opId);
+			if (mode === "failed") {
+				assert.equal(done.status, "failed", mode);
+			} else {
+				assert.equal(done.status, "succeeded", mode);
+				assert.equal(done.restartRequired, mode === "restart-required", mode);
+			}
+			await new Promise((r) => setTimeout(r, 20));
+			assert.equal(existsSync(join(h.profileDir, "package.json.mobile-mutation.lock")), false, `${mode}: 锁必须释放`);
+			const next = await call(h.route, "/m/api/plugin-inventory/update", { method: "POST", body: { name: "dsh-other", version: "2.0.0" } });
+			assert.equal(next.status, 200, `${mode}: settle 后后续 mutation 可进入`);
+			await waitOp(h.route, next.body.operation.opId);
+		} finally { h.clean(); }
+	}
 });
 
 test("升级失败：已恢复到旧版本 / 恢复失败分别可见；不伪造成功", async () => {

@@ -183,9 +183,9 @@
 
 ---
 
-### 2.8 插件更新统一走 DSH 本体（#272）
+### 2.8 插件更新统一走 DSH 本体（#272）；当前连接插件手机升级恢复（#279）
 
-本插件不再提供自更新。**电脑端 DSH「插件」页**（`pluginManager`）是插件本体的更新入口；手机端仅保留 DSH 原生插件管理：对**其它插件**的检查/升级/卸载/启停，以及当前连接插件的只读提示。当前连接插件在手机端不可升级：宿主清单对 current 给 `management.canUpdate:false`，App 插件页隐藏「检查更新/升级」并从「检查全部更新」排除，`POST /plugin-inventory/update` 对 current 返回 **409 `current-plugin-update-desktop-required`**（取锁前、零副作用）。原因：DSH `updateBundle` 有 HMR 时先卸载当前插件，承载请求的 HTTP 路由与操作表随之消失，手机拿不到权威结果；无 HMR 时安装后需重启宿主，同样断连。
+本插件不再提供自更新，**电脑端 DSH「插件」页**（`pluginManager`）仍是插件本体的更新入口；手机端保留 DSH 原生插件管理。自 #279 起，当前连接插件也支持在手机插件页检查/升级（限 `update:"registry"`、新宿主 + 新 App）：宿主清单对 current 恢复 `management.canUpdate:true`，`POST /plugin-inventory/update` 不再对 current 返回 409，升级与其它插件共用既有 profile mutation 锁；App 使用独立等待状态机（强确认先卸载/断线 → 基线 bootstrap → POST 与定时器同时启动 → 每 10s 探测、单次 8s 超时、单飞、5 分钟总限 → 运行版本 trim 精确等于目标才成功；旧实例在线或单次探针失败不提前判失败；needsRestart/超时/取消均不报成功；不持久化；详见 `docs/03-api.md` §6.26.2）。审查补丁后：基线期间切后台延迟到回前台才启动 POST/定时器；基线 `hostId` 非空而探测缺 `hostId` 按无结论继续；旧宿主 `pid` 不再当作 `instanceId` 重载证据；`needsRestart` 后停止按钮为「稍后」，只停表并保留 needsRestart/重启入口；停止等待有二次确认（默认继续等待）。#272 期间对 current 的 `canUpdate:false` 与 `POST /plugin-inventory/update` 409 **只保留在旧宿主**；新宿主继续保留 `install {name}`、`install {spec}` 与 `inspect` 的 current 409/保护，不新增宿主端点、锁或持久化。
 
 **接口与 App 契约**：
 
@@ -194,18 +194,20 @@
 - 手机端对齐提示（首页 banner、设置页版本尾注、缺少固定发布/门禁拒绝文案）统一指向「电脑端 DSH 插件页更新 dsh-mobile-remote 后重试」，不再使用旧的「设置页更新/升级电脑端插件」可操作指引；健康 `instanceId` 非空时必须与当前连接实例一致。
 - App APK 更新保留全部闭环（`/update/manifest|apk|plugin`、`currentRelease`、`currentReleaseHealth`、`appArtifact`、`alignment`、自动检查/横幅/下载/校验/签名/安装）。`appUpdateGate` 只看固定发布、已加载内容哈希与 health；`installAppUpdate` 下载前/拉起安装器前 refresh 并重跑门禁。
 - **行为差异（无跨重启待安装记录）**：移除 App 侧 `pluginUpdateJournal`/resume 后不再保存安装待确认/两端更新接续记录；安装未完成或取消时由下一次自动检查按同一固定候选重新提示（同版本内容更新仍由本机 APK SHA-256 判定）。不新增仅 App 的待安装 journal。
-- **安装 spec 与当前插件保护**：`POST /plugin-inventory/install {name}` 对当前连接插件返回 409；`{spec}` 路径与 `POST /plugin-inventory/inspect` 预校验在宿主 `inspect()` 阶段识别当前插件——真实 DSH 对已安装的 registry/path 包先返回 `refused('already-installed', '<pkg> is already installed')`，从拒绝短句精确识别包名；兼容宿主返回 `accepted + name === pluginPackageName` 的形态也识别。命中后在取锁/`installBundle` 前返回 409 `current-plugin-update-desktop-required`，零副作用；其它插件的 already-installed 保持原 `spec-refused`/`refused` 语义。App 插件页的「手动安装」入口实际存在（可输入任意 spec）；对当前插件提交/预校验会收到该 409，`PluginSpecError` 映射为电脑端 DSH 插件页指引（中英），当前插件详情仍只读（无检查/升级）。DSH 当前 `inspect()` 对 git/tarball 形态不返回包名、旧宿主也可能没有 `inspect()`，插件侧无法可靠识别 spec 指向哪个包，因此不猜测拦截；这些形态下用手机「手动安装」提交指向当前插件的 spec 仍是残余风险，需在后续专用适配/宿主提供包名解析后封堵。
+- **安装 spec 与当前插件保护**：`POST /plugin-inventory/install {name}` 对当前连接插件返回 409；`{spec}` 路径先经宿主 `inspect()`：真实 DSH 对已安装的 registry/path 当前包先返回 `refused('already-installed', '<pkg> is already installed')`，`POST /plugin-inventory/inspect` 据此拒绝返回 409 `current-plugin-update-desktop-required`；`POST /plugin-inventory/install {spec}` 同时识别该 `already-installed` 拒绝与兼容宿主 `accepted + name === pluginPackageName` 的形态（开装前检查与 `startPluginInstallBySpec` 防御），在取锁/`installBundle` 前返回 409，零副作用；`inspect` 端点对 `accepted + name` 兼容形态不另做 409（按 accepted 200 回显）。其它插件的 already-installed 保持原 `spec-refused`/`refused` 语义。App 插件页的「手动安装」入口实际存在（可输入任意 spec）；对当前插件提交/预校验会收到该 409，`PluginSpecError` 映射为「当前连接插件不支持手动安装；如需升级请回插件详情使用检查更新。」（中英）；旧宿主 current 升级 409 在升级流程中映射为升级语境提示，且当前插件详情只在旧宿主/`canUpdate:false`/无探针注入时保持兼容只读，新宿主 + 新 App 的升级按 §6.26.2 进行。DSH 当前 `inspect()` 对 git/tarball 形态不返回包名、旧宿主也可能没有 `inspect()`，插件侧无法可靠识别 spec 指向哪个包，因此不猜测拦截；这些形态下用手机「手动安装」提交指向当前插件的 spec 仍是残余风险，需在后续专用适配/宿主提供包名解析后封堵。
+- **当前连接插件升级（#279）**：新宿主 + 新 App 时，强确认明确先卸载、手机断线、每 10 秒探测、重连后核对运行版本 vX；确认后先做基线 `GET /api/bootstrap`（8s 超时，不吸收 Store）；POST 4xx/5xx（含旧宿主 409、busy、锁不可用）立即失败停表，网络异常/超时继续等待，200 只表示已接受；每 10 秒探测（单次 8s、单飞），`plugin.version` trim 后精确等于目标才成功（区分大小写/build metadata），旧实例仍在/单次探测失败继续等待，只有 `instanceId` 变化或版本变化且非目标才判版本不符（显示实际/目标、不称回滚）；401/403 认证失效、hostId 不匹配或显式连接切换停止等待（同宿主候选地址轮换继续）；总限 5 分钟（墙钟，后台也计入，到限前最终探测），超时/停止等待只提示未确认、停止不调用宿主取消，超时后清单版本==目标仅追加“可能已安装需重启”提示。无 HMR 时仅当主探测确认仍是旧实例且 POST 有 opId 才 best-effort 查 `/plugin-inventory/op`：`succeeded+restartRequired` 进入 `needsRestart`（不自动重启；`restartSupported` 时复用既有显式确认重启入口，重启后继续探测），`failed/cancelled` → `operationFailed`（不称回滚），404/网络/401/403/畸形忽略，`succeeded&&!restartRequired`/`running` 不改变等待；到 5 分钟仍保持 `needsRestart`。页面销毁/返回清理定时器并忽略迟到结果；切后台暂停周期定时器、回前台立即探测并按墙钟结算；App 被杀不恢复、不自动重试、无新增持久化。等待中禁用 current 检查/升级/启停/卸载与 AppBar 扫描/刷新/下拉刷新，其它插件操作不受影响；成功/失败/需重启/超时/已到目标后刷新清单与 Store 并作废 current 扫描缓存，刷新失败不改写已观察结果。
 
 **新旧组合矩阵**：
 
 | 组合 | 行为 |
 |---|---|
-| 新宿主 + 新 App | 桌面 DSH 插件页更新插件；App 门禁按 `currentRelease`+`currentReleaseHealth`+`contentSha256`；当前插件行只读提示；无 `/plugin-update*` 调用；其它插件手机端原生管理可用。 |
-| 新宿主 + 旧 App | 旧 App 的 APK 更新门禁：`pluginUpdate` 为 disabled 标记、`transaction:null`、`release:null`，`currentRelease`/`health`/`contentSha256` 不变；健康 confirmed 且内容匹配时仍放行 APK 更新。旧 App 的「更新电脑端插件」入口仍在，触发检查会得到 410 `plugin-update-removed`；旧 App 若有历史 journal，因 `transaction:null` 最多等待超时后退出，期间可能短暂阻止 APK 更新（旧二进制无法修改，属残余兼容风险）。旧 App 调 `/plugin-inventory/update` 更新当前插件也返回 409 兜底。 |
-| 旧宿主 + 新 App | 新 App 不调用 `/plugin-update*`、不解析 `pluginUpdate`；旧宿主仍可能自动检查/返回 `pluginUpdate`/`updateTarget`，新 App 忽略。新 App 用 `currentRelease`+`currentReleaseHealth` 判定；旧宿主缺 `currentRelease` 时走既有 `/update/manifest` 兜底并核对 `plugin.contentSha256`；无法确认配对则阻止 APK 更新并提示恢复连接/更新宿主。新 App 插件页对 current 只读提示并从批量扫描排除（即使旧宿主报 `canUpdate:true`）；旧宿主无 `/plugin-inventory` 时按既有降级。 |
+| 新宿主 + 新 App | 当前连接插件 registry 升级在手机插件页可用（§6.26.2：强确认 → 断线重连探测 → 运行版本核对；无 HMR 时 needsRestart 不自动重启）；`install`/`inspect` 的 current 409 保护保留；桌面 DSH 插件页仍可更新插件。App APK 更新门禁按 `currentRelease`+`currentReleaseHealth`+`contentSha256`；无 `/plugin-update*` 调用；其它插件手机端原生管理可用。 |
+| 新宿主 + 旧 App（#272 版，即自更新移除后、#279 前的版本） | 旧 App 的 APK 更新门禁：`pluginUpdate` 为 disabled 标记、`transaction:null`、`release:null`，`currentRelease`/`health`/`contentSha256` 不变；健康 confirmed 且内容匹配时仍放行 APK 更新。旧 App（#272）仍按旧逻辑隐藏/不升级当前插件（不会发起 current 更新），新宿主已不返回旧 409 兜底但旧 App 不依赖它；旧 App 的「更新电脑端插件」入口触发检查仍会得到 410 `plugin-update-removed`；旧 App 若有历史 journal，因 `transaction:null` 最多等待超时后退出，期间可能短暂阻止 APK 更新（旧二进制无法修改，属残余兼容风险）。 |
+| 新宿主 + 更早旧版 App（如 v3.4.3 及更早） | 这些已发布旧版对当前连接插件仍走旧的通用升级/操作轮询，**没有** #279 的强确认/断线重连/运行版本核对；#279 新宿主已不再对 current 返回 409，会接受其 current 升级请求。旧 App 无断线核对流程，HMR 后可能停留在旧进度/超时，属兼容边界，不能按 #279 语义保证结果；需升级 App 才能获得新流程。旧版旧宿主组合下 409 仍由旧宿主返回。 |
+| 旧宿主 + 新 App | 新 App 不调用 `/plugin-update*`、不解析 `pluginUpdate`；旧宿主仍可能自动检查/返回 `pluginUpdate`/`updateTarget`，新 App 忽略。新 App 用 `currentRelease`+`currentReleaseHealth` 判定；旧宿主缺 `currentRelease` 时走既有 `/update/manifest` 兜底并核对 `plugin.contentSha256`；无法确认配对则阻止 APK 更新并提示恢复连接/更新宿主。旧宿主（#272）对 current 下发 `canUpdate:false`：新 App 插件页显示兼容只读提示「当前电脑端不支持在手机上升级当前连接插件，请在电脑端 DSH 插件页更新」，不进入 current 等待流程、不发送 current POST；旧宿主无 `/plugin-inventory` 时按既有降级。 |
 | 旧宿主 + 旧 App | 行为不变（本变更不会部署到旧宿主，仅作为旧包残留说明）。 |
 
-**未验证/残余**：真实 DSH 0.4 桌面插件页执行 `updateBundle`、carrier 可选依赖随 DSH 更新落位、Android 真机升级配对、浏览器网络面板与旧 App 历史 journal 超时行为未在本仓库自动化验收中实测；设置审计与 `currentRelease` 相关能力不受本变更影响。
+**未验证/残余**：真实 DSH 0.4 桌面插件页执行 `updateBundle`、carrier 可选依赖随 DSH 更新落位、Android 真机升级配对、浏览器网络面板与旧 App 历史 journal 超时行为未在本仓库自动化验收中实测；设置审计与 `currentRelease` 相关能力不受本变更影响。**#279 当前连接插件升级的真机/真实宿主项均未实测**：真实 DSH 0.4.0-rc.1 的 current HMR 卸载/重装/回滚、旧插件异步闭包是否可靠完成 `finishPluginOperation` 并释放 mutation 锁（若被取消/进程异常可能遗留 fail-closed 锁）、真实断线时长与候选地址轮换、非 HMR `restart-required` 的 `op` 查询与手动重启后核对、慢 pnpm 超过 5 分钟时的未确认与锁持有、Android 真机切后台/返回/杀进程/弱网瞬断/另一设备并发 mutation 均未验证；新宿主与 #272 旧 App、更早旧版 App（≤ v3.4.3）的实际组合行为也未真机验证。现有 Node/Flutter 测试只证明 fake manager/Widget 契约语义。
 
 ### 2.9 上游回合修复兼容性（#113/#20/#99，GitLab #275）
 

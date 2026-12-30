@@ -24,13 +24,13 @@ const pluginScanSkipNotUpdatable = 'not-updatable';
 /// 它的新版本信息只有桌面端能拿到，所以在这里就排除，避免一次无意义的网络请求。
 List<PluginInfo> pluginUpdateScanTargets(PluginInventory inventory) => inventory
     .plugins
-    // 当前连接插件不可在手机升级（旧宿主可能仍报 canUpdate:true，App 侧同样排除）。
-    .where((p) => p.canUpdate && !p.current && p.updateKind != 'git')
+    // #279：当前连接插件与其它插件一样按 canUpdate 进入检查（Git 来源仍跳过）。
+    .where((p) => p.canUpdate && p.updateKind != 'git')
     .toList();
 
 /// 全部“本应检查”的行（含 Git 来源，用于进度总数与 skipped 结果）。
 List<PluginInfo> pluginUpdateScanCandidates(PluginInventory inventory) =>
-    inventory.plugins.where((p) => p.canUpdate && !p.current).toList();
+    inventory.plugins.where((p) => p.canUpdate).toList();
 
 /// 单项检查：把一次 `checkVersions` 归一到 `PluginUpdateCheckResult`。
 ///
@@ -121,6 +121,8 @@ class PluginUpdateScanController {
   final Future<PluginVersionCheck> Function(String name) checkVersions;
   final int concurrency;
   final void Function(PluginUpdateScan scan) onUpdate;
+  /// 可选额外过滤（#279：未注入 current 升级探针时页面保持当前插件只读兼容）。
+  final bool Function(PluginInfo plugin)? include;
 
   PluginUpdateScan _scan = const PluginUpdateScan();
   final Map<String, PluginUpdateCheckResult> _results = {};
@@ -141,6 +143,7 @@ class PluginUpdateScanController {
     required this.checkVersions,
     required this.onUpdate,
     this.concurrency = pluginUpdateScanConcurrency,
+    this.include,
   });
 
   PluginUpdateScan get scan => _scan;
@@ -181,8 +184,12 @@ class PluginUpdateScanController {
     // 新一轮是完整的重查：上一轮被操作作废的项也要重新采信。
     _invalidated.clear();
     _cancelledTokens.removeWhere((value) => value != '$token');
-    final candidates = pluginUpdateScanCandidates(inventory);
-    _targets = pluginUpdateScanTargets(inventory);
+    final candidates = pluginUpdateScanCandidates(
+      inventory,
+    ).where((p) => include?.call(p) ?? true).toList();
+    _targets = pluginUpdateScanTargets(
+      inventory,
+    ).where((p) => include?.call(p) ?? true).toList();
     _nextIndex = 0;
     _dispatched = 0;
     _running = true;

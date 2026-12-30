@@ -394,18 +394,19 @@ void main() {
       );
     });
 
-    test('#272 当前连接插件 409 文案指向电脑端 DSH 插件页（中英）', () {
+    test('#279 当前连接插件手动安装 409 文案引导回插件详情检查更新（中英）', () {
       L10n.lang = 'zh';
       final zh = PluginSpecError.fromJson({
         'error': 'current-plugin-update-desktop-required',
       }).text();
-      expect(zh, contains('电脑端 DSH 插件页'));
-      expect(zh, contains('dsh-mobile-remote'));
+      expect(zh, contains('当前连接插件不支持手动安装'));
+      expect(zh, contains('插件详情使用检查更新'));
       L10n.lang = 'en';
       final en = PluginSpecError.fromJson({
         'error': 'current-plugin-update-desktop-required',
       }).text();
-      expect(en, contains('desktop DSH Plugins page'));
+      expect(en, contains('cannot be installed manually'));
+      expect(en, contains('check for updates'));
       expect(en, isNot(contains('电脑端')));
       L10n.lang = 'zh';
     });
@@ -428,7 +429,7 @@ void main() {
       expect(find.byKey(const ValueKey('spec-accepted')), findsNothing);
     });
 
-    testWidgets('#272 预校验返回当前插件 409 → 显示电脑端 DSH 插件页指引，不提示去详情升级', (tester) async {
+    testWidgets('#279 预校验返回当前插件 409 → 提示手动安装不支持并引导回详情检查更新', (tester) async {
       final backend = FakeSpecBackend(
         inspectError: ApiException(
           'current plugin',
@@ -442,7 +443,8 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('spec-inspect')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('spec-error')), findsOneWidget);
-      expect(find.textContaining('电脑端 DSH 插件页'), findsOneWidget);
+      expect(find.textContaining('当前连接插件不支持手动安装'), findsOneWidget);
+      expect(find.textContaining('插件详情使用检查更新'), findsOneWidget);
       expect(find.textContaining('要换版本请在插件详情里升级'), findsNothing);
     });
   });

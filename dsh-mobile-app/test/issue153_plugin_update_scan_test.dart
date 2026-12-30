@@ -82,14 +82,18 @@ void main() {
       expect(targets.map((p) => p.name), ['updatable']);
     });
 
-    test('当前连接插件即使旧宿主报 canUpdate:true 也不进入批量扫描', () {
+    test('#279 当前连接插件按 canUpdate 进入扫描；git 来源仍跳过检查', () {
       final data = inventory([
         plugin('current', canUpdate: true, current: true),
         plugin('other', canUpdate: true),
         plugin('git-current', canUpdate: true, current: true, updateKind: 'git'),
       ]);
-      expect(pluginUpdateScanTargets(data).map((p) => p.name), ['other']);
-      expect(pluginUpdateScanCandidates(data).map((p) => p.name), ['other']);
+      expect(pluginUpdateScanTargets(data).map((p) => p.name), ['current', 'other']);
+      expect(pluginUpdateScanCandidates(data).map((p) => p.name), [
+        'current',
+        'other',
+        'git-current',
+      ]);
     });
 
     test('listed 有可用版本 → available；无可用版本 → current', () {
@@ -328,7 +332,7 @@ void main() {
       expect(find.text('最新'), findsWidgets);
     });
 
-    testWidgets('#272 无扫描目标且仅当前插件可升级：点击给出空态提示，不伪造扫描结果', (
+    testWidgets('#279 无探针注入时当前插件保持只读兼容：不进入扫描并给通用空态', (
       tester,
     ) async {
       var calls = 0;
@@ -353,12 +357,45 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('plugin-check-all')));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
-      expect(calls, 0, reason: '当前插件被排除，不得发起检查请求');
+      expect(calls, 0, reason: '无探针的旧注入不扫描当前插件');
       expect(
-        find.textContaining('当前连接插件请在电脑端 DSH 插件页更新'),
+        find.textContaining('没有可检查更新的插件'),
         findsOneWidget,
       );
+      expect(find.textContaining('请到电脑端 DSH 插件页更新'), findsNothing);
       expect(find.textContaining('可更新'), findsNothing);
+    });
+
+    testWidgets('#279 有 current 探针时当前插件进入检查并显示可更新目标', (tester) async {
+      var calls = 0;
+      final actions = PluginInventoryActions(
+        checkVersions: (name) async {
+          calls += 1;
+          return listed('3.5.0');
+        },
+        install: (_) async => PluginOperation(opId: 'op', action: 'install', name: 'x'),
+        upgrade: (_, _) async => PluginOperation(opId: 'op', action: 'update', name: 'x'),
+        uninstall: (_) async => PluginOperation(opId: 'op', action: 'uninstall', name: 'x'),
+        toggle: (_, _) async => PluginOperation(opId: 'op', action: 'toggle', name: 'x'),
+        restartHost: () async => '',
+        poll: (_) async => PluginOperation(opId: 'op', action: 'install', name: 'x'),
+        cancel: (_) async => 'cancelled',
+        probeCurrentPlugin: () async => const PluginRuntimeProbe(
+          status: 200,
+          version: '1.0.0',
+          instanceId: 'inst-1',
+          hostId: 'host-1',
+        ),
+      );
+      await pump(
+        tester,
+        inventory([plugin('dsh-mobile-remote', canUpdate: true, current: true)]),
+        actions: actions,
+      );
+      await tester.tap(find.byKey(const ValueKey('plugin-check-all')));
+      await tester.pumpAndSettle();
+      expect(calls, 1, reason: '当前插件进入扫描');
+      expect(find.textContaining('可更新 v3.5.0'), findsOneWidget);
     });
 
     testWidgets('检查全部更新不创建安装事务、不自动安装', (tester) async {
