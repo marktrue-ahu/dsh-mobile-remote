@@ -126,6 +126,23 @@ void main() {
       expect(paddedListThenPara.height, closeTo(listThenPara.height, 0.001));
     });
 
+    testWidgets('松散有序列表：空行不重新编号；列表类型变化才断开', (tester) async {
+      final loose = await _render(tester, '1. 第一项\n\n2. 第二项');
+      expect(loose.blocks, 1, reason: '空行不能把有序列表拆成两个从 1 开始的列表');
+      expect(find.text('1.'), findsOneWidget);
+      expect(find.text('2.'), findsOneWidget);
+      expect(
+        find.textContaining('第一项'),
+        findsOneWidget,
+      );
+      expect(find.textContaining('第二项'), findsOneWidget);
+
+      final mixed = await _render(tester, '- 无序项\n\n1. 有序项');
+      expect(mixed.blocks, 2, reason: '无序与有序列表之间必须断开');
+      expect(find.text('•'), findsOneWidget);
+      expect(find.text('1.'), findsOneWidget);
+    });
+
     testWidgets('表格前后空行：不产生空段落/额外高度', (tester) async {
       const table = '| A | B |\n|---|---|\n| 1 | 2 |';
       final tableOnly = await _render(tester, table);
