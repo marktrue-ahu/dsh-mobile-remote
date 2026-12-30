@@ -413,6 +413,16 @@
 | 自动化 | Node `test/workspace-path-040.test.mjs`（helper 旧 path 优先/0.4 派生/异常 fail-closed/roots 去重；`/api/workspaces`、`POST /api/sessions` 默认 cwd 与显式 cwd attach、无 session upload、`/files` legacy roots、`/workspace-image` 与 consent roots 允许/越界 403、Git service/bundled provider roots 授权/失败 403）；Flutter `test/workspace_path_040_test.dart`（store 空 path 不保存/缺 path 按 sessionIds 归属/refresh 回退「全部」；抽屉缺/空 path 不可选中且不误标对勾；会话筛选 chip 不全部高亮/有效 path 正确过滤；目录选择器缺/空 path 不可选且不回调、有效 path 才回调；新建会话默认目录跳过缺/空 path；抽屉/筛选条/目录选择器/新建会话在 320dp/2.0x/深色/英文无溢出）；既有 `workspace-image`、`files-path-safety`、`issue50-cwd-workspace`、`git-read-service`、`git-read-bundled-provider`、`issue163_*`、`issue201_new_session_picker_test`、`session_list_*`、`issue233_session_files_roots_controller_test`、`session_files_controller_test` 回归 |
 | 未验证/边界 | 未在真实 DSH 0.4 宿主与真机上做工作区列表/新建会话/上传/图片/Git 端到端；未做真机截图/软键盘/TalkBack；工作区路径缺失/异常仅以 helper/路由/Flutter 测试覆盖（条目标题保留、path 为空、不选中）；授权边界未放宽，真实 0.4 宿主环境异常形态另需实测 |
 
+### F-47 回复 Markdown 空行不产生大段空白（#282，v3.5）
+
+| 项目 | 内容 |
+|---|---|
+| 前置 | 准备含多段/列表/表格/代码块与末尾 `\n\n` 的 Markdown 回复（可由模型输出或测试夹具构造）；另准备代码块内含空行的回复、仅空行的文本、以及连续多个空行的回复 |
+| 步骤 | ① 对话页查看以 `\n\n` 结尾的回复正文与下方 token 用量行；② 查看段落间有 1 个及多个连续空行的回复；③ 查看列表前后、表格前后带空行的回复；④ 查看代码块内部含空行的回复；⑤ 查看单换行（段内换行）与行内加粗/代码样式；⑥ 对比末尾无空行与有 `\n`/`\n\n` 的同一回复 |
+| 预期 | ① 末尾/中间空行只作为块边界，不显示为字面空行或额外高度；末尾 `\n`/`\n\n` 的渲染高度与无尾部空行一致；② 连续空行折叠，段落仍各自保留统一底部间距（bottom 8）；③ 空行结束列表/表格并保持块间正常间距，不产生空段落；④ 代码块内空行原样保留；⑤ 单换行仍在同段内换行，行内标记正常解析；⑥ 仅空行文本不产生任何块；无崩溃/溢出 |
+| 自动化 | `dsh-mobile-app/test/md_blank_lines_test.dart`：末尾 `\n`/`\n\n`/多连续空行与无尾部空行高度一致、仅空行无 blocks、首尾空白折叠、段落间空行拆分与 bottom 8 padding/连续空行折叠、列表与表格前后空行不拆散/不产生空段落、代码块内空行保留且外部空行不增高度、单换行/行内样式与正常段落间距；既有 `md_fence_*`、`md_image_*`、`md_link_*`、`md_table_*`、`chat_markdown_image_test`、`preview_markdown_images_test`、`issue276_preview_screens_test`、`turn_inline_file_link_test`、`chat_screen_test` 回归 |
+| 未验证/边界 | 真机截图/视觉像素与实际模型输出端到端未验证（以 Widget 高度/块结构与既有 Markdown 回归自动化覆盖）；不改变服务端 `blocksToText` 原始文本，不影响代码块内空白与行内 Markdown 语义 |
+
 ### F-41 任务完成/失败系统通知（issue #96 第 3 条，v3.4）
 
 | 项目 | 内容 |

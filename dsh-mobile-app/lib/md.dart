@@ -253,6 +253,15 @@ List<Widget> renderMarkdownBlocks(
       i++;
       continue;
     }
+    // GitLab #282：空行只作为段落/列表/表格/代码块的边界，不进入段落文本。
+    // 必须放在 inCode 分支之后（代码块内空行保留），连续空行自然折叠。
+    if (raw.trim().isEmpty) {
+      flushPara();
+      flushList();
+      flushTable();
+      i++;
+      continue;
+    }
     // issue #94：整行图片（代码块内已在上面短路，不解析 ![]）。
     final imageOnly = _mdImageOnlyRe.firstMatch(raw.trim());
     if (imageOnly != null) {
