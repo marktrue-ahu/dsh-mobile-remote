@@ -1303,12 +1303,18 @@ class AppDrawer extends StatelessWidget {
             children: [
               Icon(icon, size: 20, color: selected ? brand : ink2),
               const SizedBox(width: 12),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 14.5,
-                  color: selected ? brand : ink2,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    color: selected ? brand : ink2,
+                    fontWeight: selected
+                        ? FontWeight.w600
+                        : FontWeight.w400,
+                  ),
                 ),
               ),
             ],
@@ -1349,9 +1355,13 @@ class AppDrawer extends StatelessWidget {
             children: [
               Icon(icon, size: 20, color: ink2),
               const SizedBox(width: 12),
-              Text(
-                label,
-                style: TextStyle(fontSize: 14.5, color: ink2),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 14.5, color: ink2),
+                ),
               ),
             ],
           ),
@@ -1375,22 +1385,32 @@ class AppDrawer extends StatelessWidget {
     final ink2 = DshColors.ink2(context);
     final ink3 = DshColors.ink3(context);
     final isAll = w == null;
-    final path = w?['path'] as String? ?? '';
+    final rawPath = w?['path'];
+    final path = rawPath is String ? rawPath : '';
+    final hasPath = path.isNotEmpty;
+    final rawTitle = w?['title'];
     final title = isAll
         ? L10n.t('全部工作区', 'All Workspaces')
-        : ((w['title'] as String?) ?? path);
+        : (rawTitle is String && rawTitle.isNotEmpty
+              ? rawTitle
+              : (hasPath ? path : L10n.t('工作区', 'Workspace')));
     // v3.1.1(issue #5)：原始路径做展示，规范化后与 workspacePath（归一存储）匹配
+    // GitLab #280：缺/空 path 的条目仍显示标题，但不可选中、不显示对勾。
     final selected = isAll
-        ? store.workspacePath == null
-        : store.workspacePath == AppStore.normPath(path);
+        ? !store.hasWorkspaceSelection
+        : (hasPath &&
+              store.hasWorkspaceSelection &&
+              store.workspacePath == AppStore.normPath(path));
     return Padding(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 1),
       child: InkWell(
         borderRadius: BorderRadius.circular(10),
-        onTap: () {
-          store.setWorkspace(isAll ? null : path);
-          Navigator.of(context).pop();
-        },
+        onTap: (!isAll && !hasPath)
+            ? null
+            : () {
+                store.setWorkspace(isAll ? null : path);
+                Navigator.of(context).pop();
+              },
         child: Container(
           padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
           decoration: BoxDecoration(
@@ -1419,7 +1439,7 @@ class AppDrawer extends StatelessWidget {
                         fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
                       ),
                     ),
-                    if (!isAll)
+                    if (!isAll && hasPath)
                       Text(
                         path,
                         maxLines: 1,

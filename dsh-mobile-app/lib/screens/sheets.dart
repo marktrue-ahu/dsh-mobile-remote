@@ -411,17 +411,23 @@ Future<void> showNewSessionSheet(
     } catch (_) {}
   }
   if (ws.isNotEmpty) {
-    final selected = store.workspacePath;
+    final selected = store.hasWorkspaceSelection ? store.workspacePath : null;
     Map<String, dynamic>? hit;
-    if (selected != null) {
-      for (final w in ws) {
-        if (AppStore.normPath(w['path'] as String? ?? '') == selected) {
-          hit = w;
-          break;
-        }
+    Map<String, dynamic>? firstUsable;
+    for (final w in ws) {
+      final rawPath = w['path'];
+      final path = rawPath is String ? rawPath : '';
+      if (path.isEmpty) continue;
+      firstUsable ??= w;
+      if (selected != null && AppStore.normPath(path) == selected) {
+        hit = w;
+        break;
       }
     }
-    pendingDir = hit?['path'] as String? ?? ws.first['path'] as String?;
+    // GitLab #280：缺/空 path 的条目不能作为新建会话默认目录；回退到第一个有效路径。
+    final chosen = hit ?? firstUsable;
+    final chosenPath = chosen?['path'];
+    if (chosenPath is String && chosenPath.isNotEmpty) pendingDir = chosenPath;
   }
   if (!context.mounted) return;
 
@@ -793,33 +799,7 @@ class _DirPickerSheetState extends State<_DirPickerSheet> {
                                 child: Text(L10n.t('已注册工作区', 'Registered Workspaces'), style: TextStyle(fontSize: 11, color: ink3)),
                               ),
                               for (final w in workspaces)
-                                InkWell(
-                                  onTap: () {
-                                    widget.onPicked(w['path'] as String);
-                                    Navigator.of(context).pop();
-                                  },
-                                  child: Padding(
-                                    padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
-                                    child: Row(
-                                      children: [
-                                        Icon(Icons.star_border, size: 15, color: ink3),
-                                        const SizedBox(width: 8),
-                                        Expanded(
-                                          child: Column(
-                                            crossAxisAlignment: CrossAxisAlignment.start,
-                                            children: [
-                                              Text(w['path'] as String? ?? '', style: const TextStyle(fontSize: 13.5)),
-                                              if (w['title'] != null)
-                                                Text(w['title'] as String,
-                                                    style: TextStyle(fontSize: 11, color: ink3)),
-                                            ],
-                                          ),
-                                        ),
-                                        Icon(Icons.chevron_right, size: 16, color: ink3),
-                                      ],
-                                    ),
-                                  ),
-                                ),
+                                _registeredWorkspaceRow(context, w, ink3),
                               if (workspaces.isNotEmpty)
                                 Padding(
                                   padding: const EdgeInsets.symmetric(vertical: 4),
@@ -890,6 +870,61 @@ class _DirPickerSheetState extends State<_DirPickerSheet> {
                 ),
               ],
             ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// GitLab #280：注册工作区快捷项。缺/空 path 仅展示标题且不可选；
+  /// 仅非空字符串 path 才回调 onPicked，避免旧宿主 null 强转或发送空 cwd。
+  Widget _registeredWorkspaceRow(
+    BuildContext context,
+    Map<String, dynamic> w,
+    Color ink3,
+  ) {
+    final rawPath = w['path'];
+    final path = rawPath is String ? rawPath : '';
+    final hasPath = path.isNotEmpty;
+    final rawTitle = w['title'];
+    final title = rawTitle is String && rawTitle.isNotEmpty
+        ? rawTitle
+        : (hasPath ? path : L10n.t('工作区', 'Workspace'));
+    final subtitle = hasPath && title != path ? path : null;
+    return InkWell(
+      onTap: hasPath
+          ? () {
+              widget.onPicked(path);
+              Navigator.of(context).pop();
+            }
+          : null,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 2),
+        child: Row(
+          children: [
+            Icon(Icons.star_border, size: 15, color: ink3),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(fontSize: 13.5, color: hasPath ? null : ink3),
+                  ),
+                  if (subtitle != null)
+                    Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: ink3),
+                    ),
+                ],
+              ),
+            ),
+            if (hasPath) Icon(Icons.chevron_right, size: 16, color: ink3),
           ],
         ),
       ),

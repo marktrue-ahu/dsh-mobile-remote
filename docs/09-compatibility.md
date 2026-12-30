@@ -215,6 +215,12 @@
 - **seeded inherited-prefix 错误包装（#20）**：DSH 可能把 seeded 前缀缺陷包进 `SESSION_QUERY_CORRUPT_SESSION` 的 cause 链；`/history` 降级与 `/send`、`/session-config` 的休眠配置事件回退改按 cause 链识别 seeded 标记，避免误判 corrupt；非 seeded corrupt 仍按 corrupt/failed，`SESSION_QUERY_SESSION_NOT_FOUND` 优先 404。旧宿主若直接抛顶层 seeded message 仍被识别（向后兼容）。
 - **旧连接迁移归一与首连回滚（#99）**：旧 `dsh_mr_base`/`dsh_mr_urls` 迁移时去路径归一/去重（≤8），`path` 显式 `dsh_mr_path` 优先、否则取旧 base 路径（默认 `/m`），避免旧值含 `/m/` 时拼出 `/m/m`；首连探测失败不留下档案或 token，已有 active 失败保留旧档案/Api/token/缓存身份；过期探测/切换由 generation CAS（`stale-switch`）拒绝；若 switchNow 提交后、commit marker 未写前退出，重启修复识别已提交（active/generation 指向新档案）并保留档案/token/descriptor 仅清 marker；commit marker 写失败则回滚 descriptor/Keystore/Api/scope。旧 prefs 不完整/为空保持原 `legacy-incomplete`/`empty` 状态。
 
+### 2.10 DSH 0.4 工作区路径派生（#280）
+
+DSH 0.4 的 `Workspace` 实体不再带 `path`（只有 `id`/`defaultEnvironmentId`/`title`/`sessionIds` 等）。新增统一 helper `lib/workspace/workspace-path.js`：`workspacePathOf` 优先旧 `w.path`（非空字符串；兼容 DSH 0.3/旧 fixture），否则调用 `registry.environments.mainDirectory(w.defaultEnvironmentId)`；缺字段、非字符串、空串或调用异常一律返回空串 fail-closed，`workspaceRootsOf` 返回去重非空 roots 并跳过异常条目，`workspaceListOf` 投影 `{id,path,title,sessionIds}`。宿主所有相关消费者改为该 helper：`/api/workspaces`、`POST /api/sessions` 默认 cwd 与 resolve/create 后 cwd 规范化/attach、无 session `POST /files/upload` 默认目录、`/workspace-image` 与 consent、`/files` legacy 绝对路径 roots、`lib/git/git-read-service.js` 与 `git-read-bundled-provider.js` 的授权 roots；只统计 `workspaceRegistry.list().length` 的 diagnostics 计数保持不变。
+
+`/api/workspaces` 对异常/缺失环境仍保留条目 `id/path/title/sessionIds`，但 `path` 为空串（不伪造）；非对象条目跳过。所有授权边界不变：仍以派生 roots 做 realpath/containment、图片 consent 与 fail-closed，不新增授权根。App 防御：`workspacePath` 不保存空串、空路径不匹配选中；缺/空 `path` 条目仍可显示标题、按 `sessionIds` 归属会话，但抽屉不可点/不打勾、筛选 chip 不高亮不误选；`refreshWorkspaces` 不再匹配任何有效 path 时回退「全部」，不清其它会话/状态；新建会话默认目录与工作目录选择器均跳过/禁用缺/空 path（选择器仅非空 path 回调，避免旧宿主 null 强转或发送空 cwd）。**未验证**：真实 DSH 0.4 工作区端到端（`/api/workspaces`、新建会话、上传、图片/consent、Git 授权）与真机 UI/截图未验证，仅有 Node 路由/helper 与 Flutter Widget/状态层自动化（含 0.4 形状与旧形状夹具）；不得宣称真实 0.4 宿主/真机通过。
+
 ### 2.x 本地 Markdown 图片（issue #95）
 
 `/m/api/workspace-image`（含 consent）在 Linux 保持 `O_NOFOLLOW` + procfs；Windows（Koffi `CreateFileW`/`GetFileType`/`GetFileInformationByHandle`/`GetFinalPathNameByHandleW`/`ReadFile`）与 macOS（`O_NOFOLLOW` + `fcntl(F_GETPATH)`）经可选依赖 `koffi` 做原生句柄校验（#278 C）。缺失 `koffi`、平台不支持或原生加载/路径查询失败仍返回 `501 image-verification-unavailable`，App 不自动回退到路径读取，而是显示 alt/明确占位。HTTP(S) Markdown 图片本轮不自动加载。该限制是安全边界的一部分，不是可静默降级的体验差异。
