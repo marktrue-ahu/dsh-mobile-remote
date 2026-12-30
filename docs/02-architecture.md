@@ -106,7 +106,7 @@ graph TB
 | App 消息流（`chat_screen.dart`） | user/assistant 气泡、流式合并（节流）、Markdown 渲染、活动条（思考/工具过程，v2.6）、轮次分隔 |
 | App 通知页 | turn/end 分类通知（完成/失败/需回答）、已读持久化、未读角标 |
 | App 会话/新建 | 会话列表、新建会话（模式 + 目录跨盘浏览） |
-| App 工作区防御（#280） | `store.dart`：`workspacePath` 不保存空串，空路径不匹配工作区/不参与过滤；缺/空 `path` 条目仍按 `sessionIds` 归属并显示标题，但不选中；`refreshWorkspaces` 仅保留仍存在的非空 path 选中项，否则回退「全部」且不清会话/其它状态。`main.dart` 抽屉工作区项对缺/空 path 显示标题但禁用点击、不显示对勾；`sessions_screen` 筛选 chip 空 path 不高亮不误选；`sheets.dart` 新建会话默认目录跳过缺/空 path，回退首个有效路径。旧宿主缺 path 不崩，「全部」可用 |
+| App 工作区防御（#280） | `store.dart`：`workspacePath` 不保存空串，空路径不匹配工作区/不参与过滤；缺/空 `path` 条目仍按 `sessionIds` 归属并显示标题，但不选中；`refreshWorkspaces` 仅保留仍存在的非空 path 选中项，否则回退「全部」且不清会话/其它状态。`main.dart` 抽屉工作区项对缺/空 path 显示标题但禁用点击、不显示对勾；`sessions_screen` 筛选 chip 空 path 不高亮不误选，活跃/已归档筛选行可横向滚动避免大字号溢出；`sheets.dart` 新建会话默认目录跳过缺/空 path 回退首个有效路径，目录选择器注册工作区行缺/空 path 仅显示标题、禁用点击且不回调 `onPicked`。旧宿主缺 path 不崩，「全部」可用 |
 | App 设置 | 用量与额度（DeepSeek / Codex / OpenCode Go）、充值/DeepSeek 金额预警、默认预设、深色模式、诊断、重新配置 |
 | App 会话文件浏览（#233） | `session_file_roots.dart` 根 DTO/展示名/选择结果转换；`session_files_controller.dart` 双读链（旧单根 cwd 协议 / 新 `{rootId, relativePath}` 根坐标协议）与根切换/回退/迟到响应丢弃；`screens/session_files_screen.dart` 多根切换字段+内联列表、只读提示、失效回退错误条；下载记录 v2 按 `{hostId,sessionId,rootId,relativePath}` 隔离断点；图片缓存按 rootId 隔离 |
 | App 文件预览本地 Markdown 图片（#276 A） | `preview_markdown_images.dart`：复用 `WorkspaceImageCache` 与 `md.dart` 的 loader/action；按文档目录解析相对图；legacy `/workspace-image`（#98 consent 授权交互）与 #233 根 `/session-image`（`rootId` + 根内归一化相对路径，拒绝跳出根）；路径拒绝绝对/盘符/NUL/`?`/`#` 等，客户端二次 8 MiB 上限、连接代次/销毁使迟到请求失效；`git_file_viewer` 透传 `imageLoader`/`imageUserAction`，仅 Markdown 文本预览分支注入；`turn_file_preview` 的 `absolutePath` 模式不加载；不迁移上游内联图片文件浏览/PDF；#278 C 仅增强 legacy `/workspace-image` 宿主句柄校验，不改 App 协议 |

@@ -202,26 +202,29 @@ class _SessionsScreenState extends State<SessionsScreen>
         // 活跃 / 已归档 筛选（计数与可见条数同源：都来自过滤后的列表）
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 16, 2),
-          child: Row(
-            children: [
-              _FilterChip(
-                label: '${L10n.t('活跃', 'Active')} ${active.length}',
-                selected: !_showArchived,
-                onTap: () => setState(() {
-                  _showArchived = false;
-                  _syncIndicator();
-                }),
-              ),
-              const SizedBox(width: 8),
-              _FilterChip(
-                label: '${L10n.t('已归档', 'Archived')} ${archived.length}',
-                selected: _showArchived,
-                onTap: () => setState(() {
-                  _showArchived = true;
-                  _syncIndicator();
-                }),
-              ),
-            ],
+          child: SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                _FilterChip(
+                  label: '${L10n.t('活跃', 'Active')} ${active.length}',
+                  selected: !_showArchived,
+                  onTap: () => setState(() {
+                    _showArchived = false;
+                    _syncIndicator();
+                  }),
+                ),
+                const SizedBox(width: 8),
+                _FilterChip(
+                  label: '${L10n.t('已归档', 'Archived')} ${archived.length}',
+                  selected: _showArchived,
+                  onTap: () => setState(() {
+                    _showArchived = true;
+                    _syncIndicator();
+                  }),
+                ),
+              ],
+            ),
           ),
         ),
         if (_showArchived && archived.isEmpty)

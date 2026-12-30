@@ -1303,12 +1303,18 @@ class AppDrawer extends StatelessWidget {
             children: [
               Icon(icon, size: 20, color: selected ? brand : ink2),
               const SizedBox(width: 12),
-              Text(
-                label,
-                style: TextStyle(
-                  fontSize: 14.5,
-                  color: selected ? brand : ink2,
-                  fontWeight: selected ? FontWeight.w600 : FontWeight.w400,
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 14.5,
+                    color: selected ? brand : ink2,
+                    fontWeight: selected
+                        ? FontWeight.w600
+                        : FontWeight.w400,
+                  ),
                 ),
               ),
             ],
@@ -1349,9 +1355,13 @@ class AppDrawer extends StatelessWidget {
             children: [
               Icon(icon, size: 20, color: ink2),
               const SizedBox(width: 12),
-              Text(
-                label,
-                style: TextStyle(fontSize: 14.5, color: ink2),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 14.5, color: ink2),
+                ),
               ),
             ],
           ),

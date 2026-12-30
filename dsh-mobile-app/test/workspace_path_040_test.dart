@@ -6,8 +6,10 @@
 import 'dart:convert';
 
 import 'package:dsh_mobile_app/api.dart';
+import 'package:dsh_mobile_app/l10n.dart';
 import 'package:dsh_mobile_app/main.dart';
 import 'package:dsh_mobile_app/models.dart';
+import 'package:dsh_mobile_app/screens/sheets.dart';
 import 'package:dsh_mobile_app/screens/sessions_screen.dart';
 import 'package:dsh_mobile_app/store.dart';
 import 'package:dsh_mobile_app/theme.dart';
@@ -22,6 +24,7 @@ class _Backend {
 
   List<Map<String, dynamic>> workspaceRows = [];
   final List<Map<String, dynamic>> sessionRows;
+  final List<Map<String, dynamic>> creates = [];
 
   late final Api api = Api(client: MockClient(_handle))
     ..baseUrl = 'http://issue280.test'
@@ -29,9 +32,20 @@ class _Backend {
     ..token = '';
 
   Future<http.Response> _handle(http.Request request) async {
+    if (request.url.path == '/m/api/sessions' && request.method == 'POST') {
+      creates.add(jsonDecode(request.body) as Map<String, dynamic>);
+      return _json({'ok': true, 'sessionId': 'new-280'});
+    }
     return switch (request.url.path) {
       '/m/api/workspaces' => _json({'ok': true, 'workspaces': workspaceRows}),
       '/m/api/sessions' => _json({'ok': true, 'sessions': sessionRows}),
+      '/m/api/directories' => _json({
+        'ok': true,
+        'path': request.url.queryParameters['path'] ?? '',
+        'dirs': <String>[],
+        'files': <String>[],
+        'sep': '/',
+      }),
       _ => _json({'ok': true}),
     };
   }
@@ -69,12 +83,20 @@ Session _session(
   lastMessageAt: lastMessageAt,
 );
 
-Future<void> _pumpDrawer(WidgetTester tester, AppStore store) async {
+Future<void> _pumpDrawer(
+  WidgetTester tester,
+  AppStore store, {
+  Size size = const Size(390, 844),
+  TextScaler textScaler = TextScaler.noScaling,
+  ThemeData? theme,
+}) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
-      theme: DshTheme.light(),
+      theme: theme ?? DshTheme.light(),
       home: MediaQuery(
-        data: const MediaQueryData(size: Size(390, 844)),
+        data: MediaQueryData(size: size, textScaler: textScaler),
         child: Scaffold(
           drawer: AppDrawer(
             store: store,
@@ -112,12 +134,20 @@ Color? _chipColor(WidgetTester tester, String label) {
   return null;
 }
 
-Future<void> _pumpSessions(WidgetTester tester, AppStore store) async {
+Future<void> _pumpSessions(
+  WidgetTester tester,
+  AppStore store, {
+  Size size = const Size(390, 844),
+  TextScaler textScaler = TextScaler.noScaling,
+  ThemeData? theme,
+}) async {
+  await tester.binding.setSurfaceSize(size);
+  addTearDown(() => tester.binding.setSurfaceSize(null));
   await tester.pumpWidget(
     MaterialApp(
-      theme: DshTheme.light(),
+      theme: theme ?? DshTheme.light(),
       home: MediaQuery(
-        data: const MediaQueryData(size: Size(390, 844)),
+        data: MediaQueryData(size: size, textScaler: textScaler),
         child: Scaffold(
           body: SessionsScreen(store: store, onOpenSession: () {}),
         ),
@@ -394,6 +424,203 @@ void main() {
     expect(store.workspacePath, isNull);
     expect(find.text('会话一'), findsOneWidget);
     expect(find.text('会话二'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('目录选择器：缺/空 path 不可选/不崩/不发送空 cwd；320dp/2.0x/深色/英文无溢出', (
+    tester,
+  ) async {
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    SharedPreferences.setMockInitialValues({});
+    final backend = _Backend();
+    backend.workspaceRows = [
+      {'id': 'w1', 'title': 'NoPath'},
+      {'id': 'w2', 'path': '', 'title': 'EmptyPath'},
+      {'id': 'w3', 'path': '/work/valid', 'title': 'Valid'},
+    ];
+    final store = AppStore(apiClient: backend.api);
+    addTearDown(store.disposeBridge);
+    final picked = <String>[];
+
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.dark(),
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.0),
+          ),
+          child: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const Key('open-dir-picker'),
+                onPressed: () => showDirPicker(
+                  context,
+                  store,
+                  picked.add,
+                  apiClient: backend.api,
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const Key('open-dir-picker')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Registered Workspaces'), findsOneWidget);
+    expect(find.text('NoPath'), findsOneWidget);
+    expect(find.text('EmptyPath'), findsOneWidget);
+    expect(find.text('Valid'), findsOneWidget);
+    expect(find.text('/work/valid'), findsOneWidget);
+
+    // 缺/空 path 行不可选：不回调、不关闭弹层、不抛强转异常。
+    await tester.tap(find.text('NoPath'));
+    await tester.pumpAndSettle();
+    expect(picked, isEmpty);
+    expect(find.text('Choose Working Directory'), findsOneWidget);
+    await tester.tap(find.text('EmptyPath'));
+    await tester.pumpAndSettle();
+    expect(picked, isEmpty);
+    expect(find.text('Choose Working Directory'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    // 有效 path 才回调，且是非空字符串。
+    await tester.tap(find.text('Valid'));
+    await tester.pumpAndSettle();
+    expect(picked, ['/work/valid']);
+    expect(find.text('Choose Working Directory'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('新建会话默认目录：缺/空 path 跳过并回退首个有效 path；320dp/2.0x/深色/英文', (
+    tester,
+  ) async {
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    SharedPreferences.setMockInitialValues({});
+    final backend = _Backend();
+    final store = AppStore(apiClient: backend.api)
+      ..catalog = Catalog.fromJson(const {
+        'providers': [
+          {'id': 'deepseek', 'name': 'DeepSeek', 'dormant': false},
+        ],
+        'models': [
+          {'provider': 'deepseek', 'id': 'm1', 'name': 'Model 1'},
+        ],
+        'permissionPresets': [
+          {
+            'id': 'workspace-write',
+            'name': 'Workspace Write',
+            'description': 'Workspace only',
+          },
+        ],
+        'defaults': {'permissionPreset': 'workspace-write'},
+      })
+      ..workspaces = [
+        {'id': 'w1', 'title': 'NoPath'},
+        {'id': 'w2', 'path': '', 'title': 'EmptyPath'},
+        {'id': 'w3', 'path': '/work/valid', 'title': 'Valid'},
+      ];
+    addTearDown(store.disposeBridge);
+
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: DshTheme.dark(),
+        home: MediaQuery(
+          data: const MediaQueryData(
+            size: Size(320, 640),
+            textScaler: TextScaler.linear(2.0),
+          ),
+          child: Scaffold(
+            body: Builder(
+              builder: (context) => ElevatedButton(
+                key: const Key('open-new-session'),
+                onPressed: () =>
+                    showNewSessionSheet(context, store, (_) async {}),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.byKey(const Key('open-new-session')));
+    await tester.pumpAndSettle();
+
+    expect(find.text('New Session'), findsOneWidget);
+    expect(find.text('/work/valid'), findsOneWidget);
+    expect(find.text('NoPath'), findsNothing);
+    expect(tester.takeException(), isNull);
+
+    await tester.tap(find.text('Create Session'));
+    await tester.pumpAndSettle();
+    expect(backend.creates, hasLength(1));
+    expect(backend.creates.single['cwd'], '/work/valid');
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('320dp/2.0x/深色/英文：抽屉与会话筛选在缺/空 path 下无溢出', (tester) async {
+    L10n.lang = 'en';
+    addTearDown(() => L10n.lang = 'zh');
+    SharedPreferences.setMockInitialValues({});
+    final backend = _Backend(
+      sessionRows: [
+        _sessionRow('s1', 'Session One', cwd: '/one', lastMessageAt: 2000),
+        _sessionRow('s2', 'Session Two', cwd: '/two', lastMessageAt: 1000),
+      ],
+    );
+    final store = AppStore(apiClient: backend.api);
+    addTearDown(store.disposeBridge);
+    store.workspaces = [
+      {
+        'id': 'w1',
+        'title': 'NoPath',
+        'sessionIds': ['s1'],
+      },
+      {
+        'id': 'w2',
+        'path': '',
+        'title': 'EmptyPath',
+        'sessionIds': ['s2'],
+      },
+      {'id': 'w3', 'path': '/work/valid', 'title': 'Valid', 'sessionIds': []},
+    ];
+
+    await _pumpDrawer(
+      tester,
+      store,
+      size: const Size(320, 640),
+      textScaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+    );
+    expect(find.text('Workspaces'), findsOneWidget);
+    expect(find.text('NoPath'), findsOneWidget);
+    expect(find.text('EmptyPath'), findsOneWidget);
+    expect(find.text('Valid'), findsOneWidget);
+    expect(find.byIcon(Icons.check), findsOneWidget);
+    expect(tester.takeException(), isNull);
+
+    await _pumpSessions(
+      tester,
+      store,
+      size: const Size(320, 640),
+      textScaler: const TextScaler.linear(2.0),
+      theme: DshTheme.dark(),
+    );
+    expect(find.text('All'), findsOneWidget);
+    expect(find.text('NoPath'), findsOneWidget);
+    expect(find.text('EmptyPath'), findsOneWidget);
+    expect(find.text('Valid'), findsOneWidget);
+    expect(find.text('Session One'), findsOneWidget);
+    expect(find.text('Session Two'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }
