@@ -1,5 +1,47 @@
 # Changelog
 
+## v3.5.0（build 86，issues #260/#263–#270/#272/#275/#276 A/#277 B/#278 C+D/#279/#280/#282/#283）— 3.5.0 正式版：当前连接插件升级、DSH 0.4 工作区路径、回复空行与队列残留修复
+
+> 插件 `3.5.0` / App `3.5.0+86` / 载体 `3.5.0-app`。代码内容与 `3.5.0-rc.1` 相同，版本/通道转为 stable；采用全局分配的 build 86。累计包含设置中心、自定义 provider、目录离线候选、插件更新统一、上游回合修复、文件预览及 #279/#280/#282/#283 的修复。
+
+### 新增 / 变更
+
+- **#279 恢复手机插件页升级当前连接插件**：仅限配置渠道 registry 插件；强确认说明升级会先卸载 `dsh-mobile-remote`、手机连接会断开，并提醒升级期间不要重复点击或操作其他插件。确认后先做基线探测，再每 10 秒探测重连；重连后运行版本 `trim` 精确等于目标版本才显示成功，旧实例仍在线或单次探测失败继续等待，不提前判失败；总上限 5 分钟。无 HMR 场景显示「需要重启电脑端」并保留重启入口（支持时需再次确认，绝不自动重启）；「稍后」只停止本页后续核对，不丢弃重启提示。停止等待需二次确认，只表示手机端未确认结果，不取消电脑端升级。等待期间禁用当前插件操作与扫描/刷新；后台暂停定时检测、回前台继续，关闭页面/强杀 App 不保留等待与自动重试。宿主仅对 current registry 开放 `management.canUpdate` 与 `POST /plugin-inventory/update`（继续走 mutation 锁与异步更新）；`install {name}`/`install {spec}`/`inspect` 对当前插件的 409 保护保留。
+- **#280 DSH 0.4 工作区无 `path` 修复**：新增 `lib/workspace/workspace-path.js`，旧宿主优先读取 `w.path`，DSH 0.4 从 `environments.mainDirectory(defaultEnvironmentId)` 派生并去重；替换 `/api/workspaces`、新建会话默认 cwd、upload、`/workspace-image`/consent、`/files` legacy roots、Git service 与 bundled provider roots 的路径解析；空/异常路径 fail-closed 不进入 roots。App 抽屉、会话筛选、store 与目录选择器对缺/空 path 不可选中、不误标对勾、不保存空串、不崩溃；新建会话默认目录跳过缺/空 path。
+- **#282 修复回复中间大段空行**：`renderMarkdownBlocks` 在代码块分支之后把空行作为块边界（`flushPara`/`flushTable` 并跳过，连续空行折叠），不再把结尾 `\n`/`\n\n` 当作字面空行渲染；代码块内空行保留；空行不打断松散列表，有序列表保持连续编号，仅在有序/无序类型变化时断开；保留单换行、行内样式、列表/表格/段落间距语义。新增空行、高度、列表/表格/代码块、松散有序列表与混合类型测试。
+- **#283 修复已发送排队消息残留与删除错误**：宿主 `onSessionEvent` 在 `agent/inbox/spliced` 时用微任务合并同 tick 多次变更并按会话广播 `mobile/queue`（相同 rows 快照按会话去重），确保内核插入/认领/移除/清空与 held→followup→inbox→claim 迁移最终发出空快照清 dock；`rpcError` 将内核 `session/queue-item-not-found` 归一为 `queue-item-not-found`。App 用每会话单调 `frameVersion` 取代「收到过队列帧就永久忽略 REST」：帧到达版本递增并应用；REST 请求返回时若期间有新帧则丢弃旧 REST（帧优先），否则应用 REST（含空快照清陈旧行）；`removeQueueRow` 立即摘除并递增版本防在飞旧 REST 写回。删除/编辑/插话识别 `queue-item-not-found`、`session/queue-item-not-found` 与 `queued item is no longer pending` 兜底；已认领删除给出语义提示并立即移除/刷新，不回显英文原文，其它错误仍走通用失败提示。新增 Node 3 例、Flutter 10 例测试。
+
+### 累计保留（此前版本）
+
+- **#260 / PR #204 DSH 0.4.0 及预发布兼容**：四个 peer 包范围扩展到 `<=0.4.0` 并接纳 0.4.0 预发布；同步 0.4.0 端点表与兼容测试。
+- **#263–#268 设置中心与安全字段**：A1 全屏设置中心（账户/通用/模型/Agent 预设/远程连接 5 分区）；A2 模型与 Agent 预设；C1 权限默认预设与插件安全字段、entry 级启停；C2a 经目录证明的模型配置编辑；C2b 模型 API Key 受控凭据槽位（只写/清除、不回显）；C3 Shell/Session Log/通用设置宿主行。
+- **#269 自定义 provider 添加**：服务端生成 `custom-<32hex>` route id 与凭据引用；客户端只提交安全字段；配置走 CAS/票/锁/审计，key 走 C2b 独立流程；失败/取消时明确部分成功，不自动重试。
+- **#270 目录离线候选发现**：只读 `catalog-candidates` 端点离线调用目录发现，不联网探测/不读凭据/不写配置；App 仅对 catalog-inventory 显示「从内置目录选择模型」，只改本地草稿，保存仍走既有确认/CAS/审计。
+- **#272 插件更新统一 DSH 插件页**：手机插件页移除「电脑端插件更新」卡片与自动检查；宿主 `/plugin-update*` 返回 410 `plugin-update-removed`，不再写新事务；App 自身更新保留（同版本内容按 APK SHA-256 判定）与自动静默检查。
+- **#275 上游回合四项修复**：本地账号切换/停用时使用量缓存失效；包裹 `SESSION_QUERY_CORRUPT_SESSION` 的 inherited-prefix 失败按 cause 链识别；旧连接迁移去路径归一；首连回滚与过期探测 generation CAS。
+- **#276 A 文件预览 Markdown 本地图片**：`session_files_screen` 与 `turn_file_preview` 按文档目录解析本地相对图片（legacy `/workspace-image` 带 consent，根模式 `/session-image`），路径拒绝与越界保护；`absolutePath`/轮末绝对路径不加载本地图片。
+- **#277 B Android 隔离 PDF 页面预览**：新增 `PdfPageService`（`isolatedProcess`、`exported=false`、`:pdf` 进程），匿名临时 fd 交换输入/输出，12s 原生/15s Dart 超时；`turn_file_preview` 轮末 PDF 支持单页预览，失败/超限回退信息卡+下载。
+- **#278 C+D Windows/macOS 原生图片句柄校验**：新增 `lib/image-handle.js`，可选依赖 `koffi:3.5.1` 仅在 win32/darwin 延迟加载；`/workspace-image`（含 consent）使用原生句柄/路径校验，缺失或失败 fail-closed 返回 501；`/session-image` 与 #233 checkout roots 仍仅 Linux。
+
+### 未包含 / 未开放
+
+- 第三方自定义 React 设置页（#271 暂停，需先评估上游隔离表面）；插件市场索引写入不提供。
+- 账户登录/退出、远程连接配对/踢设备仍为电脑端操作；旧 `/defaults`、`/llm-providers` 写/探测路由保持关闭；通用 `/host-settings/v2` 不因本版新增开放 Shell/Session Log/通用宿主字段。
+- 自定义/声明提供商的联网模型发现与连接测试不做（离线目录候选见 #270）；`/session-image` 与 #233 checkout roots 仍仅 Linux；`turn_file_preview` 的 `absolutePath`/轮末绝对路径与 `session_files_screen` 文件浏览器 PDF 不加载隔离页面。
+- ADR/CONTEXT/设计稿中关于插件自更新的历史残留按 #274 另行收口（本版未改 ADR/CONTEXT/设计稿，未宣称已完成）。
+
+### 未验证 / 边界
+
+- 真机安装/覆盖/自动更新与真实宿主端到端、LAN/TLS、软键盘/深色真实截图、TalkBack/无障碍未验证；自动更新只覆盖既有 #236 逻辑与本地/预发布同版本内容路径，首次使用仍需手动安装含该逻辑的构建；本轮未验证真机自动更新、系统安装器同 versionCode 覆盖行为。
+- **#279**：未验证真实 DSH 0.4.0-rc.1 的 current HMR 卸载/重装/回滚、旧插件异步闭包释放锁、真实断线时长与地址轮换、非 HMR `restart-required`、慢 pnpm 超 5 分钟、Android 真机切后台/返回/杀进程/弱网瞬断/另一设备并发 mutation、新宿主与旧版 App 组合；现有测试仅证明 fake manager/Widget/MockClient 契约语义。
+- **#280**：未在真实 DSH 0.4 宿主与真机上端到端验证工作区路径派生/迁移；现有测试覆盖 helper、端点与 Widget 语义。
+- **#282**：未做真机截图/真实模型输出端到端（以 Widget 高度/块结构断言覆盖）；有序列表从非 1 开始、嵌套列表等原有渲染能力未改；P3：`docs/05` F-47 与 `md.dart` 旧注释仍写「空行结束列表」，与 loose list 实现不一致（未在本版同步）。
+- **#283**：未验证真实 DSH 0.4 `Session.append`/投影/事件顺序、真实 SSE 多连接/无订阅者、真机弱网/断线重连端到端；P3：同 tick 多 splice 测试实际只发一次事件（实现 Set+microtask 静态可证但测试未真实覆盖）、缺多连接/无订阅者/edit/steer gone 分支测试、交付摘要「门禁结果」字段为空。
+- **#276 A / #277 B / #278 C+D**：真机与真实宿主端到端、Android `PdfRenderer` 实际解析/隔离服务绑定断连/超时、真实 Windows `CreateFileW`/macOS `fcntl` 与 Koffi 绑定、真实 `koffi` 可选依赖安装/加载均未实测；仅完成 Kotlin/Android 编译、Manifest 核对与 Dart 层 mock/Widget 验证，不得宣称平台通过。
+- 正式版 build 86 的真机覆盖安装与系统安装器行为需另行验证；签名 APK、发布预检与完整演练由获授权后触发的 CI 执行。
+
+
+
 ## v3.4.2-alpha.2（build 83，issues #221/#226/#228/#229）— 发布与门禁链路加固
 
 > 插件 `3.4.2-alpha.2` / App `3.4.2+83` / 载体 `3.4.2-alpha.2-app`。
