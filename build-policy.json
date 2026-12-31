@@ -953,6 +953,16 @@
           "build": 86,
           "toolsCommit": "e4de1e657c30307b55dc552a688205b713d62466"
         }
+      ],
+      "verified": [
+        {
+          "kind": "carrier",
+          "sri": "sha512-V1ec8saWM1//yZS4S66+IiSwxYOWqRHBIAEUSoixDF0ctOdYWe7mHnaTTgvoFIx6OyU4CbJIbqGikcr6sLan0w==",
+          "sha256": "85f93b783676b84f156fa94335048ba06943c08067717787acae07e05babab86",
+          "verifiedAt": "2026-12-31T02:18:23.552Z",
+          "runId": 52882709549,
+          "runAttempt": 1
+        }
       ]
     }
   ]
