@@ -976,6 +976,14 @@
           "verifiedAt": "2026-12-31T02:18:23.552Z",
           "runId": 52882709549,
           "runAttempt": 1
+        },
+        {
+          "kind": "plugin",
+          "sri": "sha512-OTQbEIZTIoHJ0QqqJb1I3iEXbVtAM79VmIIepzcl5VA/8KWZOykzWAty+HhZRFHEWFCwj3OOHI92Q05yL5myZQ==",
+          "sha256": "3ab96bbb3abcbea39a09f5793c8a28a357196f59a140b7aa2fcd5ca82fcc9cdc",
+          "verifiedAt": "2026-12-31T02:22:54.634Z",
+          "runId": 52882709549,
+          "runAttempt": 1
         }
       ]
     }
